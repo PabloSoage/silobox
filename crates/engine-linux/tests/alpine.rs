@@ -21,7 +21,7 @@ fn guest(path: &str, arguments: Vec<String>) -> Result<i32, String> {
             .collect(),
         terminal: std::env::var_os("SILOBOX_TERMINAL").map(|_| (80, 24)),
         save: std::env::var_os("SILOBOX_SAVE").map(Into::into),
-        folders: Vec::new(),
+        ..Program::default()
     };
     let fill = |tree: &mut Setup| {
         if path.ends_with(".pack") {

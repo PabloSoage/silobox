@@ -31,6 +31,8 @@ const CLOSE_RIGHTS: u64 = 0x4000_0000;
 
 /// The address of the container in its network.
 pub const OWN: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 2);
+/// The address where a container finds this computer.
+pub const HOST: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 1);
 
 #[derive(Debug)]
 enum State {
@@ -77,8 +79,9 @@ enum Name {
 pub enum Work {
     /// Connect to the outside.
     Connect(SocketAddr),
-    /// Send and receive packets.
-    Packets(bool),
+    /// Send and receive packets: whether of the sixth version, and at which address of this
+    /// computer, if it matters. There, of both versions.
+    Packets(bool, Option<SocketAddr>),
     /// Go on with a connection that came from the outside.
     Accepted(usize),
 }
@@ -124,6 +127,10 @@ pub struct Net {
     pub kicks: Vec<u32>,
     /// Names, without the first 0, are given in order.
     last_name: u32,
+    /// Ports for packets, and the addresses of this computer that lead to them.
+    pub published: Vec<(u16, SocketAddr)>,
+    /// Whether there is nothing outside.
+    pub alone: bool,
 }
 
 fn is_inside(ip: IpAddr) -> bool {
@@ -179,7 +186,7 @@ impl Net {
     fn add_outside(&mut self, socket: &Common<Socket>, work: Work) {
         self.last += 1;
         let id = self.last;
-        let packets = matches!(work, Work::Packets(_));
+        let packets = matches!(work, Work::Packets(..));
         let mut s = socket.borrow_mut();
         let input = match &s.input {
             Some(input) => input.clone(),
@@ -640,7 +647,15 @@ impl Call<'_> {
             }
             Address::None => return Err(Errno::INVAL),
         };
+        let port = match &address {
+            Address::Net(at) if !stream && !at.ip().is_loopback() => at.port(),
+            _ => 0,
+        };
         socket.borrow_mut().local = address;
+        if let Some(&(_, at)) = self.net.published.iter().find(|p| p.0 == port) {
+            self.net.add_outside(socket, Work::Packets(true, Some(at)));
+            self.files.wakes.push(Key::Bridge(0));
+        }
         Ok(0)
     }
 
@@ -704,6 +719,9 @@ impl Call<'_> {
         let listener = match &address {
             Address::Net(to) if socket.borrow().family != UNIX => {
                 if !is_inside(to.ip()) {
+                    if self.net.alone {
+                        return Err(Errno::NETUNREACH);
+                    }
                     self.bind_any(&socket, &address)?;
                     self.net.add_outside(&socket, Work::Connect(*to));
                     self.files.wakes.push(Key::Bridge(0));
@@ -933,11 +951,14 @@ impl Call<'_> {
                 self.named(path)?
             }
             Address::Net(to) if !is_inside(to.ip()) => {
+                if self.net.alone {
+                    return Err(Errno::NETUNREACH);
+                }
                 // For the outside, the address that goes with the packet is where it goes to.
                 *from = Address::Net(*to);
                 if socket.borrow().output.is_none() {
                     let six = to.ip().to_canonical().is_ipv6();
-                    self.net.add_outside(socket, Work::Packets(six));
+                    self.net.add_outside(socket, Work::Packets(six, None));
                     self.files.wakes.push(Key::Bridge(0));
                 }
                 return socket.borrow().output.clone().ok_or(Errno::INVAL);

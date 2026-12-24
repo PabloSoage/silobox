@@ -125,19 +125,8 @@ pub fn fill(record: &mut Record, request: &Request, image: &Image) -> Result<(),
         stop_signal,
     });
     let settings = &record.settings;
-    for (asked, what) in [
-        (settings.resources.gpus, "--gpus"),
-        (settings.resources.memory_mb.is_some(), "-m"),
-        (settings.resources.processor.is_some(), "--cpus"),
-        (!settings.network, "--network none"),
-        (
-            settings.ports.iter().any(|p| p.protocol == Protocol::Udp),
-            "publishing a UDP port",
-        ),
-    ] {
-        if asked {
-            return Err(format!("{what} is not possible yet with Linux images").into());
-        }
+    if settings.resources.gpus {
+        return Err("--gpus is not possible yet with Linux images".into());
     }
     Ok(())
 }
@@ -256,7 +245,12 @@ impl Session<'_> {
             fs::create_dir_all(&self.path)?;
         }
         let mut ports = Vec::new();
+        let mut packets = Vec::new();
         for port in &settings.ports {
+            if port.protocol == Protocol::Udp {
+                packets.push((port.host, port.container));
+                continue;
+            }
             let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port.host));
             ports.push((any, port.container));
             // Programs try this one first when they look for `localhost`.
@@ -280,6 +274,10 @@ impl Session<'_> {
             user: record.process.user.clone(),
             directory: record.process.working_directory.clone(),
             ports,
+            packets,
+            alone: !settings.network,
+            memory: settings.resources.memory_mb.map(|mb| mb << 20),
+            processor: settings.resources.processor,
             terminal: terminal.then(terminal_size),
             save: record.keep.then_some(next),
             folders,

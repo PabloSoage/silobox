@@ -50,10 +50,12 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetworkParams};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+    JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_JOB_MEMORY,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectCpuRateControlInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     DETACHED_PROCESS, GetCurrentProcessId, INFINITE, WaitForSingleObject,
@@ -66,7 +68,7 @@ pub use pack::{Setup, pack};
 use crate::errno::Errno;
 use crate::kernel::{End, Job, Key, SPARE, SUPERVISOR, Slot};
 use crate::shared::{EVENTS, SLOTS, kernel};
-use crate::tree::Tree;
+use crate::tree::{Kind, Node, Tree};
 
 /// What a system call answers: a number, or an error.
 type Answer = Result<u64, Errno>;
@@ -88,6 +90,14 @@ pub struct Program {
     pub directory: String,
     /// Addresses of this computer, and the ports of the container where they lead.
     pub ports: Vec<(SocketAddr, u16)>,
+    /// The same for packets: ports of this computer, and of the container.
+    pub packets: Vec<(u16, u16)>,
+    /// Whether it cannot reach anything outside.
+    pub alone: bool,
+    /// The most memory that its programs may have, in bytes.
+    pub memory: Option<u64>,
+    /// The most processor time that they may use, in hundredths of a percent of the whole computer.
+    pub processor: Option<u32>,
     /// Columns and rows of its terminal, if it has one.
     pub terminal: Option<(u16, u16)>,
     /// Where to leave what it has changed in the files, for [`Setup::add_changes`].
@@ -110,6 +120,7 @@ pub(crate) fn add_host_files(
         "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{}\t{name}\n",
         net::OWN
     );
+    hosts += &format!("{}\thost.docker.internal\n", net::HOST);
     for (name, address) in more {
         hosts += &format!("{address}\t{name}\n");
     }
@@ -119,6 +130,31 @@ pub(crate) fn add_host_files(
         ("hostname", format!("{name}\n")),
     ] {
         tree.put_file("etc", file, contents.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Says what the container may use where Linux says it, as many programs look there to know how
+/// much to take.
+fn add_limits(tree: &mut Tree, program: &Program) -> Result<(), Errno> {
+    let directory = tree.make_path("sys/fs/cgroup")?;
+    let memory = program.memory.map_or("max".into(), |m| m.to_string());
+    let processor = program.processor.map_or("max 100000".into(), |rate| {
+        let all = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+        // The rate is not that exact.
+        let part = (u64::from(rate) * all * 10).next_multiple_of(500) / 1000 * 1000;
+        format!("{} 100000", part.max(1000))
+    });
+    for (name, text) in [
+        ("cgroup.controllers", "cpu memory".to_owned()),
+        ("memory.max", memory),
+        ("memory.high", "max".into()),
+        ("memory.swap.max", "0".into()),
+        ("cpu.max", processor),
+        ("pids.max", "max".into()),
+    ] {
+        let node = Node::new(Kind::File((text + "\n").into_bytes().into()), 0o444);
+        tree.add(directory, name, node)?;
     }
     Ok(())
 }
@@ -207,9 +243,18 @@ impl Workers {
 }
 
 /// A job whose processes end when nobody has it open, which is only this process.
-fn job() -> Result<HANDLE, String> {
+fn job(program: &Program) -> Result<HANDLE, String> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if let Some(memory) = program.memory {
+        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+        limits.JobMemoryLimit = memory as usize;
+    }
+    let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+        ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+        ..Default::default()
+    };
+    rate.Anonymous.CpuRate = program.processor.unwrap_or(10_000);
     // SAFETY: the structure is the one of this class, and says its size.
     unsafe {
         let job = CreateJobObjectW(null(), null());
@@ -217,6 +262,13 @@ fn job() -> Result<HANDLE, String> {
         let class = JobObjectExtendedLimitInformation;
         if job.is_null()
             || SetInformationJobObject(job, class, (&raw const limits).cast(), size) == 0
+            || program.processor.is_some()
+                && SetInformationJobObject(
+                    job,
+                    JobObjectCpuRateControlInformation,
+                    (&raw const rate).cast(),
+                    size_of_val(&rate) as u32,
+                ) == 0
         {
             return Err(format!(
                 "a job cannot be made: {}",
@@ -336,18 +388,23 @@ pub fn run(
         k.slots.resize_with(SLOTS, Slot::default);
         k.thread_slots = thread::slot_numbers();
         k.events = (SLOTS..EVENTS).collect();
-        fill(&mut Setup(k))
+        fill(&mut Setup(k))?;
+        k.net.alone = program.alone;
+        add_limits(&mut k.tree, program).map_err(|e| format!("/sys cannot be made: {e:?}"))
     })?;
     folders::mount(&program.folders)?;
     let mut workers = Workers {
         section,
-        job: job()?,
+        job: job(program)?,
         children: (0..SLOTS).map(|_| None).collect(),
     };
     let _ = JOB.set((workers.job as usize, Instant::now()));
     std::thread::spawn(bridge::run);
     for &(at, port) in &program.ports {
         bridge::publish(at, port).map_err(|e| format!("cannot listen at {at}: {e}"))?;
+    }
+    for &(port, to) in &program.packets {
+        bridge::publish_packets(port, to).map_err(|e| format!("cannot listen at {port}: {e}"))?;
     }
     LOW.set(low).map_err(|_| "only once per process")?;
     workers.look_after()?;

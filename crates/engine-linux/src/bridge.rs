@@ -16,7 +16,7 @@ use windows_sys::Win32::System::IO::{
 
 use crate::errno::Errno;
 use crate::kernel::Key;
-use crate::net::{Net, Outside, Work};
+use crate::net::{HOST, Net, Outside, Work};
 use crate::pipe::{Address, LARGE, key};
 use crate::shared::{self, kernel};
 
@@ -63,10 +63,14 @@ struct Connection {
     closed: bool,
 }
 
+/// An address as Windows has it. The one of this computer inside the container is only for it.
 fn store(address: SocketAddr, six: bool) -> (SOCKADDR_STORAGE, i32) {
     let mut out = SOCKADDR_STORAGE::default();
     let place = &raw mut out;
-    let ip = address.ip().to_canonical();
+    let ip = match address.ip().to_canonical() {
+        std::net::IpAddr::V4(HOST) => std::net::Ipv4Addr::LOCALHOST.into(),
+        other => other,
+    };
     // SAFETY: the structure has room for both, which only have numbers.
     unsafe {
         match ip {
@@ -201,7 +205,7 @@ pub fn run() {
 fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HANDLE) {
     let (packets, six) = match work {
         Work::Connect(to) => (false, to.ip().to_canonical().is_ipv6()),
-        Work::Packets(six) => (true, *six),
+        Work::Packets(six, _) => (true, *six),
         Work::Accepted(_) => (false, false),
     };
     // SAFETY: takes no pointers but an empty one.
@@ -242,9 +246,14 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
         }
         match work {
             Work::Connect(to) => connect(&mut c, *to).err(),
-            Work::Packets(_) => {
+            Work::Packets(_, at) => {
                 let any = if six { "[::]:0" } else { "0.0.0.0:0" };
-                any.parse().ok().and_then(|any| {
+                if at.is_some() {
+                    let no = 0_i32;
+                    let no = (&raw const no).cast();
+                    setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, no, 4);
+                }
+                at.or_else(|| any.parse().ok()).and_then(|any| {
                     let (address, size) = store(any, six);
                     let failed = bind(socket, (&raw const address).cast(), size) != 0;
                     failed.then(|| WSAGetLastError() as u32)
@@ -318,7 +327,12 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
     c.receiving.going = false;
     if c.packets {
         if failure == 0 {
-            let from = Address::Net(load(&c.from));
+            let mut from = load(&c.from);
+            if from.ip().to_canonical().is_loopback() {
+                // For the answer not to stay inside.
+                from.set_ip(HOST.into());
+            }
+            let from = Address::Net(from);
             let bytes = &c.receiving.buffer[..size];
             with(id, |o| {
                 let from = o.seen_from(from.clone());
@@ -472,6 +486,15 @@ fn receive(c: &mut Connection, id: u32) {
     if failed && !c.packets {
         broken(c, id);
     }
+}
+
+/// Takes the packets to a port of this computer to one of the container, and back.
+pub fn publish_packets(port: u16, to: u16) -> std::io::Result<()> {
+    let at = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+    // Only to know now if somebody has it. The container takes it when it wants it.
+    std::net::UdpSocket::bind(at)?;
+    kernel(|k| k.net.published.push((to, at)));
+    Ok(())
 }
 
 /// Takes the connections to an address of this computer to a port of the container.
