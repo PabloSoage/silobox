@@ -630,6 +630,10 @@ impl Kernel {
                 for (kind, at, options) in MOUNTS {
                     let _ = writeln!(out, "{kind} {at} {kind} {options} 0 0");
                 }
+                for (at, writes) in self.tree.folders.all() {
+                    let how = if writes { "rw" } else { "ro" };
+                    let _ = writeln!(out, "windows {at} ntfs3 {how},relatime 0 0");
+                }
                 Ok(())
             }
             Topic::MountInfo => {
@@ -639,6 +643,14 @@ impl Kernel {
                     let _ = writeln!(
                         out,
                         "{number} {parent} 0:{number} / {at} {options} - {kind} {kind} {options}"
+                    );
+                }
+                for (i, (at, writes)) in self.tree.folders.all().enumerate() {
+                    let how = if writes { "rw" } else { "ro" };
+                    let number = 200 + i;
+                    let _ = writeln!(
+                        out,
+                        "{number} 100 0:{number} / {at} {how},relatime - ntfs3 windows {how}"
                     );
                 }
                 Ok(())

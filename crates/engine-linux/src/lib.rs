@@ -12,9 +12,11 @@ mod bridge;
 mod calls;
 mod changes;
 mod data;
+mod disk;
 mod elf;
 mod errno;
 mod files;
+mod folders;
 mod futex;
 mod host;
 mod ipc;
@@ -57,6 +59,7 @@ use windows_sys::Win32::System::Threading::{
     DETACHED_PROCESS, GetCurrentProcessId, INFINITE, WaitForSingleObject,
 };
 
+pub use folders::Folder;
 pub use host::{Started, Streams, signal, stop};
 pub use pack::{Setup, pack};
 
@@ -89,6 +92,8 @@ pub struct Program {
     pub terminal: Option<(u16, u16)>,
     /// Where to leave what it has changed in the files, for [`Setup::add_changes`].
     pub save: Option<PathBuf>,
+    /// Folders and files of Windows that it uses.
+    pub folders: Vec<Folder>,
 }
 
 /// Puts the files that say how to use the network and who the container is.
@@ -333,6 +338,7 @@ pub fn run(
         k.events = (SLOTS..EVENTS).collect();
         fill(&mut Setup(k))
     })?;
+    folders::mount(&program.folders)?;
     let mut workers = Workers {
         section,
         job: job()?,
@@ -358,6 +364,7 @@ pub fn run(
         if let Some(end) = kernel(|k| k.asked.get(&1).copied().flatten()) {
             workers.end();
             first.finish();
+            folders::finish();
             pack::save_codes();
             if let Some(path) = &program.save {
                 changes::save(path).map_err(|e| format!("{}: {e}", path.display()))?;

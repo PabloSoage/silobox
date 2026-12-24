@@ -42,6 +42,8 @@ pub const EXCLUSIVE: u32 = 0o200;
 pub const TRUNCATE: u32 = 0o1000;
 /// Always write at the end.
 pub const APPEND: u32 = 0o2000;
+/// The disk has to have what is written before the call ends.
+const LASTS: u32 = 0o10_000;
 /// Fail instead of waiting.
 pub const NO_WAIT: u32 = 0o4000;
 /// Fail if it is not a directory.
@@ -123,6 +125,8 @@ pub struct Files {
     pub signals: Vec<(u32, u32)>,
     /// Locks that go away with what the last call has closed.
     pub released: Vec<(Owner, Option<Id>)>,
+    /// What the disk has to have before the current call ends.
+    pub must_last: Option<Id>,
     /// Whether the process may have locks of its own.
     pub has_locks: bool,
     /// Named pipes that threads are waiting to open: which thread, the pipe, and whether to
@@ -164,6 +168,7 @@ impl Files {
             wakes: Vec::new(),
             waits: Waits::default(),
             released: Vec::new(),
+            must_last: None,
             place: (0, 0),
             signals: Vec::new(),
             has_locks: false,
@@ -305,16 +310,19 @@ impl Files {
             }
             _ => {}
         }
-        match &mut tree.node_mut(found).kind {
+        if writes && flags & ONLY_PATH == 0 && matches!(tree.node(found).kind, Kind::File(_)) {
+            tree.may_change(found)?;
+            if flags & TRUNCATE != 0 {
+                tree.cut(found, 0)?;
+            }
+        }
+        match &tree.node(found).kind {
             Kind::Directory(..) if writes => return Err(Errno::ISDIR),
             Kind::Directory(..) => {}
             _ if flags & DIRECTORY != 0 => return Err(Errno::NOTDIR),
             _ if flags & ONLY_PATH != 0 => {}
             Kind::Link(_) => return Err(Errno::LOOP),
             Kind::Socket => return Err(Errno::NXIO),
-            Kind::File(contents) if flags & TRUNCATE != 0 && writes => {
-                contents.resize(0)?;
-            }
             Kind::File(_) | Kind::Device(_) | Kind::Fifo(_) => {}
         }
         let open = Open {
@@ -401,7 +409,7 @@ impl Files {
             (0, _) => Ok(0),
             (1, _) => Ok(open.offset),
             (2, What::Node(id)) => match &tree.node(*id).kind {
-                Kind::File(contents) => Ok(contents.len() as u64),
+                Kind::File(contents) => Ok(contents.size()),
                 _ => Ok(0),
             },
             (2, _) => Ok(0),
@@ -595,6 +603,7 @@ impl Files {
             wakes: Vec::new(),
             waits: Waits::default(),
             released: Vec::new(),
+            must_last: None,
             place: self.place,
             signals: Vec::new(),
             has_locks: false,
@@ -744,6 +753,8 @@ impl Files {
                 return Self::or_again(&open, answer);
             }
         };
+        let start = at.unwrap_or(open.offset);
+        tree.ready(id, start, start.saturating_add(buffer.len() as u64))?;
         match &tree.node(id).kind {
             Kind::File(contents) => {
                 let start = usize::try_from(at.unwrap_or(open.offset)).unwrap_or(usize::MAX);
@@ -814,6 +825,7 @@ impl Files {
                 return Self::or_again(&open, answer);
             }
         };
+        tree.ready_to_write(id)?;
         let node = tree.node_mut(id);
         if matches!(node.kind, Kind::Device(Device::Full)) {
             return Err(Errno::NOSPC);
@@ -832,8 +844,13 @@ impl Files {
             .filter(|&end| end <= LARGEST)
             .ok_or(Errno::FBIG)?;
         if !bytes.is_empty() {
+            let old = contents.size();
             contents.write(start, bytes)?;
             node.changed = now();
+            tree.wrote(id, start.min(old), end);
+            if open.flags & LASTS != 0 {
+                self.must_last = Some(id);
+            }
         }
         if at.is_none() {
             open.offset = end;
@@ -859,7 +876,7 @@ impl Files {
         let start = match (from, &tree.node(id).kind) {
             (0, _) => 0,
             (1, _) => open.offset,
-            (2, Kind::File(contents)) => contents.len() as u64,
+            (2, Kind::File(contents)) => contents.size(),
             (2, _) => 0,
             _ => return Err(Errno::INVAL),
         };
@@ -916,13 +933,8 @@ pub fn resize(tree: &mut Tree, id: Id, size: u64) -> Result<(), Errno> {
     if size > LARGEST {
         return Err(Errno::FBIG);
     }
-    let node = tree.node_mut(id);
-    match &mut node.kind {
-        Kind::File(contents) => {
-            contents.resize(size)?;
-            node.changed = now();
-            Ok(())
-        }
+    match &tree.node(id).kind {
+        Kind::File(_) => tree.cut(id, size),
         Kind::Directory(..) => Err(Errno::ISDIR),
         _ => Err(Errno::INVAL),
     }

@@ -76,13 +76,18 @@ impl Tree {
     /// Finds out who `who` is: `USER` or `USER:GROUP`, by name or by number. Nothing is root.
     pub fn account(&self, who: &str) -> Result<Account, String> {
         let text = |path: &str| {
-            let id = self.find(crate::tree::ROOT, path, true);
-            match id.map(|id| &self.node(id).kind) {
-                Ok(Kind::File(contents)) => String::from_utf8_lossy(contents).into_owned(),
+            let id = self.find(crate::tree::ROOT, path, true)?;
+            self.ready_all(id)?;
+            Ok(match &self.node(id).kind {
+                Kind::File(contents) => String::from_utf8_lossy(contents).into_owned(),
                 _ => String::new(),
-            }
+            })
         };
-        let (users, groups) = (text("/etc/passwd"), text("/etc/group"));
+        let text = |path: &str| match text(path) {
+            Err(Errno::HOST) => Err("the disk has to be asked first".to_owned()),
+            other => Ok(other.unwrap_or_default()),
+        };
+        let (users, groups) = (text("/etc/passwd")?, text("/etc/group")?);
         let lines = |text: &str| -> Vec<Vec<String>> {
             let split = |l: &str| l.split(':').map(str::to_owned).collect::<Vec<_>>();
             text.lines().map(split).filter(|l| l.len() > 3).collect()

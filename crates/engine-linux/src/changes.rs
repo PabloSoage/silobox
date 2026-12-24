@@ -129,6 +129,11 @@ impl Changes<'_> {
             if node.live.is_some() {
                 continue;
             }
+            if node.host.is_some() {
+                // A folder of Windows. What it hides is as it was.
+                remove(&mut self.below, &path, false);
+                continue;
+            }
             let what = match &node.kind {
                 Kind::File(data) => Piece::File(place(data), data.len() as u64),
                 Kind::Directory(..) => Piece::Directory,

@@ -395,6 +395,27 @@ fn parse_host(text: &str) -> Result<String, UsageError> {
     }
 }
 
+/// The two paths of a shared folder.
+fn split_paths(paths: &str) -> Option<(&str, &str)> {
+    // The one of a container of Linux starts with a slash.
+    if let Some((host, _)) = paths.rsplit_once(":/")
+        && host.len() > 1
+        && !matches!(host.as_bytes(), [.., b':', letter] if letter.is_ascii_alphabetic())
+    {
+        return Some((host, &paths[host.len() + 1..])).filter(|(_, container)| container.len() > 1);
+    }
+    // The one of Windows starts at the last drive letter, so the colon before it separates.
+    let colon = paths.rfind(":\\").max(paths.rfind(":/"))?;
+    let separator = colon.checked_sub(2)?;
+    if paths.as_bytes()[separator] != b':' {
+        return None;
+    }
+    let (host, container) = (&paths[..separator], &paths[separator + 1..]);
+    let good =
+        !host.is_empty() && container.as_bytes()[0].is_ascii_alphabetic() && container.len() > 3;
+    good.then_some((host, container))
+}
+
 /// Reads `FOLDER:PATH` or `VOLUME:PATH`, with `:ro` after it to make it read-only. A relative
 /// folder starts at `base`, or at the current directory. A volume keeps its bare name.
 pub fn parse_folder(text: &str, base: Option<&Path>) -> Result<Folder, UsageError> {
@@ -402,23 +423,16 @@ pub fn parse_folder(text: &str, base: Option<&Path>) -> Result<Folder, UsageErro
         Some(paths) => (paths, true),
         None => (text.strip_suffix(":rw").unwrap_or(text), false),
     };
-    // The container's path starts at the last drive letter, so the colon before it separates.
-    let (host, container) = paths
-        .rfind(":\\")
-        .max(paths.rfind(":/"))
-        .and_then(|colon| colon.checked_sub(2))
-        .filter(|&separator| paths.as_bytes()[separator] == b':')
-        .map(|separator| (&paths[..separator], &paths[separator + 1..]))
-        .filter(|(host, container)| {
-            !host.is_empty() && container.as_bytes()[0].is_ascii_alphabetic() && container.len() > 3
-        })
-        .ok_or_else(|| format!(r"not FOLDER:C:\PATH: {text}"))?;
+    let (host, container) =
+        split_paths(paths).ok_or_else(|| format!(r"not FOLDER:C:\PATH or FOLDER:/PATH: {text}"))?;
+    let is_linux = container.starts_with('/');
     let host_path = if is_name(host) {
         host.into()
     } else {
         let joined = base.unwrap_or(Path::new("")).join(host);
         let host = std::path::absolute(&joined).map_err(|e| format!("{host}: {e}"))?;
-        if !host.is_dir() {
+        // Linux can also have a single file.
+        if !(host.is_dir() || is_linux && host.is_file()) {
             return Err(UsageError(format!("{}: not a folder", host.display())));
         }
         host.to_str()
@@ -427,7 +441,11 @@ pub fn parse_folder(text: &str, base: Option<&Path>) -> Result<Folder, UsageErro
     };
     Ok(Folder {
         host_path,
-        container_path: container.replace('/', "\\"),
+        container_path: if is_linux {
+            container.into()
+        } else {
+            container.replace('/', "\\")
+        },
         read_only,
     })
 }
@@ -600,7 +618,23 @@ mod tests {
         // A bare name is a volume.
         let folder = parse_folder(r"data:C:\data", None).unwrap();
         assert_eq!(folder.host_path, "data");
+        for (text, host, container) in [
+            ("data:/var/lib/x", "data", "/var/lib/x"),
+            (r"C:\Windows:/app", r"C:\Windows", "/app"),
+            ("C:/Windows:/app", r"C:\Windows", "/app"),
+            (
+                r"C:\Windows\win.ini:/etc/w",
+                r"C:\Windows\win.ini",
+                "/etc/w",
+            ),
+        ] {
+            let folder = parse_folder(text, None).unwrap();
+            assert_eq!(folder.host_path, host);
+            assert_eq!(folder.container_path, container);
+        }
         for bad in [
+            "C:/Windows",
+            "data:/",
             r"C:\Windows",
             r"C:\Windows:data",
             r"C:\Windows:C:\",

@@ -22,6 +22,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::errno::Errno;
+use crate::folders::{Asking, settle};
 use crate::kernel::{End, Job, Kernel, Key, News, Process, SUPERVISOR, Thread};
 use crate::memory::{Memory, Snapshot};
 use crate::shared::{self, SLOTS, kernel};
@@ -191,10 +192,14 @@ pub fn wait(
     late: Answer,
     mut f: impl FnMut(&mut Kernel) -> Answer,
 ) -> Answer {
+    let mut asking = Asking::default();
     loop {
         let mut again = None;
         let answer = kernel(|k| {
-            let answer = f(k);
+            let answer = asking.attempt(k, &mut f);
+            if answer == Err(Errno::HOST) {
+                return answer;
+            }
             let sent = me(k, |p| std::mem::take(&mut p.files.signals));
             for (group, number) in sent {
                 signal_group(k, group, number);
@@ -218,6 +223,10 @@ pub fn wait(
             }
             answer
         });
+        if answer == Err(Errno::HOST) {
+            asking.wait();
+            continue;
+        }
         if answer != Err(Errno::WAIT) {
             return answer;
         }
@@ -659,6 +668,8 @@ fn resolve(
     let mut path = path.to_owned();
     for _ in 0..5 {
         let id = tree.find(from, &path, true)?;
+        // Enough for its first line.
+        tree.ready(id, 0, 1)?;
         let node = tree.node(id);
         let Kind::File(contents) = &node.kind else {
             return Err(Errno::ACCES);
@@ -696,7 +707,7 @@ fn resolve(
 
 /// Changes the program of this process. Returns the registers to start with.
 pub fn exec(path: &str, arguments: &[String], environment: &[String]) -> Result<Registers, Errno> {
-    kernel(|k| k.retry(|k| exec_in(k, path, arguments, environment)))
+    settle(|k| k.retry(|k| exec_in(k, path, arguments, environment)))
 }
 
 fn exec_in(
@@ -808,7 +819,7 @@ fn exec_elsewhere(
     arguments: &[String],
     environment: &[String],
 ) -> Answer {
-    kernel(|k| {
+    settle(|k| {
         k.retry(|k| {
             set_user(k);
             let from = me(k, |p| p.files.current);

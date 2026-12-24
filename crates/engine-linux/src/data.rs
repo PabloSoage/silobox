@@ -16,7 +16,7 @@ pub const STORE: usize = 0x3000_0000_0000;
 /// How many bytes of addresses they have. Windows only gives memory for what is used.
 pub const STORE_SIZE: usize = 256 << 30;
 /// Files up to this size are not in pages of their own.
-const SMALL: usize = 256 << 10;
+pub const SMALL: usize = 256 << 10;
 /// Room for a file that programs have in memory: it cannot move while they do.
 const ROOM: u64 = 16 << 20;
 
@@ -264,6 +264,8 @@ pub enum Data {
     Pages(Rc<Pages>),
     /// A small one in the file of an image: where, and its size.
     Fixed(usize, u32),
+    /// In a folder of Windows, and not here yet. Only its size is known.
+    Away(u64),
 }
 
 impl Default for Data {
@@ -285,6 +287,8 @@ impl Deref for Data {
         match self {
             Self::Bytes(bytes) => bytes,
             Self::Pages(pages) => pages.bytes(),
+            // They have to be asked for before.
+            Self::Away(_) => &[],
             // SAFETY: all the processes have the file there, and it does not change.
             Self::Fixed(at, size) => unsafe {
                 std::slice::from_raw_parts(*at as *const u8, *size as usize)
@@ -310,6 +314,30 @@ impl Data {
         Ok(Self::Pages(pages))
     }
 
+    /// Contents of this size that are not here yet.
+    pub fn away(size: u64) -> Self {
+        if size == 0 {
+            Self::default()
+        } else {
+            Self::Away(size)
+        }
+    }
+
+    /// Room for contents of this size, with zeros.
+    pub fn blank(size: u64) -> Result<Self, Errno> {
+        let mut new = Self::default();
+        new.resize(size)?;
+        Ok(new)
+    }
+
+    /// How many bytes there are, wherever they are.
+    pub fn size(&self) -> u64 {
+        match self {
+            Self::Away(size) => *size,
+            other => other.len() as u64,
+        }
+    }
+
     /// Contents that are in the file of an image, which never goes away.
     pub fn fixed(bytes: &'static [u8]) -> Self {
         let (at, size) = (bytes.as_ptr() as usize, bytes.len() as u64);
@@ -323,7 +351,7 @@ impl Data {
     /// Whether they are in the file of an image.
     pub fn is_fixed(&self) -> bool {
         match self {
-            Self::Bytes(_) => false,
+            Self::Bytes(_) | Self::Away(_) => false,
             Self::Pages(pages) => pages.is_fixed(),
             Self::Fixed(..) => true,
         }
@@ -365,6 +393,7 @@ impl Data {
             Self::Pages(pages) if pages.mapped.get() && Rc::strong_count(pages) > 1 => {
                 return Err(Errno::NOSPC);
             }
+            Self::Away(_) => return Err(Errno::IO),
             _ => {}
         }
         self.move_to_pages(size.saturating_mul(2).min(size.saturating_add(1 << 30)))?
@@ -381,7 +410,7 @@ impl Data {
         match self {
             Self::Bytes(all) => all[at as usize..end as usize].copy_from_slice(bytes),
             Self::Pages(pages) => pages.write(at, bytes),
-            Self::Fixed(..) => return Err(Errno::IO),
+            Self::Fixed(..) | Self::Away(_) => return Err(Errno::IO),
         }
         Ok(())
     }
@@ -401,7 +430,7 @@ impl Data {
     /// The pages, if it is in some, for a program to have a copy of its own.
     pub fn pages(&self) -> Option<&Rc<Pages>> {
         match self {
-            Self::Bytes(_) | Self::Fixed(..) => None,
+            Self::Bytes(_) | Self::Fixed(..) | Self::Away(_) => None,
             Self::Pages(pages) => Some(pages),
         }
     }

@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use silobox_engine_linux::{Program, Setup, Started, Streams};
+use silobox_engine_linux::{Folder, Program, Setup, Started, Streams};
 use silobox_engine_windows::{Protocol, Terminal, interrupted, mark};
 use silobox_oci::{Descriptor, Healthcheck, Image, RunConfig};
 
@@ -126,7 +126,6 @@ pub fn fill(record: &mut Record, request: &Request, image: &Image) -> Result<(),
     });
     let settings = &record.settings;
     for (asked, what) in [
-        (!settings.resources.folders.is_empty(), "-v"),
         (settings.resources.gpus, "--gpus"),
         (settings.resources.memory_mb.is_some(), "-m"),
         (settings.resources.processor.is_some(), "--cpus"),
@@ -266,6 +265,15 @@ impl Session<'_> {
                 ports.push((six, port.container));
             }
         }
+        let shared = settings.resources.folders.iter();
+        let folders = shared.map(|folder| Folder {
+            path: folder.host_path.clone().into(),
+            target: folder.container_path.clone(),
+            read_only: folder.read_only,
+            // The volumes of silobox start with what the image has there, as with Docker.
+            fill: self.home.is_volume(Path::new(&folder.host_path)),
+        });
+        let folders = folders.collect();
         let program = Program {
             arguments: linux.arguments,
             environment: linux.environment,
@@ -274,6 +282,7 @@ impl Session<'_> {
             ports,
             terminal: terminal.then(terminal_size),
             save: record.keep.then_some(next),
+            folders,
         };
         let hosts = self.hosts()?;
         let fill = |setup: &mut Setup| {

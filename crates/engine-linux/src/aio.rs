@@ -67,9 +67,12 @@ impl Call<'_> {
         let answer = match what as u16 {
             0 => self.read(file, buffer, size, Some(at)),
             1 => self.write(file, buffer, size, Some(at)),
-            2 | 3 => Ok(0),
+            2 | 3 => self.sync(file),
             code @ (7 | 8) => {
                 let mut at = at;
+                if code == 7 {
+                    self.ready_for(file, buffer, size, Some(at))?;
+                }
                 self.vector(buffer, size, |p, address, size| {
                     let done = if code == 7 {
                         p.read(file, address, size, Some(at))
@@ -85,6 +88,8 @@ impl Call<'_> {
         let answer = match answer {
             // A pipe with nothing, or full: there is nobody to wait for it.
             Err(Errno::WAIT) => return Err(Errno::AGAIN),
+            // Not yet.
+            Err(Errno::HOST) => return Err(Errno::HOST),
             Err(error) => i64::from(-error.0).cast_unsigned(),
             Ok(done) => done,
         };

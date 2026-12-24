@@ -10,6 +10,7 @@ use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 
 use crate::errno::Errno;
 use crate::files::{Files, READ_WRITE, WRITE_ONLY, What};
+use crate::folders::settle;
 use crate::kernel::{End, Job, Kernel, Key, Process, Thread};
 use crate::memory::Memory;
 use crate::pipe::{Common, LARGE, Pipe, common, key};
@@ -112,6 +113,8 @@ impl Drop for Watch {
 
 /// Starts a program from outside. The first is the one of the container.
 pub fn launch(program: &Program, streams: Streams, low: bool) -> Result<Started, String> {
+    // What is in the folders of Windows has to be here, as the lock cannot wait for it.
+    let _ = settle(|k| look_up(&k.tree, program));
     let watch = Watch::new();
     let (number, ends, terminal) = watch.until(|k| match k.take_idle() {
         Some(slot) => Ok(start(k, slot, program, low).inspect_err(|_| {
@@ -238,6 +241,23 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
     k.slots[slot].job = Some((number, job));
     shared::wake(slot);
     Ok((number, ends, terminal))
+}
+
+/// Looks for all that is needed to start a program.
+fn look_up(tree: &Tree, program: &Program) -> Result<(), Errno> {
+    let asks = || {
+        let asks = tree.asked.borrow().is_some();
+        if asks { Err(Errno::HOST) } else { Ok(()) }
+    };
+    tree.asked.borrow_mut().take();
+    let _ = tree.account(&program.user);
+    asks()?;
+    let directory = tree.find(ROOT, &program.directory, true).unwrap_or(ROOT);
+    asks()?;
+    if let Some(name) = program.arguments.first() {
+        find_program(tree, directory, name, &program.environment);
+    }
+    asks()
 }
 
 /// Looks for a program as shells do.

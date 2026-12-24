@@ -10,6 +10,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 use crate::data::{Data, Pages};
 use crate::errno::Errno;
 use crate::files::{self, CLOSE_ON_EXEC, Files, HERE, What, random};
+use crate::folders::settle;
 use crate::ipc::Segments;
 use crate::kernel::{End, Kernel, Key};
 use crate::locks::Locks;
@@ -168,6 +169,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                 _ => 0,
             };
             let suspended = processes::suspend_signals(mask)?;
+            let last = std::cell::Cell::new(None);
             let call = |k: &mut Kernel, keep: bool| {
                 let Some(process) = k.processes.get_mut(&processes::current()) else {
                     return Err(Errno::SRCH);
@@ -195,6 +197,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                 } else {
                     call.select(a[0], [a[1], a[2], a[3]], false)
                 };
+                last.set(process.files.must_last.take());
                 let waits = std::mem::take(&mut process.files.waits);
                 (thread.waits, thread.until) = (waits.keys, waits.until);
                 let released = std::mem::take(&mut process.files.released);
@@ -218,6 +221,10 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                 kernel(|k| {
                     me(k, |p| p.files.stop_opening());
                 });
+            }
+            if let Some(id) = last.take() {
+                // Opened with `O_SYNC` or `O_DSYNC`.
+                settle(|k| k.tree.sync(id))?;
             }
             if suspended && answer != Err(Errno::INTR) {
                 processes::resume_signals();
@@ -350,6 +357,8 @@ impl Structure {
 
 /// What `stat` and `statx` tell.
 struct Facts {
+    /// What it is in: 1, the container; from there on, its folders.
+    mount: u64,
     number: u64,
     names: u64,
     mode: u32,
@@ -364,6 +373,7 @@ impl Facts {
     fn of(tree: &Tree, id: Id) -> Self {
         let node = tree.node(id);
         Self {
+            mount: u64::from(tree.mount_of(id)) + 1,
             number: node.number,
             names: u64::from(node.names - node.held),
             mode: node.type_bits() | node.mode,
@@ -375,7 +385,7 @@ impl Facts {
             },
             size: match &node.kind {
                 Kind::File(_) if node.live.is_some() => 0,
-                Kind::File(contents) => contents.len() as u64,
+                Kind::File(contents) => contents.size(),
                 Kind::Link(target) => target.len() as u64,
                 Kind::Directory(..) => PAGE,
                 Kind::Device(_) | Kind::Socket | Kind::Fifo(_) => 0,
@@ -387,6 +397,7 @@ impl Facts {
     /// Of the standard ones, which look like pipes.
     fn standard() -> Self {
         Self {
+            mount: 1,
             number: 0,
             names: 1,
             mode: 0o010_600,
@@ -400,7 +411,7 @@ impl Facts {
 
     fn stat(&self) -> Vec<u8> {
         Structure::default()
-            .u64(1)
+            .u64(self.mount)
             .u64(self.number)
             .u64(self.names)
             .u32(self.mode)
@@ -438,7 +449,7 @@ impl Facts {
         out.u32(self.device.0)
             .u32(self.device.1)
             .u32(0)
-            .u32(1)
+            .u32(self.mount as u32)
             .zeros(256)
             .0
     }
@@ -555,7 +566,7 @@ impl Call<'_> {
 
     fn link(&mut self, old: (u64, u64), new: (u64, u64), flags: u64) -> Answer {
         let id = self.find(old.0, old.1, flags & 0x400 != 0)?;
-        if self.tree.entries(id).is_ok() {
+        if matches!(self.tree.node(id).kind, Kind::Directory(..)) {
             return Err(Errno::PERM);
         }
         let path = self.memory.text(new.1)?;
@@ -565,6 +576,7 @@ impl Call<'_> {
             return Err(Errno::EXIST);
         }
         self.tree.allow(directory, WRITE | RUN)?;
+        self.tree.name_there(directory, name, id)?;
         self.tree.name(directory, name, id)?;
         Ok(0)
     }
@@ -607,6 +619,7 @@ impl Call<'_> {
                 return Err(Errno::PERM);
             }
         }
+        self.tree.may_change(id)?;
         let node = self.tree.node_mut(id);
         for (place, value) in [(&mut node.user, user), (&mut node.group, group)] {
             // All ones: leave it as it is.
@@ -614,6 +627,7 @@ impl Call<'_> {
                 *place = value as u32;
             }
         }
+        self.tree.restyled(id);
         Ok(0)
     }
 
@@ -694,6 +708,36 @@ impl Call<'_> {
         Ok(128)
     }
 
+    /// Makes sure that all that a list of buffers is going to read is here.
+    pub fn ready_for(
+        &mut self,
+        descriptor: u64,
+        list: u64,
+        count: u64,
+        at: Option<u64>,
+    ) -> Result<(), Errno> {
+        let Ok(What::Node(id)) = self.files.what(descriptor) else {
+            return Ok(());
+        };
+        if self.tree.mount_of(id) == 0 {
+            return Ok(());
+        }
+        let mut all = 0_u64;
+        for i in 0..count.min(1024) {
+            all = all.saturating_add(self.memory.number(list + i * 16 + 8)?);
+        }
+        let start = at.unwrap_or_else(|| self.files.position(descriptor).0);
+        self.tree.ready(id, start, start.saturating_add(all))
+    }
+
+    /// Waits until the disk has what a file has.
+    pub fn sync(&mut self, descriptor: u64) -> Answer {
+        match self.files.what(descriptor)? {
+            What::Node(id) => self.tree.sync(id),
+            _ => Ok(0),
+        }
+    }
+
     /// Reads at `at`, or where it is.
     pub fn read(&mut self, descriptor: u64, to: u64, size: u64, at: Option<u64>) -> Answer {
         match self.files.what(descriptor)? {
@@ -750,6 +794,15 @@ impl Call<'_> {
             other => other,
         })?;
         let writes = self.files.flags(descriptor)? & 3 != 0;
+        if flags & SHARED != 0 {
+            // They have to stay where they are.
+            self.tree.ready_all(id)?;
+            if writes {
+                self.tree.maps(id);
+            }
+        } else {
+            self.tree.ready(id, offset, offset.saturating_add(size))?;
+        }
         let Kind::File(contents) = &mut self.tree.node_mut(id).kind else {
             return Err(Errno::NODEV);
         };
@@ -1043,7 +1096,10 @@ impl Call<'_> {
             16 => self.device_control(a),
             17 => self.read(a[0], a[1], a[2], Some(a[3])),
             18 => self.write(a[0], a[1], a[2], Some(a[3])),
-            19 => self.vector(a[1], a[2], |p, at, size| p.read(a[0], at, size, None)),
+            19 => {
+                self.ready_for(a[0], a[1], a[2], None)?;
+                self.vector(a[1], a[2], |p, at, size| p.read(a[0], at, size, None))
+            }
             20 => self.vector(a[1], a[2], |p, at, size| p.write(a[0], at, size, None)),
             // access, faccessat, faccessat2
             21 | 269 | 439 => {
@@ -1059,8 +1115,10 @@ impl Call<'_> {
                 Ok(0)
             }
             73 => self.lock_whole(a[0], a[1]),
-            // madvise, fsync, fdatasync, fadvise64
-            28 | 74 | 75 | 221 => Ok(0),
+            // fsync, fdatasync
+            74 | 75 => self.sync(a[0]),
+            // madvise, fadvise64
+            28 | 221 => Ok(0),
             32 => self.files.copy(a[0], 0, false),
             33 => self.files.copy_to(self.tree, a[0], a[1], false),
             292 if a[0] == a[1] => Err(Errno::INVAL),
@@ -1138,7 +1196,9 @@ impl Call<'_> {
                     _ => (self.find(a[0], a[1], true)?, a[2]),
                 };
                 self.tree.allow_owner(id)?;
+                self.tree.may_change(id)?;
                 self.tree.node_mut(id).mode = mode as u32 & 0o7777;
+                self.tree.restyled(id);
                 Ok(0)
             }
             // chown, fchown, lchown, fchownat
@@ -1188,7 +1248,9 @@ impl Call<'_> {
                 } else {
                     self.find(a[0], a[1], a[3] & 0x100 == 0)?
                 };
+                self.tree.may_change(id)?;
                 self.tree.node_mut(id).changed = self.time_to_set(a[2])?.unwrap_or_else(now);
+                self.tree.restyled(id);
                 Ok(0)
             }
             318 => {

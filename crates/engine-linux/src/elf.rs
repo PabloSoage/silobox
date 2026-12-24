@@ -192,7 +192,9 @@ fn place(memory: &mut Memory, codes: &mut Codes, file: &Data, elf: &Elf) -> Resu
 }
 
 fn contents<'a>(tree: &'a Tree, path: &str) -> Result<&'a Data, Errno> {
-    let node = tree.node(tree.find(ROOT, path, true)?);
+    let id = tree.find(ROOT, path, true)?;
+    tree.ready_all(id)?;
+    let node = tree.node(id);
     match &node.kind {
         Kind::File(contents) if node.mode & 0o111 != 0 => Ok(contents),
         _ => Err(Errno::ACCES),

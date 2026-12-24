@@ -294,6 +294,11 @@ impl Home {
         Ok(path)
     }
 
+    /// Whether a folder is a volume.
+    pub fn is_volume(&self, path: &Path) -> bool {
+        path.parent() == Some(&self.root.join("volumes"))
+    }
+
     fn volume_path(&self, name: &str) -> Result<PathBuf, Failure> {
         if !is_name(name) {
             return Err(format!("not a name for a volume: {name}").into());

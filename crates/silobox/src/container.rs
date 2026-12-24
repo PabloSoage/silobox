@@ -317,6 +317,12 @@ impl Home {
         if self.os == Os::Linux {
             linux::fill(&mut record, request, &image)?;
         }
+        for folder in &record.settings.resources.folders {
+            if folder.container_path.starts_with('/') != (self.os == Os::Linux) {
+                let path = &folder.container_path;
+                return Err(format!("{path}: not a path of the system of the image").into());
+            }
+        }
         for folder in &mut record.settings.resources.folders {
             if !Path::new(&folder.host_path).is_absolute() {
                 folder.host_path = self
@@ -364,7 +370,7 @@ const FIRST_WAIT: Duration = Duration::from_millis(100);
 
 /// A container being looked after by this process.
 pub struct Session<'a> {
-    home: &'a Home,
+    pub home: &'a Home,
     /// Where the container is.
     pub path: PathBuf,
     record: Mutex<Record>,

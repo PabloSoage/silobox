@@ -328,6 +328,7 @@ impl Kernel {
             self.slots[process.slot].left = Some(memory);
         }
         process.files.close_all(&mut self.tree);
+        self.tree.folders.end(number);
         let mut signals = std::mem::take(&mut process.files.signals);
         let mut keys = std::mem::take(&mut process.files.wakes);
         let mut released = std::mem::take(&mut process.files.released);

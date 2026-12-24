@@ -1,12 +1,13 @@
 //! The files of a container, in memory.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::data::Data;
 use crate::errno::Errno;
+use crate::folders::{Answers, Ask, Folders, Host};
 use crate::pack::{Item, Piece};
 use crate::pipe::{Common, Pipe, common};
 use crate::proc::Live;
@@ -110,6 +111,8 @@ pub struct Node {
     pub above: Id,
     /// Set if it has to be made each time that a program looks.
     pub live: Option<Live>,
+    /// Set if it is in a folder of Windows.
+    pub host: Option<Box<Host>>,
 }
 
 impl Node {
@@ -126,6 +129,7 @@ impl Node {
             held: 0,
             above: ROOT,
             live: None,
+            host: None,
         }
     }
 
@@ -168,6 +172,12 @@ pub struct Tree {
     pub wanted: Cell<Option<Id>>,
     /// What has been made for the current call.
     pub fresh: Vec<Id>,
+    /// The folders of Windows.
+    pub folders: Folders,
+    /// What has to be asked before trying again, after `HOST`.
+    pub asked: RefCell<Option<Ask>>,
+    /// What has been answered to the current call.
+    pub answers: Answers,
 }
 
 impl Default for Tree {
@@ -182,6 +192,9 @@ impl Default for Tree {
             user: None,
             wanted: Cell::new(None),
             fresh: Vec::new(),
+            folders: Folders::default(),
+            asked: RefCell::new(None),
+            answers: Answers::default(),
             terminals: Vec::new(),
             pts: None,
         }
@@ -407,7 +420,7 @@ impl Tree {
             self.wanted.set(Some(id));
             return Err(Errno::REFRESH);
         }
-        Ok(())
+        self.need_entries(id)
     }
 
     /// The names in a live directory.
@@ -454,6 +467,48 @@ impl Tree {
     /// Changes what a live file says.
     pub fn set_text(&mut self, id: Id, text: Vec<u8>) {
         self.nodes[id].kind = Kind::File(text.into());
+    }
+
+    /// Puts something that is in a folder of Windows, in the place of what had that name.
+    pub fn put_found(&mut self, directory: Id, name: &str, mut node: Node) -> Id {
+        node.names = 1;
+        node.above = directory;
+        let id = self.put_node(node);
+        let old = match &mut self.nodes[directory].kind {
+            Kind::Directory(entries, _) => entries.insert(name.to_owned(), id),
+            _ => None,
+        };
+        if let Some(old) = old {
+            self.empty(old);
+            self.forget(old);
+        }
+        id
+    }
+
+    /// Takes away something that is not in its folder of Windows any more.
+    pub fn lost(&mut self, directory: Id, name: &str, id: Id) {
+        self.empty(id);
+        if let Kind::Directory(entries, _) = &mut self.nodes[directory].kind {
+            entries.remove(name);
+        }
+        self.leave(directory, name, id);
+        self.forget(id);
+    }
+
+    /// How many places there are for nodes.
+    pub fn count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// The directory of something, and its name there.
+    pub fn place_of(&self, id: Id) -> Option<(Id, String)> {
+        let directory = match self.nodes[id].kind {
+            Kind::Directory(_, parent) => parent,
+            _ => self.nodes[id].above,
+        };
+        let entries = self.entries_as_they_are(directory)?;
+        let (name, _) = entries.iter().find(|(_, child)| **child == id)?;
+        Some((directory, name.clone()))
     }
 
     fn put_node(&mut self, mut node: Node) -> Id {
@@ -584,6 +639,7 @@ impl Tree {
         }
         self.allow(directory, WRITE | RUN)?;
         self.set_owner(&mut node, Some(directory));
+        node.host = self.make_there(directory, name, &node)?;
         let id = self.put_node(node);
         self.name(directory, name, id)?;
         Ok(id)
@@ -607,6 +663,9 @@ impl Tree {
         node.names -= 1;
         // Directories may be the current one of somebody.
         let stays = node.live.is_none() && matches!(node.kind, Kind::Directory(..));
+        if node.names == node.held {
+            node.host = None;
+        }
         if node.names == 0 && !stays {
             node.kind = Kind::File(Data::default());
             node.live = None;
@@ -634,6 +693,7 @@ impl Tree {
         directory_wanted: bool,
     ) -> Result<(), Errno> {
         let id = self.child(directory, name)?;
+        self.need_entries(id)?;
         match (&self.nodes[id].kind, directory_wanted) {
             (Kind::Directory(..), false) => return Err(Errno::ISDIR),
             (Kind::Directory(entries, _), true) if !entries.is_empty() => {
@@ -643,7 +703,9 @@ impl Tree {
             (_, true) => return Err(Errno::NOTDIR),
         }
         self.allow_remove(directory, id)?;
+        self.remove_there(directory, name, id)?;
         self.entries_mut(directory)?.remove(name);
+        self.leave(directory, name, id);
         self.forget(id);
         Ok(())
     }
@@ -651,7 +713,7 @@ impl Tree {
     /// Moves a name to another place.
     pub fn rename(&mut self, from: (Id, &str), to: (Id, &str)) -> Result<(), Errno> {
         let id = self.child(from.0, from.1)?;
-        let is_directory = self.entries(id).is_ok();
+        let is_directory = matches!(self.nodes[id].kind, Kind::Directory(..));
         if is_directory {
             let mut above = to.0;
             loop {
@@ -668,6 +730,7 @@ impl Tree {
             if old == id {
                 return Ok(());
             }
+            self.need_entries(old)?;
             match (is_directory, self.entries(old)) {
                 (true, Err(_)) => return Err(Errno::NOTDIR),
                 (false, Ok(_)) => return Err(Errno::ISDIR),
@@ -677,8 +740,14 @@ impl Tree {
         }
         self.allow_remove(from.0, id)?;
         self.allow(to.0, WRITE | RUN)?;
+        self.rename_there(from, to, id)?;
+        if let Ok(old) = self.child(to.0, to.1) {
+            self.leave(to.0, to.1, old);
+        }
         self.name(to.0, to.1, id)?;
+        self.arrive(to.0, to.1, id);
         self.entries_mut(from.0)?.remove(from.1);
+        self.leave(from.0, from.1, id);
         self.nodes[id].names -= 1;
         if let Kind::Directory(_, parent) = &mut self.nodes[id].kind {
             *parent = to.0;

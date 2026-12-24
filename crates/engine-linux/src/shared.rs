@@ -102,6 +102,11 @@ fn shares() -> bool {
     locked() && !PRIVATE.try_with(Cell::get).unwrap_or(false)
 }
 
+/// Whether this process is the supervisor.
+pub fn is_first() -> bool {
+    FIRST.load(Ordering::Relaxed)
+}
+
 /// Does something that needs much memory only for a while, or for this process alone. Nothing
 /// that it returns may be put in the state of the container.
 pub fn privately<T>(f: impl FnOnce() -> T) -> T {

@@ -38,6 +38,9 @@ impl Call<'_> {
             0 => None,
             at => Some(self.memory.number(at)?),
         };
+        if let Ok(id) = self.files.node(to) {
+            self.tree.ready_to_write(id)?;
+        }
         let start = self.files.place(self.tree, from, 1)?;
         let mut buffer = vec![0; (count as usize).min(256 << 10)];
         let size = self.files.read(self.tree, from, &mut buffer, place)?;
@@ -70,6 +73,8 @@ impl Call<'_> {
             at => self.memory.number(at).map(Some),
         };
         let (from, to) = (get(a[1])?, get(a[3])?);
+        // For nothing to stop it when it has already read.
+        self.tree.ready_to_write(self.files.node(a[2])?)?;
         let mut buffer = vec![0; (a[4] as usize).min(4 << 20)];
         let size = self.files.read(self.tree, a[0], &mut buffer, from)?;
         self.files
@@ -91,7 +96,7 @@ impl Call<'_> {
         let Kind::File(contents) = &self.tree.node(id).kind else {
             return Err(Errno::NODEV);
         };
-        let old = contents.len() as u64;
+        let old = contents.size();
         if mode & (PUNCH | ZERO) != 0 && start < old {
             let zeros = vec![0; (end.min(old) - start) as usize];
             self.files.write(self.tree, number, &zeros, Some(start))?;
@@ -126,7 +131,9 @@ impl Call<'_> {
                 (self.memory.number(at + 16)?.cast_signed(), micro * 1000)
             }
         };
+        self.tree.may_change(id)?;
         self.tree.node_mut(id).changed = time;
+        self.tree.restyled(id);
         Ok(0)
     }
 
@@ -145,8 +152,10 @@ impl Call<'_> {
                 let id = self.files.node(a[0]).ok();
                 self.files.what(a[0]).and_then(|_| self.room(id, a[1]))
             }
-            // sync, syncfs, msync, sync_file_range, readahead, personality, io_priority
-            162 | 306 | 26 | 277 | 187 | 135 | 251 | 252 => Ok(0),
+            // sync, syncfs, msync
+            162 | 306 | 26 => self.tree.sync_all(),
+            // sync_file_range, readahead, personality, io_priority
+            277 | 187 | 135 | 251 | 252 => Ok(0),
             // mincore: all there
             27 => {
                 let pages = a[1].div_ceil(PAGE);
@@ -163,6 +172,9 @@ impl Call<'_> {
             295 | 296 | 327 | 328 => {
                 let mut at = (a[3] != u64::MAX).then_some(a[3]);
                 let reads = matches!(number, 295 | 327);
+                if reads && let Err(error) = self.ready_for(a[0], a[1], a[2], at) {
+                    return Some(Err(error));
+                }
                 self.vector(a[1], a[2], |p, address, size| {
                     let done = if reads {
                         p.read(a[0], address, size, at)
