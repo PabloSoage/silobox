@@ -23,13 +23,119 @@ use crate::record::{Record, now};
 /// Files beside a container's directory.
 const BESIDE: [&str; 4] = ["json", "log", "log.old", "stop"];
 
-/// Where silobox keeps everything.
+/// What images are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Os {
+    /// Linux programs, run by silobox itself.
+    Linux,
+    /// Windows programs, in containers of Windows.
+    Windows,
+}
+
+impl Os {
+    /// As images and `--platform` say it. The processor may follow.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.split('/').next()? {
+            "linux" => Some(Self::Linux),
+            "windows" => Some(Self::Windows),
+            _ => None,
+        }
+    }
+
+    /// The same word.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+        }
+    }
+}
+
+/// Where silobox keeps everything of one kind of images.
 #[derive(Clone)]
-pub struct Home(PathBuf);
+pub struct Home {
+    root: PathBuf,
+    /// The kind.
+    pub os: Os,
+}
 
 impl Home {
-    /// `%ProgramData%\silobox`, closed to other users.
-    pub fn open() -> Result<Self, Failure> {
+    /// The one of this kind.
+    pub fn of(os: Os) -> Result<Self, Failure> {
+        match os {
+            Os::Linux => Self::linux(),
+            Os::Windows => Self::windows(),
+        }
+    }
+
+    /// The ones that can be used now: the one of Windows needs administrator rights.
+    pub fn all() -> Result<Vec<Self>, Failure> {
+        Ok([Some(Self::linux()?), Self::windows().ok()]
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    /// The one that has a container, with its record.
+    pub fn having(name: &str) -> Result<(Self, Record), Failure> {
+        let mut homes = Self::all()?;
+        let only = homes.len() == 1;
+        let mut failure = None;
+        while let Some(home) = homes.pop() {
+            match home.find(name) {
+                Ok(record) => return Ok((home, record)),
+                Err(e) => failure = Some(e),
+            }
+        }
+        let failure = failure.unwrap_or_else(|| "nowhere to look".into());
+        Err(if only {
+            format!("{failure} (those of Windows need administrator rights)").into()
+        } else {
+            failure
+        })
+    }
+
+    /// The one that has an image.
+    pub fn having_image(reference: &Reference) -> Result<Self, Failure> {
+        for home in Self::all()? {
+            if home.store()?.image(reference)?.is_some() {
+                return Ok(home);
+            }
+        }
+        Err(format!("no such image: {reference}").into())
+    }
+
+    /// The one for an image, which is downloaded if none has it. Between both kinds, Linux.
+    pub fn for_image(reference: &Reference, os: Option<Os>) -> Result<Self, Failure> {
+        if let Some(os) = os {
+            return Self::of(os);
+        }
+        if let Ok(home) = Self::having_image(reference) {
+            return Ok(home);
+        }
+        let linux = Self::linux()?;
+        match linux.pull(reference) {
+            Ok(_) => Ok(linux),
+            Err(e) if is_other_platform(&*e) => Self::windows(),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `%LocalAppData%\silobox`, for Linux images. Nobody needs rights for it.
+    pub fn linux() -> Result<Self, Failure> {
+        let base = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?;
+        let root = PathBuf::from(base).join("silobox");
+        for name in ["layers", "containers", "volumes", "cache", "build"] {
+            fs::create_dir_all(root.join(name))?;
+        }
+        Ok(Self {
+            root,
+            os: Os::Linux,
+        })
+    }
+
+    /// `%ProgramData%\silobox`, closed to other users, for Windows images.
+    pub fn windows() -> Result<Self, Failure> {
         let base = std::env::var_os("ProgramData").ok_or("ProgramData is not set")?;
         let root = PathBuf::from(base).join("silobox");
         // Also the check for administrator rights, before anything is downloaded.
@@ -38,25 +144,28 @@ impl Home {
         for name in ["layers", "containers", "volumes", "cache", "build"] {
             fs::create_dir_all(root.join(name))?;
         }
-        Ok(Self(root))
+        Ok(Self {
+            root,
+            os: Os::Windows,
+        })
     }
 
     /// The images.
     pub fn store(&self) -> Result<Store, Failure> {
-        Ok(Store::open(&self.0)?)
+        Ok(Store::open(&self.root)?)
     }
 
     /// Downloads what is missing of an image.
     pub fn pull(&self, reference: &Reference) -> Result<Image, Failure> {
         let platform = Platform {
-            os: "windows".into(),
+            os: self.os.name().into(),
             architecture: match std::env::consts::ARCH {
                 "x86_64" => "amd64",
                 "aarch64" => "arm64",
                 other => other,
             }
             .into(),
-            max_build: Some(Host::build_number()),
+            max_build: (self.os == Os::Windows).then(Host::build_number),
         };
         Ok(
             registry().pull(reference, &platform, &self.store()?, |layer| {
@@ -79,7 +188,7 @@ impl Home {
 
     /// Held for short changes to what all containers share, by one silobox at a time.
     pub fn lock(&self) -> Result<File, Failure> {
-        let file = File::create(self.0.join("lock"))?;
+        let file = File::create(self.root.join("lock"))?;
         file.lock()?;
         Ok(file)
     }
@@ -87,15 +196,22 @@ impl Home {
     /// Held while images and layers are being used that nothing refers to yet, so that
     /// [`Home::prune`] does not delete them.
     pub fn using(&self) -> Result<File, Failure> {
-        let file = File::create(self.0.join("using"))?;
+        let file = File::create(self.root.join("using"))?;
         file.lock_shared()?;
         Ok(file)
     }
 
     /// Directories of the image's layers, nearest first, unpacking what is missing.
     pub fn layers(&self, layers: &[Descriptor]) -> Result<Vec<PathBuf>, Failure> {
-        let _lock = self.lock()?;
         let store = self.store()?;
+        let open = |layer: &Descriptor| -> Result<Box<dyn Read>, Failure> {
+            let blob = File::open(store.path(&layer.digest))?;
+            open_layer(&layer.media_type, BufReader::with_capacity(1 << 20, blob))
+        };
+        if self.os == Os::Linux {
+            return self.packs(layers, open);
+        }
+        let _lock = self.lock()?;
         let ids: Vec<_> = chain(layers).collect();
         let nearest_first: Vec<_> = ids.iter().rev().map(|id| self.layer(id)).collect();
         // A layer cannot be unpacked elsewhere and renamed: Windows writes the absolute path of
@@ -114,10 +230,6 @@ impl Home {
             }
             eprintln!("silobox: unpacking {}", &layer.digest.hex()[..12]);
         }
-        let open = |layer: &Descriptor| -> Result<Box<dyn Read>, Failure> {
-            let blob = File::open(store.path(&layer.digest))?;
-            open_layer(&layer.media_type, BufReader::with_capacity(1 << 20, blob))
-        };
         thread::scope(|scope| {
             // The files of the upper layers are prepared while the lower ones are finished.
             let (sender, staged) = mpsc::sync_channel(1);
@@ -154,28 +266,31 @@ impl Home {
 
     /// Where the layer with this identifier is, or would be.
     pub fn layer(&self, id: &Digest) -> PathBuf {
-        self.0.join("layers").join(id.hex())
+        self.root.join("layers").join(id.hex())
     }
 
     /// Where a container is, or would be.
     pub fn container(&self, id: &str) -> PathBuf {
-        self.0.join("containers").join(id)
+        self.root.join("containers").join(id)
     }
 
     /// Where the result of the build step with this key is noted, or would be.
     pub fn cached(&self, key: &Digest) -> PathBuf {
-        self.0.join("cache").join(key.hex())
+        self.root.join("cache").join(key.hex())
     }
 
     /// A directory for something being built.
     pub fn build(&self, name: &str) -> PathBuf {
-        self.0.join("build").join(name)
+        self.root.join("build").join(name)
     }
 
     /// The directory of the volume `name`, made if it is not there.
     pub fn volume(&self, name: &str) -> Result<PathBuf, Failure> {
         let path = self.volume_path(name)?;
-        create_volume_dir(&path)?;
+        match self.os {
+            Os::Linux => fs::create_dir_all(&path)?,
+            Os::Windows => create_volume_dir(&path)?,
+        }
         Ok(path)
     }
 
@@ -183,13 +298,13 @@ impl Home {
         if !is_name(name) {
             return Err(format!("not a name for a volume: {name}").into());
         }
-        Ok(self.0.join("volumes").join(name))
+        Ok(self.root.join("volumes").join(name))
     }
 
     /// Names of the volumes.
     pub fn volumes(&self) -> Result<Vec<String>, Failure> {
         let mut names = Vec::new();
-        for entry in fs::read_dir(self.0.join("volumes"))? {
+        for entry in fs::read_dir(self.root.join("volumes"))? {
             names.extend(entry?.file_name().into_string());
         }
         names.sort();
@@ -215,7 +330,7 @@ impl Home {
     /// The records of all containers, oldest first. A damaged one is only reported.
     pub fn records(&self) -> Result<Vec<Record>, Failure> {
         let mut records = Vec::new();
-        for entry in fs::read_dir(self.0.join("containers"))? {
+        for entry in fs::read_dir(self.root.join("containers"))? {
             let path = entry?.path();
             if path.extension().is_some_and(|e| e == "json") {
                 match Record::load(&path) {
@@ -251,6 +366,9 @@ impl Home {
         if path.is_dir() {
             // It may still be stopping, and then it cannot be deleted yet.
             insist(|| {
+                if self.os == Os::Linux {
+                    return Ok(fs::remove_dir_all(&path)?);
+                }
                 discard_connection(number(id)?)?;
                 Ok(discard_abandoned(&path)?)
             })?;
@@ -275,7 +393,7 @@ impl Home {
     /// one keeps its lock open.
     pub fn sweep(&self) -> Result<(), Failure> {
         let _lock = self.lock()?;
-        for entry in fs::read_dir(self.0.join("containers"))? {
+        for entry in fs::read_dir(self.root.join("containers"))? {
             let path = entry?.path();
             let Some(id) = path.file_stem().and_then(|n| n.to_str()) else {
                 continue;
@@ -302,7 +420,7 @@ impl Home {
     /// Deletes layers and blobs that no image or container uses, and the network if there are
     /// no containers. Returns the bytes of the blobs, all that is quick to count.
     pub fn prune(&self) -> Result<u64, Failure> {
-        let using = File::create(self.0.join("using"))?;
+        let using = File::create(self.root.join("using"))?;
         if using.try_lock().is_err() {
             return Err("another silobox is using images; try later".into());
         }
@@ -312,10 +430,28 @@ impl Home {
         let records = self.records()?;
         let mut used: Vec<PathBuf> = records.iter().flat_map(|r| r.layers.clone()).collect();
         for stored in store.images()? {
-            used.extend(chain(&stored.image.manifest.layers).map(|id| self.layer(&id)));
+            let layers = &stored.image.manifest.layers;
+            match self.os {
+                Os::Linux => used.extend(
+                    layers
+                        .iter()
+                        .map(|l| self.layer(&l.digest).with_extension("pack")),
+                ),
+                Os::Windows => used.extend(chain(layers).map(|id| self.layer(&id))),
+            }
         }
-        for entry in fs::read_dir(self.0.join("layers"))? {
+        for entry in fs::read_dir(self.root.join("layers"))? {
             let path = entry?.path();
+            if self.os == Os::Linux {
+                // Beside each layer there may be its code, already changed.
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let layer = name.split('.').next().unwrap_or_default();
+                let layer = path.with_file_name(format!("{layer}.pack"));
+                if !used.contains(&layer) {
+                    fs::remove_file(&path)?;
+                }
+                continue;
+            }
             let layer = path.with_extension("");
             if used.contains(&layer) {
                 continue;
@@ -333,14 +469,14 @@ impl Home {
             }
         }
         // Nothing is being built, or `using` would be taken.
-        for entry in fs::read_dir(self.0.join("build"))? {
+        for entry in fs::read_dir(self.root.join("build"))? {
             fs::remove_dir_all(entry?.path())?;
         }
-        if records.is_empty() {
+        if records.is_empty() && self.os == Os::Windows {
             delete_network()?;
         }
         let freed = store.collect()?;
-        for entry in fs::read_dir(self.0.join("cache"))? {
+        for entry in fs::read_dir(self.root.join("cache"))? {
             let path = entry?.path();
             let step = fs::read(&path)
                 .ok()
@@ -351,6 +487,12 @@ impl Home {
         }
         Ok(freed)
     }
+}
+
+/// Whether an image exists, but not for the system that was asked for.
+fn is_other_platform(error: &(dyn std::error::Error + 'static)) -> bool {
+    let error = error.downcast_ref::<silobox_oci::Error>();
+    matches!(error, Some(silobox_oci::Error::Platform(_)))
 }
 
 /// A layer made by a build step.

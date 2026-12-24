@@ -7,8 +7,10 @@ mod builder;
 mod compose;
 mod container;
 mod context;
+mod control;
 mod dockerfile;
 mod home;
+mod linux;
 mod log;
 mod manage;
 mod pcap;
@@ -20,7 +22,7 @@ use std::process::ExitCode;
 use silobox_host::{Credentials, Host, Verdict, ask, checks};
 use silobox_oci::Registry;
 
-use crate::arguments::{Options, UsageError, parse_build, parse_exec, parse_run};
+use crate::arguments::{Options, UsageError, parse_build, parse_exec, parse_os, parse_run};
 use crate::home::{Home, lock_container};
 use crate::manage::{GRACE, print_line, size};
 
@@ -47,7 +49,7 @@ Containers:
            also those of this computer, with one of its addresses as NAME
 
 Images and volumes:
-  pull     Download an image
+  pull     Download an image; --platform linux|windows, of this kind
   build    Build an image from a Dockerfile
   push     Send images to their registry
   tag      Give an image one more name: tag IMAGE NAME
@@ -71,7 +73,7 @@ Other:
   help     Print this, or the options of `run`, `exec`, `build`
            or `compose`
 
-Everything but doctor, login, logout, version and help needs administrator rights.";
+Containers and images of Windows need administrator rights. Those of Linux do not.";
 
 const RUN_USAGE: &str = "\
 Usage: silobox run [OPTIONS] IMAGE [COMMAND [ARGUMENT...]]
@@ -91,6 +93,8 @@ with the same exit code.
   --entrypoint PROGRAM Replace the program of the image
   --hostname NAME      Name of the computer inside
   --add-host NAME:IP   Add a name to its hosts file
+  --platform SYSTEM    The kind of image: linux or windows. Without it, linux if
+                       the image has both
   -v FOLDER:PATH[:ro]  Share a folder, seen as PATH inside; :ro, only to read
   -v NAME:PATH[:ro]    The same with a volume kept by silobox
   -p HOST:CONTAINER    Publish a port on every address of this computer; add
@@ -149,6 +153,10 @@ Services find each other by name. What the file asks for and silobox cannot do i
 refused, or reported and left out.";
 
 fn main() -> ExitCode {
+    if let Err(error) = silobox_engine_linux::prepare() {
+        eprintln!("silobox: {error}");
+        return ExitCode::from(125);
+    }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let result = match arguments.split_first() {
         Some((command, rest)) => dispatch(command, rest),
@@ -172,7 +180,8 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
     match command {
         "run" => {
             let run = parse_run(rest)?;
-            let home = Home::open()?;
+            let reference = run.request.image.parse()?;
+            let home = Home::for_image(&reference, run.os)?;
             if !run.behind {
                 return home.run(&run.request);
             }
@@ -180,17 +189,18 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         }
         "exec" => {
             let exec = parse_exec(rest)?;
-            return Home::open()?.exec(&exec);
+            return Home::having(&exec.container)?.0.exec(&exec);
         }
         "ps" => {
             let options = Options::parse(rest, &["-a", "-q"], &[])?;
             options.names(0..=0)?;
-            Home::open()?.ps(options.has("-a"), options.has("-q"))?;
+            Home::list(&Home::all()?, options.has("-a"), options.has("-q"), None)?;
         }
         "logs" => {
             let options = Options::parse(rest, &["-f", "-t"], &[])?;
             let names = options.names(1..=1)?;
-            Home::open()?.logs(&names[0], options.has("-f"), options.has("-t"))?;
+            let (home, record) = Home::having(&names[0])?;
+            home.logs(&record.id, options.has("-f"), options.has("-t"))?;
         }
         "stop" | "restart" => {
             let options = Options::parse(rest, &[], &["-t"])?;
@@ -201,9 +211,8 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                     .map_err(|_| UsageError(format!("not a number of seconds: {text}")))?,
                 None => GRACE,
             };
-            let home = Home::open()?;
             each(names, |name| {
-                let record = home.find(name)?;
+                let (home, record) = Home::having(name)?;
                 home.stop(&record, seconds)?;
                 if command == "restart" {
                     home.start(&record)?;
@@ -214,31 +223,34 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         "start" => {
             let options = Options::parse(rest, &[], &[])?;
             let names = options.names(1..=usize::MAX)?;
-            let home = Home::open()?;
-            each(names, |name| home.start(&home.find(name)?))?;
+            each(names, |name| {
+                let (home, record) = Home::having(name)?;
+                home.start(&record)
+            })?;
         }
         "wait" => {
             let options = Options::parse(rest, &[], &[])?;
             let names = options.names(1..=1)?;
-            print_line(&Home::open()?.wait(&names[0])?.to_string());
+            let (home, record) = Home::having(&names[0])?;
+            print_line(&home.wait(&record.id)?.to_string());
         }
         "rm" => {
             let options = Options::parse(rest, &["-f"], &[])?;
             let names = options.names(1..=usize::MAX)?;
-            let home = Home::open()?;
             each(names, |name| {
-                home.remove(&home.find(name)?, options.has("-f"))
+                let (home, record) = Home::having(name)?;
+                home.remove(&record, options.has("-f"))
             })?;
         }
         "inspect" => {
             let options = Options::parse(rest, &[], &[])?;
             let names = options.names(1..=1)?;
-            let record = Home::open()?.find(&names[0])?;
+            let (_, record) = Home::having(&names[0])?;
             print_line(&serde_json::to_string_pretty(&record)?);
         }
         "stats" => {
             Options::parse(rest, &[], &[])?.names(0..=0)?;
-            Home::open()?.stats()?;
+            Home::stats(&Home::all()?)?;
         }
         "capture" => {
             let options = Options::parse(rest, &[], &["-w"])?;
@@ -246,10 +258,13 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             pcap::capture(&names[0], options.value("-w").unwrap_or("-"))?;
         }
         "pull" => {
-            let options = Options::parse(rest, &[], &[])?;
+            let options = Options::parse(rest, &[], &["--platform"])?;
             let names = options.names(1..=1)?;
             let reference = names[0].parse()?;
-            let home = Home::open()?;
+            let home = Home::for_image(
+                &reference,
+                options.value("--platform").map(parse_os).transpose()?,
+            )?;
             let _using = home.using()?;
             home.pull(&reference)?;
             print_line(&reference.to_string());
@@ -257,20 +272,20 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         "push" => {
             let options = Options::parse(rest, &[], &[])?;
             let names = options.names(1..=usize::MAX)?;
-            let home = Home::open()?;
-            each(names, |name| home.push(name))?;
+            each(names, |name| Home::having_image(&name.parse()?)?.push(name))?;
         }
         "tag" => {
             let options = Options::parse(rest, &[], &[])?;
             let names = options.names(2..=2)?;
-            Home::open()?.tag(&names[0], &names[1])?;
+            Home::having_image(&names[0].parse()?)?.tag(&names[0], &names[1])?;
         }
         "save" => {
             let options = Options::parse(rest, &[], &["-o"])?;
             let file = options
                 .value("-o")
                 .ok_or_else(|| UsageError("save needs a file: -o FILE".into()))?;
-            Home::open()?.save(options.names(1..=usize::MAX)?, file.as_ref())?;
+            let names = options.names(1..=usize::MAX)?;
+            Home::having_image(&names[0].parse()?)?.save(names, file.as_ref())?;
         }
         "load" => {
             // -i, as in Docker, or the file alone.
@@ -280,7 +295,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 .value("-i")
                 .or(names.first().map(String::as_str))
                 .ok_or_else(|| UsageError("load needs a file".into()))?;
-            for name in Home::open()?.load(file.as_ref())? {
+            for name in Home::load(file.as_ref())? {
                 print_line(&name);
             }
         }
@@ -309,32 +324,42 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         }
         "build" => {
             let build = parse_build(rest)?;
-            let name = Home::open()?.build_image(&build)?;
+            let name = Home::windows()?.build_image(&build)?;
             print_line(&name);
         }
         "compose" => return compose::compose(rest),
         "images" => {
             let options = Options::parse(rest, &["-q"], &[])?;
             options.names(0..=0)?;
-            Home::open()?.list_images(options.has("-q"))?;
+            Home::list_images(&Home::all()?, options.has("-q"))?;
         }
         "rmi" => {
             let options = Options::parse(rest, &[], &[])?;
             let names = options.names(1..=usize::MAX)?;
-            let home = Home::open()?;
-            each(names, |name| home.remove_image(name))?;
+            each(names, |name| {
+                Home::having_image(&name.parse()?)?.remove_image(name)
+            })?;
         }
         "volume" => {
             let options = Options::parse(rest, &[], &[])?;
             match options.names(1..=usize::MAX)? {
                 [list] if list == "ls" => {
-                    for name in Home::open()?.volumes()? {
-                        print_line(&name);
+                    for home in Home::all()? {
+                        for name in home.volumes()? {
+                            print_line(&name);
+                        }
                     }
                 }
                 [remove, names @ ..] if remove == "rm" && !names.is_empty() => {
-                    let home = Home::open()?;
-                    each(names, |name| home.remove_volume(name))?;
+                    let homes = Home::all()?;
+                    let has = |home: &&Home, name: &str| {
+                        home.volumes()
+                            .is_ok_and(|all| all.iter().any(|v| v == name))
+                    };
+                    each(names, |name| {
+                        let home = homes.iter().find(|h| has(h, name));
+                        home.unwrap_or(&homes[0]).remove_volume(name)
+                    })?;
                 }
                 _ => return Err(UsageError("volume needs ls, or rm and names".into()).into()),
             }
@@ -342,13 +367,16 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         "prune" => {
             let options = Options::parse(rest, &["--containers"], &[])?;
             options.names(0..=0)?;
-            let home = Home::open()?;
-            if options.has("--containers") {
-                home.remove_ended()?;
+            let mut freed = 0;
+            for home in Home::all()? {
+                if options.has("--containers") {
+                    home.remove_ended()?;
+                }
+                freed += home.prune()?;
             }
             print_line(&format!(
                 "{} of downloads deleted, and the layers unpacked from them",
-                size(home.prune()?)
+                size(freed)
             ));
         }
         "doctor" => {
@@ -374,16 +402,18 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         }
         // These two are not for people either: `run` uses them.
         "discard" | "supervise" => {
-            let [id] = rest else {
+            let [os, id, again @ ..] = rest else {
                 return Err(UsageError(format!("{command} needs a container")).into());
             };
-            let home = Home::open()?;
+            let home = Home::of(parse_os(os)?)?;
             if command == "supervise" {
-                home.supervise(id)?;
+                home.supervise(id, !again.is_empty())?;
             } else {
                 discard(&home, id)?;
             }
         }
+        // Each of the processes that run the programs of a Linux container.
+        silobox_engine_linux::WORKER => silobox_engine_linux::worker(rest)?,
         _ => return Err(UsageError(format!("unknown command: {command}")).into()),
     }
     Ok(ExitCode::SUCCESS)

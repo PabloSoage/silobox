@@ -14,6 +14,7 @@ use silobox_engine_windows::{Port, ProcessSpec, Resources};
 use silobox_oci::Healthcheck;
 
 use crate::Failure;
+use crate::linux::Linux;
 
 /// What to do when the program of a container ends by itself.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +107,8 @@ pub struct State {
     pub exit_code: Option<u32>,
     /// Times it was started again.
     pub restarts: u32,
+    /// How many of them came soon after the one before.
+    pub quick: u32,
     /// What the health checks say, if there are any.
     pub health: Option<Health>,
     /// Its address in the network.
@@ -135,6 +138,9 @@ pub struct Record {
     pub layers: Vec<PathBuf>,
     /// Its program.
     pub process: ProcessSpec,
+    /// Set if it is of a Linux image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linux: Option<Linux>,
     /// How it was made.
     pub settings: Settings,
     /// How it is.

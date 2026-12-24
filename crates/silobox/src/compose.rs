@@ -74,7 +74,7 @@ pub fn compose(arguments: &[String]) -> Result<ExitCode, Failure> {
 
     if command == "exec" {
         let mut exec = crate::arguments::parse_exec(rest)?;
-        let home = Home::open()?;
+        let home = Home::windows()?;
         exec.container = project.container(&home, &exec.container)?.id;
         return home.exec(&exec as &Exec);
     }
@@ -100,7 +100,7 @@ pub fn compose(arguments: &[String]) -> Result<ExitCode, Failure> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let home = Home::open()?;
+    let home = Home::windows()?;
     match command.as_str() {
         "build" => project.build(&home, &chosen, true)?,
         "up" => {

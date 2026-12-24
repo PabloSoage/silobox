@@ -20,7 +20,7 @@ pub fn capture(target: &str, file: &str) -> Result<(), Failure> {
     let (address, container) = match target.parse::<Ipv4Addr>() {
         Ok(address) => (address, None),
         Err(_) => {
-            let home = Home::open()?;
+            let home = Home::windows()?;
             let record = home.find(target)?;
             let address = record
                 .state

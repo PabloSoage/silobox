@@ -1,12 +1,14 @@
 //! What the program has open.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
 };
 
+use crate::aio::Ring;
 use crate::data::Data;
 use crate::errno::Errno;
 use crate::kernel::Key;
@@ -129,6 +131,8 @@ pub struct Files {
     opened_before: u64,
     /// Whether the process that made this one waits for it to run another program.
     pub holds_parent: bool,
+    /// What waits for the answers of `io_submit`, by the address of its context.
+    pub rings: BTreeMap<u64, Common<Ring>>,
 }
 
 /// Fills `buffer` with random bytes.
@@ -166,6 +170,7 @@ impl Files {
             opening: Vec::new(),
             opened_before: 0,
             holds_parent: true,
+            rings: BTreeMap::new(),
         }
     }
 
@@ -596,6 +601,7 @@ impl Files {
             opening: Vec::new(),
             opened_before: 0,
             holds_parent: true,
+            rings: BTreeMap::new(),
         }
     }
 
@@ -609,6 +615,7 @@ impl Files {
     /// Closes what the next program is not to have.
     pub fn exec(&mut self, tree: &mut Tree) {
         self.holds_parent = false;
+        self.rings.clear();
         for number in 0..self.table.len() {
             if self.table[number].as_ref().is_some_and(|d| d.close_on_exec) {
                 let _ = self.close(tree, number as u64);

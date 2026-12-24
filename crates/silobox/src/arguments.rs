@@ -10,7 +10,7 @@ use silobox_oci::Healthcheck;
 
 use crate::builder::Build;
 use crate::container::Request;
-use crate::home::is_name;
+use crate::home::{Os, is_name};
 use crate::manage::Exec;
 use crate::record::Restart;
 
@@ -177,21 +177,29 @@ impl Options {
 pub struct Run {
     /// Leave it running.
     pub behind: bool,
+    /// The kind of image, if it was said.
+    pub os: Option<Os>,
     /// What to run.
     pub request: Request,
+}
+
+/// Reads the kind of an image.
+pub fn parse_os(text: &str) -> Result<Os, UsageError> {
+    Os::parse(text).ok_or_else(|| UsageError(format!("not linux or windows: {text}")))
 }
 
 /// Reads what follows `run`.
 pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
     let mut reader = Reader::new(arguments);
     let mut request = Request::default();
-    let (mut behind, mut delete) = (false, false);
+    let (mut behind, mut delete, mut os) = (false, false, None);
     let mut health = Healthcheck::default();
     while let Some(option) = reader.next()? {
         let settings = &mut request.settings;
         match option.as_str() {
             "-d" | "--detach" => behind = true,
             "--rm" => delete = true,
+            "--platform" => os = Some(parse_os(reader.value()?)?),
             "-i" | "--interactive" => request.interactive = true,
             "-t" | "--tty" => request.terminal = true,
             "--name" => {
@@ -283,7 +291,11 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
         return Err(UsageError("--restart does not go with --rm".into()));
     }
     request.keep = behind && !delete;
-    Ok(Run { behind, request })
+    Ok(Run {
+        behind,
+        os,
+        request,
+    })
 }
 
 /// Reads what follows `exec`.

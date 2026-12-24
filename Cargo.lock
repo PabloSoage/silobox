@@ -567,6 +567,7 @@ dependencies = [
  "serde",
  "serde-saphyr",
  "serde_json",
+ "silobox-engine-linux",
  "silobox-engine-windows",
  "silobox-host",
  "silobox-oci",

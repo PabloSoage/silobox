@@ -2,12 +2,9 @@
 //! pages of a section, for them to be mapped and not copied.
 
 use std::cell::Cell;
-use std::ffi::c_void;
 use std::io::Read;
 use std::ops::Deref;
 use std::rc::Rc;
-
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
 
 use crate::calls::MAP_FROM;
 use crate::errno::Errno;
@@ -31,11 +28,18 @@ const FIXED: u8 = u8::MAX;
 pub struct Store {
     next: u32,
     stamps: u64,
+    /// How many pages have memory. They keep it when they are free.
+    given: u64,
     /// By size, as powers of two: where they start, and how many already have memory.
     free: [Vec<(u32, u32)>; 27],
 }
 
 impl Store {
+    /// The memory that it has taken, in bytes.
+    pub fn used(&self) -> u64 {
+        self.given * PAGE
+    }
+
     fn stamp(&mut self) -> u64 {
         self.stamps += 1;
         self.stamps
@@ -114,8 +118,13 @@ impl Pages {
         u64::from(self.start) * PAGE
     }
 
-    fn address(&self) -> *mut u8 {
-        (STORE + self.offset() as usize) as *mut u8
+    /// Where they are, once this process has them in its memory.
+    pub fn address(&self) -> *mut u8 {
+        let start = self.offset() as usize;
+        if !self.is_fixed() {
+            shared::view_store(start..start + self.given.get() as usize * PAGE as usize);
+        }
+        (STORE + start) as *mut u8
     }
 
     /// How many bytes there are.
@@ -161,13 +170,11 @@ impl Pages {
             let more = (given / 2).clamp(16, 4096);
             let end = wanted.max(given + more).min(1 << self.class);
             let size = (end - given) as usize * PAGE as usize;
-            // SAFETY: inside the view that every process has.
-            let given_by_windows = unsafe {
-                VirtualAlloc(at(given).cast::<c_void>(), size, MEM_COMMIT, PAGE_READWRITE)
-            };
-            if given_by_windows.is_null() {
+            let start = self.offset() as usize + given as usize * PAGE as usize;
+            if !shared::fill_store(start..start + size) {
                 return Err(Errno::NOSPC);
             }
+            shared::store().given += u64::from(end - given);
             self.given.set(end);
             self.clean.set(end);
         } else {
@@ -313,14 +320,18 @@ impl Data {
         Pages::fixed(bytes).map_or(Self::Fixed(at, size as u32), Self::Pages)
     }
 
-    /// Makes a copy of the first `size` bytes if they are of an image, for them to be changed.
-    fn own(&mut self, size: u64) -> Result<(), Errno> {
-        let fixed = match self {
+    /// Whether they are in the file of an image.
+    pub fn is_fixed(&self) -> bool {
+        match self {
             Self::Bytes(_) => false,
             Self::Pages(pages) => pages.is_fixed(),
             Self::Fixed(..) => true,
-        };
-        if fixed {
+        }
+    }
+
+    /// Makes a copy of the first `size` bytes if they are of an image, for them to be changed.
+    fn own(&mut self, size: u64) -> Result<(), Errno> {
+        if self.is_fixed() {
             let bytes = &self[..self.len().min(size as usize)];
             *self = if bytes.len() <= SMALL {
                 Self::Bytes(bytes.to_vec())

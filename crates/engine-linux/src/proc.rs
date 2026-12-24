@@ -33,7 +33,7 @@ pub enum Live {
     /// Its threads.
     Threads(u32),
     /// One of them.
-    Thread(u32, u32),
+    Thread,
     /// A file about a process and one of its threads.
     About(Topic, u32, u32),
     /// A file about the system.
@@ -366,7 +366,7 @@ impl Kernel {
                     if self.tree.has_live(id, &thread.to_string()) {
                         continue;
                     }
-                    let new = directory(Live::Thread(number, thread));
+                    let new = directory(Live::Thread);
                     if let Ok(new) = self.tree.add_live(id, &thread.to_string(), new) {
                         for &(name, topic, mode) in ABOUT {
                             let node = file(Live::About(topic, number, thread), mode);
@@ -386,7 +386,7 @@ impl Kernel {
                 let text = self.system(subject);
                 self.tree.set_text(id, text.into_bytes());
             }
-            Live::Thread(..) | Live::To(_) | Live::Open(_) => {}
+            Live::Thread | Live::To(_) | Live::Open(_) => {}
         }
     }
 

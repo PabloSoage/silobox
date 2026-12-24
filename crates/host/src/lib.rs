@@ -4,9 +4,11 @@
 //! a list of verdicts and is a pure function, so it is tested without a machine.
 
 mod credentials;
+mod pipe;
 mod probe;
 
 pub use credentials::{Credentials, ask};
+pub use pipe::{Mailbox, hand_down, write_to};
 
 /// State of a Windows service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

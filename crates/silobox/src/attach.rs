@@ -23,7 +23,8 @@ pub enum Output {
 }
 
 impl Output {
-    fn writer(&self, errors: bool) -> io::Result<Box<dyn Write + Send>> {
+    /// Where to write its output, or its errors.
+    pub fn writer(&self, errors: bool) -> io::Result<Box<dyn Write + Send>> {
         struct Entry(Arc<Log>, bool);
         impl Write for Entry {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {

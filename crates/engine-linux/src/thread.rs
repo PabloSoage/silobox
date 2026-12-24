@@ -188,14 +188,11 @@ pub fn scratch_slot() -> u32 {
     SLOTS.get().map_or(place(0), |s| place(s.scratch))
 }
 
-/// Gets this process ready to run programs.
-pub fn prepare() -> Result<(), String> {
-    let old = "this processor is too old to run Linux programs";
-    if !std::is_x86_feature_detected!("xsavec")
-        || !std::is_x86_feature_detected!("avx")
-        || std::arch::x86_64::__cpuid_count(7, 0).ebx & 1 == 0
-    {
-        return Err(old.into());
+/// Takes the slots where each thread has its state. They have to be the same in all the processes
+/// of a container, so this has to come before anything that may take others.
+pub fn take_slots() -> Result<(), String> {
+    if SLOTS.get().is_some() {
+        return Ok(());
     }
     let slot = || {
         // SAFETY: takes no arguments.
@@ -211,9 +208,19 @@ pub fn prepare() -> Result<(), String> {
         pointer: slot()?,
         scratch: slot()?,
     };
-    if SLOTS.set(slots).is_err() {
-        return Err("prepared twice".into());
+    SLOTS.set(slots).map_err(|_| "prepared twice".into())
+}
+
+/// Gets this process ready to run programs.
+pub fn prepare() -> Result<(), String> {
+    let old = "this processor is too old to run Linux programs";
+    if !std::is_x86_feature_detected!("xsavec")
+        || !std::is_x86_feature_detected!("avx")
+        || std::arch::x86_64::__cpuid_count(7, 0).ebx & 1 == 0
+    {
+        return Err(old.into());
     }
+    take_slots()?;
     // SAFETY: the handler stays for as long as the process.
     unsafe { AddVectoredExceptionHandler(1, Some(exception)) };
     Ok(())

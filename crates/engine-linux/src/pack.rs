@@ -277,22 +277,24 @@ pub fn open(path: &Path) -> Result<(Vec<Item>, &'static [u8]), String> {
         .open(path)
         .map_err(|e| bad(&e.to_string()))?;
     let all = shared::add_section(&file).map_err(|e| bad(&e))?;
-    let read = || -> Option<&'static [u8]> {
-        let mut header = all.get(..HEADER as usize)?;
-        if take(&mut header)? != *MARK || u32::from_le_bytes(take(&mut header)?) != VERSION {
-            return None;
-        }
-        take::<4>(&mut header)?;
-        let at = u64::from_le_bytes(take(&mut header)?) as usize;
-        let size = u64::from_le_bytes(take(&mut header)?) as usize;
-        all.get(at..at.checked_add(size)?)
-    };
-    let mut list = read().ok_or_else(|| bad("not a layer"))?;
+    let items = list(all).ok_or_else(|| bad("not a layer, or damaged"))?;
+    Ok((items, all))
+}
+
+fn list(all: &[u8]) -> Option<Vec<Item>> {
+    let mut header = all.get(..HEADER as usize)?;
+    if take(&mut header)? != *MARK || u32::from_le_bytes(take(&mut header)?) != VERSION {
+        return None;
+    }
+    take::<4>(&mut header)?;
+    let at = u64::from_le_bytes(take(&mut header)?) as usize;
+    let size = u64::from_le_bytes(take(&mut header)?) as usize;
+    let mut list = all.get(at..at.checked_add(size)?)?;
     let mut items = Vec::new();
     while !list.is_empty() {
-        items.push(Item::read(&mut list).ok_or_else(|| bad("damaged"))?);
+        items.push(Item::read(&mut list)?);
     }
-    Ok((items, all))
+    Some(items)
 }
 
 /// The files of a container, before it starts.
@@ -348,6 +350,19 @@ pub fn save_codes() {
     }
 }
 
+/// What each layer has, and the address where it starts.
+pub fn lists() -> Vec<(Vec<Item>, u64)> {
+    let all = layers();
+    let lists = all.iter().filter_map(|(_, range)| {
+        let start = STORE + range.start as usize;
+        let size = (range.end - range.start) as usize;
+        // SAFETY: the layer is there until the process ends, and does not change.
+        let all = unsafe { std::slice::from_raw_parts(start as *const u8, size) };
+        Some((list(all)?, start as u64))
+    });
+    lists.collect()
+}
+
 impl Setup<'_> {
     /// The files in a tar, over the ones there are.
     pub fn add_tar(&mut self, tar: impl Read) -> std::io::Result<()> {
@@ -356,6 +371,23 @@ impl Setup<'_> {
 
     /// The files in a pack, over the ones there are.
     pub fn add_layer(&mut self, path: &Path) -> Result<(), String> {
+        let all = self.add_pack(path)?;
+        let start = (all.as_ptr() as usize - STORE) as u64;
+        for file in codes_of(path).0 {
+            // A damaged one is of no use, and that is all.
+            let _ = self.0.codes.load(start, &file);
+        }
+        let layer = (path.to_owned(), start..start + all.len() as u64);
+        shared::privately(|| layers().push((layer.0.as_path().to_owned(), layer.1)));
+        Ok(())
+    }
+
+    /// What this same container had changed when it ended, over all its layers.
+    pub fn add_changes(&mut self, path: &Path) -> Result<(), String> {
+        self.add_pack(path).map(drop)
+    }
+
+    fn add_pack(&mut self, path: &Path) -> Result<&'static [u8], String> {
         let bad = |what: &str| format!("{}: {what}", path.display());
         let (items, all) = open(path)?;
         for item in items {
@@ -374,21 +406,15 @@ impl Setup<'_> {
                 Err(e) => return Err(bad(&format!("{name}: {e:?}"))),
             }
         }
-        let start = (all.as_ptr() as usize - STORE) as u64;
-        for file in codes_of(path).0 {
-            // A damaged one is of no use, and that is all.
-            let _ = self.0.codes.load(start, &file);
-        }
-        let layer = (path.to_owned(), start..start + all.len() as u64);
-        shared::privately(|| layers().push((layer.0.as_path().to_owned(), layer.1)));
-        Ok(())
+        Ok(all)
     }
 
-    /// What every container has: `/dev`, `/proc`, and who it is.
-    pub fn add_system(&mut self, name: &str) -> Result<(), String> {
+    /// What every container has: `/dev`, `/proc`, and who it is. `hosts` are more names, with
+    /// their addresses.
+    pub fn add_system(&mut self, name: &str, hosts: &[(String, String)]) -> Result<(), String> {
         self.0.tree.add_devices()?;
         self.0.tree.add_proc()?;
-        crate::add_host_files(&mut self.0.tree, name)
+        crate::add_host_files(&mut self.0.tree, name, hosts)
     }
 }
 

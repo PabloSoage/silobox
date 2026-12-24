@@ -1,0 +1,450 @@
+//! Containers of Linux images. They need no administrator rights, and this same process looks
+//! after their programs.
+
+use std::fs;
+use std::io::Read;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use silobox_engine_linux::{Program, Setup, Started, Streams};
+use silobox_engine_windows::{Protocol, Terminal, interrupted, mark};
+use silobox_oci::{Descriptor, Healthcheck, Image, RunConfig};
+
+use crate::Failure;
+use crate::container::{Request, Session};
+use crate::control::{self, Command};
+use crate::home::Home;
+use crate::manage::GRACE;
+use crate::quote;
+use crate::record::{Health, Record, Status, now};
+
+/// Where Linux looks for programs if the image does not say.
+const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// What a container of Linux needs besides what all of them do.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Linux {
+    /// Its program, with its arguments.
+    pub arguments: Vec<String>,
+    /// Its variables, `NAME=value`.
+    pub environment: Vec<String>,
+    /// The signal that asks it to end.
+    pub stop_signal: u32,
+}
+
+/// The number of a signal, by its name or its number.
+pub fn signal_number(text: &str) -> Option<u32> {
+    const NAMES: [&str; 31] = [
+        "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
+        "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",
+        "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
+    ];
+    if let Ok(number) = text.parse() {
+        return (1..=64).contains(&number).then_some(number);
+    }
+    let name = text.to_ascii_uppercase();
+    let name = name.strip_prefix("SIG").unwrap_or(&name);
+    let place = NAMES.iter().position(|n| *n == name);
+    if let Some(place) = place {
+        return Some(place as u32 + 1);
+    }
+    let rest = name.strip_prefix("RTMIN")?;
+    let more: u32 = if rest.is_empty() {
+        0
+    } else {
+        rest.strip_prefix('+')?.parse().ok()?
+    };
+    (34 + more <= 64).then_some(34 + more)
+}
+
+/// A line for the shell of the image.
+pub fn shell(config: &RunConfig, text: &str) -> Vec<String> {
+    let mut line = config
+        .shell
+        .clone()
+        .unwrap_or_else(|| vec!["/bin/sh".into(), "-c".into()]);
+    line.push(text.into());
+    line
+}
+
+/// Fills in what the container is going to run.
+pub fn fill(record: &mut Record, request: &Request, image: &Image) -> Result<(), Failure> {
+    let config = &image.config.config;
+    let mut arguments = match &request.entrypoint {
+        Some(entrypoint) => entrypoint.clone(),
+        None => config.entrypoint.clone().unwrap_or_default(),
+    };
+    if !request.arguments.is_empty() {
+        arguments.extend_from_slice(&request.arguments);
+    } else if request.entrypoint.is_none() {
+        arguments.extend(config.cmd.clone().unwrap_or_default());
+    }
+    if arguments.is_empty() {
+        return Err("the image has no default command; give one".into());
+    }
+    let mut environment = vec![PATH.to_owned()];
+    environment.push(format!("HOSTNAME={}", record.settings.host_name));
+    if request.terminal {
+        environment.push("TERM=xterm".into());
+    }
+    let own = request.environment.iter().map(|(n, v)| format!("{n}={v}"));
+    for pair in config.env.iter().flatten().cloned().chain(own) {
+        set(&mut environment, pair);
+    }
+    let stop_signal = match &config.stop_signal {
+        None => 15,
+        Some(text) => signal_number(text).ok_or_else(|| format!("no such signal: {text}"))?,
+    };
+    if let Some(health) = &mut record.settings.health {
+        // Settled now, because the image may be gone later.
+        health.test = match health.test.split_first() {
+            Some((kind, rest)) if kind == "CMD" => rest.to_vec(),
+            Some((kind, [text])) if kind == "CMD-SHELL" => shell(config, text),
+            _ => Vec::new(),
+        };
+        if health.test.is_empty() {
+            record.settings.health = None;
+        }
+    }
+    let user = request.user.clone();
+    let directory = request.directory.clone();
+    record.process.command_line = quote::join(&arguments);
+    record.process.user = user.unwrap_or_else(|| config.user.clone());
+    record.process.working_directory = directory.unwrap_or_else(|| config.working_dir.clone());
+    record.process.create_std_in_pipe = request.interactive;
+    record.process.emulate_console = request.terminal;
+    record.linux = Some(Linux {
+        arguments,
+        environment,
+        stop_signal,
+    });
+    let settings = &record.settings;
+    for (asked, what) in [
+        (!settings.resources.folders.is_empty(), "-v"),
+        (settings.resources.gpus, "--gpus"),
+        (settings.resources.memory_mb.is_some(), "-m"),
+        (settings.resources.processor.is_some(), "--cpus"),
+        (!settings.network, "--network none"),
+        (
+            settings.ports.iter().any(|p| p.protocol == Protocol::Udp),
+            "publishing a UDP port",
+        ),
+    ] {
+        if asked {
+            return Err(format!("{what} is not possible yet with Linux images").into());
+        }
+    }
+    Ok(())
+}
+
+/// Sets a variable, instead of the one that there was.
+fn set(environment: &mut Vec<String>, pair: String) {
+    let name = pair.split('=').next().unwrap_or_default();
+    environment.retain(|old| old.split('=').next() != Some(name));
+    environment.push(pair);
+}
+
+/// The size of the terminal of silobox, as Linux has it.
+fn terminal_size() -> (u16, u16) {
+    Terminal::size().map_or((80, 24), |[rows, columns]| (columns, rows))
+}
+
+/// Something to run in a container that exists.
+pub fn command(
+    record: &Record,
+    arguments: Vec<String>,
+    more: impl Iterator<Item = String>,
+    terminal: bool,
+    interactive: bool,
+) -> Command {
+    let linux = record.linux.clone().unwrap_or_default();
+    let mut environment = linux.environment;
+    if terminal {
+        set(&mut environment, "TERM=xterm".into());
+    }
+    more.for_each(|pair| set(&mut environment, pair));
+    Command {
+        arguments,
+        environment,
+        user: record.process.user.clone(),
+        directory: record.process.working_directory.clone(),
+        interactive,
+        terminal: terminal.then(terminal_size),
+    }
+}
+
+impl Home {
+    /// The layers of an image as packs, nearest first, making the missing ones.
+    pub fn packs(
+        &self,
+        layers: &[Descriptor],
+        open: impl Fn(&Descriptor) -> Result<Box<dyn Read>, Failure> + Sync,
+    ) -> Result<Vec<PathBuf>, Failure> {
+        let path = |layer: &Descriptor| self.layer(&layer.digest).with_extension("pack");
+        let missing = |layer: &&Descriptor| !path(layer).is_file();
+        if layers.iter().any(|l| missing(&l)) {
+            let _lock = self.lock()?;
+            thread::scope(|scope| {
+                let made: Vec<_> = layers
+                    .iter()
+                    .filter(missing)
+                    .map(|layer| {
+                        eprintln!("silobox: unpacking {}", &layer.digest.hex()[..12]);
+                        let (open, target) = (&open, path(layer));
+                        scope.spawn(move || {
+                            let partial = target.with_extension("partial");
+                            let source = open(layer).map_err(|e| e.to_string())?;
+                            silobox_engine_linux::pack(source, &partial)
+                                .and_then(|()| fs::rename(&partial, &target))
+                                .map_err(|e| e.to_string())
+                        })
+                    })
+                    .collect();
+                for made in made {
+                    made.join()
+                        .map_err(|_| "a layer could not be unpacked".to_owned())??;
+                }
+                Ok::<_, String>(())
+            })?;
+        }
+        Ok(layers.iter().rev().map(path).collect())
+    }
+}
+
+/// How the program of a container has ended.
+pub struct Ended {
+    /// Its code.
+    pub code: i32,
+    /// Somebody asked for it.
+    pub stopped: bool,
+}
+
+/// The file with what the container has changed: the last one that is whole.
+fn changes(container: &Path) -> (Option<PathBuf>, PathBuf) {
+    let number = |path: &PathBuf| -> Option<u64> { path.file_stem()?.to_str()?.parse().ok() };
+    let mut all: Vec<_> = fs::read_dir(container)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "pack") && number(p).is_some())
+        .collect();
+    all.sort_by_key(number);
+    let last = all.pop();
+    // Those of before cannot be deleted while the container that has them runs.
+    for old in all {
+        let _ = fs::remove_file(old);
+    }
+    let next = last.as_ref().and_then(number).unwrap_or(0) + 1;
+    (last, container.join(format!("{next}.pack")))
+}
+
+impl Session<'_> {
+    /// Runs the program of the container to its end. Only once per process.
+    pub fn turn_linux(&self) -> Result<Ended, Failure> {
+        let record = self.record().clone();
+        let linux = record.linux.clone().ok_or("not a container of Linux")?;
+        let settings = &record.settings;
+        let terminal = self.terminal.is_some();
+        let (last, next) = changes(&self.path);
+        if record.keep {
+            fs::create_dir_all(&self.path)?;
+        }
+        let mut ports = Vec::new();
+        for port in &settings.ports {
+            let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port.host));
+            ports.push((any, port.container));
+            // Programs try this one first when they look for `localhost`.
+            let six = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port.host));
+            if std::net::TcpListener::bind(six).is_ok() {
+                ports.push((six, port.container));
+            }
+        }
+        let program = Program {
+            arguments: linux.arguments,
+            environment: linux.environment,
+            user: record.process.user.clone(),
+            directory: record.process.working_directory.clone(),
+            ports,
+            terminal: terminal.then(terminal_size),
+            save: record.keep.then_some(next),
+        };
+        let hosts = self.hosts()?;
+        let fill = |setup: &mut Setup| {
+            for layer in record.layers.iter().rev() {
+                setup.add_layer(layer)?;
+            }
+            if let Some(last) = &last {
+                setup.add_changes(last)?;
+            }
+            setup.add_system(&settings.host_name, &hosts)
+        };
+        let interactive = record.process.create_std_in_pipe;
+        let streams = control::streams(&self.output, interactive, terminal)?;
+        let over = AtomicBool::new(false);
+        let stopped = AtomicBool::new(false);
+        let (sender, resizer) = mpsc::channel();
+        let mut failure = None;
+        let code = thread::scope(|scope| {
+            let (over, stopped) = (&over, &stopped);
+            let watcher = scope.spawn(move || {
+                self.watch(over, stopped, linux.stop_signal, terminal, &resizer);
+            });
+            let health = settings.health.as_ref();
+            let checker = health.map(|health| {
+                scope.spawn(|| {
+                    self.check_health(health, over, |timeout| {
+                        check(&record, health, timeout, over)
+                    });
+                })
+            });
+            let code = silobox_engine_linux::run(fill, &program, streams, |started: &Started| {
+                mark("started");
+                // Taken in, for the other end not to wait for ever if this never runs.
+                let sender = sender;
+                let _ = sender.send(started.resizer());
+                failure = control::listen(&record.id)
+                    .map_err(Failure::from)
+                    .and_then(|()| {
+                        self.change(|state| {
+                            state.status = Status::Running;
+                            state.pid = Some(std::process::id());
+                            state.started = Some(now());
+                            state.finished = None;
+                            state.exit_code = None;
+                            state.health = health.map(|_| Health::Starting);
+                        })
+                    })
+                    .err();
+            });
+            mark("process");
+            over.store(true, Ordering::Relaxed);
+            watcher.thread().unpark();
+            if let Some(checker) = checker {
+                checker.thread().unpark();
+            }
+            code
+        })?;
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        self.change(|state| {
+            state.status = Status::Exited;
+            state.finished = Some(now());
+            state.exit_code = Some(code.cast_unsigned());
+            state.pid = None;
+            state.health = None;
+        })?;
+        Ok(Ended {
+            code,
+            stopped: stopped.load(Ordering::Relaxed) || self.stop_asked(),
+        })
+    }
+
+    /// Ends the program when somebody asks, and tells it when the terminal changes.
+    fn watch(
+        &self,
+        over: &AtomicBool,
+        stopped: &AtomicBool,
+        signal: u32,
+        terminal: bool,
+        resizer: &mpsc::Receiver<impl Fn((u16, u16))>,
+    ) {
+        let Ok(resize) = resizer.recv() else {
+            return;
+        };
+        let mut size = terminal_size();
+        let mut limit = None;
+        while !over.load(Ordering::Relaxed) {
+            thread::park_timeout(Duration::from_millis(50));
+            if limit.is_none() && self.stop_asked() {
+                stopped.store(true, Ordering::Relaxed);
+                let asked = fs::read_to_string(self.path.with_extension("stop"));
+                let seconds = match asked {
+                    Ok(text) => text.trim().parse().unwrap_or(0),
+                    Err(_) => GRACE,
+                };
+                limit = Some(Instant::now() + Duration::from_secs(seconds));
+                if seconds > 0 {
+                    silobox_engine_linux::stop(if interrupted() { 2 } else { signal });
+                }
+            }
+            if limit.is_some_and(|limit| limit <= Instant::now()) {
+                silobox_engine_linux::stop(9);
+                return;
+            }
+            if terminal && terminal_size() != size {
+                size = terminal_size();
+                resize(size);
+            }
+        }
+    }
+}
+
+/// Runs a health check. Tells whether it went well.
+fn check(record: &Record, health: &Healthcheck, timeout: Duration, over: &AtomicBool) -> bool {
+    let command = command(
+        record,
+        health.test.clone(),
+        std::iter::empty(),
+        false,
+        false,
+    );
+    let streams = Streams {
+        input: None,
+        output: Box::new(std::io::sink()),
+        errors: Box::new(std::io::sink()),
+    };
+    let Ok(started) = silobox_engine_linux::exec(&command.program(), streams) else {
+        return false;
+    };
+    let number = started.number;
+    let (sender, ended) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(started.wait());
+    });
+    let until = Instant::now() + timeout;
+    loop {
+        match ended.recv_timeout(Duration::from_millis(100)) {
+            Ok(code) => return code == 0,
+            Err(_) if over.load(Ordering::Relaxed) => return false,
+            Err(_) if Instant::now() < until => {}
+            Err(_) => {
+                silobox_engine_linux::signal(number, 9);
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signals_have_names_and_numbers() {
+        for (text, number) in [
+            ("SIGTERM", Some(15)),
+            ("quit", Some(3)),
+            ("9", Some(9)),
+            ("SIGRTMIN+3", Some(37)),
+            ("SIGNOTHING", None),
+            ("70", None),
+        ] {
+            assert_eq!(signal_number(text), number, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_variable_takes_the_place_of_another() {
+        let mut environment = vec!["A=1".into(), "AB=2".into()];
+        set(&mut environment, "A=3".into());
+        assert_eq!(environment, ["AB=2", "A=3"]);
+    }
+}

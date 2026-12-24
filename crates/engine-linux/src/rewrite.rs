@@ -24,7 +24,7 @@ const JUMP: usize = 5;
 /// How many instructions at each side of a call may be needed for a jump to fit.
 const AROUND: usize = 4;
 /// To be changed each time that this file makes code in another way.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// The most a detour can take: a few instructions, larger when they move, and the way out.
 const DETOUR: usize = 160;
 
@@ -116,9 +116,29 @@ pub struct Codes {
     size: usize,
     /// What comes from files. There may be several, with the detours in other places.
     images: HashMap<Origin, Vec<Image>>,
+    /// Where there is code in the file that is being put in memory, and where in it that starts.
+    parts: Option<(Vec<Range<u64>>, u64)>,
 }
 
 impl Codes {
+    /// Tells where there is code in the file that is going to memory, from `offset` on.
+    pub fn look_in(&mut self, file: &[u8], offset: u64) {
+        self.parts = crate::elf::code(file).map(|parts| (parts, offset));
+    }
+
+    /// Forgets the file.
+    pub fn look_anywhere(&mut self) {
+        self.parts = None;
+    }
+
+    /// The same for what is `after` that start.
+    pub fn parts(&self, after: u64) -> Option<Vec<Range<usize>>> {
+        let (parts, offset) = self.parts.as_ref()?;
+        let from = |at: u64| at.saturating_sub(offset + after) as usize;
+        let parts = parts.iter().map(|p| from(p.start)..from(p.end));
+        Some(parts.filter(|p| !p.is_empty()).collect())
+    }
+
     /// Too little to be worth it, and the most to keep.
     const LEAST: usize = 16 << 10;
     const MOST: usize = 256 << 20;
@@ -311,7 +331,10 @@ pub struct Plan {
 }
 
 /// Finds what has to change in `code`, which is at `base`. Nothing if it can run as it is.
-pub fn plan(code: &[u8], base: u64) -> Option<Plan> {
+///
+/// `parts` are the places where there is code, if they are known: in many libraries there are tables
+/// between it, which may look like it.
+pub fn plan(code: &[u8], base: u64, parts: Option<Vec<Range<usize>>>) -> Option<Plan> {
     // Reading a whole program is slow, and much of what is mapped to run has nothing to change.
     let suspicious = |w: &[u8]| w[0] == 0x0f && w[1] == 0x05 || w[0] == 0x64;
     if !code.windows(2).any(suspicious) {
@@ -324,7 +347,19 @@ pub fn plan(code: &[u8], base: u64) -> Option<Plan> {
     // The last ones, and how many of the next ones the last call still wants.
     let mut last: VecDeque<Instruction> = VecDeque::with_capacity(AROUND + 1);
     let mut missing = 0;
-    for instruction in Decoder::with_ip(64, code, base, DecoderOptions::NONE) {
+    let all = 0..code.len();
+    let parts = parts.unwrap_or_else(|| Vec::from([all]));
+    let decode = |part: Range<usize>| {
+        let part = part.start.min(code.len())..part.end.min(code.len());
+        let start = base + part.start as u64;
+        Decoder::with_ip(64, &code[part], start, DecoderOptions::NONE)
+    };
+    for instruction in parts.into_iter().flat_map(decode) {
+        // What is not next to the last one has nothing to do with it.
+        if last.back().is_some_and(|l| l.next_ip() != instruction.ip()) {
+            last.clear();
+            missing = 0;
+        }
         if instruction.op0_kind() == OpKind::NearBranch64 {
             let at = instruction.near_branch64().wrapping_sub(base) as usize;
             if at < code.len() {
@@ -573,7 +608,7 @@ mod tests {
     const BASE: u64 = 0x1000;
 
     fn site(code: &[u8]) -> (u64, u64) {
-        let plan = plan(code, BASE).unwrap();
+        let plan = plan(code, BASE, None).unwrap();
         (plan.sites[0].start() - BASE, plan.sites[0].end() - BASE)
     }
 
@@ -596,7 +631,7 @@ mod tests {
     fn without_room_it_is_a_trap() {
         // syscall; ret
         let mut code = [0x0f, 5, 0xc3];
-        let plan = plan(&code, BASE).unwrap();
+        let plan = plan(&code, BASE, None).unwrap();
         plan.apply(&mut code, 0x2000).unwrap();
         assert_eq!(code, [0xcc, 0x90, 0xc3]);
         assert_eq!(trap(BASE), Some(0x2000));
@@ -605,14 +640,14 @@ mod tests {
     #[test]
     fn what_looks_like_a_call_inside_another_instruction_stays() {
         // mov eax, 0x050f; ret
-        assert!(plan(&[0xb8, 0x0f, 5, 0, 0, 0xc3], BASE).is_none());
+        assert!(plan(&[0xb8, 0x0f, 5, 0, 0, 0xc3], BASE, None).is_none());
     }
 
     #[test]
     fn addresses_relative_to_the_code_are_corrected() {
         // lea rsi, [rip+0x10]; syscall; ret
         let mut code = [0x48, 0x8d, 0x35, 0x10, 0, 0, 0, 0x0f, 5, 0xc3];
-        let plan = plan(&code, BASE).unwrap();
+        let plan = plan(&code, BASE, None).unwrap();
         let out = plan.apply(&mut code, 0x5000).unwrap();
         let moved = Decoder::with_ip(64, &out, 0x5000, DecoderOptions::NONE).decode();
         assert_eq!(moved.memory_displacement64(), BASE + 7 + 0x10);
@@ -624,7 +659,7 @@ mod tests {
         let mut code = [
             0x64, 0x48, 0x8b, 0x0c, 0x25, 0xf8, 0xff, 0xff, 0xff, 0x64, 1, 0x48, 0x10, 0xc3,
         ];
-        let plan = plan(&code, BASE).unwrap();
+        let plan = plan(&code, BASE, None).unwrap();
         // The second is too short, and what follows it cannot move.
         assert_eq!(plan.sites.len(), 1);
         let out = plan.apply(&mut code, 0x5000).unwrap();
@@ -642,7 +677,10 @@ mod tests {
     fn the_thread_pointer_comes_from_the_other_segment() {
         // mov rax, fs:0
         let mut code = [0x64, 0x48, 0x8b, 4, 0x25, 0, 0, 0, 0];
-        plan(&code, BASE).unwrap().apply(&mut code, 0x5000).unwrap();
+        plan(&code, BASE, None)
+            .unwrap()
+            .apply(&mut code, 0x5000)
+            .unwrap();
         let new = Decoder::with_ip(64, &code, BASE, DecoderOptions::NONE).decode();
         assert_eq!(new.segment_prefix(), Register::GS);
         assert_eq!(new.op0_register(), Register::RAX);

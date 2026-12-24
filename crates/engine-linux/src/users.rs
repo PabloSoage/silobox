@@ -28,18 +28,20 @@ pub struct User {
     pub saved: Pair,
     /// More groups.
     pub groups: Rc<Vec<u32>>,
+    /// It can still change who it is, though it is not root any more: what `PR_SET_KEEPCAPS` is
+    /// for.
+    pub able: bool,
+    /// Whether that is going to be so.
+    pub keeps: bool,
 }
 
+/// CAP_SETGID and CAP_SETUID.
+const CHANGES_WHO: u32 = 1 << 6 | 1 << 7;
+
 impl User {
-    /// The same for all three.
-    pub fn new(user: u32, group: u32, groups: Vec<u32>) -> Self {
-        let pair = (user, group);
-        Self {
-            real: pair,
-            effective: pair,
-            saved: pair,
-            groups: Rc::new(groups),
-        }
+    /// Whether it can be anyone.
+    fn changes_who(&self) -> bool {
+        self.effective.0 == 0 || self.able
     }
 
     /// Whether it may do something with a node.
@@ -60,7 +62,75 @@ impl User {
     }
 }
 
+/// What `/etc/passwd` and `/etc/group` say about someone.
+pub struct Account {
+    /// Who it is.
+    pub user: Pair,
+    /// Its other groups.
+    pub groups: Vec<u32>,
+    /// Its directory.
+    pub home: String,
+}
+
 impl Tree {
+    /// Finds out who `who` is: `USER` or `USER:GROUP`, by name or by number. Nothing is root.
+    pub fn account(&self, who: &str) -> Result<Account, String> {
+        let text = |path: &str| {
+            let id = self.find(crate::tree::ROOT, path, true);
+            match id.map(|id| &self.node(id).kind) {
+                Ok(Kind::File(contents)) => String::from_utf8_lossy(contents).into_owned(),
+                _ => String::new(),
+            }
+        };
+        let (users, groups) = (text("/etc/passwd"), text("/etc/group"));
+        let lines = |text: &str| -> Vec<Vec<String>> {
+            let split = |l: &str| l.split(':').map(str::to_owned).collect::<Vec<_>>();
+            text.lines().map(split).filter(|l| l.len() > 3).collect()
+        };
+        let (users, groups) = (lines(&users), lines(&groups));
+        let find = |all: &[Vec<String>], name: &str| {
+            let by_name = all.iter().find(|l| l[0] == name);
+            by_name
+                .or_else(|| all.iter().find(|l| l[2] == name))
+                .cloned()
+        };
+        let (user, group) = match who.split_once(':') {
+            Some((user, group)) => (user, Some(group)),
+            None => (who, None),
+        };
+        let user = if user.is_empty() { "0" } else { user };
+        let line = find(&users, user);
+        let number = |line: &Option<Vec<String>>, name: &str, kind: &str| {
+            let known = line.as_ref().map_or(name, |l| &l[2]);
+            known
+                .parse::<u32>()
+                .map_err(|_| format!("the image has no {kind} called {name}"))
+        };
+        let main = line.as_ref().and_then(|l| l[3].parse().ok()).unwrap_or(0);
+        let name = line.as_ref().map_or(user, |l| &l[0]);
+        let is_member = |l: &&Vec<String>| l[3].split(',').any(|m| m == name);
+        Ok(Account {
+            user: (
+                number(&line, user, "user")?,
+                match group {
+                    Some(group) => number(&find(&groups, group), group, "group")?,
+                    None => main,
+                },
+            ),
+            groups: match group {
+                Some(_) => Vec::new(),
+                None => {
+                    let mine = groups.iter().filter(is_member);
+                    mine.filter_map(|l| l[2].parse().ok()).collect()
+                }
+            },
+            home: line
+                .and_then(|l| l.get(5).cloned())
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| "/".into()),
+        })
+    }
+
     /// Fails if the program that makes the current call may not do this.
     pub fn allow(&self, id: Id, rights: u32) -> Result<(), Errno> {
         match &self.user {
@@ -106,9 +176,9 @@ impl Call<'_> {
             107 => Ok(u.effective.0.into()),
             108 => Ok(u.effective.1.into()),
             // setuid, setgid
-            105 if u.effective.0 == 0 => self.set(true, [x, x, x]),
+            105 if u.changes_who() => self.set(true, [x, x, x]),
             105 => self.set(true, [SAME, x, SAME]),
-            106 if u.effective.0 == 0 => self.set(false, [x, x, x]),
+            106 if u.changes_who() => self.set(false, [x, x, x]),
             106 => self.set(false, [SAME, x, SAME]),
             // setreuid, setregid
             113 | 114 => {
@@ -135,7 +205,7 @@ impl Call<'_> {
                 let bytes: Vec<u8> = groups.iter().flat_map(|g| g.to_le_bytes()).collect();
                 self.memory.put(a[1], &bytes).map(|()| count as u64)
             }
-            116 if u.effective.0 != 0 => Err(Errno::PERM),
+            116 if !u.changes_who() => Err(Errno::PERM),
             116 if a[0] > 65_536 => Err(Errno::INVAL),
             116 => self.memory.read(a[1], a[0] * 4).map(|bytes| {
                 let groups = bytes.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b));
@@ -148,8 +218,9 @@ impl Call<'_> {
             // capget, capset
             125 => {
                 let version = 0x2008_0522_u32;
-                let all = if u.effective.0 == 0 { u32::MAX } else { 0 };
-                let high = if u.effective.0 == 0 { 0x1ff } else { 0 };
+                let can = u.changes_who();
+                let all = if can { u32::MAX } else { 0 };
+                let high = if can { 0x1ff } else { 0 };
                 let sets = Structure::default().u32(all).u32(all).u32(0);
                 let sets = sets.u32(high).u32(high).u32(0);
                 self.memory
@@ -163,7 +234,15 @@ impl Call<'_> {
                     })
                     .map(|()| 0)
             }
-            126 => Ok(0),
+            126 => {
+                // The first word of the two sets: what it can do now. Programs that kept it take
+                // it away from them here.
+                let effective = self.memory.number(a[1]).map(|n| n as u32);
+                effective.map(|e| {
+                    self.user.able &= e & CHANGES_WHO == CHANGES_WHO;
+                    0
+                })
+            }
             _ => return None,
         })
     }
@@ -174,14 +253,18 @@ impl Call<'_> {
         let pick = |p: Pair| if users { p.0 } else { p.1 };
         let old = [pick(user.real), pick(user.effective), pick(user.saved)];
         let allowed = |&n: &u32| n == u32::MAX || old.contains(&n);
-        if user.effective.0 != 0 && !new.iter().all(allowed) {
+        if !user.changes_who() && !new.iter().all(allowed) {
             return Err(Errno::PERM);
         }
+        let was_root = old.contains(&0) && users;
         let places = [&mut user.real, &mut user.effective, &mut user.saved];
         for (place, value) in places.into_iter().zip(new) {
             if value != u32::MAX {
                 *(if users { &mut place.0 } else { &mut place.1 }) = value;
             }
+        }
+        if was_root && user.real.0 != 0 && user.effective.0 != 0 && user.saved.0 != 0 {
+            user.able = user.keeps;
         }
         Ok(0)
     }

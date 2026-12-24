@@ -27,6 +27,9 @@ use crate::tree::{Device, Id, Kind, Node, Tree, now};
 use crate::users::{RUN, User, WRITE};
 use crate::{Answer, signals};
 
+/// The last thing that Linux may let a program do without being root.
+const LAST_CAPABILITY: u64 = 40;
+
 /// Pieces of files smaller than this are copied, which is quicker.
 pub const MAP_FROM: u64 = 64 << 10;
 /// The same for what the program is going to change, as each page would be copied on its own.
@@ -148,6 +151,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                 }
                 271 if a[2] != 0 => (Some(Instant::now() + time_at(a[2])?), Ok(0)),
                 441 if a[3] != 0 => (Some(Instant::now() + time_at(a[3])?), Ok(0)),
+                208 | 333 if a[4] != 0 => (Some(Instant::now() + time_at(a[4])?), Ok(0)),
                 270 if a[4] != 0 => (Some(Instant::now() + time_at(a[4])?), Ok(0)),
                 23 if a[4] != 0 => {
                     let (seconds, rest) = pair_at(a[4])?;
@@ -221,6 +225,22 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             answer
         }
     }
+}
+
+/// Puts a part of a file in memory: where, how much of it, and with which rights.
+fn map_file(
+    memory: &mut Memory,
+    codes: &mut Codes,
+    contents: &[u8],
+    (at, size, rights): (Option<u64>, u64, Rights),
+    from: (&Rc<Pages>, u64),
+) -> Answer {
+    if rights.executes() {
+        codes.look_in(contents, from.1);
+    }
+    let done = memory.map_file(at, size, rights, from, codes);
+    codes.look_anywhere();
+    done
 }
 
 /// Two numbers of the program.
@@ -505,7 +525,14 @@ impl Call<'_> {
     fn make(&mut self, from: u64, path: u64, kind: Option<Kind>, mode: u64) -> Answer {
         let path = self.memory.text(path)?;
         let from = self.from(from, &path)?;
-        let (directory, name) = self.tree.place(from, &path)?;
+        let (directory, name) = match self.tree.place(from, &path) {
+            // `.` or `..`
+            Err(Errno::INVAL) => {
+                self.tree.find(from, &path, true)?;
+                return Err(Errno::EXIST);
+            }
+            other => other?,
+        };
         if self.tree.entries(directory)?.contains_key(name) {
             return Err(Errno::EXIST);
         }
@@ -632,6 +659,9 @@ impl Call<'_> {
                 let new = if value { files::NO_WAIT } else { 0 };
                 self.files.set_flags(a[0], flags | new).map(|()| 0)
             }
+            // FIOASYNC. Nobody gets SIGIO, as with F_SETOWN: those who ask for it here wait for
+            // the descriptor too.
+            0x5452 => Ok(0),
             // FIONREAD
             0x541b => {
                 let size = match what {
@@ -735,7 +765,7 @@ impl Call<'_> {
                 && end <= pages.room()
             {
                 let from = (&pages.clone(), offset);
-                return self.memory.map_file(at, size, rights, from, self.codes);
+                return map_file(self.memory, self.codes, contents, (at, size, rights), from);
             }
             let pages = contents.share(crate::memory::pages(end)?)?;
             return self.map_pages(at, size, rights, &pages, offset);
@@ -752,11 +782,16 @@ impl Call<'_> {
             // What is past the end has to be there too.
             if pages.prepare(crate::memory::pages(offset + size)?).is_ok() {
                 let from = (&pages, offset);
-                return self.memory.map_file(at, size, rights, from, self.codes);
+                return map_file(self.memory, self.codes, contents, (at, size, rights), from);
             }
         }
+        if rights.executes() {
+            self.codes.look_in(contents, offset);
+        }
         let contents = contents.get(offset as usize..).unwrap_or_default();
-        self.memory.map_with(at, size, rights, contents, self.codes)
+        let done = (self.memory).map_with(at, size, rights, contents, self.codes);
+        self.codes.look_anywhere();
+        done
     }
 
     /// Puts pages in the memory of the program, that others see change.
@@ -935,7 +970,25 @@ impl Call<'_> {
                     bytes.resize(16, 0);
                     self.put(a[1], &bytes)
                 }
-                1 | 4 | 8 | 23 | 36 | 38 | 39 | 41 | 47 => Ok(0),
+                // PR_CAPBSET_READ, PR_CAPBSET_DROP. Programs ask until there are no more.
+                23 | 24 if a[1] > LAST_CAPABILITY => Err(Errno::INVAL),
+                23 => Ok(1),
+                // PR_CAP_AMBIENT: none, and only PR_CAP_AMBIENT_CLEAR_ALL has no number.
+                47 if a[1] != 4 && a[2] > LAST_CAPABILITY => Err(Errno::INVAL),
+                1 | 4 | 24 | 36 | 38 | 39 | 41 | 47 => Ok(0),
+                // PR_GET_PDEATHSIG: none
+                2 => self.put(a[1], &[0; 4]),
+                // PR_GET_KEEPCAPS, PR_SET_KEEPCAPS, and as a bit of others
+                7 => Ok(self.user.keeps.into()),
+                8 => {
+                    self.user.keeps = a[1] != 0;
+                    Ok(0)
+                }
+                27 => Ok(u64::from(self.user.keeps) << 4),
+                28 => {
+                    self.user.keeps = a[1] & 1 << 4 != 0;
+                    Ok(0)
+                }
                 3 => Ok(1),
                 _ => Err(Errno::INVAL),
             },
@@ -1147,7 +1200,8 @@ impl Call<'_> {
                     .net(number, a)
                     .or_else(|| self.users(number, a))
                     .or_else(|| self.more(number, a))
-                    .or_else(|| self.ipc(number, a));
+                    .or_else(|| self.ipc(number, a))
+                    .or_else(|| self.aio(number, a));
                 found.unwrap_or(Err(Errno::NOSYS))
             }
         }

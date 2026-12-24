@@ -28,7 +28,7 @@ use crate::shared;
 /// Size of a page.
 pub const PAGE: u64 = 4096;
 /// The large range. Always the same, for the processes of a container to agree.
-const HIGH: Range<u64> = 0x1000_0000_0000..0x1800_0000_0000;
+const HIGH: Range<u64> = 0x0800_0000_0000..0x1800_0000_0000;
 /// Where files go. Windows has it as holes, which are quick to fill and to leave.
 const VIEWS: Range<u64> = 0x1800_0000_0000..0x1c00_0000_0000;
 /// Where programs that cannot be moved go. Windows keeps a page of its own at 0x7ffe0000.
@@ -44,7 +44,8 @@ impl Rights {
     /// Read and write.
     pub const WRITE: Self = Self(3);
 
-    fn executes(self) -> bool {
+    /// Whether it may run what is there.
+    pub fn executes(self) -> bool {
         self.0 & 4 != 0
     }
 
@@ -199,7 +200,6 @@ pub struct Snapshot {
     parts: Vec<Part>,
     /// All the contents, one after another.
     contents: Rc<Pages>,
-    from: *const u8,
 }
 
 impl Snapshot {
@@ -245,17 +245,13 @@ impl Snapshot {
                 at = at.add(bytes.len());
             }
         }
-        Ok(Self {
-            parts,
-            contents,
-            from: to,
-        })
+        Ok(Self { parts, contents })
     }
 
     /// Puts it in this process.
     pub fn load(&self) -> Result<(), Errno> {
         let me = own_process();
-        let mut from = self.from;
+        let mut from = self.contents.address().cast_const();
         for part in &self.parts {
             match part {
                 Part::Private { range, rights, .. } if *rights != Rights::NONE => {
@@ -283,7 +279,6 @@ impl Snapshot {
                 _ => {}
             }
         }
-        debug_assert!(self.contents.room() > 0);
         Ok(())
     }
 }
@@ -790,7 +785,7 @@ impl Memory {
         // SAFETY: just put there, and all rights are given.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, size as usize) };
         let mut detours = (start, Vec::new());
-        if let Some(plan) = shared::privately(|| rewrite::plan(code, start)) {
+        if let Some(plan) = shared::privately(|| rewrite::plan(code, start, codes.parts(0))) {
             let at = self.find_near(&range, self::pages(plan.room() as u64)?)?;
             detours = (at, plan.apply(code, at).ok_or(Errno::NOEXEC)?);
         }
@@ -1269,7 +1264,7 @@ impl Memory {
             self.commit(&part, Rights::WRITE)?;
             let is_new = !region.rights.executes() || region.kind == Contents::File;
             if rights.executes() && is_new && region.kind != Contents::Shared {
-                self.make_runnable(&part, codes)?;
+                self.make_runnable(&part, part.start - range.start, codes)?;
             }
             self.set_rights(&part, rights)?;
             self.cut(&part);
@@ -1314,7 +1309,13 @@ impl Memory {
     }
 
     /// Changes the code in `range`, which is writable, so that its system calls come here.
-    fn make_runnable(&mut self, range: &Range<u64>, codes: &mut Codes) -> Result<(), Errno> {
+    /// `after` is how far it is from the start of what `codes` knows the parts of.
+    fn make_runnable(
+        &mut self,
+        range: &Range<u64>,
+        after: u64,
+        codes: &mut Codes,
+    ) -> Result<(), Errno> {
         // SAFETY: committed and writable, and no other thread knows about it yet.
         let code = unsafe { std::slice::from_raw_parts_mut(range.start as *mut u8, length(range)) };
         let reused = codes.reuse(code, range.start, |at, bytes| {
@@ -1329,7 +1330,8 @@ impl Memory {
             return Ok(());
         }
         let before = code.to_vec();
-        let Some(plan) = shared::privately(|| rewrite::plan(code, range.start)) else {
+        let Some(plan) = shared::privately(|| rewrite::plan(code, range.start, codes.parts(after)))
+        else {
             codes.keep(before, code, range.start, range.start, &[]);
             return Ok(());
         };

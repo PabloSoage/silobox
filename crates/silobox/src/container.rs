@@ -16,11 +16,13 @@ use silobox_engine_windows::{
     Connection, Exit, ProcessSpec, Scratch, System, Terminal, catch_interrupts, interrupted,
     keep_console_private, mark,
 };
+use silobox_host::hand_down;
 use silobox_oci::{Healthcheck, Image, Reference, RunConfig};
 
 use crate::Failure;
 use crate::attach::{Output, attend};
-use crate::home::{Home, is_name, lock_container, number};
+use crate::home::{Home, Os, is_name, lock_container, number};
+use crate::linux;
 use crate::log::Log;
 use crate::quote;
 use crate::record::{Health, Record, Restart, Settings, State, Status, now};
@@ -93,6 +95,12 @@ impl Home {
         self.register(&record)?;
         drop(using);
         let id = record.id.clone();
+        if self.os == Os::Linux {
+            let terminal = request.terminal.then(Terminal::take).transpose()?;
+            let ended = Session::new(self, record, Output::Here, terminal).turn_linux();
+            self.discard(&id)?;
+            return Ok(ExitCode::from(ended?.code as u8));
+        }
         let result = self.run_registered(record, request.terminal);
         if result.is_err() || self.container(&id).with_extension("json").exists() {
             // If the container is still there, somebody else is on it.
@@ -116,7 +124,7 @@ impl Home {
         }
         // Windows takes over a second to take a network adapter away. Nobody needs to wait for
         // that, except for a published port to be free again.
-        if quick && !turn.stopped && start_hidden(&["discard", &id]).is_ok() {
+        if quick && !turn.stopped && start_hidden(&["discard", self.os.name(), &id]).is_ok() {
             turn.system.leave();
             if let Some(connection) = turn.connection {
                 connection.leave();
@@ -160,7 +168,7 @@ impl Home {
     }
 
     fn start_behind(&self, id: &str) -> Result<(), Failure> {
-        let mut child = start_hidden(&["supervise", id])?;
+        let mut child = start_hidden(&["supervise", self.os.name(), id])?;
         let path = self.container(id);
         loop {
             let ended = child.try_wait()?;
@@ -185,17 +193,30 @@ impl Home {
         }
     }
 
-    /// Looks after the container `id` until it ends for good.
-    pub fn supervise(&self, id: &str) -> Result<(), Failure> {
+    /// Looks after the container `id` until it ends for good. `again` tells that another silobox
+    /// did before, and has left it in use.
+    pub fn supervise(&self, id: &str, again: bool) -> Result<(), Failure> {
         number(id)?;
         let path = self.container(id);
-        let _lock = lock_container(&path)?;
+        let mut lock = if again {
+            None
+        } else {
+            Some(lock_container(&path)?)
+        };
         let record = Record::load(&path)?.ok_or("no such container")?;
         catch_interrupts()?;
         let keep = record.keep;
         let log = Output::Log(Arc::new(Log::open(&path.with_extension("log"))?));
         let session = Session::new(self, record, log, None);
-        if let Err(error) = self.supervise_session(&session) {
+        let result = match self.os {
+            Os::Windows => self.supervise_session(&session).map(|()| true),
+            Os::Linux => self.supervise_linux(&session, &mut lock),
+        };
+        if let Ok(false) = result {
+            // Another one goes on with it.
+            return Ok(());
+        }
+        if let Err(error) = result {
             session.change(|state| {
                 state.status = Status::Exited;
                 state.finished = Some(now());
@@ -208,6 +229,39 @@ impl Home {
             self.discard(id)?;
         }
         Ok(())
+    }
+
+    /// The same for Linux, where each run needs a process of its own. Tells whether it is over.
+    fn supervise_linux(
+        &self,
+        session: &Session,
+        lock: &mut Option<fs::File>,
+    ) -> Result<bool, Failure> {
+        let began = Instant::now();
+        let ended = session.turn_linux()?;
+        if !session.goes_again(ended.code != 0, ended.stopped) {
+            session.change(|state| state.status = Status::Exited)?;
+            return Ok(true);
+        }
+        let mut quick = session.record().state.quick;
+        if began.elapsed() > Duration::from_secs(10) {
+            quick = 0;
+        }
+        session.change(|state| {
+            state.status = Status::Restarting;
+            state.quick = quick + 1;
+        })?;
+        let wait = FIRST_WAIT * 2_u32.pow(quick.min(10));
+        if session.rest(wait.min(Duration::from_secs(60))) {
+            session.change(|state| state.status = Status::Exited)?;
+            return Ok(true);
+        }
+        session.change(|state| state.restarts += 1)?;
+        if let Some(lock) = lock.take() {
+            hand_down(lock)?;
+        }
+        start_hidden(&["supervise", self.os.name(), &session.record().id, "again"])?;
+        Ok(false)
     }
 
     fn supervise_session(&self, session: &Session) -> Result<(), Failure> {
@@ -228,18 +282,7 @@ impl Home {
         loop {
             let began = Instant::now();
             let turn = session.turn(&scratch)?;
-            let again = {
-                let record = session.record();
-                !turn.stopped
-                    && match record.settings.restart {
-                        Restart::No => false,
-                        Restart::Always => true,
-                        Restart::OnFailure(limit) => {
-                            turn.exit.code != 0
-                                && limit.is_none_or(|limit| record.state.restarts < limit)
-                        }
-                    }
-            };
+            let again = session.goes_again(turn.exit.code != 0, turn.stopped);
             // The next turn needs the ports free.
             drop(turn);
             if !again {
@@ -249,11 +292,7 @@ impl Home {
                 wait = FIRST_WAIT;
             }
             session.change(|state| state.status = Status::Restarting)?;
-            let until = Instant::now() + wait;
-            while Instant::now() < until && !session.stop_asked() {
-                thread::sleep(Duration::from_millis(50));
-            }
-            if session.stop_asked() {
+            if session.rest(wait) {
                 break;
             }
             wait = (wait * 2).min(Duration::from_secs(60));
@@ -275,6 +314,9 @@ impl Home {
         let mut record = record(request, &image)?;
         record.image = reference.to_string();
         record.layers = layers;
+        if self.os == Os::Linux {
+            linux::fill(&mut record, request, &image)?;
+        }
         for folder in &mut record.settings.resources.folders {
             if !Path::new(&folder.host_path).is_absolute() {
                 folder.host_path = self
@@ -321,12 +363,15 @@ impl Home {
 const FIRST_WAIT: Duration = Duration::from_millis(100);
 
 /// A container being looked after by this process.
-struct Session<'a> {
+pub struct Session<'a> {
     home: &'a Home,
-    path: PathBuf,
+    /// Where the container is.
+    pub path: PathBuf,
     record: Mutex<Record>,
-    output: Output,
-    terminal: Option<Terminal>,
+    /// Where its output goes.
+    pub output: Output,
+    /// The terminal that it has.
+    pub terminal: Option<Terminal>,
 }
 
 /// One run of the program of a container, just ended. Dropped in this order.
@@ -348,19 +393,43 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn record(&self) -> MutexGuard<'_, Record> {
+    /// What is written down about it.
+    pub fn record(&self) -> MutexGuard<'_, Record> {
         self.record.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Changes the state and writes it down.
-    fn change(&self, f: impl FnOnce(&mut State)) -> Result<(), Failure> {
+    pub fn change(&self, f: impl FnOnce(&mut State)) -> Result<(), Failure> {
         let mut record = self.record();
         f(&mut record.state);
         record.save(&self.path)
     }
 
-    fn stop_asked(&self) -> bool {
+    /// Whether somebody wants it to end.
+    pub fn stop_asked(&self) -> bool {
         interrupted() || self.path.with_extension("stop").exists()
+    }
+
+    /// Whether its program has to be started again.
+    fn goes_again(&self, failed: bool, stopped: bool) -> bool {
+        let record = self.record();
+        !stopped
+            && match record.settings.restart {
+                Restart::No => false,
+                Restart::Always => true,
+                Restart::OnFailure(limit) => {
+                    failed && limit.is_none_or(|limit| record.state.restarts < limit)
+                }
+            }
+    }
+
+    /// Waits between two runs. Tells whether somebody has asked meanwhile for it to end.
+    fn rest(&self, time: Duration) -> bool {
+        let until = Instant::now() + time;
+        while Instant::now() < until && !self.stop_asked() {
+            thread::sleep(Duration::from_millis(50).min(time));
+        }
+        self.stop_asked()
     }
 
     /// Runs the program of the container once, to its end.
@@ -421,7 +490,7 @@ impl<'a> Session<'a> {
         let mut stopped = false;
         let result = thread::scope(|scope| {
             if let Some(health) = health {
-                scope.spawn(|| self.check_health(&system, health, &over));
+                scope.spawn(|| self.check_windows(&system, health, &over));
             }
             if settings.group.is_some() {
                 scope.spawn(|| self.follow_group(&system, hosts, &over));
@@ -481,7 +550,7 @@ impl<'a> Session<'a> {
     }
 
     /// The names the container has to know, with their addresses.
-    fn hosts(&self) -> Result<Vec<(String, String)>, Failure> {
+    pub fn hosts(&self) -> Result<Vec<(String, String)>, Failure> {
         let (mut hosts, group, own) = {
             let record = self.record();
             let settings = &record.settings;
@@ -523,19 +592,7 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Runs the health check from time to time and writes down what it says.
-    fn check_health(&self, system: &System, check: &Healthcheck, over: &AtomicBool) {
-        let time = |n: u64, default| {
-            if n == 0 {
-                Duration::from_secs(default)
-            } else {
-                Duration::from_nanos(n)
-            }
-        };
-        let interval = time(check.interval, 30);
-        let timeout = time(check.timeout, 30);
-        let retries = if check.retries == 0 { 3 } else { check.retries };
-        let grace = Instant::now() + Duration::from_nanos(check.start_period);
+    fn check_windows(&self, system: &System, check: &Healthcheck, over: &AtomicBool) {
         let Some(command_line) = health_line(check) else {
             return;
         };
@@ -548,13 +605,37 @@ impl<'a> Session<'a> {
             console_size: None,
             ..self.record().process.clone()
         };
+        self.check_health(check, over, |timeout| {
+            run_in(system, &spec, timeout, over).is_ok_and(|code| code == Some(0))
+        });
+    }
+
+    /// Runs the health check from time to time, and writes down what it says. `run` runs it once,
+    /// and tells whether it went well.
+    pub fn check_health(
+        &self,
+        check: &Healthcheck,
+        over: &AtomicBool,
+        run: impl Fn(Duration) -> bool,
+    ) {
+        let time = |n: u64, default| {
+            if n == 0 {
+                Duration::from_secs(default)
+            } else {
+                Duration::from_nanos(n)
+            }
+        };
+        let interval = time(check.interval, 30);
+        let timeout = time(check.timeout, 30);
+        let retries = if check.retries == 0 { 3 } else { check.retries };
+        let grace = Instant::now() + Duration::from_nanos(check.start_period);
         let mut failures = 0;
         while !pause(interval, over) {
-            let passed = run_in(system, &spec, timeout, over);
+            let passed = run(timeout);
             if over.load(Ordering::Relaxed) {
                 return;
             }
-            let new = if passed.is_ok_and(|code| code == Some(0)) {
+            let new = if passed {
                 failures = 0;
                 Some(Health::Healthy)
             } else {
@@ -576,7 +657,8 @@ impl<'a> Session<'a> {
 fn pause(time: Duration, over: &AtomicBool) -> bool {
     let until = Instant::now() + time;
     while Instant::now() < until && !over.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(50).min(time));
+        // Whoever says that it is over may wake this thread.
+        thread::park_timeout(Duration::from_millis(50).min(time));
     }
     over.load(Ordering::Relaxed)
 }
@@ -673,7 +755,9 @@ fn record(request: &Request, image: &Image) -> Result<Record, Failure> {
     } else if settings.health.is_none() {
         settings.health.clone_from(&config.healthcheck);
     }
-    if let Some(health) = &mut settings.health {
+    if image.config.os != "linux"
+        && let Some(health) = &mut settings.health
+    {
         if let ("CMD-SHELL", [_, text]) = (
             health.test.first().map_or("", String::as_str),
             health.test.as_slice(),
@@ -685,13 +769,19 @@ fn record(request: &Request, image: &Image) -> Result<Record, Failure> {
             settings.health = None;
         }
     }
+    let process = if image.config.os == "linux" {
+        // It has its own.
+        ProcessSpec::default()
+    } else {
+        process_spec(config, request)?
+    };
     Ok(Record {
         id,
         name: request.name.clone(),
         created: now(),
         keep: request.keep,
         recipe: request.recipe.clone(),
-        process: process_spec(config, request)?,
+        process,
         settings,
         ..Record::default()
     })

@@ -12,7 +12,9 @@ use silobox_oci::Reference;
 use crate::Failure;
 use crate::attach::{Output, attend, raw};
 use crate::container::exit_code;
-use crate::home::{Home, is_attended, lock_container, registry};
+use crate::control;
+use crate::home::{Home, Os, is_attended, lock_container, registry};
+use crate::linux;
 use crate::log;
 use crate::quote;
 use crate::record::{Record, Status, now};
@@ -59,24 +61,30 @@ impl Home {
         Ok(false)
     }
 
-    /// Lists containers: the running ones, or `all`.
-    pub fn ps(&self, all: bool, quiet: bool) -> Result<(), Failure> {
-        self.list(all, quiet, None)
-    }
-
-    /// Lists the containers of a group, or all.
+    /// Lists the containers of a group.
     pub fn ps_of(&self, group: Option<&str>) -> Result<(), Failure> {
-        self.list(true, false, group)
+        Self::list(std::slice::from_ref(self), true, false, group)
     }
 
-    fn list(&self, all: bool, quiet: bool, group: Option<&str>) -> Result<(), Failure> {
+    /// Lists the containers of these homes: the running ones, or `all`.
+    pub fn list(
+        homes: &[Self],
+        all: bool,
+        quiet: bool,
+        group: Option<&str>,
+    ) -> Result<(), Failure> {
         let mut rows =
             vec![["CONTAINER", "IMAGE", "COMMAND", "STATUS", "PORTS", "NAME"].map(String::from)];
-        for record in self.records()? {
+        let mut records = Vec::new();
+        for home in homes {
+            records.extend(home.records()?.into_iter().map(|r| (home, r)));
+        }
+        records.sort_by_key(|(_, r)| r.created);
+        for (home, record) in records {
             if group.is_some() && record.settings.group.as_deref() != group {
                 continue;
             }
-            let attended = is_attended(&self.container(&record.id));
+            let attended = is_attended(&home.container(&record.id));
             // One that is being deleted is as good as gone.
             if record.is_leaving() || !attended && !(all && record.keep) {
                 continue;
@@ -125,6 +133,24 @@ impl Home {
         let record = self.find(&exec.container)?;
         if !self.is_running(&record) {
             return Err(format!("{} is not running", record.title()).into());
+        }
+        if self.os == Os::Linux {
+            let more = exec.environment.iter().map(|(n, v)| format!("{n}={v}"));
+            let mut command = linux::command(
+                &record,
+                exec.command.clone(),
+                more,
+                exec.terminal,
+                exec.interactive,
+            );
+            if let Some(user) = &exec.user {
+                command.user.clone_from(user);
+            }
+            if let Some(directory) = &exec.directory {
+                command.directory.clone_from(directory);
+            }
+            catch_interrupts()?;
+            return Ok(ExitCode::from(control::exec(&record.id, command)? as u8));
         }
         let mut spec = record.process;
         spec.command_line = quote::join(&exec.command);
@@ -214,19 +240,36 @@ impl Home {
             .ok_or_else(|| format!("{} did not say how it ended", record.title()).into())
     }
 
-    /// Prints what the running containers use.
-    pub fn stats(&self) -> Result<(), Failure> {
+    /// Prints what the running containers of these homes use.
+    pub fn stats(homes: &[Self]) -> Result<(), Failure> {
         const SAMPLE: Duration = Duration::from_millis(500);
-        let running: Vec<_> = self
-            .records()?
-            .into_iter()
-            .filter(|r| self.is_running(r))
-            .filter_map(|r| Some((System::open(&r.id).ok()?, r)))
-            .collect();
+        let mut running = Vec::new();
+        for home in homes {
+            for record in home.records()? {
+                if home.is_running(&record) {
+                    let system = match home.os {
+                        Os::Linux => None,
+                        Os::Windows => Some(System::open(&record.id)?),
+                    };
+                    running.push((system, record));
+                }
+            }
+        }
+        let ask = |system: &Option<System>, record: &Record| match system {
+            Some(system) => system.usage().ok(),
+            None => {
+                let usage = control::usage(&record.id).ok()?;
+                Some(Usage {
+                    uptime: usage.uptime,
+                    processor: usage.processor,
+                    memory: usage.memory,
+                })
+            }
+        };
         let sample = || -> Vec<Option<Usage>> {
             running
                 .iter()
-                .map(|(system, _)| system.usage().ok())
+                .map(|(system, record)| ask(system, record))
                 .collect()
         };
         let before = sample();
@@ -250,10 +293,14 @@ impl Home {
         Ok(())
     }
 
-    /// Lists the images.
-    pub fn list_images(&self, quiet: bool) -> Result<(), Failure> {
-        let mut rows = vec![["IMAGE", "ID", "SINCE", "SIZE"].map(String::from)];
-        for stored in self.store()?.images()? {
+    /// Lists the images of these homes.
+    pub fn list_images(homes: &[Self], quiet: bool) -> Result<(), Failure> {
+        let mut rows = vec![["IMAGE", "SYSTEM", "ID", "SINCE", "SIZE"].map(String::from)];
+        let mut images = Vec::new();
+        for home in homes {
+            images.extend(home.store()?.images()?.into_iter().map(|i| (home.os, i)));
+        }
+        for (os, stored) in images {
             if quiet {
                 println!("{}", stored.name);
                 continue;
@@ -265,6 +312,7 @@ impl Home {
             let manifest = &stored.image.manifest;
             rows.push([
                 stored.name.clone(),
+                os.name().into(),
                 manifest.config.digest.hex()[..12].into(),
                 format!("{} ago", span(now().saturating_sub(since))),
                 size(manifest.layers.iter().map(|l| l.size).sum()),

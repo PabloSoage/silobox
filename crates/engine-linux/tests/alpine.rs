@@ -4,18 +4,14 @@
 use std::fs::File;
 use std::process::{Command, ExitCode};
 
-use silobox_engine_linux::{Program, Setup, Streams, User, WORKER, pack, run, worker};
+use silobox_engine_linux::{Program, Setup, Streams, WORKER, pack, run, worker};
 
 /// Each container needs a process of its own: this same one, started again.
 fn guest(path: &str, arguments: Vec<String>) -> Result<i32, String> {
     let program = Program {
-        path: arguments.first().cloned().unwrap_or_default(),
         arguments,
-        environment: vec![
-            "PATH=/bin:/usr/bin:/sbin:/usr/sbin".into(),
-            "HOME=/root".into(),
-        ],
-        user: User::default(),
+        environment: vec!["PATH=/bin:/usr/bin:/sbin:/usr/sbin".into()],
+        user: std::env::var("SILOBOX_USER").unwrap_or_default(),
         directory: String::new(),
         ports: std::env::var("SILOBOX_PORT")
             .ok()
@@ -24,6 +20,7 @@ fn guest(path: &str, arguments: Vec<String>) -> Result<i32, String> {
             .into_iter()
             .collect(),
         terminal: std::env::var_os("SILOBOX_TERMINAL").map(|_| (80, 24)),
+        save: std::env::var_os("SILOBOX_SAVE").map(Into::into),
     };
     let fill = |tree: &mut Setup| {
         if path.ends_with(".pack") {
@@ -33,7 +30,11 @@ fn guest(path: &str, arguments: Vec<String>) -> Result<i32, String> {
             tree.add_tar(flate2::read::GzDecoder::new(file))
                 .map_err(|e| e.to_string())?;
         }
-        tree.add_system("silobox")?;
+        // What another one has saved.
+        if let Ok(changes) = std::env::var("SILOBOX_CHANGES") {
+            tree.add_changes(changes.as_ref())?;
+        }
+        tree.add_system("silobox", &[])?;
         // To try other programs by hand: a tar with more files.
         if let Ok(more) = std::env::var("SILOBOX_MORE") {
             let file = File::open(more).map_err(|e| e.to_string())?;

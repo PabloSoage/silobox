@@ -342,6 +342,18 @@ impl Tree {
         self.add(directory, "console", node).map(drop)
     }
 
+    /// Makes a directory and the ones above it.
+    pub fn make_path(&mut self, path: &str) -> Result<Id, Errno> {
+        let mut id = ROOT;
+        for part in parts(path) {
+            id = match self.find(id, part, true) {
+                Err(Errno::NOENT) => self.add(id, part, Node::new(self.directory(id), 0o755))?,
+                other => other?,
+            };
+        }
+        Ok(id)
+    }
+
     /// Puts a file in a directory of the root, which is made if needed.
     pub fn put_file(&mut self, directory: &str, name: &str, bytes: &[u8]) -> Result<(), String> {
         let id = match self.child(ROOT, directory) {

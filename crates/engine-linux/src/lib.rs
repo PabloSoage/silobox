@@ -7,8 +7,10 @@
 //! Making a process in Windows is slow, so there are always some waiting: a `fork` copies its
 //! memory to one of them. When a program ends, its process waits for another.
 
+mod aio;
 mod bridge;
 mod calls;
+mod changes;
 mod data;
 mod elf;
 mod errno;
@@ -37,6 +39,7 @@ mod users;
 use std::net::SocketAddr;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::ptr::null;
 use std::sync::OnceLock;
@@ -46,16 +49,16 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetworkParams};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     DETACHED_PROCESS, GetCurrentProcessId, INFINITE, WaitForSingleObject,
 };
 
-pub use host::{Started, Streams, signal};
+pub use host::{Started, Streams, signal, stop};
 pub use pack::{Setup, pack};
-pub use users::User;
 
 use crate::errno::Errno;
 use crate::kernel::{End, Job, Key, SPARE, SUPERVISOR, Slot};
@@ -72,32 +75,39 @@ pub const WORKER: &str = "linux-worker";
 /// What to run.
 #[derive(Debug, Clone, Default)]
 pub struct Program {
-    /// Path of the program in the tree.
-    pub path: String,
-    /// Its arguments, from its own name on.
+    /// Its name or path, and its arguments.
     pub arguments: Vec<String>,
     /// `NAME=value` pairs.
     pub environment: Vec<String>,
-    /// Who runs it.
-    pub user: User,
-    /// Where it starts. Nothing for the root.
+    /// Who runs it: `USER` or `USER:GROUP`, by name or by number. Nothing for root.
+    pub user: String,
+    /// Where it starts. Nothing for the root. For the first one, it is made if needed.
     pub directory: String,
     /// Addresses of this computer, and the ports of the container where they lead.
     pub ports: Vec<(SocketAddr, u16)>,
     /// Columns and rows of its terminal, if it has one.
     pub terminal: Option<(u16, u16)>,
+    /// Where to leave what it has changed in the files, for [`Setup::add_changes`].
+    pub save: Option<PathBuf>,
 }
 
 /// Puts the files that say how to use the network and who the container is.
-pub(crate) fn add_host_files(tree: &mut Tree, name: &str) -> Result<(), String> {
+pub(crate) fn add_host_files(
+    tree: &mut Tree,
+    name: &str,
+    more: &[(String, String)],
+) -> Result<(), String> {
     let mut servers = String::new();
     for server in name_servers() {
         servers += &format!("nameserver {server}\n");
     }
-    let hosts = format!(
+    let mut hosts = format!(
         "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{}\t{name}\n",
         net::OWN
     );
+    for (name, address) in more {
+        hosts += &format!("{address}\t{name}\n");
+    }
     for (file, contents) in [
         ("resolv.conf", servers),
         ("hosts", hosts),
@@ -220,11 +230,14 @@ impl Workers {
             for child in self.children.iter_mut().flatten() {
                 let _ = child.kill();
             }
+            // Until they are over they could still take the lock, and end with it.
+            for child in self.children.iter_mut().flatten() {
+                let _ = child.wait();
+            }
             for number in k.processes.keys().copied().collect::<Vec<_>>() {
                 k.end(number, End::Signal(9));
             }
         });
-        shared::wake_lock();
     }
 }
 
@@ -237,6 +250,69 @@ impl Drop for Workers {
             let _ = child.wait();
         }
     }
+}
+
+/// The job of the workers, and when the container started.
+static JOB: OnceLock<(usize, Instant)> = OnceLock::new();
+
+/// What a container has used.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Usage {
+    /// Time since it started.
+    pub uptime: Duration,
+    /// Time of all the processors.
+    pub processor: Duration,
+    /// Memory, in bytes: of its programs, and of the files that it has changed.
+    pub memory: u64,
+}
+
+/// The class of [`JobMemory`], which windows-sys does not name.
+const JOB_MEMORY: i32 = 28;
+
+/// `JOBOBJECT_MEMORY_USAGE_INFORMATION`: the memory of a job, now and at most.
+#[derive(Default)]
+#[repr(C)]
+struct JobMemory {
+    now: u64,
+    most: u64,
+}
+
+/// What the container that this process runs has used.
+pub fn usage() -> Usage {
+    let Some(&(job, started)) = JOB.get() else {
+        return Usage::default();
+    };
+    let mut times = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    let mut memory = JobMemory::default();
+    // SAFETY: the job is never closed, and each structure is the one of its class.
+    unsafe {
+        QueryInformationJobObject(
+            job as HANDLE,
+            JobObjectBasicAccountingInformation,
+            (&raw mut times).cast(),
+            size_of_val(&times) as u32,
+            std::ptr::null_mut(),
+        );
+        QueryInformationJobObject(
+            job as HANDLE,
+            JOB_MEMORY,
+            (&raw mut memory).cast(),
+            size_of_val(&memory) as u32,
+            std::ptr::null_mut(),
+        );
+    }
+    let time = times.TotalUserTime + times.TotalKernelTime;
+    Usage {
+        uptime: started.elapsed(),
+        processor: Duration::from_nanos(time.cast_unsigned() * 100),
+        memory: memory.now + kernel(|_| shared::store().used()),
+    }
+}
+
+/// To be called first of all by any program that uses this crate, before it uses the network or
+/// loads anything.
+pub fn prepare() -> Result<(), String> {
+    thread::take_slots()
 }
 
 /// Runs a program and the ones that it starts, and returns its exit code. `fill` puts the files.
@@ -262,12 +338,19 @@ pub fn run(
         job: job()?,
         children: (0..SLOTS).map(|_| None).collect(),
     };
+    let _ = JOB.set((workers.job as usize, Instant::now()));
     std::thread::spawn(bridge::run);
     for &(at, port) in &program.ports {
         bridge::publish(at, port).map_err(|e| format!("cannot listen at {at}: {e}"))?;
     }
     LOW.set(low).map_err(|_| "only once per process")?;
     workers.look_after()?;
+    while kernel(|k| k.idle.is_empty()) {
+        // SAFETY: the handle is never closed.
+        unsafe { WaitForSingleObject(shared::event(SUPERVISOR), 10) };
+        // Fails if they cannot start.
+        workers.look_after()?;
+    }
     let first = exec(program, streams)?;
     started(&first);
     loop {
@@ -276,6 +359,9 @@ pub fn run(
             workers.end();
             first.finish();
             pack::save_codes();
+            if let Some(path) = &program.save {
+                changes::save(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
             return Ok(end.code());
         }
         let mut time = Duration::from_millis(50);

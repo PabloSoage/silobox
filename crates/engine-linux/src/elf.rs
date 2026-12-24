@@ -2,6 +2,8 @@
 
 use std::arch::x86_64::__cpuid;
 
+use std::ops::Range;
+
 use crate::calls::MAP_FROM;
 use crate::data::Data;
 use crate::errno::Errno;
@@ -28,7 +30,7 @@ pub struct Start {
 struct Part {
     rights: Rights,
     address: u64,
-    contents: std::ops::Range<usize>,
+    contents: Range<usize>,
     size: u64,
 }
 
@@ -112,6 +114,30 @@ fn read(file: &[u8]) -> Result<Elf, Errno> {
     Ok(elf)
 }
 
+/// Where there is code in a file, by what its sections say. Nothing if it does not say.
+pub fn code(file: &[u8]) -> Option<Vec<Range<u64>>> {
+    const SECTION: usize = 64;
+    const RUNS: u64 = 4;
+    if file.get(..6)? != b"\x7fELF\x02\x01" {
+        return None;
+    }
+    let get = |at, size| number(file, at, size).ok();
+    let (table, size, count) = (get(40, 8)? as usize, get(58, 2)?, get(60, 2)?);
+    if table == 0 || size != SECTION as u64 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for i in 0..count as usize {
+        let at = table.checked_add(i * SECTION)?;
+        if get(at + 4, 4)? == 1 && get(at + 8, 8)? & RUNS != 0 {
+            let start = get(at + 24, 8)?;
+            parts.push(start..start.checked_add(get(at + 32, 8)?)?);
+        }
+    }
+    parts.sort_by_key(|p| p.start);
+    (!parts.is_empty()).then_some(parts)
+}
+
 /// Puts the parts in memory. Returns how much they have moved from the addresses they say.
 fn place(memory: &mut Memory, codes: &mut Codes, file: &Data, elf: &Elf) -> Result<u64, Errno> {
     let down = |address: u64| address & !(PAGE - 1);
@@ -143,7 +169,10 @@ fn place(memory: &mut Memory, codes: &mut Codes, file: &Data, elf: &Elf) -> Resu
         {
             let size = up(part.address + part.size) - down(part.address);
             let offset = down(part.contents.start as u64);
-            memory.map_file(Some(down(to)), size, part.rights, (pages, offset), codes)?;
+            codes.look_in(file, offset);
+            let done = memory.map_file(Some(down(to)), size, part.rights, (pages, offset), codes);
+            codes.look_anywhere();
+            done?;
             continue;
         }
         memory.put(to, &file[part.contents.clone()])?;
@@ -151,7 +180,13 @@ fn place(memory: &mut Memory, codes: &mut Codes, file: &Data, elf: &Elf) -> Resu
     for part in &elf.parts {
         let start = base.wrapping_add(down(part.address));
         let end = base.wrapping_add(up(part.address + part.size));
-        memory.protect(start..end, part.rights, codes)?;
+        let from = down(part.address);
+        if part.rights.executes() && (part.contents.start as u64 + from) >= part.address {
+            codes.look_in(file, part.contents.start as u64 + from - part.address);
+        }
+        let done = memory.protect(start..end, part.rights, codes);
+        codes.look_anywhere();
+        done?;
     }
     Ok(base)
 }

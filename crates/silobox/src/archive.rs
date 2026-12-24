@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use silobox_oci::{Digest, Manifest, Reference};
 
 use crate::Failure;
-use crate::home::Home;
+use crate::home::{Home, Os};
 
 /// No index comes near this.
 const INDEX_LIMIT: u64 = 8 << 20;
@@ -85,8 +85,13 @@ impl Home {
         Ok(())
     }
 
-    /// Brings the images in the file `from` and returns their names.
-    pub fn load(&self, from: &Path) -> Result<Vec<String>, Failure> {
+    /// Brings the images in the file `from`, to where those of its kind are, and returns their
+    /// names.
+    pub fn load(from: &Path) -> Result<Vec<String>, Failure> {
+        Self::of(kind(from)?)?.load_here(from)
+    }
+
+    fn load_here(&self, from: &Path) -> Result<Vec<String>, Failure> {
         let _using = self.using()?;
         let store = self.store()?;
         let file = File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
@@ -169,4 +174,23 @@ impl Home {
 
 fn blob_name(digest: &Digest) -> String {
     format!("blobs/sha256/{}", digest.hex())
+}
+/// What the first image in a file is for.
+fn kind(from: &Path) -> Result<Os, Failure> {
+    /// Larger than any configuration.
+    const LIMIT: u64 = 8 << 20;
+    let file = File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    let mut tar = tar::Archive::new(file);
+    for entry in tar.entries_with_seek()? {
+        let entry = entry?;
+        if !entry.path_bytes().starts_with(b"blobs/sha256/") || entry.size() > LIMIT {
+            continue;
+        }
+        let document = serde_json::from_reader::<_, Value>(BufReader::new(entry));
+        let known = document.ok().and_then(|d| Os::parse(d["os"].as_str()?));
+        if let Some(os) = known {
+            return Ok(os);
+        }
+    }
+    Err("it is not an image file: nothing in it says for which system it is".into())
 }

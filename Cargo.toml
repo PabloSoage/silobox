@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 silobox-host = { path = "crates/host" }
 silobox-oci = { path = "crates/oci" }
+silobox-engine-linux = { path = "crates/engine-linux" }
 silobox-engine-windows = { path = "crates/engine-windows" }
 
 [workspace.lints.rust]

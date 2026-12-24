@@ -7,12 +7,14 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::ops::Range;
 use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows_sys::Win32::Foundation::{
-    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::IO::{CreateIoCompletionPort, PostQueuedCompletionStatus};
@@ -21,14 +23,14 @@ use windows_sys::Win32::System::Memory::{
     PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, SEC_RESERVE, VirtualAlloc,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
+    CreateEventW, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent, WaitForSingleObject,
 };
 
 use crate::data::{STORE, STORE_SIZE, Store};
 use crate::kernel::Kernel;
 
 const BASE: usize = 0x2000_0000_0000;
-const SIZE: usize = 16 << 30;
+const SIZE: usize = 4 << 30;
 /// Memory is taken from Windows in pieces of this size at least.
 const STEP: usize = 1 << 20;
 /// Most processes of Windows in a container. The first is the one that starts the others.
@@ -48,6 +50,8 @@ const BROKEN: u32 = 3;
 struct Shared {
     /// 0 free, 1 taken, 2 taken and somebody waits, 3 for ever: the state is broken.
     lock: AtomicU32,
+    /// The process that has it, once it has said so. 0 if none.
+    owner: AtomicU32,
     /// The values of the handles are the same in all the processes, which inherit them.
     lock_event: HANDLE,
     /// Where the supervisor waits for its connections.
@@ -223,23 +227,65 @@ unsafe impl GlobalAlloc for Allocator {
 }
 
 fn lock() {
+    /// Milliseconds. The one that was woken may have been ended before it could take the lock,
+    /// and then nobody would wake the others.
+    const LONGEST: u32 = 10;
     // SAFETY: the memory is there since `READY`, and lasts as long as the process.
     let (state, event) = unsafe { (&(*shared()).lock, (*shared()).lock_event) };
+    // SAFETY: as above.
+    let owner = unsafe { &(*shared()).owner };
+    let me = std::process::id();
     for _ in 0..2000 {
         let free = state.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed);
         if free.is_ok() {
+            owner.store(me, Ordering::Relaxed);
             return;
         }
         std::hint::spin_loop();
     }
+    let mut times = 0;
     loop {
         match state.swap(2, Ordering::Acquire) {
-            0 => return,
+            0 => {
+                owner.store(me, Ordering::Relaxed);
+                return;
+            }
             BROKEN => give_up(),
             _ => {}
         }
         // SAFETY: the handle is never closed.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        if unsafe { WaitForSingleObject(event, LONGEST) } == WAIT_TIMEOUT {
+            times += 1;
+            let has = owner.load(Ordering::Relaxed);
+            if times % 100 == 0 && has != 0 && is_over(has) && owner.load(Ordering::Relaxed) == has
+            {
+                tell("a process ended while it changed the state");
+                give_up();
+            }
+        }
+    }
+}
+
+/// Whether a process has ended.
+fn is_over(process: u32) -> bool {
+    // SAFETY: the handle is closed here, if there is one.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, process);
+        if handle.is_null() {
+            return true;
+        }
+        let over = WaitForSingleObject(handle, 0) != WAIT_TIMEOUT;
+        CloseHandle(handle);
+        over
+    }
+}
+
+/// Leaves written what went wrong.
+fn tell(what: &str) {
+    // SAFETY: only text, and nobody goes on after it.
+    let place = unsafe { &mut (*shared()).message };
+    for (to, from) in place.iter_mut().zip(what.bytes()) {
+        *to = from;
     }
 }
 
@@ -264,13 +310,7 @@ fn give_up() -> ! {
 pub fn mistake(what: &str) {
     if locked() {
         LOCKED.set(false);
-        // SAFETY: with the lock, that nobody is going to have again.
-        unsafe {
-            let place = &mut (*shared()).message;
-            for (to, from) in place.iter_mut().zip(what.bytes()) {
-                *to = from;
-            }
-        }
+        tell(what);
         give_up();
     }
 }
@@ -289,16 +329,11 @@ impl Drop for Guard {
 fn unlock() {
     // SAFETY: as in `lock`.
     unsafe {
+        (*shared()).owner.store(0, Ordering::Relaxed);
         if (*shared()).lock.swap(0, Ordering::Release) == 2 {
             SetEvent((*shared()).lock_event);
         }
     }
-}
-
-/// Wakes whoever waits for the lock, in case the one that was going to have it has been ended.
-pub fn wake_lock() {
-    // SAFETY: as in `lock`.
-    unsafe { SetEvent((*shared()).lock_event) };
 }
 
 /// Does something with the state of the container, while nobody else does.
@@ -398,16 +433,74 @@ pub fn add_section(file: &std::fs::File) -> Result<&'static [u8], String> {
         if section.is_null() {
             return Err(failed());
         }
-        map(section, STORE + at, size, FILE_MAP_READ)?;
+        map(section, STORE + at, (0, size), FILE_MAP_READ)?;
         all.layers[all.layers_used] = (section, at, size);
         all.layers_used += 1;
         Ok(std::slice::from_raw_parts((STORE + at) as *const u8, size))
     }
 }
 
-fn map(section: HANDLE, base: usize, size: usize, access: u32) -> Result<(), String> {
+/// The store is put in memory in pieces of this size, when they are needed. Windows counts, for
+/// each view and as if it was used, all the memory that its tables could take.
+const PIECE: usize = 1 << 30;
+/// Those that this process has: a bit for each.
+static PIECES: [AtomicU64; STORE_SIZE / PIECE / 64] =
+    [const { AtomicU64::new(0) }; STORE_SIZE / PIECE / 64];
+
+/// Makes sure that this process has these bytes of the store. Not all may have memory.
+pub fn view_store(bytes: Range<usize>) {
+    for piece in bytes.start / PIECE..bytes.end.div_ceil(PIECE) {
+        let (bits, bit) = (&PIECES[piece / 64], 1 << (piece % 64));
+        if bits.load(Ordering::Acquire) & bit != 0 {
+            continue;
+        }
+        let at = piece * PIECE;
+        let done = map(pages(), STORE + at, (at, PIECE), FILE_MAP_ALL_ACCESS);
+        if done.is_ok() {
+            bits.fetch_or(bit, Ordering::Release);
+            continue;
+        }
+        // Another thread may be doing the same.
+        for _ in 0..1000 {
+            if bits.load(Ordering::Acquire) & bit != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if bits.load(Ordering::Acquire) & bit == 0 {
+            mistake("no room for the files");
+            std::process::abort();
+        }
+    }
+}
+
+/// Gives memory to these bytes of the store.
+pub fn fill_store(bytes: Range<usize>) -> bool {
+    view_store(bytes.clone());
+    let mut start = bytes.start;
+    while start < bytes.end {
+        // Windows does not do it across two views.
+        let end = bytes.end.min((start / PIECE + 1) * PIECE);
+        let at = (STORE + start) as *const c_void;
+        // SAFETY: inside a view that this process has.
+        if unsafe { VirtualAlloc(at, end - start, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+            return false;
+        }
+        start = end;
+    }
+    true
+}
+
+/// Puts a part of a section in memory: from where in it, and how much.
+fn map(
+    section: HANDLE,
+    base: usize,
+    (from, size): (usize, usize),
+    access: u32,
+) -> Result<(), String> {
+    let (high, low) = ((from >> 32) as u32, from as u32);
     // SAFETY: at an address that nobody has, or it fails.
-    let view = unsafe { MapViewOfFileEx(section, access, 0, 0, size, base as *const c_void) };
+    let view = unsafe { MapViewOfFileEx(section, access, high, low, size, base as *const c_void) };
     if view.Value as usize == base {
         Ok(())
     } else {
@@ -453,10 +546,9 @@ pub fn create() -> Result<HANDLE, String> {
         }
     };
     let section = sized(SIZE, PAGE_READWRITE);
-    map(section, BASE, SIZE, FILE_MAP_ALL_ACCESS)?;
+    map(section, BASE, (0, SIZE), FILE_MAP_ALL_ACCESS)?;
     FIRST.store(true, Ordering::Relaxed);
     let pages = sized(STORE_SIZE, PAGE_EXECUTE_READWRITE);
-    map(pages, STORE, STORE_SIZE, FILE_MAP_ALL_ACCESS)?;
     let mut events = [null_mut(); EVENTS];
     for event in &mut events {
         *event = make()?;
@@ -479,6 +571,7 @@ pub fn create() -> Result<HANDLE, String> {
         }
         shared().write(Shared {
             lock: AtomicU32::new(0),
+            owner: AtomicU32::new(0),
             lock_event,
             port,
             pages,
@@ -499,10 +592,9 @@ pub fn create() -> Result<HANDLE, String> {
 
 /// Joins the container that made `section`.
 pub fn join(section: HANDLE) -> Result<(), String> {
-    map(section, BASE, SIZE, FILE_MAP_ALL_ACCESS)?;
-    map(pages(), STORE, STORE_SIZE, FILE_MAP_ALL_ACCESS)?;
+    map(section, BASE, (0, SIZE), FILE_MAP_ALL_ACCESS)?;
     for &(section, at, size) in layers() {
-        map(section, STORE + at, size, FILE_MAP_READ)?;
+        map(section, STORE + at, (0, size), FILE_MAP_READ)?;
     }
     READY.store(true, Ordering::Release);
     Ok(())

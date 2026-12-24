@@ -98,6 +98,9 @@ pub struct RunConfig {
     /// Shell for commands given as text, if it is not `cmd`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shell: Option<Vec<String>>,
+    /// The signal that asks the program to end, on Linux.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
     /// How to know whether the program is well.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub healthcheck: Option<Healthcheck>,

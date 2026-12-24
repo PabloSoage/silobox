@@ -17,6 +17,7 @@ use crate::proc::{self, Info};
 use crate::shared::{self, kernel};
 use crate::signals::{RESIZED, Signals};
 use crate::terminal::{Size, Terminal};
+use crate::tree::{Id, Kind, ROOT, Tree};
 use crate::users::User;
 use crate::{Program, processes};
 
@@ -112,11 +113,13 @@ impl Drop for Watch {
 /// Starts a program from outside. The first is the one of the container.
 pub fn launch(program: &Program, streams: Streams, low: bool) -> Result<Started, String> {
     let watch = Watch::new();
-    let started = watch.until(|k| match k.take_idle() {
-        Some(slot) => Ok(start(k, slot, program, low)),
+    let (number, ends, terminal) = watch.until(|k| match k.take_idle() {
+        Some(slot) => Ok(start(k, slot, program, low).inspect_err(|_| {
+            k.slots[slot].taken = false;
+            k.idle.push(slot);
+        })),
         None => Err(vec![Key::Worker]),
-    });
-    let (number, ends, terminal) = started.map_err(|e| format!("cannot start: {e:?}"))?;
+    })?;
     let mut carriers = Vec::new();
     let mut outputs = vec![(ends[1], streams.output)];
     if terminal.is_none() {
@@ -141,23 +144,33 @@ pub fn launch(program: &Program, streams: Streams, low: bool) -> Result<Started,
 
 type Parts = (u32, [u32; 3], Option<u32>);
 
-fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Parts, Errno> {
+fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Parts, String> {
+    let failed = |e: Errno| format!("cannot start: {e:?}");
+    let account = k.tree.account(&program.user)?;
+    let is_first = k.last == 0;
+    let directory = match k.tree.find(ROOT, &program.directory, true) {
+        _ if program.directory.is_empty() => ROOT,
+        Err(Errno::NOENT) if is_first => k.tree.make_path(&program.directory).map_err(failed)?,
+        other => other.map_err(|e| format!("{}: {e:?}", program.directory))?,
+    };
     let number = k.number();
     let mut files = Files::new();
     files.place = (number, number);
     let mut terminal = None;
     let ends = if let Some(size) = program.terminal {
-        let t = k.tree.add_terminal(false)?;
+        let t = k.tree.add_terminal(false).map_err(failed)?;
         {
             let mut t = t.borrow_mut();
             t.resize(size);
             t.own(number, number);
         }
-        files.add(What::Terminal(t.clone()), READ_WRITE, 0)?;
-        files.copy_to(&mut k.tree, 0, 1, false)?;
-        files.copy_to(&mut k.tree, 0, 2, false)?;
+        files
+            .add(What::Terminal(t.clone()), READ_WRITE, 0)
+            .map_err(failed)?;
+        files.copy_to(&mut k.tree, 0, 1, false).map_err(failed)?;
+        files.copy_to(&mut k.tree, 0, 2, false).map_err(failed)?;
         if number == 1 {
-            k.tree.add_console(t.borrow().number)?;
+            k.tree.add_console(t.borrow().number).map_err(failed)?;
         }
         let end = k.ends.add(Far::Terminal(t));
         terminal = Some(end);
@@ -169,22 +182,25 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
                 0 => What::Reader(pipe.clone()),
                 _ => What::Writer(pipe.clone()),
             };
-            files.add(what, if i == 0 { 0 } else { WRITE_ONLY }, 0)?;
+            files
+                .add(what, if i == 0 { 0 } else { WRITE_ONLY }, 0)
+                .map_err(failed)?;
         }
         pipes[0].borrow_mut().host_writes = true;
         pipes.map(|pipe| k.ends.add(Far::Pipe(pipe)))
     };
-    if let Ok(id) = k.tree.find(files.current, &program.directory, true) {
-        files.current = id;
-    }
+    files.current = directory;
     let process = Process {
         memory: Memory::new(low),
         files,
         signals: Signals::default(),
         // Made here, for its memory to be the one that all see.
         user: User {
-            groups: Rc::new(program.user.groups.to_vec()),
-            ..program.user
+            groups: Rc::new(account.groups),
+            real: account.user,
+            effective: account.user,
+            saved: account.user,
+            ..User::default()
         },
         info: Rc::new(Info {
             started: proc::ticks(),
@@ -209,14 +225,45 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
     };
     k.processes.insert(number, process);
     k.asked.insert(number, None);
+    let mut environment = program.environment.clone();
+    if !environment.iter().any(|v| v.starts_with("HOME=")) {
+        environment.push(format!("HOME={}", account.home));
+    }
+    let name = program.arguments.first().cloned().unwrap_or_default();
     let job = Job::Exec {
-        path: program.path.clone(),
+        path: find_program(&k.tree, directory, &name, &environment).unwrap_or(name),
         arguments: program.arguments.clone(),
-        environment: program.environment.clone(),
+        environment,
     };
     k.slots[slot].job = Some((number, job));
     shared::wake(slot);
     Ok((number, ends, terminal))
+}
+
+/// Looks for a program as shells do.
+fn find_program(tree: &Tree, from: Id, name: &str, environment: &[String]) -> Option<String> {
+    if name.contains('/') {
+        return None;
+    }
+    let path = environment.iter().find_map(|v| v.strip_prefix("PATH="))?;
+    path.split(':').find_map(|directory| {
+        let path = format!("{directory}/{name}");
+        let node = tree.node(tree.find(from, &path, true).ok()?);
+        (matches!(node.kind, Kind::File(_)) && node.mode & 0o111 != 0).then_some(path)
+    })
+}
+
+/// Asks the program of the container to end with a signal. Without a handler for it, Linux would
+/// do nothing, and there would be nothing to wait for: it ends now.
+pub fn stop(signal: u32) {
+    kernel(|k| {
+        let handled = |p: &Process| p.signals.sets().1 & 1 << (signal - 1) != 0;
+        if signal != 9 && k.processes.get(&1).is_some_and(handled) {
+            processes::signal(k, 1, None, signal);
+        } else {
+            k.end(1, End::Signal(signal));
+        }
+    });
 }
 
 impl Started {

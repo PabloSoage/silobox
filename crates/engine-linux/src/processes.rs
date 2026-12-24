@@ -15,9 +15,10 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess,
     GetCurrentThreadId, INFINITE, OpenProcess, OpenThread, PROCESS_QUERY_INFORMATION,
-    PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, ResumeThread,
-    SetWaitableTimer, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME, TIMER_ALL_ACCESS,
-    TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ,
+    PROCESS_VM_WRITE, ResumeThread, SetWaitableTimer, SuspendThread, THREAD_GET_CONTEXT,
+    THREAD_SUSPEND_RESUME, TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 
 use crate::errno::Errno;
@@ -245,7 +246,8 @@ fn open(slot: usize, process: u32) -> Result<HANDLE, Errno> {
         // SAFETY: only the list had it.
         unsafe { CloseHandle(handle as HANDLE) };
     }
-    let rights = PROCESS_VM_OPERATION
+    let rights = PROCESS_SYNCHRONIZE
+        | PROCESS_VM_OPERATION
         | PROCESS_VM_READ
         | PROCESS_VM_WRITE
         | PROCESS_QUERY_INFORMATION
@@ -311,7 +313,7 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
         // What it has got is of no use. Another will take its place.
         if let Ok(handle) = open(slot, process) {
             // SAFETY: one of ours, that was waiting.
-            unsafe { TerminateProcess(handle, 1) };
+            unsafe { terminate(handle) };
         }
         return Err(error);
     }
@@ -587,6 +589,20 @@ fn let_go(threads: &[usize]) {
     }
 }
 
+/// Ends a process of Windows, and waits for it. Windows only starts to end it: until it is over,
+/// it could still take the lock, and nobody would have it again.
+///
+/// # Safety
+///
+/// The handle has to be of a process of ours, with the rights to end it and wait for it.
+unsafe fn terminate(process: HANDLE) {
+    // SAFETY: what the caller promises.
+    unsafe {
+        TerminateProcess(process, 1);
+        WaitForSingleObject(process, INFINITE);
+    }
+}
+
 /// Ends this process of Windows, when it had several threads: it cannot be left as new.
 fn vanish() -> ! {
     // SAFETY: the other threads are stopped, and none has the lock of the container.
@@ -700,6 +716,7 @@ fn exec_in(
     elf::check(tree, &path)?;
     // From here on nothing of `/proc` is needed, so this is not going to be done twice.
     process.memory.clear()?;
+    (process.user.able, process.user.keeps) = (false, false);
     let program = tree.node(tree.find(ROOT, &path, true)?);
     if program.mode & 0o4000 != 0 {
         process.user.effective.0 = program.user;
@@ -1052,8 +1069,7 @@ pub fn signal(k: &mut Kernel, number: u32, thread: Option<u32>, signal: u32) {
         let slot = process.slot;
         if let Ok(handle) = open(slot, k.slots[slot].process) {
             // SAFETY: one of ours. The supervisor starts another in its place.
-            unsafe { TerminateProcess(handle, 0) };
-            shared::wake_lock();
+            unsafe { terminate(handle) };
             k.end(number, End::Signal(signal));
         }
     } else {
