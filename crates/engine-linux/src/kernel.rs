@@ -113,6 +113,8 @@ pub struct Process {
     pub alarm: Option<(Instant, Duration)>,
     /// Set when it has ended and its parent does not know yet.
     pub ended: Option<End>,
+    /// Whether it is in the memory of its parent, after a `vfork`.
+    pub borrowed: bool,
 }
 
 /// A process of Windows.
@@ -246,12 +248,15 @@ impl Kernel {
         }
         process.ended = Some(end);
         for thread in std::mem::take(&mut process.threads).into_values() {
-            if thread.event >= SLOTS {
+            if thread.event >= SLOTS && !process.borrowed {
                 self.events.push(thread.event);
             }
         }
         let empty = process.memory.empty();
-        self.slots[process.slot].left = Some(std::mem::replace(&mut process.memory, empty));
+        let memory = std::mem::replace(&mut process.memory, empty);
+        if !process.borrowed {
+            self.slots[process.slot].left = Some(memory);
+        }
         process.files.close_all(&mut self.tree);
         let mut keys = std::mem::take(&mut process.files.wakes);
         let parent = process.parent;

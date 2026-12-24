@@ -1,9 +1,9 @@
 //! The system calls about processes: to make them, to change their program, to wait for them...
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -23,18 +23,29 @@ use crate::errno::Errno;
 use crate::kernel::{End, Job, Kernel, Key, Process, SUPERVISOR, Thread};
 use crate::memory::Memory;
 use crate::shared::{self, SLOTS, kernel};
-use crate::signals::{ALARM, Info, Next, PIPE, Signals, State};
+use crate::signals::{ALARM, Info, Next, PIPE, RAX, Signals, State};
 use crate::thread::{Block, Registers};
 use crate::tree::{Kind, Tree};
 use crate::{Answer, elf, futex, memory, rewrite, thread};
 
-/// The process of Linux that this one runs, and the slot it has.
-static CURRENT: AtomicU32 = AtomicU32::new(0);
+/// The slot of this process.
 static SLOT: AtomicUsize = AtomicUsize::new(0);
 /// Whether it has had more than one thread. Then it cannot be used again.
 static MANY: AtomicBool = AtomicBool::new(false);
 
+/// A thread that waits for the child that it has started with `vfork`, and runs meanwhile.
+struct Lent {
+    child: u32,
+    parent: u32,
+    thread: u32,
+    state: State,
+    pointer: u64,
+}
+
 thread_local! {
+    /// The process of Linux that this thread is of.
+    static CURRENT: Cell<u32> = const { Cell::new(0) };
+    static LENT: RefCell<Vec<Lent>> = const { RefCell::new(Vec::new()) };
     /// The number of this thread on Linux, and its event.
     static THREAD: Cell<u32> = const { Cell::new(0) };
     static EVENT: Cell<usize> = const { Cell::new(0) };
@@ -114,7 +125,7 @@ pub fn begin(block: u64) -> bool {
 
 /// Says which process this one runs from now on.
 pub fn set_current(process: u32) {
-    CURRENT.store(process, Ordering::Relaxed);
+    CURRENT.set(process);
     THREAD.set(process);
     EVENT.set(SLOT.load(Ordering::Relaxed));
 }
@@ -126,7 +137,7 @@ pub fn set_slot(slot: usize) {
 
 /// The number of this process.
 pub fn current() -> u32 {
-    CURRENT.load(Ordering::Relaxed)
+    CURRENT.get()
 }
 
 /// Does something with the state of this process.
@@ -246,6 +257,7 @@ fn open(slot: usize, process: u32) -> Result<HANDLE, Errno> {
 pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     const SHARE_THREAD: u64 = 0x1_0000;
     const VFORK: u64 = 0x4000;
+    const SHARE_MEMORY: u64 = 0x100;
     const SET_POINTER: u64 = 0x8_0000;
     const PARENT_NUMBER: u64 = 0x10_0000;
     const CLEAR: u64 = 0x20_0000;
@@ -258,13 +270,11 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     if flags & SHARE_THREAD != 0 {
         return add_thread(block, flags, a);
     }
-    let slot = wait(None, Ok(0), |k| match k.take_idle() {
-        Some(slot) => Ok(slot as u64),
-        None => {
-            set_waits(k, vec![Key::Worker]);
-            Err(Errno::WAIT)
-        }
-    })? as usize;
+    if number == 58 || flags & (VFORK | SHARE_MEMORY) == VFORK | SHARE_MEMORY {
+        let pointer = (flags & SET_POINTER != 0).then_some(a[4]);
+        return Ok(lend(block, stack, pointer));
+    }
+    let slot = take_worker()?;
     let process = kernel(|k| k.slots[slot].process);
     let target = open(slot, process);
     let (parts, others) = kernel(|k| {
@@ -316,6 +326,7 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             )]),
             alarm: None,
             ended: None,
+            borrowed: false,
         });
         k.processes.insert(child, new);
         k.slots[slot].job = Some((
@@ -336,29 +347,115 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
         kernel(|k| me(k, |p| p.memory.put(a[2], &child.to_le_bytes())))?;
     }
     shared::wake(slot);
-    if flags & VFORK != 0 {
-        // Signals wait too, as on Linux.
-        loop {
-            let going = kernel(|k| {
-                let going = k
-                    .processes
-                    .get(&child)
-                    .is_some_and(|c| c.ended.is_none() && c.files.holds_parent);
-                let keys = if going {
-                    vec![Key::Released(child)]
-                } else {
-                    Vec::new()
-                };
-                set_waits(k, keys);
-                going
-            });
-            if !going {
-                break;
-            }
-            pause(None);
-        }
-    }
     Ok(u64::from(child))
+}
+
+/// A process of Windows with nothing to do.
+fn take_worker() -> Result<usize, Errno> {
+    let slot = wait(None, Ok(0), |k| match k.take_idle() {
+        Some(slot) => Ok(slot as u64),
+        None => {
+            set_waits(k, vec![Key::Worker]);
+            Err(Errno::WAIT)
+        }
+    })?;
+    Ok(slot as usize)
+}
+
+/// `vfork`: this thread goes on as the child, in the memory of its parent, until it runs another
+/// program or ends. Nothing has to be copied.
+fn lend(block: &mut Block, stack: u64, pointer: Option<u64>) -> u64 {
+    let (parent, thread) = (current(), THREAD.get());
+    // SAFETY: takes no arguments.
+    let windows = unsafe { GetCurrentThreadId() };
+    let place = block as *mut Block as u64;
+    let child = kernel(|k| {
+        let child = k.number();
+        let new = me(k, |p| {
+            let mine = split(p).0;
+            mine.waits = vec![Key::Released(child)];
+            let new = Thread {
+                windows,
+                block: place,
+                event: EVENT.get(),
+                mask: mine.mask.fork(),
+                ..Thread::default()
+            };
+            Process {
+                memory: p.memory.clone(),
+                files: p.files.fork(),
+                signals: p.signals.fork(),
+                parent,
+                group: p.group,
+                session: p.session,
+                slot: p.slot,
+                threads: BTreeMap::from([(child, new)]),
+                alarm: None,
+                ended: None,
+                borrowed: true,
+            }
+        });
+        k.processes.insert(child, new);
+        child
+    });
+    let mut state = block.state();
+    state.words[RAX] = u64::from(child);
+    LENT.with_borrow_mut(|all| {
+        all.push(Lent {
+            child,
+            parent,
+            thread,
+            state,
+            pointer: block.pointer(),
+        });
+    });
+    CURRENT.set(child);
+    THREAD.set(child);
+    if stack != 0 {
+        block.registers.rsp = stack;
+    }
+    if let Some(pointer) = pointer {
+        block.set_pointer(pointer);
+    }
+    0
+}
+
+/// Whether this thread runs a child in the memory of its parent.
+fn is_guest() -> bool {
+    LENT.with_borrow(|all| all.last().is_some_and(|l| l.child == current()))
+}
+
+/// Gives the memory back to the parent, with what the child has done with it.
+fn give_back(k: &mut Kernel) {
+    let Some((child, parent)) = LENT.with_borrow(|all| all.last().map(|l| (l.child, l.parent)))
+    else {
+        return;
+    };
+    let Some(process) = k.processes.get_mut(&child) else {
+        return;
+    };
+    let empty = process.memory.empty();
+    let memory = std::mem::replace(&mut process.memory, empty);
+    // Other threads of the parent may have done more, and that is what counts then.
+    if let Some(parent) = k.processes.get_mut(&parent)
+        && parent.threads.len() == 1
+        && parent.ended.is_none()
+    {
+        parent.memory = memory;
+    }
+}
+
+/// Goes on as the parent, after its child has left its memory.
+fn go_back(block: &mut Block) {
+    let Some(lent) = LENT.with_borrow_mut(Vec::pop) else {
+        return;
+    };
+    CURRENT.set(lent.parent);
+    THREAD.set(lent.thread);
+    block.set_pointer(lent.pointer);
+    block.restore(&lent.state);
+    kernel(|k| set_waits(k, Vec::new()));
+    LOOK.set(true);
 }
 
 /// `clone` when it makes a thread: one of Windows, in this same process.
@@ -399,9 +496,11 @@ fn add_thread(block: &mut Block, flags: u64, a: [u64; 6]) -> Answer {
     } else {
         block.pointer()
     };
+    let process = current();
     let started = std::thread::Builder::new()
         .stack_size(512 << 10)
         .spawn(move || {
+            CURRENT.set(process);
             THREAD.set(number);
             EVENT.set(event);
             let _ = thread::run(registers, pointer);
@@ -607,34 +706,40 @@ pub fn exec_call(block: &mut Block, a: [u64; 6]) -> Answer {
             Ok::<_, Errno>((p.memory.text(a[0])?, list(a[1])?, list(a[2])?))
         })
     })?;
-    if MANY.load(Ordering::Relaxed) {
-        return exec_elsewhere(&path, &arguments, &environment);
+    if is_guest() || MANY.load(Ordering::Relaxed) {
+        return exec_elsewhere(block, &path, &arguments, &environment);
     }
     block.registers = exec(&path, &arguments, &environment)?;
     block.set_pointer(0);
     Ok(0)
 }
 
-/// Runs another program as this same process, but in another one of Windows, since the threads
-/// of this one cannot be taken away.
-fn exec_elsewhere(path: &str, arguments: &[String], environment: &[String]) -> Answer {
+/// Runs another program as this same process, but in another one of Windows: the threads of this
+/// one cannot be taken away, or it belongs to its parent.
+fn exec_elsewhere(
+    block: &mut Block,
+    path: &str,
+    arguments: &[String],
+    environment: &[String],
+) -> Answer {
     kernel(|k| {
         let from = me(k, |p| p.files.current);
         let program = resolve(&k.tree, from, path, &mut arguments.to_vec())?;
         elf::check(&k.tree, &program)
     })?;
-    let slot = wait(None, Ok(0), |k| match k.take_idle() {
-        Some(slot) => Ok(slot as u64),
-        None => {
-            set_waits(k, vec![Key::Worker]);
-            Err(Errno::WAIT)
-        }
-    })? as usize;
+    let slot = take_worker()?;
+    let guest = is_guest();
     kernel(|k| {
         let number = current();
+        if guest {
+            give_back(k);
+        }
         let events = me(k, |p| {
             // For ever.
-            let _ = stop_others(p);
+            if !guest {
+                let _ = stop_others(p);
+            }
+            p.borrowed = false;
             let mask = split(p).0.mask.clone();
             let new = Thread {
                 event: slot,
@@ -646,7 +751,9 @@ fn exec_elsewhere(path: &str, arguments: &[String], environment: &[String]) -> A
             let old = std::mem::replace(&mut p.threads, BTreeMap::from([(number, new)]));
             old.into_values().map(|t| t.event).collect::<Vec<_>>()
         });
-        k.events.extend(events.into_iter().filter(|&e| e >= SLOTS));
+        if !guest {
+            k.events.extend(events.into_iter().filter(|&e| e >= SLOTS));
+        }
         let job = Job::Exec {
             path: path.to_owned(),
             arguments: arguments.to_vec(),
@@ -655,6 +762,10 @@ fn exec_elsewhere(path: &str, arguments: &[String], environment: &[String]) -> A
         k.slots[slot].job = Some((number, job));
         shared::wake(slot);
     });
+    if guest {
+        go_back(block);
+        return Ok(0);
+    }
     vanish()
 }
 
@@ -717,7 +828,7 @@ fn signal(k: &mut Kernel, number: u32, thread: Option<u32>, signal: u32) {
         return;
     }
     let waits = process.threads.len() == 1 && process.threads.values().all(|t| !t.waits.is_empty());
-    if ends && !waits && number != current() {
+    if ends && !waits && number != current() && !process.borrowed {
         // It may be calculating, and never look. As this thread has the lock, that one is not
         // in the middle of a change.
         let slot = process.slot;
@@ -875,6 +986,13 @@ pub fn fault(state: &mut State, info: Info) -> bool {
 }
 
 fn end_all(end: End) {
+    if is_guest() {
+        kernel(|k| {
+            give_back(k);
+            k.end(current(), end);
+        });
+        return;
+    }
     let many = MANY.load(Ordering::Relaxed);
     kernel(|k| {
         if many {
@@ -891,7 +1009,16 @@ fn end_all(end: End) {
 /// Ends this process.
 pub fn finish(block: &mut Block, end: End) {
     end_all(end);
-    block.leave();
+    after_end(block);
+}
+
+/// What this thread does when its process has ended: go on as the parent, if it was in its memory.
+pub fn after_end(block: &mut Block) {
+    if is_guest() {
+        go_back(block);
+    } else {
+        block.leave();
+    }
 }
 
 /// Sets the time for the next alarm, and how often it comes after it. Returns what was left.

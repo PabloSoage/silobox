@@ -133,10 +133,11 @@ impl Workers {
                 k.idle.retain(|&s| s != slot);
                 k.processes
                     .iter()
-                    .find(|(_, p)| p.slot == slot && p.ended.is_none())
+                    .filter(|(_, p)| p.slot == slot && p.ended.is_none())
                     .map(|(&number, _)| number)
+                    .collect::<Vec<_>>()
             });
-            if let Some(number) = lost {
+            for number in lost {
                 eprintln!("silobox: process {number} was lost ({status})");
                 kernel(|k| k.end(number, End::Signal(11)));
             }
@@ -220,6 +221,7 @@ pub fn run(
                     )]),
                     alarm: None,
                     ended: None,
+                    borrowed: false,
                 };
                 k.processes.insert(number, first);
                 let job = Job::Exec {

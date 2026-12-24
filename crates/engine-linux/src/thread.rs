@@ -93,9 +93,9 @@ impl Block {
         self.way = LEAVE;
     }
 
-    /// Whether the program has ended.
-    pub fn is_leaving(&self) -> bool {
-        self.way == LEAVE
+    /// Whether the registers are not to be touched: the program has ended, or goes on elsewhere.
+    pub fn is_set(&self) -> bool {
+        self.way != BACK
     }
 
     /// Goes on, after this call, with everything as told.
@@ -768,6 +768,6 @@ unsafe extern "C" fn deal(block: *mut Block) {
     if goes_on {
         block.restore(&state);
     } else {
-        block.leave();
+        processes::after_end(block);
     }
 }

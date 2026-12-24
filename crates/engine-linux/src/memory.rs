@@ -486,6 +486,20 @@ impl Memory {
                 if private {
                     let in_stack = self.stack.contains(&stack) && range.contains(&used);
                     let from = if in_stack { used } else { range.start };
+                    if let Some(Part::Private {
+                        range: last,
+                        rights: same,
+                        ..
+                    }) = parts.last_mut()
+                        && last.end == range.start
+                        && last.start >= start
+                        && *same == rights
+                        && !in_stack
+                    {
+                        // One call to Windows is quicker than two.
+                        last.end = range.end;
+                        continue;
+                    }
                     parts.push(Part::Private {
                         range,
                         from,
@@ -809,6 +823,12 @@ impl Memory {
             },
         );
         Ok(start)
+    }
+
+    /// Memory for a program, which will have files in it.
+    pub fn map_for_files(&mut self, size: u64) -> Result<u64, Errno> {
+        let at = self.find_in(&VIEWS, pages(size)?)?;
+        self.map(Some(at), size, Rights::WRITE)
     }
 
     /// Whether an address is in the code that this engine adds to the program.

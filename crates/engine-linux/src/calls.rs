@@ -25,7 +25,9 @@ use crate::tree::{Id, Kind, Node, Tree, now};
 use crate::{Answer, signals};
 
 /// Pieces of files smaller than this are copied, which is quicker.
-const MAP_FROM: u64 = 256 << 10;
+pub const MAP_FROM: u64 = 256 << 10;
+/// The same for what the program is going to change, as each page would be copied on its own.
+const COPY_UP_TO: u64 = 16 << 20;
 /// Stands for the current directory in the place of a descriptor.
 const HERE: i32 = -100;
 
@@ -69,7 +71,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
         if *TRACE {
             eprintln!("{} [{number}] {a:x?} = {answer:x?}", processes::current());
         }
-        if block.is_leaving() {
+        if block.is_set() {
             return;
         }
         if answer == Err(Errno::PIPE) {
@@ -731,7 +733,12 @@ impl Call<'_> {
             return self.map_pages(at, size, rights, &pages, offset, false);
         }
         if let Some(pages) = contents.pages()
-            && size >= MAP_FROM
+            && size
+                >= if rights.0 & 2 == 0 {
+                    MAP_FROM
+                } else {
+                    COPY_UP_TO
+                }
         {
             let pages = pages.clone();
             // What is past the end has to be there too.

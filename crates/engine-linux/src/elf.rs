@@ -2,6 +2,8 @@
 
 use std::arch::x86_64::__cpuid;
 
+use crate::calls::MAP_FROM;
+use crate::data::Data;
 use crate::errno::Errno;
 use crate::files::random;
 use crate::memory::{Memory, PAGE, Rights};
@@ -110,22 +112,34 @@ fn read(file: &[u8]) -> Result<Elf, Errno> {
 }
 
 /// Puts the parts in memory. Returns how much they have moved from the addresses they say.
-fn place(memory: &mut Memory, codes: &mut Codes, file: &[u8], elf: &Elf) -> Result<u64, Errno> {
+fn place(memory: &mut Memory, codes: &mut Codes, file: &Data, elf: &Elf) -> Result<u64, Errno> {
     let down = |address: u64| address & !(PAGE - 1);
     let up = |address: u64| down(address + PAGE - 1);
     let low = elf.parts.iter().map(|p| down(p.address)).min().unwrap_or(0);
     let ends = elf.parts.iter().map(|p| up(p.address + p.size));
     let high = ends.max().unwrap_or(0);
     let at = if elf.movable {
-        None
+        memory.map_for_files(high - low)?
     } else if memory.is_free(&(low..high)) {
-        Some(low)
+        memory.map(Some(low), high - low, Rights::WRITE)?
     } else {
         return Err(Errno::NOMEM);
     };
-    let base = memory.map(at, high - low, Rights::WRITE)?.wrapping_sub(low);
+    let base = at.wrapping_sub(low);
     for part in &elf.parts {
         let to = base.wrapping_add(part.address);
+        // The large ones that do not change are not copied.
+        if let Some(pages) = file.pages()
+            && part.rights.0 & 2 == 0
+            && part.contents.len() as u64 >= MAP_FROM
+            && part.contents.start as u64 % PAGE == part.address % PAGE
+        {
+            let size = up(part.address + part.size) - down(part.address);
+            let offset = down(part.contents.start as u64);
+            pages.prepare(offset + size)?;
+            memory.map_view(Some(down(to)), size, pages, offset, true)?;
+            continue;
+        }
         memory.put(to, &file[part.contents.clone()])?;
     }
     for part in &elf.parts {
@@ -136,7 +150,7 @@ fn place(memory: &mut Memory, codes: &mut Codes, file: &[u8], elf: &Elf) -> Resu
     Ok(base)
 }
 
-fn contents<'a>(tree: &'a Tree, path: &str) -> Result<&'a [u8], Errno> {
+fn contents<'a>(tree: &'a Tree, path: &str) -> Result<&'a Data, Errno> {
     let node = tree.node(tree.find(ROOT, path, true)?);
     match &node.kind {
         Kind::File(contents) if node.mode & 0o111 != 0 => Ok(contents),
