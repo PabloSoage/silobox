@@ -87,7 +87,7 @@ enum Contents {
 pub struct View {
     /// Only for them to stay.
     #[allow(dead_code, reason = "it is what keeps the pages")]
-    pages: Rc<Pages>,
+    pages: Option<Rc<Pages>>,
     /// Where in the section.
     offset: u64,
     /// Whether changes stay in this process.
@@ -308,7 +308,7 @@ impl Part {
     fn contents(&self) -> Vec<Range<u64>> {
         match self {
             Self::Private { rights, .. } if *rights == Rights::NONE => Vec::new(),
-            Self::Private { range, from, .. } => vec![*from..range.end],
+            Self::Private { range, from, .. } => std::iter::once(*from..range.end).collect(),
             Self::View { changed, .. } => changed.clone(),
             Self::Piece(..) => Vec::new(),
         }
@@ -550,6 +550,16 @@ impl Memory {
         Self::new(self.low)
     }
 
+    /// Lets go of the pages of the files, for the rest to be done without the lock: who counts
+    /// how many have them is not ready for two threads at once.
+    pub fn forget_pages(&mut self) {
+        for (_, kind) in self.pieces.values_mut() {
+            if let Kind::View(view) = kind {
+                view.pages = None;
+            }
+        }
+    }
+
     /// Takes everything back.
     pub fn clear(&mut self) -> Result<(), Errno> {
         // Most often the range of the private memory is whole, and stays so.
@@ -572,6 +582,34 @@ impl Memory {
         }
         *self = Self::new(self.low);
         Ok(())
+    }
+
+    /// Its size, and how much of it may be used.
+    pub fn size(&self) -> (u64, u64) {
+        let mut out = (0, 0);
+        for (start, region) in &self.regions {
+            out.0 += region.end - start;
+            if region.rights != Rights::NONE {
+                out.1 += region.end - start;
+            }
+        }
+        out
+    }
+
+    /// All that the program has: where, the bits of its rights, and what it is.
+    pub fn regions(&self) -> impl Iterator<Item = (Range<u64>, u32, &'static str)> {
+        self.regions.iter().map(|(&start, region)| {
+            let note = if self.stack.contains(&start) {
+                "[stack]"
+            } else if start == HIGH.start && !self.heap.is_empty() {
+                "[heap]"
+            } else if region.kind == Contents::Shared {
+                "shared"
+            } else {
+                ""
+            };
+            (start..region.end, region.rights.0, note)
+        })
     }
 
     /// Says where the first stack is.
@@ -891,7 +929,7 @@ impl Memory {
         self.unmap(range.clone())?;
         self.make_hole(&range)?;
         let view = View {
-            pages: pages.clone(),
+            pages: Some(pages.clone()),
             offset: pages.offset() + offset,
             own,
             written: false,

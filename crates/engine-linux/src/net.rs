@@ -199,6 +199,82 @@ impl Net {
         self.work.push((id, work));
     }
 
+    /// The sockets with an address, as `/proc/net/tcp` and its family tell them.
+    pub fn table(&self, stream: bool, six: bool) -> String {
+        let mut out = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when \
+                       retrnsmt   uid  timeout inode\n"
+            .to_owned();
+        let text = |address: &SocketAddr| {
+            let ip = match address.ip() {
+                IpAddr::V4(ip) => format!("{:08X}", u32::from_ne_bytes(ip.octets())),
+                IpAddr::V6(ip) => ip
+                    .octets()
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .map(|part| format!("{:08X}", u32::from_ne_bytes(*part)))
+                    .collect(),
+            };
+            format!("{ip}:{:04X}", address.port())
+        };
+        let mine = |b: &&(bool, SocketAddr, Weak<_>)| b.0 == stream && b.1.is_ipv6() == six;
+        for (i, (_, local, socket)) in self.bound.iter().filter(mine).enumerate() {
+            let Some(socket) = socket.upgrade() else {
+                continue;
+            };
+            let s = socket.borrow();
+            let state = match s.state {
+                State::Listening(..) => 10,
+                State::Connected => 1,
+                State::Connecting => 2,
+                State::New => 7,
+            };
+            let none = SocketAddr::new(
+                if six {
+                    Ipv6Addr::UNSPECIFIED.into()
+                } else {
+                    Ipv4Addr::UNSPECIFIED.into()
+                },
+                0,
+            );
+            let remote = match &s.remote {
+                Address::Net(remote) => widen(*remote, six),
+                _ => none,
+            };
+            let number = Rc::as_ptr(&socket) as usize >> 4 & 0xffff_ffff;
+            out += &format!(
+                "{i:4}: {} {} {state:02X} 00000000:00000000 00:00000000 00000000     0        0 \
+                 {number} 1 0000000000000000 100 0 0 10 0\n",
+                text(local),
+                text(&remote)
+            );
+        }
+        out
+    }
+
+    /// The local sockets with a name, as `/proc/net/unix` tells them.
+    pub fn names_table(&self) -> String {
+        let mut out = "Num       RefCount Protocol Flags    Type St Inode Path\n".to_owned();
+        for (_, socket) in &self.names {
+            let Some(socket) = socket.upgrade() else {
+                continue;
+            };
+            let s = socket.borrow();
+            let Address::Unix(path) = &s.local else {
+                continue;
+            };
+            let listens = matches!(s.state, State::Listening(..));
+            let (flags, state) = if listens { (0x1_0000, 1) } else { (0, 3) };
+            let number = Rc::as_ptr(&socket) as usize >> 4 & 0xffff_ffff;
+            let path = String::from_utf8_lossy(path).replace('\0', "@");
+            out += &format!(
+                "0000000000000000: 00000002 00000000 {flags:08X} {:04X} {state:02X} {number} {path}\n",
+                s.kind
+            );
+        }
+        out
+    }
+
     /// A connection has come from the outside to a port. `handle` is the socket of Windows.
     /// Returns whom to wake.
     pub fn accept(&mut self, port: u16, from: SocketAddr, handle: usize) -> Option<Key> {
@@ -754,7 +830,17 @@ impl Call<'_> {
         Ok(out)
     }
 
-    fn send(&mut self, number: u64, message: &Message, flags: u64) -> Answer {
+    /// Sends bytes that are not of the program.
+    pub fn send_bytes(&mut self, number: u64, bytes: &[u8]) -> Answer {
+        let message = Message {
+            name: (0, 0),
+            parts: Vec::new(),
+            control: (0, 0),
+        };
+        self.send(number, &message, 0, Some(bytes))
+    }
+
+    fn send(&mut self, number: u64, message: &Message, flags: u64, given: Option<&[u8]>) -> Answer {
         let socket = self.socket(number)?;
         let mut bytes = Vec::new();
         // The usual case does not need a copy.
@@ -796,9 +882,10 @@ impl Call<'_> {
                 _ => return Err(Errno::NOTCONN),
             }
         };
-        let bytes = match one {
-            Some((at, size)) => self.memory.read(at, size)?,
-            None => &bytes,
+        let bytes = match (given, one) {
+            (Some(given), _) => given,
+            (_, Some((at, size))) => self.memory.read(at, size)?,
+            _ => &bytes,
         };
         if kind != STREAM && bytes.len() > 0xffff && socket.borrow().family != UNIX {
             return Err(Errno::MSGSIZE);
@@ -957,7 +1044,7 @@ impl Call<'_> {
 
     fn send_message(&mut self, number: u64, at: u64, flags: u64) -> Answer {
         let message = self.message(at)?;
-        self.send(number, &message, flags)
+        self.send(number, &message, flags, None)
     }
 
     fn receive_message(&mut self, number: u64, at: u64, flags: u64) -> Answer {
@@ -1046,7 +1133,7 @@ impl Call<'_> {
             parts: vec![(from, size)],
             control: (0, 0),
         };
-        self.send(number, &message, 0)
+        self.send(number, &message, 0, None)
     }
 
     /// The system calls about sockets. `None` if it is another one.
@@ -1067,7 +1154,7 @@ impl Call<'_> {
                     parts: vec![(a[1], a[2])],
                     control: (0, 0),
                 };
-                self.send(a[0], &message, a[3])
+                self.send(a[0], &message, a[3], None)
             }
             45 => self.receive_from(a),
             46 => self.send_message(a[0], a[1], a[2]),

@@ -24,7 +24,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::signals::{Info, RIP, RSP, State};
-use crate::{calls, memory, processes, rewrite};
+use crate::{calls, memory, processes, rewrite, shared};
 
 /// What a thread is doing, for the code in this file and for the system calls.
 #[repr(C, align(64))]
@@ -667,6 +667,13 @@ fn words(c: &CONTEXT) -> [u64; 18] {
 unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: Windows passes valid pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION {
+        shared::mistake(&format!(
+            "wrong address {:x} at {:x}",
+            record.ExceptionInformation[1],
+            context.Rip.wrapping_sub(exception as *const () as u64)
+        ));
+    }
     // SAFETY: the slot is ours; it is empty in threads that run no program.
     let block = unsafe { TlsGetValue(slots().block) }.cast::<Block>();
     // SAFETY: of this same thread, which is not using it now.

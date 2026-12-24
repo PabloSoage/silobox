@@ -1,18 +1,22 @@
 //! The state of a container: its files and its processes.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::bridge;
 use crate::files::Files;
 use crate::ipc::Segments;
+use crate::locks::{Locks, Owner};
 use crate::memory::{Memory, Snapshot};
 use crate::net::Net;
+use crate::proc::Info;
 use crate::rewrite::Codes;
 use crate::shared::{self, SLOTS};
 use crate::signals::{CHILD, Mask, Signals};
 use crate::thread::Registers;
-use crate::tree::Tree;
+use crate::tree::{Id, Tree};
+use crate::users::User;
 
 /// Process of Windows that start the others.
 pub const SUPERVISOR: usize = 0;
@@ -32,6 +36,8 @@ pub enum Key {
     Word(u64),
     /// Something for the thread that talks to the outside: a connection, or 0.
     Bridge(u32),
+    /// A lock on a file to go away.
+    Lock,
     /// A signal, even a blocked one.
     Signal,
     /// The program of this process, which started with `vfork`, to be another one or to end.
@@ -92,6 +98,8 @@ pub struct Thread {
     pub mask: Mask,
     /// Address to clear when it ends.
     pub clear: u64,
+    /// Its name, if it has given itself one.
+    pub name: Option<String>,
 }
 
 /// A process of Linux.
@@ -102,6 +110,10 @@ pub struct Process {
     pub files: Files,
     /// What it does with signals.
     pub signals: Signals,
+    /// Who it runs as.
+    pub user: User,
+    /// What it says about its program.
+    pub info: Rc<Info>,
     /// The process that has to know when it ends.
     pub parent: u32,
     /// Its process group.
@@ -140,6 +152,8 @@ pub struct Kernel {
     pub net: Net,
     /// Memory shared by number.
     pub segments: Segments,
+    /// Locks on files.
+    pub locks: Locks,
     /// The processes.
     pub processes: BTreeMap<u32, Process>,
     /// Code already made ready to run.
@@ -175,6 +189,15 @@ impl Kernel {
                 }
             }
         }
+    }
+
+    /// Takes locks away. Returns whom to wake.
+    pub fn unlock(&mut self, released: Vec<(Owner, Option<Id>)>) -> Option<Key> {
+        let mut any = false;
+        for (owner, file) in released {
+            any |= self.locks.clear(owner, file);
+        }
+        any.then_some(Key::Lock)
     }
 
     /// A number for a new process or thread.
@@ -262,8 +285,13 @@ impl Kernel {
         }
         process.files.close_all(&mut self.tree);
         let mut keys = std::mem::take(&mut process.files.wakes);
+        let mut released = std::mem::take(&mut process.files.released);
+        if process.files.has_locks {
+            released.push((Owner::Process(number), None));
+        }
         let parent = process.parent;
         keys.extend([Key::Child(parent), Key::Released(number)]);
+        keys.extend(self.unlock(released));
         let mut orphans = Vec::new();
         for (&child, process) in &mut self.processes {
             if process.parent == number {

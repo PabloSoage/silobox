@@ -280,6 +280,19 @@ impl Signals {
         Next::Nothing
     }
 
+    /// Which are ignored, and which have a handler: a bit for each.
+    pub fn sets(&self) -> (u64, u64) {
+        let mut out = (0, 0);
+        for signal in 1..=64 {
+            match self.actions[signal as usize].handler {
+                0 => {}
+                IGNORE => out.0 |= bit(signal),
+                _ => out.1 |= bit(signal),
+            }
+        }
+        out
+    }
+
     /// The signals that have come for a thread, also the blocked ones: a bit for each.
     pub fn pending(&self, mask: &Mask) -> u64 {
         self.pending | mask.pending

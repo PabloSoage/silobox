@@ -97,7 +97,7 @@ pub struct List {
 /// How an open file is. Leaves in `waits` what would change it.
 pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
     match &open.what {
-        What::Standard(_) | What::Node(_) => Ready {
+        What::Standard(_) | What::Node(_) | What::Text(..) => Ready {
             events: IN | OUT,
             changes: 0,
         },
@@ -264,7 +264,7 @@ impl Call<'_> {
         };
         let open = self.files.open_file(descriptor)?;
         match &open.borrow().what {
-            What::Node(_) => return Err(Errno::PERM),
+            What::Node(_) | What::Text(..) => return Err(Errno::PERM),
             What::List(other) if std::rc::Rc::ptr_eq(other, &list) => return Err(Errno::INVAL),
             _ => {}
         }

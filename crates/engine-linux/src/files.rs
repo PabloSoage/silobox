@@ -15,16 +15,24 @@ use windows_sys::Win32::System::Console::{
 use crate::data::Data;
 use crate::errno::Errno;
 use crate::kernel::Key;
+use crate::locks::Owner;
 use crate::net::Socket;
 use crate::pipe::{Address, Common, Pipe, SIZE, common, key};
 use crate::poll::{self, Counter, List, Timer, Waits};
+use crate::proc::{Live, Text};
+use crate::processes;
 use crate::tree::{Device, Id, Kind, ROOT, Tree, now};
+use crate::users::{READ, RUN, WRITE};
 
+/// Stands for the current directory in the place of a descriptor.
+pub const HERE: u64 = -100_i64 as u64;
 /// Most descriptors at once, as `ulimit -n` tells.
 pub const MOST: usize = 1 << 16;
 /// The largest file, for a mistake of the program not to take all the memory.
 const LARGEST: u64 = 1 << 34;
 
+/// To read and write.
+pub const READ_WRITE: u32 = 2;
 /// Only to write.
 pub const WRITE_ONLY: u32 = 1;
 /// Make it if it is not there.
@@ -39,6 +47,10 @@ pub const APPEND: u32 = 0o2000;
 pub const NO_WAIT: u32 = 0o4000;
 /// Fail if it is not a directory.
 pub const DIRECTORY: u32 = 0o200_000;
+/// Only to have it: nothing is read or written.
+pub const ONLY_PATH: u32 = 0o10_000_000;
+/// A file with no name, in the directory that the path says.
+pub const UNNAMED: u32 = 0o20_000_000;
 /// Fail if it is a link.
 pub const NO_FOLLOW: u32 = 0o400_000;
 /// Close it when running another program.
@@ -51,6 +63,8 @@ pub enum What {
     Standard(STD_HANDLE),
     /// Something in the tree.
     Node(Id),
+    /// A live file, and what it said when it was read.
+    Text(Id, Text),
     /// The end of a pipe to read.
     Reader(Common<Pipe>),
     /// The end of a pipe to write.
@@ -79,6 +93,8 @@ pub struct Open {
     offset: u64,
     /// Of a directory: its entries when it began to be read.
     listing: Vec<(String, Id)>,
+    /// Whether it may have locks.
+    pub locked: bool,
 }
 
 /// A number of the program for an open file.
@@ -100,6 +116,14 @@ pub struct Files {
     pub wakes: Vec<Key>,
     /// What the last call has to wait for.
     pub waits: Waits,
+    /// Locks that go away with what the last call has closed.
+    pub released: Vec<(Owner, Option<Id>)>,
+    /// Whether the process may have locks of its own.
+    pub has_locks: bool,
+    /// Named pipes that threads are waiting to open: which thread, the pipe, and whether to
+    /// write.
+    opening: Vec<(u32, Common<Pipe>, bool)>,
+    opened_before: u64,
     /// Whether the process that made this one waits for it to run another program.
     pub holds_parent: bool,
 }
@@ -133,6 +157,7 @@ impl Files {
                     flags,
                     offset: 0,
                     listing: Vec::new(),
+                    locked: false,
                 })),
                 close_on_exec: false,
             })
@@ -147,6 +172,10 @@ impl Files {
             mask: 0o022,
             wakes: Vec::new(),
             waits: Waits::default(),
+            released: Vec::new(),
+            has_locks: false,
+            opening: Vec::new(),
+            opened_before: 0,
             holds_parent: true,
         }
     }
@@ -237,24 +266,66 @@ impl Files {
                 tree.add(directory, name, node)?
             }
             Ok(_) if flags & CREATE != 0 && flags & EXCLUSIVE != 0 => return Err(Errno::EXIST),
-            other => other?,
+            other => {
+                let id = other?;
+                if flags & UNNAMED == UNNAMED {
+                    tree.entries(id)?;
+                    tree.allow(id, WRITE | RUN)?;
+                    let kind = Kind::File(Data::default());
+                    let node = crate::tree::Node::new(kind, mode & 0o7777 & !self.mask);
+                    let id = tree.add_unnamed(node);
+                    tree.hold(id);
+                    return self.add(What::Node(id), flags & !(UNNAMED | CLOSE_ON_EXEC), flags);
+                }
+                let rights = match flags & 3 {
+                    _ if flags & ONLY_PATH != 0 => 0,
+                    0 => READ,
+                    1 => WRITE,
+                    _ => READ | WRITE,
+                };
+                tree.allow(id, rights)?;
+                id
+            }
         };
+        let node = tree.node(found);
+        match (&node.live, &node.kind) {
+            _ if flags & ONLY_PATH != 0 => {}
+            // A link of `/proc` to something that is not in the tree: the same, opened again.
+            (Some(Live::Open(what)), _) => {
+                let what = what.clone();
+                return self.open_again(what, flags);
+            }
+            (Some(_), Kind::File(_)) => {
+                tree.need(found)?;
+                let text = Rc::new(Vec::new());
+                let number = self.add(What::Text(found, text), flags & !CLOSE_ON_EXEC, flags)?;
+                tree.hold(found);
+                return Ok(number);
+            }
+            (_, Kind::Fifo(pipe)) => {
+                let pipe = pipe.clone();
+                return self.open_fifo(&pipe, flags);
+            }
+            _ => {}
+        }
         match &mut tree.node_mut(found).kind {
             Kind::Directory(..) if writes => return Err(Errno::ISDIR),
             Kind::Directory(..) => {}
             _ if flags & DIRECTORY != 0 => return Err(Errno::NOTDIR),
+            _ if flags & ONLY_PATH != 0 => {}
             Kind::Link(_) => return Err(Errno::LOOP),
             Kind::Socket => return Err(Errno::NXIO),
             Kind::File(contents) if flags & TRUNCATE != 0 && writes => {
                 contents.resize(0)?;
             }
-            Kind::File(_) | Kind::Device(_) => {}
+            Kind::File(_) | Kind::Device(_) | Kind::Fifo(_) => {}
         }
         let open = Open {
             what: What::Node(found),
             flags: flags & !(CREATE | EXCLUSIVE | TRUNCATE | CLOSE_ON_EXEC),
             offset: 0,
             listing: Vec::new(),
+            locked: false,
         };
         let number = self.put(
             0,
@@ -271,20 +342,178 @@ impl Files {
     pub fn close(&mut self, tree: &mut Tree, number: u64) -> Result<(), Errno> {
         self.descriptor(number)?;
         if let Some(descriptor) = self.table[number as u32 as usize].take() {
+            if self.has_locks
+                && let What::Node(id) = descriptor.open.borrow().what
+            {
+                // Whatever descriptor they were asked with.
+                let owner = Owner::Process(processes::current());
+                self.released.push((owner, Some(id)));
+            }
             self.drop_descriptor(tree, descriptor);
         }
         Ok(())
+    }
+
+    /// Closes all the descriptors from one to another, or leaves them to be closed on `exec`.
+    pub fn close_range(
+        &mut self,
+        tree: &mut Tree,
+        from: u64,
+        to: u64,
+        on_exec: bool,
+    ) -> Result<(), Errno> {
+        if from > to {
+            return Err(Errno::INVAL);
+        }
+        for number in from..=to.min(self.table.len() as u64) {
+            if on_exec {
+                let _ = self.set_close_on_exec(number, true);
+            } else {
+                let _ = self.close(tree, number);
+            }
+        }
+        Ok(())
+    }
+
+    /// All that is open.
+    pub fn all(&self) -> Vec<(usize, What)> {
+        let all = self.table.iter().enumerate();
+        all.filter_map(|(n, d)| Some((n, d.as_ref()?.open.borrow().what.clone())))
+            .collect()
+    }
+
+    /// Position and flags of an open file.
+    pub fn position(&self, number: u64) -> (u64, u32) {
+        self.descriptor(number).map_or((0, 0), |d| {
+            let open = d.open.borrow();
+            (open.offset, open.flags)
+        })
+    }
+
+    /// What tells an open file from the others.
+    pub fn address(&self, number: u64) -> Result<usize, Errno> {
+        let open = &self.descriptor(number)?.open;
+        open.borrow_mut().locked = true;
+        Ok(Rc::as_ptr(open) as usize)
+    }
+
+    /// Where positions count from: 0, the start; 1, where it is; 2, the end.
+    pub fn place(&self, tree: &Tree, number: u64, from: u64) -> Result<u64, Errno> {
+        let open = self.descriptor(number)?.open.borrow();
+        match (from, &open.what) {
+            (0, _) => Ok(0),
+            (1, _) => Ok(open.offset),
+            (2, What::Node(id)) => match &tree.node(*id).kind {
+                Kind::File(contents) => Ok(contents.len() as u64),
+                _ => Ok(0),
+            },
+            (2, _) => Ok(0),
+            _ => Err(Errno::INVAL),
+        }
+    }
+
+    /// Changes the position.
+    pub fn go_to(&self, number: u64, offset: u64) -> Result<(), Errno> {
+        self.descriptor(number)?.open.borrow_mut().offset = offset;
+        Ok(())
+    }
+
+    /// Opens again what is not in the tree.
+    fn open_again(&mut self, what: What, flags: u32) -> Result<u64, Errno> {
+        let writes = flags & 3 != 0;
+        let what = match what {
+            What::Reader(pipe) | What::Writer(pipe) => {
+                let mut p = pipe.borrow_mut();
+                if writes {
+                    p.writers += 1;
+                } else {
+                    p.readers += 1;
+                }
+                drop(p);
+                if writes {
+                    What::Writer(pipe)
+                } else {
+                    What::Reader(pipe)
+                }
+            }
+            What::Socket(_) => return Err(Errno::NXIO),
+            other => other,
+        };
+        let how = flags & (3 | NO_WAIT | APPEND);
+        self.add(what, how, flags)
+    }
+
+    /// Opens a pipe with a name, which waits until somebody has the other end.
+    fn open_fifo(&mut self, pipe: &Common<Pipe>, flags: u32) -> Result<u64, Errno> {
+        let thread = processes::thread();
+        let writes = flags & 3 == WRITE_ONLY;
+        let is_mine = |o: &(u32, Common<Pipe>, bool)| o.0 == thread && Rc::ptr_eq(&o.1, pipe);
+        let mut p = pipe.borrow_mut();
+        if !self.opening.iter().any(is_mine) {
+            if writes && flags & NO_WAIT != 0 && p.readers == 0 {
+                return Err(Errno::NXIO);
+            }
+            if writes {
+                p.writers += 1;
+            } else {
+                p.readers += 1;
+            }
+            p.opened[usize::from(writes)] += 1;
+            p.changes += 1;
+            self.wakes.push(key(pipe));
+            let other = p.opened[usize::from(!writes)];
+            self.opening.push((thread, pipe.clone(), writes));
+            self.opened_before = other;
+        }
+        let others = if writes { p.readers } else { p.writers };
+        // Somebody may have come and gone.
+        let came = p.opened[usize::from(!writes)] != self.opened_before;
+        let both = flags & 3 == READ_WRITE;
+        if others == 0 && !came && !both && flags & NO_WAIT == 0 {
+            self.waits.keys.push(key(pipe));
+            return Err(Errno::WAIT);
+        }
+        drop(p);
+        self.opening.retain(|o| !is_mine(o));
+        let what = if writes {
+            What::Writer(pipe.clone())
+        } else {
+            What::Reader(pipe.clone())
+        };
+        self.add(what, flags & (3 | NO_WAIT), flags)
+    }
+
+    /// Forgets the pipe that a thread was opening, when a signal has interrupted it.
+    pub fn stop_opening(&mut self) {
+        let thread = processes::thread();
+        while let Some(at) = self.opening.iter().position(|o| o.0 == thread) {
+            let (_, pipe, writes) = self.opening.remove(at);
+            let mut p = pipe.borrow_mut();
+            if writes {
+                p.writers -= 1;
+            } else {
+                p.readers -= 1;
+            }
+            p.changes += 1;
+            self.wakes.push(key(&pipe));
+        }
     }
 
     /// Closes what a descriptor had, if it was the last one for it.
     pub fn drop_descriptor(&mut self, tree: &mut Tree, descriptor: Descriptor) {
         let mut left = vec![descriptor];
         while let Some(descriptor) = left.pop() {
+            let address = Rc::as_ptr(&descriptor.open) as usize;
             let Some(open) = Rc::into_inner(descriptor.open) else {
                 continue;
             };
-            match open.into_inner().what {
-                What::Node(id) => tree.release(id),
+            let open = open.into_inner();
+            if open.locked {
+                self.released.push((Owner::Open(address), None));
+                self.released.push((Owner::Whole(address), None));
+            }
+            match open.what {
+                What::Node(id) | What::Text(id, _) => tree.release(id),
                 What::Reader(pipe) => {
                     let mut p = pipe.borrow_mut();
                     p.readers -= 1;
@@ -318,6 +547,7 @@ impl Files {
             flags: how,
             offset: 0,
             listing: Vec::new(),
+            locked: false,
         };
         self.put(
             0,
@@ -352,6 +582,10 @@ impl Files {
             mask: self.mask,
             wakes: Vec::new(),
             waits: Waits::default(),
+            released: Vec::new(),
+            has_locks: false,
+            opening: Vec::new(),
+            opened_before: 0,
             holds_parent: true,
         }
     }
@@ -444,6 +678,27 @@ impl Files {
         }
         let id = match &open.what {
             What::Node(id) => *id,
+            What::Text(id, text) => {
+                let start = at.unwrap_or(open.offset);
+                let new = if start == 0 {
+                    // From the start, it says how things are now.
+                    tree.need(*id)?;
+                    match &tree.node(*id).kind {
+                        Kind::File(contents) => Rc::new(contents.to_vec()),
+                        _ => return Err(Errno::INVAL),
+                    }
+                } else {
+                    text.clone()
+                };
+                let left = new.get(start as usize..).unwrap_or_default();
+                let size = left.len().min(buffer.len());
+                buffer[..size].copy_from_slice(&left[..size]);
+                open.what = What::Text(*id, new);
+                if at.is_none() {
+                    open.offset += size as u64;
+                }
+                return Ok(size as u64);
+            }
             _ if at.is_some() => return Err(Errno::SPIPE),
             What::Standard(_) => return Err(Errno::OUTSIDE),
             What::Writer(_) => return Err(Errno::BADF),
@@ -481,9 +736,9 @@ impl Files {
                 Ok(size as u64)
             }
             Kind::Directory(..) => Err(Errno::ISDIR),
-            Kind::Link(_) | Kind::Socket => Err(Errno::INVAL),
+            Kind::Link(_) | Kind::Socket | Kind::Fifo(_) => Err(Errno::INVAL),
             Kind::Device(Device::Null) => Ok(0),
-            Kind::Device(Device::Zero) => {
+            Kind::Device(Device::Zero | Device::Full) => {
                 buffer.fill(0);
                 Ok(buffer.len() as u64)
             }
@@ -509,6 +764,8 @@ impl Files {
         }
         let id = match &open.what {
             What::Node(id) => *id,
+            // What can be changed there is of no use here.
+            What::Text(..) => return Ok(bytes.len() as u64),
             _ if at.is_some() => return Err(Errno::SPIPE),
             What::Standard(_) => return Err(Errno::OUTSIDE),
             What::Reader(_) => return Err(Errno::BADF),
@@ -532,6 +789,9 @@ impl Files {
             }
         };
         let node = tree.node_mut(id);
+        if matches!(node.kind, Kind::Device(Device::Full)) {
+            return Err(Errno::NOSPC);
+        }
         let Kind::File(contents) = &mut node.kind else {
             // Directories do not open to write, and the devices take everything.
             return Ok(bytes.len() as u64);
@@ -566,8 +826,9 @@ impl Files {
     /// Moves the position of an open file.
     pub fn seek(&self, tree: &Tree, number: u64, by: i64, from: u64) -> Result<u64, Errno> {
         let mut open = self.descriptor(number)?.open.borrow_mut();
-        let What::Node(id) = open.what else {
-            return Err(Errno::SPIPE);
+        let id = match open.what {
+            What::Node(id) | What::Text(id, _) => id,
+            _ => return Err(Errno::SPIPE),
         };
         let start = match (from, &tree.node(id).kind) {
             (0, _) => 0,

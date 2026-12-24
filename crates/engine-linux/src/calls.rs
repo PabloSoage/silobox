@@ -9,12 +9,13 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 
 use crate::data::{Data, Pages};
 use crate::errno::Errno;
-use crate::files::{self, CLOSE_ON_EXEC, Files, What, random};
+use crate::files::{self, CLOSE_ON_EXEC, Files, HERE, What, random};
 use crate::ipc::Segments;
 use crate::kernel::{End, Kernel, Key};
+use crate::locks::Locks;
 use crate::memory::{Memory, PAGE, Rights};
 use crate::net::Net;
-use crate::pipe::common;
+use crate::pipe::{Pipe, SIZE, common};
 use crate::poll::{List, Timer};
 use crate::processes::{self, me};
 use crate::rewrite::Codes;
@@ -22,14 +23,13 @@ use crate::shared::kernel;
 use crate::signals::{Mask, Signals};
 use crate::thread::Block;
 use crate::tree::{Id, Kind, Node, Tree, now};
+use crate::users::{RUN, User, WRITE};
 use crate::{Answer, signals};
 
 /// Pieces of files smaller than this are copied, which is quicker.
 pub const MAP_FROM: u64 = 64 << 10;
 /// The same for what the program is going to change, as each page would be copied on its own.
 const COPY_UP_TO: u64 = 16 << 20;
-/// Stands for the current directory in the place of a descriptor.
-const HERE: i32 = -100;
 
 /// Whether to tell every call on the standard error, to look for mistakes in this engine.
 pub static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("SILOBOX_TRACE").is_some());
@@ -69,7 +69,15 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
         }
         let answer = answer(block, number, a);
         if *TRACE {
-            eprintln!("{} [{number}] {a:x?} = {answer:x?}", processes::current());
+            {
+                let (s, n) = clock_time(1).unwrap_or_default();
+                eprintln!(
+                    "{}.{:06} {} [{number}] {a:x?} = {answer:x?}",
+                    s % 1000,
+                    n / 1000,
+                    processes::current()
+                );
+            }
         }
         if block.is_set() {
             return;
@@ -170,6 +178,9 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                     codes: &mut k.codes,
                     signals: &mut process.signals,
                     mask: &mut thread.mask,
+                    locks: &mut k.locks,
+                    user: &mut process.user,
+                    name: &mut thread.name,
                 };
                 let answer = if keep {
                     call.serve(number, a)
@@ -178,12 +189,27 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                 };
                 let waits = std::mem::take(&mut process.files.waits);
                 (thread.waits, thread.until) = (waits.keys, waits.until);
+                let released = std::mem::take(&mut process.files.released);
+                if !released.is_empty()
+                    && let Some(key) = k.unlock(released)
+                {
+                    me(k, |p| p.files.wakes.push(key));
+                }
                 answer
+            };
+            let call = |k: &mut Kernel, keep: bool| {
+                processes::set_user(k);
+                k.retry(|k| call(k, keep))
             };
             let mut answer = processes::wait(until, late, |k| call(k, true));
             if answer == Ok(0) && matches!(number, 23 | 270) {
                 // Too late: the lists have to say that nothing is ready.
                 answer = kernel(|k| call(k, false));
+            }
+            if answer == Err(Errno::INTR) && matches!(number, 2 | 257) {
+                kernel(|k| {
+                    me(k, |p| p.files.stop_opening());
+                });
             }
             if suspended && answer != Err(Errno::INTR) {
                 processes::resume_signals();
@@ -353,7 +379,8 @@ impl Structure {
         self.u64(seconds.cast_unsigned())
             .u64(u64::from(nanoseconds))
     }
-    fn zeros(mut self, size: usize) -> Self {
+    /// Makes it have this size, with zeros.
+    pub fn zeros(mut self, size: usize) -> Self {
         self.0.resize(size, 0);
         self
     }
@@ -376,21 +403,23 @@ impl Facts {
         let node = tree.node(id);
         Self {
             number: id as u64 + 1,
-            names: u64::from(node.names),
+            names: u64::from(node.names - node.held),
             mode: node.type_bits() | node.mode,
             user: node.user,
             group: node.group,
             device: match node.kind {
                 Kind::Device(crate::tree::Device::Null) => (1, 3),
                 Kind::Device(crate::tree::Device::Zero) => (1, 5),
+                Kind::Device(crate::tree::Device::Full) => (1, 7),
                 Kind::Device(crate::tree::Device::Random) => (1, 9),
                 _ => (0, 0),
             },
             size: match &node.kind {
+                Kind::File(_) if node.live.is_some() => 0,
                 Kind::File(contents) => contents.len() as u64,
                 Kind::Link(target) => target.len() as u64,
                 Kind::Directory(..) => PAGE,
-                Kind::Device(_) | Kind::Socket => 0,
+                Kind::Device(_) | Kind::Socket | Kind::Fifo(_) => 0,
             },
             changed: node.changed,
         }
@@ -469,14 +498,22 @@ pub struct Call<'a> {
     /// Memory shared by number.
     pub segments: &'a mut Segments,
     codes: &'a mut Codes,
-    signals: &'a mut Signals,
-    mask: &'a mut Mask,
+    /// What it does with signals.
+    pub signals: &'a mut Signals,
+    /// The same, for this thread.
+    pub mask: &'a mut Mask,
+    /// Locks on files.
+    pub locks: &'a mut Locks,
+    /// Who it runs as.
+    pub user: &'a mut User,
+    /// The name of this thread.
+    name: &'a mut Option<String>,
 }
 
 impl Call<'_> {
     /// Where a path starts, for calls that take a descriptor with it.
     fn from(&self, descriptor: u64, path: &str) -> Result<Id, Errno> {
-        if descriptor as i32 == HERE || path.starts_with('/') {
+        if descriptor as i32 == HERE as i32 || path.starts_with('/') {
             Ok(self.files.current)
         } else {
             let id = self.files.node(descriptor).map_err(|e| match e {
@@ -487,7 +524,8 @@ impl Call<'_> {
         }
     }
 
-    fn find(&self, descriptor: u64, path: u64, follow: bool) -> Result<Id, Errno> {
+    /// What a path of the program leads to, from the directory of a descriptor.
+    pub fn find(&self, descriptor: u64, path: u64, follow: bool) -> Result<Id, Errno> {
         let path = self.memory.text(path)?;
         self.tree.find(self.from(descriptor, &path)?, &path, follow)
     }
@@ -496,11 +534,11 @@ impl Call<'_> {
         const EMPTY: u64 = 0x1000;
         const NO_FOLLOW: u64 = 0x100;
         if flags & EMPTY != 0 && (path == 0 || self.memory.text(path)?.is_empty()) {
-            if descriptor as i32 == HERE {
+            if descriptor as i32 == HERE as i32 {
                 return Ok(Facts::of(self.tree, self.files.current));
             }
             return Ok(match self.files.what(descriptor)? {
-                What::Node(id) => Facts::of(self.tree, id),
+                What::Node(id) | What::Text(id, _) => Facts::of(self.tree, id),
                 What::Socket(_) => Facts {
                     mode: 0o140_777,
                     ..Facts::standard()
@@ -554,6 +592,7 @@ impl Call<'_> {
         if self.tree.entries(directory)?.contains_key(name) {
             return Err(Errno::EXIST);
         }
+        self.tree.allow(directory, WRITE | RUN)?;
         self.tree.name(directory, name, id)?;
         Ok(0)
     }
@@ -584,6 +623,18 @@ impl Call<'_> {
     }
 
     fn change_owner(&mut self, id: Id, user: u64, group: u64) -> Answer {
+        if let Some(caller) = &self.tree.user {
+            let node = self.tree.node(id);
+            let same = |new: u64, old: u32| new as u32 == u32::MAX || new as u32 == old;
+            let own_group =
+                |g: u64| g as u32 == caller.effective.1 || caller.groups.contains(&(g as u32));
+            let may = node.user == caller.effective.0
+                && same(user, node.user)
+                && (same(group, node.group) || own_group(group));
+            if !may {
+                return Err(Errno::PERM);
+            }
+        }
         let node = self.tree.node_mut(id);
         for (place, value) in [(&mut node.user, user), (&mut node.group, group)] {
             // All ones: leave it as it is.
@@ -595,7 +646,7 @@ impl Call<'_> {
     }
 
     /// Reads or writes a list of buffers.
-    fn vector(
+    pub fn vector(
         &mut self,
         list: u64,
         count: u64,
@@ -668,7 +719,8 @@ impl Call<'_> {
         Ok(128)
     }
 
-    fn read(&mut self, descriptor: u64, to: u64, size: u64, at: Option<u64>) -> Answer {
+    /// Reads at `at`, or where it is.
+    pub fn read(&mut self, descriptor: u64, to: u64, size: u64, at: Option<u64>) -> Answer {
         match self.files.what(descriptor)? {
             What::Socket(_) if at.is_none() => return self.read_socket(descriptor, to, size),
             What::Signals(wanted) => return self.read_signals(wanted, descriptor, to, size),
@@ -678,7 +730,8 @@ impl Call<'_> {
         self.files.read(self.tree, descriptor, buffer, at)
     }
 
-    fn write(&mut self, descriptor: u64, from: u64, size: u64, at: Option<u64>) -> Answer {
+    /// Writes at `at`, or where it is.
+    pub fn write(&mut self, descriptor: u64, from: u64, size: u64, at: Option<u64>) -> Answer {
         if at.is_none() && matches!(self.files.what(descriptor)?, What::Socket(_)) {
             return self.write_socket(descriptor, from, size);
         }
@@ -777,6 +830,12 @@ impl Call<'_> {
                 .map(|()| 0),
             3 => self.files.flags(a[0]).map(u64::from),
             4 => self.files.set_flags(a[0], a[2] as u32).map(|()| 0),
+            5..=7 | 36..=38 => self.lock_part(a[0], a[1], a[2]),
+            // F_SETOWN, F_GETOWN; F_SETPIPE_SZ, F_GETPIPE_SZ; F_ADD_SEALS, F_GET_SEALS
+            8 | 1033 => Ok(0),
+            9 | 1034 => Ok(0),
+            1031 => Ok(a[2]),
+            1032 => Ok(crate::pipe::SIZE as u64),
             _ => Err(Errno::INVAL),
         }
     }
@@ -819,7 +878,6 @@ impl Call<'_> {
 
     #[allow(clippy::too_many_lines, reason = "a line or two for each call")]
     fn serve(&mut self, number: u64, a: [u64; 6]) -> Answer {
-        const HERE: u64 = self::HERE as u64;
         match number {
             0 => self.read(a[0], a[1], a[2], None),
             1 => self.write(a[0], a[1], a[2], None),
@@ -907,7 +965,21 @@ impl Call<'_> {
             }
             // prctl: the names of the threads, and little else that matters.
             157 => match a[0] {
-                15 | 4 | 38 | 23 | 36 | 1 => Ok(0),
+                15 => {
+                    let mut name = self.memory.text(a[1])?;
+                    while name.len() > 15 {
+                        name.pop();
+                    }
+                    *self.name = Some(name);
+                    Ok(0)
+                }
+                16 => {
+                    let name = self.name.clone().unwrap_or_default();
+                    let mut bytes = name.into_bytes();
+                    bytes.resize(16, 0);
+                    self.put(a[1], &bytes)
+                }
+                1 | 4 | 8 | 23 | 36 | 38 | 39 | 41 | 47 => Ok(0),
                 3 => Ok(1),
                 _ => Err(Errno::INVAL),
             },
@@ -965,10 +1037,21 @@ impl Call<'_> {
             19 => self.vector(a[1], a[2], |p, at, size| p.read(a[0], at, size, None)),
             20 => self.vector(a[1], a[2], |p, at, size| p.write(a[0], at, size, None)),
             // access, faccessat, faccessat2
-            21 => self.find(HERE, a[0], true).map(|_| 0),
-            269 | 439 => self.find(a[0], a[1], true).map(|_| 0),
-            // madvise, fsync, fdatasync, flock, fadvise64
-            28 | 74 | 75 | 73 | 221 => Ok(0),
+            21 | 269 | 439 => {
+                let (id, rights) = if number == 21 {
+                    (self.find(HERE, a[0], true)?, a[1])
+                } else {
+                    (self.find(a[0], a[1], true)?, a[2])
+                };
+                let rights = rights as u32 & 7;
+                if !self.user.may(self.tree.node(id), rights) {
+                    return Err(Errno::ACCES);
+                }
+                Ok(0)
+            }
+            73 => self.lock_whole(a[0], a[1]),
+            // madvise, fsync, fdatasync, fadvise64
+            28 | 74 | 75 | 221 => Ok(0),
             32 => self.files.copy(a[0], 0, false),
             33 => self.files.copy_to(self.tree, a[0], a[1], false),
             292 if a[0] == a[1] => Err(Errno::INVAL),
@@ -976,14 +1059,13 @@ impl Call<'_> {
                 let close = a[2] as u32 & CLOSE_ON_EXEC != 0;
                 self.files.copy_to(self.tree, a[0], a[1], close)
             }
-            // getuid, getgid, geteuid, getegid; getgroups
-            102 | 104 | 107 | 108 | 115 => Ok(0),
-            // setuid, setgid, set_robust_list
-            105 | 106 | 273 => Ok(0),
+            // set_robust_list
+            273 => Ok(0),
             63 => self.names(a[0]),
             72 => self.control(a),
             76 => {
                 let id = self.find(HERE, a[0], true)?;
+                self.tree.allow(id, WRITE)?;
                 files::resize(self.tree, id, a[1]).map(|()| 0)
             }
             77 => self.files.resize(self.tree, a[0], a[1]).map(|()| 0),
@@ -1023,6 +1105,24 @@ impl Call<'_> {
                 };
                 self.make(from, path, Some(Kind::Link(target)), 0)
             }
+            // mknod, mknodat
+            133 | 259 => {
+                let (from, path, mode) = match number {
+                    133 => (HERE, a[0], a[1]),
+                    _ => (a[0], a[1], a[2]),
+                };
+                let kind = match mode & 0o170_000 {
+                    0o010_000 => {
+                        let mut pipe = Pipe::new(SIZE, false);
+                        (pipe.readers, pipe.writers) = (0, 0);
+                        Kind::Fifo(common(pipe))
+                    }
+                    0 | 0o100_000 => Kind::File(Data::default()),
+                    0o140_000 => Kind::Socket,
+                    _ => return Err(Errno::PERM),
+                };
+                self.make(from, path, Some(kind), mode)
+            }
             89 => self.read_link(HERE, a[0], a[1], a[2]),
             267 => self.read_link(a[0], a[1], a[2], a[3]),
             // chmod, fchmod, fchmodat
@@ -1032,6 +1132,7 @@ impl Call<'_> {
                     91 => (self.files.node(a[0])?, a[1]),
                     _ => (self.find(a[0], a[1], true)?, a[2]),
                 };
+                self.tree.allow_owner(id)?;
                 self.tree.node_mut(id).mode = mode as u32 & 0o7777;
                 Ok(0)
             }
@@ -1090,7 +1191,11 @@ impl Call<'_> {
                 Ok(a[1])
             }
             _ => {
-                let found = self.net(number, a).or_else(|| self.ipc(number, a));
+                let found = self
+                    .net(number, a)
+                    .or_else(|| self.users(number, a))
+                    .or_else(|| self.more(number, a))
+                    .or_else(|| self.ipc(number, a));
                 found.unwrap_or(Err(Errno::NOSYS))
             }
         }

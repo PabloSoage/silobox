@@ -1,0 +1,881 @@
+//! `/proc`: files that tell about the processes and the system.
+//!
+//! What it has changes all the time, so nothing is there until a program looks. Then the call
+//! stops with `REFRESH`, the directory or the file is made as it is at that moment, and the call
+//! starts again.
+
+use std::arch::x86_64::__cpuid;
+use std::fmt::Write;
+use std::rc::Rc;
+
+use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::System::Threading::GetSystemTimes;
+
+use crate::calls::{clock_time, physical_memory};
+use crate::errno::Errno;
+use crate::files::{MOST, What};
+use crate::kernel::{Kernel, Process};
+use crate::pipe::key;
+use crate::processes;
+use crate::tree::{Id, Kind, Node, ROOT, Tree, now};
+
+/// What makes a node of the tree live.
+#[derive(Debug, Clone)]
+pub enum Live {
+    /// `/proc`.
+    Root,
+    /// The directory of a process.
+    Process(u32),
+    /// Its open files.
+    Descriptors(u32),
+    /// The same, with their position and flags.
+    DescriptorInfos(u32),
+    /// Its threads.
+    Threads(u32),
+    /// One of them.
+    Thread(u32, u32),
+    /// A file about a process and one of its threads.
+    About(Topic, u32, u32),
+    /// A file about the system.
+    System(Subject),
+    /// A link that does not need its name to be right.
+    To(Id),
+    /// The same, for what is not in the tree.
+    Open(What),
+}
+
+/// Files about a process.
+#[derive(Debug, Clone, Copy)]
+pub enum Topic {
+    Arguments,
+    Environment,
+    Name,
+    Stat,
+    MemoryStat,
+    Status,
+    Maps,
+    Limits,
+    Mounts,
+    MountInfo,
+    Groups,
+    Io,
+    /// The position and flags of an open file, whose number is in the place of the thread.
+    Descriptor,
+}
+
+/// Files about the system.
+#[derive(Debug, Clone, Copy)]
+pub enum Subject {
+    Processors,
+    Memory,
+    Stat,
+    Uptime,
+    Load,
+    Uuid,
+    Tcp(bool),
+    Udp(bool),
+    Unix,
+}
+
+/// What a process says about its program.
+#[derive(Debug, Clone, Default)]
+pub struct Info {
+    /// Path of the program.
+    pub path: String,
+    /// Its arguments.
+    pub arguments: Vec<String>,
+    /// Its environment.
+    pub environment: Vec<String>,
+    /// When the process started, in hundredths of a second.
+    pub started: u64,
+}
+
+impl Info {
+    fn name(&self) -> &str {
+        let name = self.path.rsplit('/').next().unwrap_or_default();
+        let end = (0..=name.len().min(15)).rev();
+        let end = end.into_iter().find(|&i| name.is_char_boundary(i));
+        &name[..end.unwrap_or(0)]
+    }
+}
+
+/// Hundredths of a second since the system started.
+pub fn ticks() -> u64 {
+    let (seconds, nanoseconds) = clock_time(1).unwrap_or_default();
+    seconds.cast_unsigned() * 100 + u64::from(nanoseconds) / 10_000_000
+}
+
+const ABOUT: &[(&str, Topic, u32)] = &[
+    ("cmdline", Topic::Arguments, 0o444),
+    ("environ", Topic::Environment, 0o400),
+    ("comm", Topic::Name, 0o644),
+    ("stat", Topic::Stat, 0o444),
+    ("statm", Topic::MemoryStat, 0o444),
+    ("status", Topic::Status, 0o444),
+    ("maps", Topic::Maps, 0o444),
+    ("limits", Topic::Limits, 0o444),
+    ("mounts", Topic::Mounts, 0o444),
+    ("mountinfo", Topic::MountInfo, 0o444),
+    ("cgroup", Topic::Groups, 0o444),
+    ("io", Topic::Io, 0o400),
+];
+
+const SYSTEM: &[(&str, Subject)] = &[
+    ("cpuinfo", Subject::Processors),
+    ("meminfo", Subject::Memory),
+    ("stat", Subject::Stat),
+    ("uptime", Subject::Uptime),
+    ("loadavg", Subject::Load),
+    ("net/tcp", Subject::Tcp(false)),
+    ("net/tcp6", Subject::Tcp(true)),
+    ("net/udp", Subject::Udp(false)),
+    ("net/udp6", Subject::Udp(true)),
+    ("net/unix", Subject::Unix),
+    ("sys/kernel/random/uuid", Subject::Uuid),
+];
+
+/// Files that always say the same.
+const FIXED: &[(&str, &str)] = &[
+    ("version", "Linux version 6.6.0 (silobox) #1 SMP silobox\n"),
+    ("cmdline", "\n"),
+    (
+        "filesystems",
+        "nodev\tproc\nnodev\ttmpfs\nnodev\toverlay\n\text4\n",
+    ),
+    ("swaps", "Filename\tType\t\tSize\tUsed\tPriority\n"),
+    (
+        "devices",
+        "Character devices:\n  1 mem\n  5 /dev/tty\n136 pts\n",
+    ),
+    ("partitions", "major minor  #blocks  name\n\n"),
+    ("modules", ""),
+    (
+        "net/dev",
+        "Inter-|   Receive                                                |  Transmit\n \
+         face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs \
+         drop fifo colls carrier compressed\n    lo:       0       0    0    0    0     0          \
+         0         0        0       0    0    0    0     0       0          0\n  eth0:       0       \
+         0    0    0    0     0          0         0        0       0    0    0    0     0       0          \
+         0\n",
+    ),
+    (
+        "net/route",
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+         eth0\t00000000\t01001EAC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+         eth0\t00001EAC\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n",
+    ),
+    (
+        "net/if_inet6",
+        "00000000000000000000000000000001 01 80 10 80       lo\n",
+    ),
+    ("sys/kernel/ostype", "Linux\n"),
+    ("sys/kernel/osrelease", "6.6.0\n"),
+    ("sys/kernel/version", "#1 SMP silobox\n"),
+    ("sys/kernel/pid_max", "4194304\n"),
+    ("sys/kernel/threads-max", "4096\n"),
+    ("sys/kernel/ngroups_max", "65536\n"),
+    ("sys/kernel/cap_last_cap", "40\n"),
+    ("sys/kernel/shmmax", "18446744073692774399\n"),
+    ("sys/kernel/shmall", "18446744073692774399\n"),
+    ("sys/kernel/shmmni", "4096\n"),
+    ("sys/kernel/sem", "32000\t1024000000\t500\t32000\n"),
+    ("sys/kernel/core_pattern", "core\n"),
+    ("sys/kernel/randomize_va_space", "2\n"),
+    ("sys/kernel/perf_event_paranoid", "4\n"),
+    ("sys/kernel/yama/ptrace_scope", "1\n"),
+    (
+        "sys/kernel/random/boot_id",
+        "6f0c5b1e-5d0f-4b0e-9d3b-73696c6f626f\n",
+    ),
+    ("sys/kernel/random/entropy_avail", "256\n"),
+    ("sys/vm/overcommit_memory", "1\n"),
+    ("sys/vm/overcommit_ratio", "50\n"),
+    ("sys/vm/max_map_count", "1048576\n"),
+    ("sys/vm/swappiness", "60\n"),
+    ("sys/vm/min_free_kbytes", "67584\n"),
+    ("sys/vm/mmap_min_addr", "65536\n"),
+    ("sys/vm/nr_hugepages", "0\n"),
+    ("sys/fs/file-max", "1048576\n"),
+    ("sys/fs/nr_open", "1048576\n"),
+    ("sys/fs/pipe-max-size", "1048576\n"),
+    ("sys/fs/inotify/max_user_watches", "524288\n"),
+    ("sys/fs/inotify/max_user_instances", "1024\n"),
+    ("sys/net/core/somaxconn", "4096\n"),
+    ("sys/net/core/rmem_max", "212992\n"),
+    ("sys/net/core/wmem_max", "212992\n"),
+    ("sys/net/ipv4/ip_local_port_range", "32768\t60999\n"),
+    ("sys/net/ipv4/ip_unprivileged_port_start", "0\n"),
+    ("sys/net/ipv4/tcp_max_syn_backlog", "4096\n"),
+    ("sys/net/ipv4/tcp_keepalive_time", "7200\n"),
+    ("sys/net/ipv4/tcp_rmem", "4096\t131072\t6291456\n"),
+    ("sys/net/ipv4/tcp_wmem", "4096\t16384\t4194304\n"),
+    ("sys/net/ipv6/conf/all/disable_ipv6", "0\n"),
+];
+
+fn file(live: Live, mode: u32) -> Node {
+    Node {
+        live: Some(live),
+        ..Node::new(Kind::File(Vec::new().into()), mode)
+    }
+}
+
+fn directory(live: Live) -> Node {
+    Node {
+        live: Some(live),
+        ..Node::new(
+            Kind::Directory(std::collections::BTreeMap::new(), ROOT),
+            0o555,
+        )
+    }
+}
+
+fn link(target: String, live: Option<Live>) -> Node {
+    Node {
+        live,
+        ..Node::new(Kind::Link(target), 0o777)
+    }
+}
+
+impl Tree {
+    /// Adds a file and the directories that it needs.
+    pub fn put_at(&mut self, from: Id, path: &str, node: Node) -> Result<Id, Errno> {
+        let mut at = from;
+        let mut left = path.split('/').peekable();
+        while let Some(part) = left.next() {
+            if left.peek().is_none() {
+                return self.add(at, part, node);
+            }
+            let found = self.entries(at)?.get(part).copied();
+            at = match found {
+                Some(id) => id,
+                None => self.add(at, part, Node::new(self.directory(at), 0o755))?,
+            };
+        }
+        Err(Errno::INVAL)
+    }
+
+    /// Adds `/proc`, and the little of `/sys` that programs ask for.
+    pub fn add_proc(&mut self) -> Result<(), String> {
+        let bad = |e: Errno| format!("/proc cannot be made: {e:?}");
+        let mut add = || -> Result<(), Errno> {
+            let root = self.put_at(ROOT, "proc", Node::new(self.directory(ROOT), 0o555))?;
+            for (path, text) in FIXED {
+                let node = Node::new(Kind::File(text.as_bytes().to_vec().into()), 0o444);
+                self.put_at(root, path, node)?;
+            }
+            for &(path, subject) in SYSTEM {
+                self.put_at(root, path, file(Live::System(subject), 0o444))?;
+            }
+            self.add(root, "mounts", link("self/mounts".into(), None))?;
+            self.node_mut(root).live = Some(Live::Root);
+            let last = std::thread::available_parallelism().map_or(1, |n| n.get()) - 1;
+            for path in ["online", "possible", "present"] {
+                let text = if last == 0 {
+                    "0\n".to_owned()
+                } else {
+                    format!("0-{last}\n")
+                };
+                let node = Node::new(Kind::File(text.into_bytes().into()), 0o444);
+                self.put_at(ROOT, &format!("sys/devices/system/cpu/{path}"), node)?;
+            }
+            for (path, text) in [
+                (
+                    "sys/kernel/mm/transparent_hugepage/enabled",
+                    "always madvise [never]\n",
+                ),
+                (
+                    "sys/kernel/mm/transparent_hugepage/hpage_pmd_size",
+                    "2097152\n",
+                ),
+                ("sys/class/net/lo/mtu", "65536\n"),
+                ("sys/class/net/eth0/mtu", "1500\n"),
+                ("sys/class/net/eth0/operstate", "up\n"),
+            ] {
+                let node = Node::new(Kind::File(text.as_bytes().to_vec().into()), 0o444);
+                self.put_at(ROOT, path, node)?;
+            }
+            Ok(())
+        };
+        add().map_err(bad)
+    }
+
+    /// The path of anything, for people to read.
+    pub fn path_of(&self, id: Id) -> String {
+        let node = self.node(id);
+        if matches!(node.kind, Kind::Directory(..)) {
+            return self.path(id);
+        }
+        let above = self.path(node.above);
+        let above = above.trim_end_matches('/');
+        let name = self
+            .entries_as_they_are(node.above)
+            .and_then(|all| all.iter().find(|(_, other)| **other == id));
+        match name {
+            Some((name, _)) => format!("{above}/{name}"),
+            None => format!("{above}/{id} (deleted)"),
+        }
+    }
+}
+
+impl Kernel {
+    /// Tries something again after making what it needs of `/proc`.
+    pub fn retry<T>(
+        &mut self,
+        mut f: impl FnMut(&mut Self) -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        loop {
+            match f(self) {
+                Err(Errno::REFRESH) => {}
+                other => {
+                    if !self.tree.fresh.is_empty() {
+                        self.tree.fresh.clear();
+                    }
+                    return other;
+                }
+            }
+            let Some(id) = self.tree.wanted.take() else {
+                return Err(Errno::IO);
+            };
+            self.refresh(id);
+            self.tree.fresh.push(id);
+        }
+    }
+
+    /// Makes a directory or a file of `/proc` be as things are now.
+    fn refresh(&mut self, id: Id) {
+        let Some(live) = self.tree.node(id).live.clone() else {
+            return;
+        };
+        match live {
+            Live::Root => self.refresh_root(id),
+            Live::Process(number) => self.refresh_process(id, number),
+            Live::Descriptors(number) => self.refresh_descriptors(id, number, false),
+            Live::DescriptorInfos(number) => self.refresh_descriptors(id, number, true),
+            Live::Threads(number) => {
+                let threads: Vec<_> = match self.processes.get(&number) {
+                    Some(process) => process.threads.keys().copied().collect(),
+                    None => Vec::new(),
+                };
+                let old: Vec<_> = self.tree.live_names(id);
+                for name in old {
+                    if name.parse().is_ok_and(|n| !threads.contains(&n)) {
+                        self.tree.take_live(id, &name);
+                    }
+                }
+                for thread in threads {
+                    if self.tree.has_live(id, &thread.to_string()) {
+                        continue;
+                    }
+                    let new = directory(Live::Thread(number, thread));
+                    if let Ok(new) = self.tree.add_live(id, &thread.to_string(), new) {
+                        for &(name, topic, mode) in ABOUT {
+                            let node = file(Live::About(topic, number, thread), mode);
+                            let _ = self.tree.add_live(new, name, node);
+                        }
+                    }
+                }
+            }
+            Live::About(topic, number, thread) => {
+                let text = self
+                    .processes
+                    .get(&number)
+                    .map(|p| self.about(p, topic, number, thread));
+                self.tree.set_text(id, text.unwrap_or_default());
+            }
+            Live::System(subject) => {
+                let text = self.system(subject);
+                self.tree.set_text(id, text.into_bytes());
+            }
+            Live::Thread(..) | Live::To(_) | Live::Open(_) => {}
+        }
+    }
+
+    fn refresh_root(&mut self, id: Id) {
+        for name in self.tree.live_names(id) {
+            if name
+                .parse()
+                .is_ok_and(|n: u32| !self.processes.contains_key(&n))
+            {
+                self.tree.take_live(id, &name);
+            }
+        }
+        let mine = processes::current();
+        let thread = processes::thread();
+        let links = [
+            ("self", mine.to_string()),
+            ("thread-self", format!("{mine}/task/{thread}")),
+        ];
+        for (name, target) in links {
+            let _ = self.tree.add_live(id, name, link(target, None));
+        }
+        for &number in self.processes.keys() {
+            let name = number.to_string();
+            if self.tree.has_live(id, &name) {
+                continue;
+            }
+            let Ok(new) = self
+                .tree
+                .add_live(id, &name, directory(Live::Process(number)))
+            else {
+                return;
+            };
+            for &(name, topic, mode) in ABOUT {
+                let node = file(Live::About(topic, number, number), mode);
+                let _ = self.tree.add_live(new, name, node);
+            }
+            for (name, live) in [
+                ("fd", Live::Descriptors(number)),
+                ("fdinfo", Live::DescriptorInfos(number)),
+                ("task", Live::Threads(number)),
+            ] {
+                let _ = self.tree.add_live(new, name, directory(live));
+            }
+            for (name, text) in [
+                ("oom_score_adj", "0\n"),
+                ("oom_score", "0\n"),
+                ("loginuid", "4294967295"),
+                ("setgroups", "allow\n"),
+                ("uid_map", "         0          0 4294967295\n"),
+                ("gid_map", "         0          0 4294967295\n"),
+            ] {
+                let node = Node::new(Kind::File(text.as_bytes().to_vec().into()), 0o644);
+                let _ = self.tree.add_live(new, name, node);
+            }
+            let net = link("../net".into(), None);
+            let _ = self.tree.add_live(new, "net", net);
+        }
+    }
+
+    fn refresh_process(&mut self, id: Id, number: u32) {
+        let Some(process) = self.processes.get(&number) else {
+            return;
+        };
+        if process.ended.is_some() {
+            return;
+        }
+        let current = process.files.current;
+        let path = process.info.path.clone();
+        let program = self.tree.find(ROOT, &path, true).ok();
+        let here = self.tree.path(current);
+        for (name, target, to) in [
+            ("exe", path, program),
+            ("cwd", here, Some(current)),
+            ("root", "/".to_owned(), Some(ROOT)),
+        ] {
+            let node = link(target, to.map(Live::To));
+            let _ = self.tree.add_live(id, name, node);
+        }
+    }
+
+    fn refresh_descriptors(&mut self, id: Id, number: u32, infos: bool) {
+        for name in self.tree.live_names(id) {
+            self.tree.take_live(id, &name);
+        }
+        let Some(process) = self.processes.get(&number) else {
+            return;
+        };
+        for (number_of_file, what) in process.files.all() {
+            let node = if infos {
+                let topic = Topic::Descriptor;
+                file(Live::About(topic, number, number_of_file as u32), 0o444)
+            } else {
+                let (target, live) = match what {
+                    What::Node(id) | What::Text(id, _) => (self.tree.path_of(id), Live::To(id)),
+                    other => (name_of(&other), Live::Open(other)),
+                };
+                link(target, Some(live))
+            };
+            let _ = self.tree.add_live(id, &number_of_file.to_string(), node);
+        }
+    }
+
+    #[allow(clippy::too_many_lines, reason = "one format after another")]
+    fn about(&self, process: &Process, topic: Topic, number: u32, thread: u32) -> Vec<u8> {
+        let info = &process.info;
+        let ended = process.ended.is_some();
+        let named = process.threads.get(&thread).and_then(|t| t.name.as_deref());
+        let name = named.unwrap_or_else(|| info.name());
+        let waits = process.threads.values().all(|t| !t.waits.is_empty());
+        let state = match (ended, waits) {
+            (true, _) => 'Z',
+            (false, true) => 'S',
+            (false, false) => 'R',
+        };
+        let (all, resident) = process.memory.size();
+        let mut out = String::new();
+        // Writing in a string does not fail.
+        let _ = match topic {
+            Topic::Arguments | Topic::Environment => {
+                let list = if matches!(topic, Topic::Arguments) {
+                    &info.arguments
+                } else {
+                    &info.environment
+                };
+                for text in list.iter().filter(|_| !ended) {
+                    out.push_str(text);
+                    out.push('\0');
+                }
+                Ok(())
+            }
+            Topic::Name => writeln!(out, "{name}"),
+            Topic::Stat => {
+                let count = process.threads.len();
+                let (parent, group, session) = (process.parent, process.group, process.session);
+                let started = info.started;
+                let pages = resident >> 12;
+                writeln!(
+                    out,
+                    "{thread} ({name}) {state} {parent} {group} {session} 0 -1 4194304 0 0 0 0 0 0 0 \
+                     0 20 0 {count} 0 {started} {all} {pages} 18446744073709551615 1 1 0 0 0 0 0 0 0 \
+                     0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+                )
+            }
+            Topic::MemoryStat => {
+                let (all, resident) = (all >> 12, resident >> 12);
+                writeln!(out, "{all} {resident} 0 0 0 {resident} 0")
+            }
+            Topic::Status => {
+                let user = &process.user;
+                let groups: Vec<_> = user.groups.iter().map(u32::to_string).collect();
+                let mask = process.threads.get(&thread).map(|t| &t.mask);
+                let blocked = mask.map_or(0, |m| m.blocked);
+                let (ignored, caught) = process.signals.sets();
+                let state_name = match state {
+                    'Z' => "zombie",
+                    'S' => "sleeping",
+                    _ => "running",
+                };
+                let capabilities = if user.effective.0 == 0 {
+                    "000001ffffffffff"
+                } else {
+                    "0000000000000000"
+                };
+                let (u, g) = (&user.real.0, &user.real.1);
+                let (eu, eg) = (&user.effective.0, &user.effective.1);
+                let (su, sg) = (&user.saved.0, &user.saved.1);
+                writeln!(
+                    out,
+                    "Name:\t{name}\nUmask:\t{:04o}\nState:\t{state} ({state_name})\n\
+                     Tgid:\t{number}\nNgid:\t0\nPid:\t{thread}\nPPid:\t{}\nTracerPid:\t0\n\
+                     Uid:\t{u}\t{eu}\t{su}\t{eu}\nGid:\t{g}\t{eg}\t{sg}\t{eg}\nFDSize:\t64\n\
+                     Groups:\t{}\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmLck:\t       0 kB\n\
+                     VmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nVmData:\t{:8} kB\nVmStk:\t    8192 kB\n\
+                     VmSwap:\t       0 kB\nThreads:\t{}\nSigQ:\t0/4096\n\
+                     SigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n\
+                     SigBlk:\t{blocked:016x}\nSigIgn:\t{ignored:016x}\nSigCgt:\t{caught:016x}\n\
+                     CapInh:\t0000000000000000\nCapPrm:\t{capabilities}\nCapEff:\t{capabilities}\n\
+                     CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\n\
+                     Seccomp:\t0\nCpus_allowed_list:\t0-{}\nvoluntary_ctxt_switches:\t0\n\
+                     nonvoluntary_ctxt_switches:\t0",
+                    process.files.mask,
+                    process.parent,
+                    groups.join(" "),
+                    all >> 10,
+                    all >> 10,
+                    resident >> 10,
+                    resident >> 10,
+                    resident >> 10,
+                    process.threads.len(),
+                    processors() - 1,
+                )
+            }
+            Topic::Maps => {
+                for (range, rights, note) in process.memory.regions() {
+                    let may = |bit: u32, letter| if rights & bit != 0 { letter } else { '-' };
+                    let line = format!(
+                        "{:x}-{:x} {}{}{}{} 00000000 00:00 0 ",
+                        range.start,
+                        range.end,
+                        may(1, 'r'),
+                        may(2, 'w'),
+                        may(4, 'x'),
+                        if note == "shared" { 's' } else { 'p' }
+                    );
+                    if note.starts_with('[') {
+                        let _ = writeln!(out, "{line:<73}{note}");
+                    } else {
+                        let _ = writeln!(out, "{line}");
+                    }
+                }
+                Ok(())
+            }
+            Topic::Limits => {
+                let _ = writeln!(
+                    out,
+                    "Limit                     Soft Limit           Hard Limit           Units     "
+                );
+                for (name, limit, unit) in [
+                    ("Max cpu time", None, "seconds"),
+                    ("Max file size", None, "bytes"),
+                    ("Max data size", None, "bytes"),
+                    ("Max stack size", Some(8 << 20), "bytes"),
+                    ("Max core file size", Some(0), "bytes"),
+                    ("Max resident set", None, "bytes"),
+                    ("Max processes", None, "processes"),
+                    ("Max open files", Some(MOST), "files"),
+                    ("Max locked memory", None, "bytes"),
+                    ("Max address space", None, "bytes"),
+                ] {
+                    let limit = limit.map_or("unlimited".to_owned(), |l| l.to_string());
+                    let _ = writeln!(out, "{name:<26}{limit:<21}{limit:<21}{unit:<10}");
+                }
+                Ok(())
+            }
+            Topic::Mounts => {
+                for (kind, at, options) in MOUNTS {
+                    let _ = writeln!(out, "{kind} {at} {kind} {options} 0 0");
+                }
+                Ok(())
+            }
+            Topic::MountInfo => {
+                for (i, (kind, at, options)) in MOUNTS.iter().enumerate() {
+                    let parent = if i == 0 { 1 } else { 100 };
+                    let number = 100 + i;
+                    let _ = writeln!(
+                        out,
+                        "{number} {parent} 0:{number} / {at} {options} - {kind} {kind} {options}"
+                    );
+                }
+                Ok(())
+            }
+            Topic::Groups => writeln!(out, "0::/"),
+            Topic::Io => writeln!(
+                out,
+                "rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: 0\nwrite_bytes: 0\n\
+                 cancelled_write_bytes: 0"
+            ),
+            Topic::Descriptor => {
+                let (offset, flags) = process.files.position(u64::from(thread));
+                writeln!(out, "pos:\t{offset}\nflags:\t0{flags:o}\nmnt_id:\t100")
+            }
+        };
+        out.into_bytes()
+    }
+
+    fn system(&self, subject: Subject) -> String {
+        let mut out = String::new();
+        let _ = match subject {
+            Subject::Processors => {
+                let brand = brand();
+                let count = processors();
+                let leaf = __cpuid(1);
+                let family = (leaf.eax >> 8 & 15) + (leaf.eax >> 20 & 255);
+                let model = leaf.eax >> 4 & 15 | (leaf.eax >> 16 & 15) << 4;
+                let vendor = __cpuid(0);
+                let vendor: Vec<u8> = [vendor.ebx, vendor.edx, vendor.ecx]
+                    .iter()
+                    .flat_map(|r| r.to_le_bytes())
+                    .collect();
+                let vendor = String::from_utf8_lossy(&vendor);
+                for i in 0..count {
+                    let _ = writeln!(
+                        out,
+                        "processor\t: {i}\nvendor_id\t: {vendor}\ncpu family\t: {family}\n\
+                         model\t\t: {model}\nmodel name\t: {brand}\nstepping\t: {}\n\
+                         cpu MHz\t\t: 3000.000\ncache size\t: 1024 KB\nphysical id\t: 0\n\
+                         siblings\t: {count}\ncore id\t\t: {i}\ncpu cores\t: {count}\n\
+                         fpu\t\t: yes\nwp\t\t: yes\nflags\t\t: {}\nbogomips\t: 6000.00\n\
+                         clflush size\t: 64\ncache_alignment\t: 64\n\
+                         address sizes\t: 48 bits physical, 48 bits virtual\n",
+                        leaf.eax & 15,
+                        flags()
+                    );
+                }
+                Ok(())
+            }
+            Subject::Memory => {
+                let (total, free) = physical_memory();
+                let (total, free) = (total >> 10, free >> 10);
+                writeln!(
+                    out,
+                    "MemTotal:       {total:8} kB\nMemFree:        {free:8} kB\n\
+                     MemAvailable:   {free:8} kB\nBuffers:               0 kB\n\
+                     Cached:                0 kB\nSwapCached:            0 kB\n\
+                     Active:                0 kB\nInactive:              0 kB\n\
+                     SwapTotal:             0 kB\nSwapFree:              0 kB\n\
+                     Dirty:                 0 kB\nShmem:                 0 kB\n\
+                     Slab:                  0 kB\nCommitLimit:    {total:8} kB\n\
+                     Committed_AS:          0 kB\nHugePages_Total:       0\n\
+                     HugePages_Free:        0\nHugepagesize:       2048 kB"
+                )
+            }
+            Subject::Stat => {
+                let (idle, kernel, user) = times();
+                let count = processors() as u64;
+                let _ = writeln!(out, "cpu  {user} 0 {kernel} {idle} 0 0 0 0 0 0");
+                for i in 0..count {
+                    let (u, k, n) = (user / count, kernel / count, idle / count);
+                    let _ = writeln!(out, "cpu{i} {u} 0 {k} {n} 0 0 0 0 0 0");
+                }
+                let started = now().0 - (ticks() / 100).cast_signed();
+                let total = self.last;
+                writeln!(
+                    out,
+                    "intr 0\nctxt 0\nbtime {started}\nprocesses {total}\nprocs_running 1\n\
+                     procs_blocked 0"
+                )
+            }
+            Subject::Uptime => {
+                let up = ticks();
+                let idle = times().0;
+                writeln!(
+                    out,
+                    "{}.{:02} {}.{:02}",
+                    up / 100,
+                    up % 100,
+                    idle / 100,
+                    idle % 100
+                )
+            }
+            Subject::Load => {
+                let count = self.processes.len();
+                writeln!(out, "0.00 0.00 0.00 1/{count} {}", self.last)
+            }
+            Subject::Uuid => {
+                let mut b = [0_u8; 16];
+                let _ = crate::files::random(&mut b);
+                b[6] = b[6] & 15 | 0x40;
+                b[8] = b[8] & 0x3f | 0x80;
+                for (i, byte) in b.iter().enumerate() {
+                    if matches!(i, 4 | 6 | 8 | 10) {
+                        out.push('-');
+                    }
+                    let _ = write!(out, "{byte:02x}");
+                }
+                writeln!(out)
+            }
+            Subject::Tcp(six) => {
+                out = self.net.table(true, six);
+                Ok(())
+            }
+            Subject::Udp(six) => {
+                out = self.net.table(false, six);
+                Ok(())
+            }
+            Subject::Unix => {
+                out = self.net.names_table();
+                Ok(())
+            }
+        };
+        out
+    }
+}
+
+/// What seems to be mounted: kind, place and options.
+const MOUNTS: &[(&str, &str, &str)] = &[
+    ("overlay", "/", "rw,relatime"),
+    ("proc", "/proc", "rw,nosuid,nodev,noexec,relatime"),
+    ("tmpfs", "/dev", "rw,nosuid,mode=755"),
+    ("devpts", "/dev/pts", "rw,nosuid,noexec,relatime,mode=620"),
+    ("sysfs", "/sys", "ro,nosuid,nodev,noexec,relatime"),
+    ("tmpfs", "/dev/shm", "rw,nosuid,nodev,noexec,relatime"),
+];
+
+fn name_of(what: &What) -> String {
+    let number = |k| match k {
+        crate::kernel::Key::Pipe(address) => address >> 4 & 0xffff_ffff,
+        _ => 0,
+    };
+    match what {
+        What::Reader(pipe) | What::Writer(pipe) => format!("pipe:[{}]", number(key(pipe))),
+        What::Socket(socket) => format!("socket:[{}]", number(key(socket))),
+        What::Standard(which) => format!("pipe:[{}]", which & 0xffff),
+        What::Counter(_) => "anon_inode:[eventfd]".into(),
+        What::Timer(_) => "anon_inode:[timerfd]".into(),
+        What::Signals(_) => "anon_inode:[signalfd]".into(),
+        What::List(_) => "anon_inode:[eventpoll]".into(),
+        What::Never => "anon_inode:inotify".into(),
+        What::Node(_) | What::Text(..) => String::new(),
+    }
+}
+
+/// How many processors there are.
+pub fn processors() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+fn brand() -> String {
+    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+        return "unknown".into();
+    }
+    let bytes: Vec<u8> = (0x8000_0002_u32..=0x8000_0004)
+        .map(__cpuid)
+        .flat_map(|r| [r.eax, r.ebx, r.ecx, r.edx])
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let text = String::from_utf8_lossy(&bytes);
+    text.trim_matches(|c: char| c == '\0' || c == ' ')
+        .to_owned()
+}
+
+fn flags() -> String {
+    let (one, seven, more) = (
+        __cpuid(1),
+        std::arch::x86_64::__cpuid_count(7, 0),
+        __cpuid(0x8000_0001),
+    );
+    let mut out = "fpu".to_owned();
+    for (register, bit, name) in [
+        (one.edx, 4, "tsc"),
+        (one.edx, 8, "cx8"),
+        (one.edx, 15, "cmov"),
+        (one.edx, 23, "mmx"),
+        (one.edx, 24, "fxsr"),
+        (one.edx, 25, "sse"),
+        (one.edx, 26, "sse2"),
+        (one.edx, 28, "ht"),
+        (more.edx, 11, "syscall"),
+        (more.edx, 20, "nx"),
+        (more.edx, 27, "rdtscp"),
+        (more.edx, 29, "lm"),
+        (one.ecx, 0, "pni"),
+        (one.ecx, 1, "pclmulqdq"),
+        (one.ecx, 9, "ssse3"),
+        (one.ecx, 12, "fma"),
+        (one.ecx, 13, "cx16"),
+        (one.ecx, 19, "sse4_1"),
+        (one.ecx, 20, "sse4_2"),
+        (one.ecx, 22, "movbe"),
+        (one.ecx, 23, "popcnt"),
+        (one.ecx, 25, "aes"),
+        (one.ecx, 26, "xsave"),
+        (one.ecx, 28, "avx"),
+        (one.ecx, 29, "f16c"),
+        (one.ecx, 30, "rdrand"),
+        (more.ecx, 0, "lahf_lm"),
+        (more.ecx, 5, "abm"),
+        (seven.ebx, 0, "fsgsbase"),
+        (seven.ebx, 3, "bmi1"),
+        (seven.ebx, 5, "avx2"),
+        (seven.ebx, 8, "bmi2"),
+        (seven.ebx, 9, "erms"),
+        (seven.ebx, 16, "avx512f"),
+        (seven.ebx, 17, "avx512dq"),
+        (seven.ebx, 18, "rdseed"),
+        (seven.ebx, 19, "adx"),
+        (seven.ebx, 29, "sha_ni"),
+        (seven.ebx, 30, "avx512bw"),
+        (seven.ebx, 31, "avx512vl"),
+    ] {
+        if register >> bit & 1 != 0 {
+            out.push(' ');
+            out.push_str(name);
+        }
+    }
+    out
+}
+
+/// Hundredths of a second that the processors have been idle, in the kernel and in programs.
+fn times() -> (u64, u64, u64) {
+    let mut all = [FILETIME::default(); 3];
+    let [idle, kernel, user] = &mut all;
+    // SAFETY: writes on three structures.
+    unsafe { GetSystemTimes(idle, kernel, user) };
+    let [idle, kernel, user] =
+        all.map(|t| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 100_000);
+    // Windows counts the idle time as of the kernel too.
+    (idle, kernel.saturating_sub(idle), user)
+}
+
+/// The text of a live file.
+pub type Text = Rc<Vec<u8>>;

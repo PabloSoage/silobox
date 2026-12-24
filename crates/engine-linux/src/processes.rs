@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ptr::null_mut;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -25,8 +26,9 @@ use crate::memory::{Memory, Snapshot};
 use crate::shared::{self, SLOTS, kernel};
 use crate::signals::{ALARM, Info, Next, PIPE, RAX, Signals, State};
 use crate::thread::{Block, Registers};
-use crate::tree::{Kind, Tree};
-use crate::{Answer, elf, futex, memory, rewrite, thread};
+use crate::tree::{Kind, ROOT, Tree};
+use crate::users::RUN;
+use crate::{Answer, elf, futex, memory, proc, rewrite, thread};
 
 /// The slot of this process.
 static SLOT: AtomicUsize = AtomicUsize::new(0);
@@ -323,6 +325,11 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             memory: p.memory.clone(),
             files: p.files.fork(),
             signals: p.signals.fork(),
+            user: p.user.clone(),
+            info: Rc::new(proc::Info {
+                started: proc::ticks(),
+                ..(*p.info).clone()
+            }),
             parent: current(),
             group: p.group,
             session: p.session,
@@ -395,6 +402,8 @@ fn lend(block: &mut Block, stack: u64, pointer: Option<u64>) -> u64 {
                 memory: p.memory.clone(),
                 files: p.files.fork(),
                 signals: p.signals.fork(),
+                user: p.user.clone(),
+                info: p.info.clone(),
                 parent,
                 group: p.group,
                 session: p.session,
@@ -628,6 +637,7 @@ fn resolve(
         let Kind::File(contents) = &node.kind else {
             return Err(Errno::ACCES);
         };
+        tree.allow(id, RUN)?;
         if node.mode & 0o111 == 0 {
             return Err(Errno::ACCES);
         }
@@ -660,41 +670,79 @@ fn resolve(
 
 /// Changes the program of this process. Returns the registers to start with.
 pub fn exec(path: &str, arguments: &[String], environment: &[String]) -> Result<Registers, Errno> {
-    kernel(|k| {
-        let (tree, codes) = (&k.tree, &mut k.codes);
-        let Some(process) = k.processes.get_mut(&current()) else {
-            return Err(Errno::SRCH);
-        };
-        let mut arguments = arguments.to_vec();
-        let path = resolve(tree, process.files.current, path, &mut arguments)?;
-        // Mistakes in the file are to be found while the old program is still there.
-        elf::check(tree, &path)?;
-        process.memory.clear()?;
-        rewrite::set_traps(&[]);
-        let start = elf::load(
-            &mut process.memory,
-            codes,
-            tree,
-            &path,
-            &arguments,
-            environment,
-        );
-        let Ok(start) = start else {
-            // There is nothing to go back to.
-            process.signals.kill();
-            return Err(Errno::NOMEM);
-        };
-        process.signals.exec();
-        process.files.exec(&mut k.tree);
-        let mut keys = std::mem::take(&mut process.files.wakes);
-        keys.push(Key::Released(current()));
-        k.wake(&keys);
-        Ok(Registers {
-            rcx: start.entry,
-            rsp: start.stack,
-            ..Registers::default()
-        })
+    kernel(|k| k.retry(|k| exec_in(k, path, arguments, environment)))
+}
+
+fn exec_in(
+    k: &mut Kernel,
+    path: &str,
+    arguments: &[String],
+    environment: &[String],
+) -> Result<Registers, Errno> {
+    set_user(k);
+    let (tree, codes) = (&k.tree, &mut k.codes);
+    let Some(process) = k.processes.get_mut(&current()) else {
+        return Err(Errno::SRCH);
+    };
+    let mut arguments = arguments.to_vec();
+    let path = resolve(tree, process.files.current, path, &mut arguments)?;
+    // Mistakes in the file are to be found while the old program is still there.
+    elf::check(tree, &path)?;
+    // From here on nothing of `/proc` is needed, so this is not going to be done twice.
+    process.memory.clear()?;
+    let program = tree.node(tree.find(ROOT, &path, true)?);
+    if program.mode & 0o4000 != 0 {
+        process.user.effective.0 = program.user;
+    }
+    if program.mode & 0o2000 != 0 {
+        process.user.effective.1 = program.group;
+    }
+    process.user.saved = process.user.effective;
+    rewrite::set_traps(&[]);
+    let start = elf::load(
+        &mut process.memory,
+        codes,
+        tree,
+        &path,
+        &arguments,
+        environment,
+        &process.user,
+    );
+    let Ok(start) = start else {
+        // There is nothing to go back to.
+        process.signals.kill();
+        return Err(Errno::NOMEM);
+    };
+    process.info = Rc::new(proc::Info {
+        path,
+        arguments,
+        environment: environment.to_vec(),
+        started: process.info.started,
+    });
+    for thread in process.threads.values_mut() {
+        thread.name = None;
+    }
+    process.signals.exec();
+    process.files.exec(&mut k.tree);
+    let mut keys = std::mem::take(&mut process.files.wakes);
+    keys.push(Key::Released(current()));
+    let released = std::mem::take(&mut process.files.released);
+    keys.extend(k.unlock(released));
+    k.wake(&keys);
+    Ok(Registers {
+        rcx: start.entry,
+        rsp: start.stack,
+        ..Registers::default()
     })
+}
+
+/// Says who makes the current call, for the files to know.
+pub fn set_user(k: &mut Kernel) {
+    let user = k.processes.get(&current()).map(|p| &p.user);
+    let user = user.filter(|u| u.effective.0 != 0);
+    if user.is_some() || k.tree.user.is_some() {
+        k.tree.user = user.cloned();
+    }
 }
 
 /// `execve`.
@@ -733,9 +781,12 @@ fn exec_elsewhere(
     environment: &[String],
 ) -> Answer {
     kernel(|k| {
-        let from = me(k, |p| p.files.current);
-        let program = resolve(&k.tree, from, path, &mut arguments.to_vec())?;
-        elf::check(&k.tree, &program)
+        k.retry(|k| {
+            set_user(k);
+            let from = me(k, |p| p.files.current);
+            let program = resolve(&k.tree, from, path, &mut arguments.to_vec())?;
+            elf::check(&k.tree, &program)
+        })
     })?;
     let slot = take_worker()?;
     let guest = is_guest();

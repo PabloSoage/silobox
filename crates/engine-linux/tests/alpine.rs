@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::process::{Command, ExitCode};
 
-use silobox_engine_linux::{Program, Tree, WORKER, add_host_files, run, worker};
+use silobox_engine_linux::{Program, Tree, User, WORKER, add_host_files, run, worker};
 
 /// Each container needs a process of its own: this same one, started again.
 fn guest(path: &str, arguments: Vec<String>) -> Result<i32, String> {
@@ -15,6 +15,8 @@ fn guest(path: &str, arguments: Vec<String>) -> Result<i32, String> {
             "PATH=/bin:/usr/bin:/sbin:/usr/sbin".into(),
             "HOME=/root".into(),
         ],
+        user: User::default(),
+        directory: String::new(),
         ports: std::env::var("SILOBOX_PORT")
             .ok()
             .and_then(|p| p.parse().ok())
@@ -27,6 +29,7 @@ fn guest(path: &str, arguments: Vec<String>) -> Result<i32, String> {
         tree.add_tar(flate2::read::GzDecoder::new(file))
             .map_err(|e| e.to_string())?;
         tree.add_devices()?;
+        tree.add_proc()?;
         add_host_files(tree, "silobox")?;
         // To try other programs by hand: a tar with more files.
         if let Ok(more) = std::env::var("SILOBOX_MORE") {

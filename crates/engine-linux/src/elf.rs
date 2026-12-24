@@ -9,6 +9,7 @@ use crate::files::random;
 use crate::memory::{Memory, PAGE, Rights};
 use crate::rewrite::Codes;
 use crate::tree::{Kind, ROOT, Tree};
+use crate::users::User;
 
 const STACK: u64 = 8 << 20;
 const FILE_HEADER: usize = 64;
@@ -174,6 +175,7 @@ pub fn load(
     path: &str,
     arguments: &[String],
     environment: &[String],
+    user: &User,
 ) -> Result<Start, Errno> {
     let file = contents(tree, path)?;
     let elf = read(file)?;
@@ -229,15 +231,15 @@ pub fn load(
         (8, 0),
         (9, own_entry),
         // User and group, real and effective.
-        (11, 0),
-        (12, 0),
-        (13, 0),
-        (14, 0),
+        (11, user.real.0.into()),
+        (12, user.effective.0.into()),
+        (13, user.real.1.into()),
+        (14, user.effective.1.into()),
         (15, platform),
         // What the processor can do, and ticks per second.
         (16, u64::from(__cpuid(1).edx)),
         (17, 100),
-        (23, 0),
+        (23, u64::from(user.real != user.effective)),
         (25, seed),
         (31, path),
         (0, 0),

@@ -35,9 +35,12 @@ pub const SLOTS: usize = 256;
 /// Most threads that can wait at once. The first events are the ones of the slots.
 pub const EVENTS: usize = 4096;
 
+/// The lock, when nobody can have it again.
+const BROKEN: u32 = 3;
+
 #[repr(C)]
 struct Shared {
-    /// 0 free, 1 taken, 2 taken and somebody waits.
+    /// 0 free, 1 taken, 2 taken and somebody waits, 3 for ever: the state is broken.
     lock: AtomicU32,
     /// The values of the handles are the same in all the processes, which inherit them.
     lock_event: HANDLE,
@@ -200,9 +203,45 @@ fn lock() {
         }
         std::hint::spin_loop();
     }
-    while state.swap(2, Ordering::Acquire) != 0 {
+    loop {
+        match state.swap(2, Ordering::Acquire) {
+            0 => return,
+            BROKEN => give_up(),
+            _ => {}
+        }
         // SAFETY: the handle is never closed.
         unsafe { WaitForSingleObject(event, INFINITE) };
+    }
+}
+
+/// Ends this process, and in turn the others, as nobody can use the state any more.
+fn give_up() -> ! {
+    // SAFETY: as in `lock`.
+    unsafe {
+        (*shared()).lock.store(BROKEN, Ordering::Release);
+        SetEvent((*shared()).lock_event);
+    }
+    std::process::exit(70);
+}
+
+/// To be called when something goes wrong in this engine. If it was changing the state, the
+/// container ends, instead of waiting for ever.
+pub fn mistake(what: &str) {
+    if locked() {
+        LOCKED.set(false);
+        eprintln!("silobox: a mistake in the engine: {what}");
+        give_up();
+    }
+}
+
+/// Sees whether what is done with the lock ends well.
+struct Guard;
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            mistake("panic");
+        }
     }
 }
 
@@ -229,11 +268,13 @@ pub fn kernel<T>(f: impl FnOnce(&mut Kernel) -> T) -> T {
     }
     lock();
     LOCKED.set(true);
+    let guard = Guard;
     // SAFETY: this thread has the lock.
     let result = match unsafe { &mut (*shared()).kernel } {
         Some(kernel) => f(kernel),
         None => std::process::abort(),
     };
+    drop(guard);
     LOCKED.set(false);
     unlock();
     result

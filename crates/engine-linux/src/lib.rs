@@ -16,20 +16,25 @@ mod files;
 mod futex;
 mod ipc;
 mod kernel;
+mod locks;
 mod memory;
+mod more;
 mod net;
 mod pipe;
 mod poll;
+mod proc;
 mod processes;
 mod rewrite;
 mod shared;
 mod signals;
 mod thread;
 mod tree;
+mod users;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HANDLE;
@@ -37,11 +42,13 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetw
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, INFINITE, WaitForSingleObject};
 
 pub use tree::Tree;
+pub use users::User;
 
 use crate::errno::Errno;
 use crate::files::Files;
 use crate::kernel::{End, Job, Key, Process, SPARE, SUPERVISOR, Slot, Thread};
 use crate::memory::Memory;
+use crate::proc::Info;
 use crate::shared::{EVENTS, SLOTS, kernel};
 use crate::signals::Signals;
 
@@ -61,6 +68,10 @@ pub struct Program {
     pub arguments: Vec<String>,
     /// `NAME=value` pairs.
     pub environment: Vec<String>,
+    /// Who runs it.
+    pub user: User,
+    /// Where it starts. Nothing for the root.
+    pub directory: String,
     /// Addresses of this computer, and the ports of the container where they lead.
     pub ports: Vec<(SocketAddr, u16)>,
 }
@@ -204,10 +215,23 @@ pub fn run(
             if !started && let Some(slot) = k.take_idle() {
                 started = true;
                 let number = k.number();
+                let mut files = Files::new();
+                if let Ok(id) = k.tree.find(files.current, &program.directory, true) {
+                    files.current = id;
+                }
                 let first = Process {
                     memory: Memory::new(low),
-                    files: Files::new(),
+                    files,
                     signals: Signals::default(),
+                    // Made here, for its memory to be the one that all see.
+                    user: User {
+                        groups: Rc::new(program.user.groups.to_vec()),
+                        ..program.user
+                    },
+                    info: Rc::new(Info {
+                        started: proc::ticks(),
+                        ..Info::default()
+                    }),
                     parent: 0,
                     group: 1,
                     session: 1,
@@ -327,7 +351,14 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
         }
         processes::wait_for_threads();
         // Whoever waits for the process already knows. Now this one gets ready for the next.
-        if let Some(mut memory) = kernel(|k| k.slots[slot].left.take()) {
+        let left = kernel(|k| {
+            let mut memory = k.slots[slot].left.take();
+            if let Some(memory) = &mut memory {
+                memory.forget_pages();
+            }
+            memory
+        });
+        if let Some(mut memory) = left {
             memory
                 .clear()
                 .map_err(|_| "the memory of a program cannot be taken back")?;

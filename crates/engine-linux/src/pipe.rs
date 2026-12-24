@@ -56,6 +56,8 @@ pub struct Pipe {
     pub writers: usize,
     /// Goes up each time that something happens.
     pub changes: u64,
+    /// How many times it has been opened to read and to write, if it has a name.
+    pub opened: [u64; 2],
     /// The connection to the outside whose data this has.
     pub bridge: Option<u32>,
 }
@@ -87,6 +89,7 @@ impl Pipe {
             readers: 1,
             writers: 1,
             changes: 0,
+            opened: [0; 2],
             bridge: None,
         }
     }

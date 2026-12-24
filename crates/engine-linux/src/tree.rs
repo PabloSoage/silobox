@@ -1,11 +1,15 @@
 //! The files of a container, in memory.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::data::Data;
 use crate::errno::Errno;
+use crate::pipe::{Common, Pipe};
+use crate::proc::Live;
+use crate::users::{RUN, User, WRITE};
 
 /// A file, directory... by its place in the list. On Linux, its inode.
 pub type Id = usize;
@@ -21,6 +25,8 @@ pub enum Device {
     Null,
     /// Endless zeros.
     Zero,
+    /// The same, but it takes nothing.
+    Full,
     /// Endless random bytes.
     Random,
 }
@@ -38,6 +44,8 @@ pub enum Kind {
     Device(Device),
     /// The name of a socket.
     Socket,
+    /// A pipe with a name.
+    Fifo(Common<Pipe>),
 }
 
 /// Something that has a name in the tree.
@@ -53,8 +61,14 @@ pub struct Node {
     pub group: u32,
     /// When it last changed, in seconds and nanoseconds.
     pub changed: (i64, u32),
-    /// How many names it has.
+    /// How many names it has, and how many open files.
     pub names: u32,
+    /// How many of them are open files.
+    pub held: u32,
+    /// The directory where it got the last of them.
+    pub above: Id,
+    /// Set if it has to be made each time that a program looks.
+    pub live: Option<Live>,
 }
 
 impl Node {
@@ -67,6 +81,9 @@ impl Node {
             group: 0,
             changed: now(),
             names: 0,
+            held: 0,
+            above: ROOT,
+            live: None,
         }
     }
 
@@ -78,6 +95,7 @@ impl Node {
             Kind::Link(_) => 0o120_000,
             Kind::Device(_) => 0o020_000,
             Kind::Socket => 0o140_000,
+            Kind::Fifo(_) => 0o010_000,
         }
     }
 }
@@ -94,13 +112,27 @@ pub fn now() -> (i64, u32) {
 #[derive(Debug)]
 pub struct Tree {
     nodes: Vec<Node>,
+    /// Places in the list that can be used again.
+    free: Vec<Id>,
+    /// Who makes the current call, unless it may do everything.
+    pub user: Option<User>,
+    /// What has to be made before trying again, after `REFRESH`.
+    pub wanted: Cell<Option<Id>>,
+    /// What has been made for the current call.
+    pub fresh: Vec<Id>,
 }
 
 impl Default for Tree {
     fn default() -> Self {
         let mut root = Node::new(Kind::Directory(BTreeMap::new(), ROOT), 0o755);
         root.names = 1;
-        Self { nodes: vec![root] }
+        Self {
+            nodes: vec![root],
+            free: Vec::new(),
+            user: None,
+            wanted: Cell::new(None),
+            fresh: Vec::new(),
+        }
     }
 }
 
@@ -182,12 +214,26 @@ impl Tree {
         };
         for (name, device) in [
             ("null", Device::Null),
+            ("full", Device::Full),
             ("zero", Device::Zero),
             ("random", Device::Random),
             ("urandom", Device::Random),
         ] {
             self.add(directory, name, Node::new(Kind::Device(device), 0o666))
                 .map_err(bad)?;
+        }
+        for (name, target) in [
+            ("fd", "/proc/self/fd"),
+            ("stdin", "/proc/self/fd/0"),
+            ("stdout", "/proc/self/fd/1"),
+            ("stderr", "/proc/self/fd/2"),
+        ] {
+            self.add(directory, name, Node::new(Kind::Link(target.into()), 0o777))
+                .map_err(bad)?;
+        }
+        for (name, mode) in [("shm", 0o1777), ("mqueue", 0o1777), ("pts", 0o755)] {
+            let node = Node::new(self.directory(directory), mode);
+            self.add(directory, name, node).map_err(bad)?;
         }
         Ok(())
     }
@@ -227,14 +273,108 @@ impl Tree {
 
     /// The entries of a directory.
     pub fn entries(&self, id: Id) -> Result<&BTreeMap<String, Id>, Errno> {
+        self.need(id)?;
+        self.entries_as_they_are(id).ok_or(Errno::NOTDIR)
+    }
+
+    /// The same, even if they are old.
+    pub fn entries_as_they_are(&self, id: Id) -> Option<&BTreeMap<String, Id>> {
         match &self.nodes[id].kind {
-            Kind::Directory(entries, _) => Ok(entries),
-            _ => Err(Errno::NOTDIR),
+            Kind::Directory(entries, _) => Some(entries),
+            _ => None,
+        }
+    }
+
+    /// Stops the call if something live has not been made for it.
+    pub fn need(&self, id: Id) -> Result<(), Errno> {
+        if self.nodes[id].live.is_some() && !self.fresh.contains(&id) {
+            self.wanted.set(Some(id));
+            return Err(Errno::REFRESH);
+        }
+        Ok(())
+    }
+
+    /// The names in a live directory.
+    pub fn live_names(&self, id: Id) -> Vec<String> {
+        let entries = self.entries_as_they_are(id);
+        entries.map_or(Vec::new(), |e| e.keys().cloned().collect())
+    }
+
+    /// Whether a live directory has a name.
+    pub fn has_live(&self, id: Id, name: &str) -> bool {
+        self.entries_as_they_are(id)
+            .is_some_and(|e| e.contains_key(name))
+    }
+
+    /// Puts something in a live directory.
+    pub fn add_live(&mut self, directory: Id, name: &str, mut node: Node) -> Result<Id, Errno> {
+        node.names = 1;
+        node.above = directory;
+        if let Kind::Directory(_, parent) = &mut node.kind {
+            *parent = directory;
+        }
+        let id = self.put_node(node);
+        let Kind::Directory(entries, _) = &mut self.nodes[directory].kind else {
+            return Err(Errno::NOTDIR);
+        };
+        if let Some(old) = entries.insert(name.to_owned(), id) {
+            self.forget(old);
+        }
+        Ok(id)
+    }
+
+    /// Takes something out of a live directory.
+    pub fn take_live(&mut self, directory: Id, name: &str) {
+        if let Kind::Directory(entries, _) = &mut self.nodes[directory].kind
+            && let Some(old) = entries.remove(name)
+        {
+            for name in self.live_names(old) {
+                self.take_live(old, &name);
+            }
+            self.forget(old);
+        }
+    }
+
+    /// Changes what a live file says.
+    pub fn set_text(&mut self, id: Id, text: Vec<u8>) {
+        self.nodes[id].kind = Kind::File(text.into());
+    }
+
+    fn put_node(&mut self, node: Node) -> Id {
+        if let Some(id) = self.free.pop() {
+            self.nodes[id] = node;
+            return id;
+        }
+        self.nodes.push(node);
+        self.nodes.len() - 1
+    }
+
+    /// Adds something without a name. It has to be held.
+    pub fn add_unnamed(&mut self, mut node: Node) -> Id {
+        self.set_owner(&mut node, None);
+        self.put_node(node)
+    }
+
+    fn set_owner(&self, node: &mut Node, directory: Option<Id>) {
+        if let Some(user) = &self.user {
+            (node.user, node.group) = user.effective;
+        }
+        // The group of the directory goes to what is made in it, if it says so.
+        if let Some(above) = directory.map(|d| self.node(d))
+            && above.mode & 0o2000 != 0
+        {
+            node.group = above.group;
+            if matches!(node.kind, Kind::Directory(..)) {
+                node.mode |= 0o2000;
+            }
         }
     }
 
     fn entries_mut(&mut self, id: Id) -> Result<&mut BTreeMap<String, Id>, Errno> {
         let node = &mut self.nodes[id];
+        if node.live.is_some() {
+            return Err(Errno::PERM);
+        }
         node.changed = now();
         match &mut node.kind {
             Kind::Directory(entries, _) => Ok(entries),
@@ -255,6 +395,7 @@ impl Tree {
         if name == ".." {
             return Ok(self.parent(directory));
         }
+        self.allow(directory, RUN)?;
         entries.get(name).copied().ok_or(Errno::NOENT)
     }
 
@@ -279,7 +420,11 @@ impl Tree {
                     if *links > MOST_LINKS {
                         return Err(Errno::LOOP);
                     }
-                    self.walk(at, target, true, links)?
+                    match self.nodes[next].live {
+                        Some(Live::To(id)) => id,
+                        Some(Live::Open(_)) => next,
+                        _ => self.walk(at, target, true, links)?,
+                    }
                 }
                 _ => next,
             };
@@ -315,8 +460,13 @@ impl Tree {
     /// Adds a node, in the place of what had that name.
     pub fn add(&mut self, directory: Id, name: &str, node: Node) -> Result<Id, Errno> {
         self.entries(directory)?;
-        let id = self.nodes.len();
-        self.nodes.push(node);
+        let mut node = node;
+        if self.nodes[directory].live.is_some() {
+            return Err(Errno::PERM);
+        }
+        self.allow(directory, WRITE | RUN)?;
+        self.set_owner(&mut node, Some(directory));
+        let id = self.put_node(node);
         self.name(directory, name, id)?;
         Ok(id)
     }
@@ -325,6 +475,7 @@ impl Tree {
     pub fn name(&mut self, directory: Id, name: &str, id: Id) -> Result<(), Errno> {
         let old = self.entries_mut(directory)?.insert(name.to_owned(), id);
         self.nodes[id].names += 1;
+        self.nodes[id].above = directory;
         if let Some(old) = old {
             self.forget(old);
         }
@@ -336,20 +487,23 @@ impl Tree {
     fn forget(&mut self, id: Id) {
         let node = &mut self.nodes[id];
         node.names -= 1;
-        if node.names == 0
-            && let Kind::File(contents) = &mut node.kind
-        {
-            *contents = Data::default();
+        // Directories may be the current one of somebody.
+        if node.names == 0 && !matches!(node.kind, Kind::Directory(..)) {
+            node.kind = Kind::File(Data::default());
+            node.live = None;
+            self.free.push(id);
         }
     }
 
     /// Counts an open file as one more name, for its contents to stay.
     pub fn hold(&mut self, id: Id) {
+        self.nodes[id].held += 1;
         self.nodes[id].names += 1;
     }
 
     /// Undoes [`Tree::hold`].
     pub fn release(&mut self, id: Id) {
+        self.nodes[id].held -= 1;
         self.forget(id);
     }
 
@@ -369,6 +523,7 @@ impl Tree {
             (Kind::Directory(..), true) | (_, false) => {}
             (_, true) => return Err(Errno::NOTDIR),
         }
+        self.allow_remove(directory, id)?;
         self.entries_mut(directory)?.remove(name);
         self.forget(id);
         Ok(())
@@ -401,6 +556,8 @@ impl Tree {
                 _ => {}
             }
         }
+        self.allow_remove(from.0, id)?;
+        self.allow(to.0, WRITE | RUN)?;
         self.name(to.0, to.1, id)?;
         self.entries_mut(from.0)?.remove(from.1);
         self.nodes[id].names -= 1;
@@ -469,6 +626,7 @@ mod tests {
         assert!(matches!(&tree.node(f).kind, Kind::File(c) if **c == *b"hi"));
         tree.release(f);
         assert!(matches!(&tree.node(f).kind, Kind::File(c) if c.is_empty()));
+        assert_eq!(tree.free, [f]);
     }
 
     #[test]
