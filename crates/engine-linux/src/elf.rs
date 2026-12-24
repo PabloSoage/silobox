@@ -134,10 +134,15 @@ fn place(memory: &mut Memory, codes: &mut Codes, file: &Data, elf: &Elf) -> Resu
             && part.rights.0 & 2 == 0
             && part.contents.len() as u64 >= MAP_FROM
             && part.contents.start as u64 % PAGE == part.address % PAGE
+            && pages
+                .prepare(
+                    down(part.contents.start as u64) + up(part.address + part.size)
+                        - down(part.address),
+                )
+                .is_ok()
         {
             let size = up(part.address + part.size) - down(part.address);
             let offset = down(part.contents.start as u64);
-            pages.prepare(offset + size)?;
             memory.map_file(Some(down(to)), size, part.rights, (pages, offset), codes)?;
             continue;
         }

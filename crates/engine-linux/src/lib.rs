@@ -20,6 +20,7 @@ mod locks;
 mod memory;
 mod more;
 mod net;
+mod pack;
 mod pipe;
 mod poll;
 mod proc;
@@ -48,7 +49,7 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, INFINITE, WaitForSingleObject};
 
-pub use tree::Tree;
+pub use pack::{Setup, pack};
 pub use users::User;
 
 use crate::errno::Errno;
@@ -58,6 +59,7 @@ use crate::memory::Memory;
 use crate::proc::Info;
 use crate::shared::{EVENTS, SLOTS, kernel};
 use crate::signals::Signals;
+use crate::tree::Tree;
 
 /// What a system call answers: a number, or an error.
 type Answer = Result<u64, Errno>;
@@ -84,7 +86,7 @@ pub struct Program {
 }
 
 /// Puts the files that say how to use the network and who the container is.
-pub fn add_host_files(tree: &mut Tree, name: &str) -> Result<(), String> {
+pub(crate) fn add_host_files(tree: &mut Tree, name: &str) -> Result<(), String> {
     let mut servers = String::new();
     for server in name_servers() {
         servers += &format!("nameserver {server}\n");
@@ -219,7 +221,7 @@ impl Drop for Workers {
 /// Runs a program and the ones that it starts, and returns its exit code. `fill` puts the files.
 /// Only once per process.
 pub fn run(
-    fill: impl FnOnce(&mut Tree) -> Result<(), String>,
+    fill: impl FnOnce(&mut Setup) -> Result<(), String>,
     program: &Program,
 ) -> Result<i32, String> {
     thread::prepare()?;
@@ -229,7 +231,7 @@ pub fn run(
         k.slots.resize_with(SLOTS, Slot::default);
         k.thread_slots = thread::slot_numbers();
         k.events = (SLOTS..EVENTS).collect();
-        fill(&mut k.tree)
+        fill(&mut Setup(k))
     })?;
     let mut workers = Workers {
         section,
@@ -291,10 +293,13 @@ pub fn run(
             }
             k.processes.get(&1).and_then(|p| p.ended)
         });
-        match ended {
-            Some(End::Code(code)) => return Ok(i32::from(code)),
-            Some(End::Signal(signal)) => return Ok(128 + signal as i32),
-            None => {}
+        if let Some(end) = ended {
+            drop(workers);
+            pack::save_codes();
+            return Ok(match end {
+                End::Code(code) => i32::from(code),
+                End::Signal(signal) => 128 + signal as i32,
+            });
         }
         let mut time = Duration::from_millis(50);
         if let Some(next) = processes::alarms() {

@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::process::{Command, ExitCode};
 
-use silobox_engine_linux::{Program, Tree, User, WORKER, add_host_files, run, worker};
+use silobox_engine_linux::{Program, Setup, User, WORKER, pack, run, worker};
 
 /// Each container needs a process of its own: this same one, started again.
 fn guest(path: &str, arguments: Vec<String>) -> Result<i32, String> {
@@ -24,13 +24,15 @@ fn guest(path: &str, arguments: Vec<String>) -> Result<i32, String> {
             .into_iter()
             .collect(),
     };
-    let fill = |tree: &mut Tree| {
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        tree.add_tar(flate2::read::GzDecoder::new(file))
-            .map_err(|e| e.to_string())?;
-        tree.add_devices()?;
-        tree.add_proc()?;
-        add_host_files(tree, "silobox")?;
+    let fill = |tree: &mut Setup| {
+        if path.ends_with(".pack") {
+            tree.add_layer(path.as_ref())?;
+        } else {
+            let file = File::open(path).map_err(|e| e.to_string())?;
+            tree.add_tar(flate2::read::GzDecoder::new(file))
+                .map_err(|e| e.to_string())?;
+        }
+        tree.add_system("silobox")?;
         // To try other programs by hand: a tar with more files.
         if let Ok(more) = std::env::var("SILOBOX_MORE") {
             let file = File::open(more).map_err(|e| e.to_string())?;
@@ -50,6 +52,13 @@ fn main() -> ExitCode {
             eprintln!("silobox: {error}");
         }
         return ExitCode::FAILURE;
+    }
+    if first.as_deref() == Some("pack") {
+        let paths: Vec<_> = arguments.collect();
+        let file = File::open(&paths[0]).expect("the tar");
+        let tar = flate2::read::GzDecoder::new(file);
+        pack(tar, paths[1].as_ref()).expect("a pack");
+        return ExitCode::SUCCESS;
     }
     if first.as_deref() == Some("guest") {
         let path = arguments.next().unwrap_or_default();

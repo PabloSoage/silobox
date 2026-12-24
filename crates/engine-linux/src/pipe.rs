@@ -78,6 +78,15 @@ pub struct Taken {
 }
 
 impl Pipe {
+    /// One with a name, that nobody has opened yet.
+    pub fn unopened() -> Self {
+        Self {
+            readers: 0,
+            writers: 0,
+            ..Self::new(SIZE, false)
+        }
+    }
+
     /// One with a reader and a writer.
     pub fn new(limit: usize, of_packets: bool) -> Self {
         Self {

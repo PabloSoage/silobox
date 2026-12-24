@@ -4,7 +4,9 @@
 //! to a detour near the code, which ends by jumping back. Where not even that is possible the
 //! `syscall` becomes an `int3`, a hundred times slower, that also leads to a detour.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
 
@@ -15,9 +17,14 @@ use iced_x86::{
 
 use crate::data::Pages;
 use crate::errno::Errno;
+use crate::pack::{Item, Piece, Writer};
 use crate::thread;
 
 const JUMP: usize = 5;
+/// How many instructions at each side of a call may be needed for a jump to fit.
+const AROUND: usize = 4;
+/// To be changed each time that this file makes code in another way.
+const VERSION: u32 = 1;
 /// The most a detour can take: a few instructions, larger when they move, and the way out.
 const DETOUR: usize = 160;
 
@@ -156,6 +163,98 @@ impl Codes {
         });
     }
 
+    /// Which code can be used again by another container: the one made for the same slots.
+    pub fn mark() -> String {
+        let [block, pointer, scratch, _] = thread::slot_numbers();
+        format!("{VERSION}-{block}-{pointer}-{scratch}")
+    }
+
+    /// Takes the code that other containers have left for the layer that starts at `start`.
+    pub fn load(&mut self, start: u64, path: &Path) -> Option<()> {
+        let (items, all) = crate::pack::open(path).ok()?;
+        for item in items {
+            let numbers: Vec<u64> = item
+                .path
+                .split(':')
+                .map(|n| n.parse().ok())
+                .collect::<Option<_>>()?;
+            let &[
+                offset,
+                size,
+                distance,
+                detours,
+                detours_size,
+                traps,
+                traps_count,
+            ] = &numbers[..]
+            else {
+                return None;
+            };
+            let Piece::File(at, _) = item.what else {
+                return None;
+            };
+            let get = |at: u64, size: u64| all.get(at as usize..at.checked_add(size)? as usize);
+            let words = get(traps, traps_count * 16)?.as_chunks::<8>().0;
+            let words: Vec<_> = words.iter().map(|w| u64::from_le_bytes(*w)).collect();
+            let image = Image {
+                code: Pages::fixed(get(at, size)?)?,
+                detours: match detours_size {
+                    0 => None,
+                    _ => Some(Pages::fixed(get(detours, detours_size)?)?),
+                },
+                distance,
+                traps: Rc::new(words.as_chunks().0.iter().map(|&[a, b]| (a, b)).collect()),
+            };
+            let origin = (start + offset, size as usize, 0);
+            self.images.entry(origin).or_default().push(image);
+        }
+        Some(())
+    }
+
+    /// Leaves the code of a layer for other containers, if there is something new.
+    pub fn save(&self, layer: Range<u64>, path: &Path) -> std::io::Result<bool> {
+        let mine = || {
+            let all = self.images.iter().filter(|(o, _)| layer.contains(&o.0));
+            all.flat_map(|(o, images)| images.iter().map(move |i| (o, i)))
+        };
+        if mine().all(|(_, image)| image.code.is_fixed()) {
+            return Ok(false);
+        }
+        let mut writer = Writer::new(path)?;
+        for (origin, image) in mine() {
+            let mut put = |bytes: &[u8]| writer.pages(bytes);
+            let code = put(image.code.bytes())?;
+            let detours = image.detours.as_ref().map_or(&[][..], |d| d.bytes());
+            let detours = (put(detours)?, detours.len());
+            let traps: Vec<u8> = image
+                .traps
+                .iter()
+                .flat_map(|t| [t.0.to_le_bytes(), t.1.to_le_bytes()])
+                .flatten()
+                .collect();
+            let traps = (put(&traps)?, image.traps.len());
+            writer.add(Item {
+                path: format!(
+                    "{}:{}:{}:{}:{}:{}:{}",
+                    origin.0 - layer.start,
+                    origin.1,
+                    image.distance,
+                    detours.0,
+                    detours.1,
+                    traps.0,
+                    traps.1
+                ),
+                mode: 0,
+                user: 0,
+                group: 0,
+                changed: (0, 0),
+                what: Piece::File(code, origin.1 as u64),
+            });
+        }
+        writer.finish()?;
+        Ok(true)
+    }
+
     /// What there is for the code of a file.
     pub fn images(&self, origin: &Origin) -> Vec<Image> {
         self.images.get(origin).cloned().unwrap_or_default()
@@ -218,31 +317,51 @@ pub fn plan(code: &[u8], base: u64) -> Option<Plan> {
     if !code.windows(2).any(suspicious) {
         return None;
     }
-    let mut targets = Vec::new();
-    let mut calls = Vec::new();
+    // Where jumps lead: a bit for each byte.
+    let mut targets = vec![0_u64; code.len().div_ceil(64)];
+    let mut calls: Vec<(Vec<Instruction>, usize)> = Vec::new();
     let mut pointers = Vec::new();
-    let mut list: Vec<Instruction> = Vec::with_capacity(code.len() / 4);
+    // The last ones, and how many of the next ones the last call still wants.
+    let mut last: VecDeque<Instruction> = VecDeque::with_capacity(AROUND + 1);
+    let mut missing = 0;
     for instruction in Decoder::with_ip(64, code, base, DecoderOptions::NONE) {
         if instruction.op0_kind() == OpKind::NearBranch64 {
-            targets.push(instruction.near_branch64());
+            let at = instruction.near_branch64().wrapping_sub(base) as usize;
+            if at < code.len() {
+                targets[at / 64] |= 1 << (at % 64);
+            }
+        }
+        if missing > 0
+            && let Some((list, _)) = calls.last_mut()
+        {
+            missing -= 1;
+            list.push(instruction);
         }
         if instruction.code() == Code::Syscall || uses_thread(&instruction) {
-            calls.push(list.len());
+            let mut list: Vec<_> = last.iter().copied().collect();
+            list.push(instruction);
+            calls.push((list, last.len()));
+            missing = AROUND;
         } else if loads_pointer(&instruction) {
             pointers.push(instruction.ip());
         }
-        list.push(instruction);
+        if last.len() == AROUND {
+            last.pop_front();
+        }
+        last.push_back(instruction);
     }
     if calls.is_empty() && pointers.is_empty() {
         return None;
     }
-    targets.sort_unstable();
-    let is_target = |i: &Instruction| targets.binary_search(&i.ip()).is_ok();
+    let is_target = |i: &Instruction| {
+        let at = (i.ip() - base) as usize;
+        targets[at / 64] >> (at % 64) & 1 != 0
+    };
     // The start of the code is where others may enter it.
     let mut taken = base;
     let sites = calls
         .into_iter()
-        .filter_map(|at| {
+        .filter_map(|(list, at)| {
             let site = surround(&list, at, taken, &is_target);
             // Too short to change. The processor does it, as long as Windows does not forget.
             if site.call.code() != Code::Syscall && ((site.end() - site.start()) as usize) < JUMP {

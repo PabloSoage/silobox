@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
 
+use crate::calls::MAP_FROM;
 use crate::errno::Errno;
 use crate::memory::PAGE;
 use crate::shared;
@@ -21,6 +22,9 @@ pub const STORE_SIZE: usize = 256 << 30;
 const SMALL: usize = 256 << 10;
 /// Room for a file that programs have in memory: it cannot move while they do.
 const ROOM: u64 = 16 << 20;
+
+/// The class of the pages that are in the file of an image, and never change.
+const FIXED: u8 = u8::MAX;
 
 /// Which pages are free.
 #[derive(Debug, Default)]
@@ -83,6 +87,23 @@ impl Pages {
         }))
     }
 
+    /// Pages in the file of an image. Nothing if they do not start at a page.
+    pub fn fixed(bytes: &'static [u8]) -> Option<Rc<Self>> {
+        let offset = (bytes.as_ptr() as usize - STORE) as u64;
+        offset.is_multiple_of(PAGE).then(|| {
+            Rc::new(Self {
+                start: (offset / PAGE) as u32,
+                class: FIXED,
+                given: Cell::new(0),
+                clean: Cell::new(0),
+                size: Cell::new(bytes.len() as u64),
+                // No others have it. Their place is enough, also for other containers.
+                stamp: Cell::new(0),
+                mapped: Cell::new(false),
+            })
+        })
+    }
+
     /// What tells their contents from any others, if programs cannot change them on their own.
     pub fn stamp(&self) -> Option<u64> {
         (!self.mapped.get()).then(|| self.stamp.get())
@@ -102,13 +123,25 @@ impl Pages {
         self.size.get()
     }
 
+    /// Whether they are of the file of an image. They cannot be changed.
+    pub fn is_fixed(&self) -> bool {
+        self.class == FIXED
+    }
+
     /// How many bytes fit.
     pub fn room(&self) -> u64 {
+        if self.is_fixed() {
+            return self.size.get().next_multiple_of(PAGE);
+        }
         PAGE << self.class
     }
 
     /// Makes sure that the first `size` bytes have memory, with zeros where there was nothing.
     pub fn prepare(&self, size: u64) -> Result<(), Errno> {
+        if self.is_fixed() {
+            let fits = size <= self.room();
+            return if fits { Ok(()) } else { Err(Errno::NOSPC) };
+        }
         let wanted = size.div_ceil(PAGE);
         if wanted <= u64::from(self.clean.get()) {
             return Ok(());
@@ -198,7 +231,8 @@ impl Pages {
         }
     }
 
-    fn bytes(&self) -> &[u8] {
+    /// What they have.
+    pub fn bytes(&self) -> &[u8] {
         // SAFETY: they have memory up to there. Programs that share them may change them
         // meanwhile, as on Linux; nothing here depends on them staying the same.
         unsafe { std::slice::from_raw_parts(self.address(), self.size.get() as usize) }
@@ -207,6 +241,9 @@ impl Pages {
 
 impl Drop for Pages {
     fn drop(&mut self) {
+        if self.is_fixed() {
+            return;
+        }
         shared::store().free[usize::from(self.class)].push((self.start, self.given.get()));
     }
 }
@@ -218,6 +255,8 @@ pub enum Data {
     Bytes(Vec<u8>),
     /// In whole pages.
     Pages(Rc<Pages>),
+    /// A small one in the file of an image: where, and its size.
+    Fixed(usize, u32),
 }
 
 impl Default for Data {
@@ -239,6 +278,10 @@ impl Deref for Data {
         match self {
             Self::Bytes(bytes) => bytes,
             Self::Pages(pages) => pages.bytes(),
+            // SAFETY: all the processes have the file there, and it does not change.
+            Self::Fixed(at, size) => unsafe {
+                std::slice::from_raw_parts(*at as *const u8, *size as usize)
+            },
         }
     }
 }
@@ -260,6 +303,34 @@ impl Data {
         Ok(Self::Pages(pages))
     }
 
+    /// Contents that are in the file of an image, which never goes away.
+    pub fn fixed(bytes: &'static [u8]) -> Self {
+        let (at, size) = (bytes.as_ptr() as usize, bytes.len() as u64);
+        let offset = (at - STORE) as u64;
+        if size < MAP_FROM || !offset.is_multiple_of(PAGE) {
+            return Self::Fixed(at, size as u32);
+        }
+        Pages::fixed(bytes).map_or(Self::Fixed(at, size as u32), Self::Pages)
+    }
+
+    /// Makes a copy of the first `size` bytes if they are of an image, for them to be changed.
+    fn own(&mut self, size: u64) -> Result<(), Errno> {
+        let fixed = match self {
+            Self::Bytes(_) => false,
+            Self::Pages(pages) => pages.is_fixed(),
+            Self::Fixed(..) => true,
+        };
+        if fixed {
+            let bytes = &self[..self.len().min(size as usize)];
+            *self = if bytes.len() <= SMALL {
+                Self::Bytes(bytes.to_vec())
+            } else {
+                Self::Pages(Pages::with(bytes)?)
+            };
+        }
+        Ok(())
+    }
+
     fn move_to_pages(&mut self, room: u64) -> Result<&Rc<Pages>, Errno> {
         let new = Pages::new(room.max(self.len() as u64))?;
         new.set_size(self.len() as u64)?;
@@ -267,12 +338,13 @@ impl Data {
         *self = Self::Pages(new);
         match self {
             Self::Pages(pages) => Ok(pages),
-            Self::Bytes(_) => Err(Errno::IO),
+            _ => Err(Errno::IO),
         }
     }
 
     /// Changes the size. What is new are zeros.
     pub fn resize(&mut self, size: u64) -> Result<(), Errno> {
+        self.own(size)?;
         match self {
             Self::Bytes(bytes) if size <= SMALL as u64 => {
                 bytes.resize(size as usize, 0);
@@ -290,6 +362,7 @@ impl Data {
 
     /// Writes from `at` on, and makes it larger if needed.
     pub fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Errno> {
+        self.own(u64::MAX)?;
         let end = at + bytes.len() as u64;
         if end > self.len() as u64 {
             self.resize(end)?;
@@ -297,12 +370,14 @@ impl Data {
         match self {
             Self::Bytes(all) => all[at as usize..end as usize].copy_from_slice(bytes),
             Self::Pages(pages) => pages.write(at, bytes),
+            Self::Fixed(..) => return Err(Errno::IO),
         }
         Ok(())
     }
 
     /// The pages, for a program to have the first `size` bytes in its memory and share them.
     pub fn share(&mut self, size: u64) -> Result<Rc<Pages>, Errno> {
+        self.own(u64::MAX)?;
         let pages = match self {
             Self::Pages(pages) if pages.mapped.get() || size <= pages.room() => pages,
             _ => self.move_to_pages(size.max(ROOM))?,
@@ -315,7 +390,7 @@ impl Data {
     /// The pages, if it is in some, for a program to have a copy of its own.
     pub fn pages(&self) -> Option<&Rc<Pages>> {
         match self {
-            Self::Bytes(_) => None,
+            Self::Bytes(_) | Self::Fixed(..) => None,
             Self::Pages(pages) => Some(pages),
         }
     }

@@ -15,7 +15,7 @@ use crate::kernel::{End, Kernel, Key};
 use crate::locks::Locks;
 use crate::memory::{Memory, PAGE, Rights};
 use crate::net::Net;
-use crate::pipe::{Pipe, SIZE, common};
+use crate::pipe::{Pipe, common};
 use crate::poll::{List, Timer};
 use crate::processes::{self, me};
 use crate::rewrite::Codes;
@@ -408,10 +408,7 @@ impl Facts {
             user: node.user,
             group: node.group,
             device: match node.kind {
-                Kind::Device(crate::tree::Device::Null) => (1, 3),
-                Kind::Device(crate::tree::Device::Zero) => (1, 5),
-                Kind::Device(crate::tree::Device::Full) => (1, 7),
-                Kind::Device(crate::tree::Device::Random) => (1, 9),
+                Kind::Device(device) => device.numbers(),
                 _ => (0, 0),
             },
             size: match &node.kind {
@@ -782,6 +779,15 @@ impl Call<'_> {
                 return Err(Errno::ACCES);
             }
             let end = offset.checked_add(size).ok_or(Errno::OVERFLOW)?;
+            // Nobody is going to change what comes with the image: whoever does has a copy.
+            if !writes
+                && rights.0 & 2 == 0
+                && let Some(pages) = contents.pages().filter(|p| p.is_fixed())
+                && end <= pages.room()
+            {
+                let from = (&pages.clone(), offset);
+                return self.memory.map_file(at, size, rights, from, self.codes);
+            }
             let pages = contents.share(crate::memory::pages(end)?)?;
             return self.map_pages(at, size, rights, &pages, offset);
         }
@@ -1112,11 +1118,7 @@ impl Call<'_> {
                     _ => (a[0], a[1], a[2]),
                 };
                 let kind = match mode & 0o170_000 {
-                    0o010_000 => {
-                        let mut pipe = Pipe::new(SIZE, false);
-                        (pipe.readers, pipe.writers) = (0, 0);
-                        Kind::Fifo(common(pipe))
-                    }
+                    0o010_000 => Kind::Fifo(common(Pipe::unopened())),
                     0 | 0o100_000 => Kind::File(Data::default()),
                     0o140_000 => Kind::Socket,
                     _ => return Err(Errno::PERM),

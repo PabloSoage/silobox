@@ -7,6 +7,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -16,8 +17,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::IO::{CreateIoCompletionPort, PostQueuedCompletionStatus};
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MapViewOfFileEx, PAGE_EXECUTE_READWRITE,
-    PAGE_READWRITE, SEC_RESERVE, VirtualAlloc,
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, FILE_MAP_READ, MEM_COMMIT, MapViewOfFileEx,
+    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, SEC_RESERVE, VirtualAlloc,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
@@ -34,6 +35,11 @@ const STEP: usize = 1 << 20;
 pub const SLOTS: usize = 256;
 /// Most threads that can wait at once. The first events are the ones of the slots.
 pub const EVENTS: usize = 4096;
+
+/// Most layers of an image.
+const LAYERS: usize = 256;
+/// Where they start, after [`STORE`].
+const FIRST_LAYER: usize = 1 << 40;
 
 /// The lock, when nobody can have it again.
 const BROKEN: u32 = 3;
@@ -55,6 +61,9 @@ struct Shared {
     /// First free block of each size.
     free: [usize; 256],
     store: Store,
+    /// The layers of the image: their sections, where they are after [`STORE`] and their size.
+    layers: [(HANDLE, usize, usize); LAYERS],
+    layers_used: usize,
     kernel: Option<Kernel>,
 }
 
@@ -67,6 +76,8 @@ static ALLOCATOR: Allocator = Allocator;
 
 thread_local! {
     static LOCKED: Cell<bool> = const { Cell::new(false) };
+    /// What is allocated is only for this process, even with the lock.
+    static PRIVATE: Cell<bool> = const { Cell::new(false) };
 }
 static READY: AtomicBool = AtomicBool::new(false);
 
@@ -76,6 +87,20 @@ fn shared() -> *mut Shared {
 
 fn locked() -> bool {
     LOCKED.try_with(Cell::get).unwrap_or(false)
+}
+
+/// Whether what is allocated now goes to the memory of all.
+fn shares() -> bool {
+    locked() && !PRIVATE.try_with(Cell::get).unwrap_or(false)
+}
+
+/// Does something that needs much memory only for a while, or for this process alone. Nothing
+/// that it returns may be put in the state of the container.
+pub fn privately<T>(f: impl FnOnce() -> T) -> T {
+    let before = PRIVATE.replace(true);
+    let result = f();
+    PRIVATE.set(before);
+    result
 }
 
 fn is_shared(address: *mut u8) -> bool {
@@ -150,7 +175,7 @@ unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: what the caller promises, and `locked` says that this thread has the lock.
         unsafe {
-            if locked() {
+            if shares() {
                 take(layout)
             } else {
                 System.alloc(layout)
@@ -176,7 +201,7 @@ unsafe impl GlobalAlloc for Allocator {
     unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         // SAFETY: as above.
         unsafe {
-            if !locked() && !is_shared(block) {
+            if !shares() && !is_shared(block) {
                 return System.realloc(block, layout, size);
             }
             let new = Layout::from_size_align_unchecked(size, layout.align());
@@ -319,18 +344,54 @@ pub fn pages() -> HANDLE {
     unsafe { (&raw const (*shared()).pages).read() }
 }
 
-fn map(section: HANDLE, base: usize, size: usize) -> Result<(), String> {
+/// The section where something is after [`STORE`], and its place there.
+pub fn section(offset: u64) -> Option<(HANDLE, u64)> {
+    let at = offset as usize;
+    if at < STORE_SIZE {
+        return Some((pages(), offset));
+    }
+    let layer = layers().iter().find(|l| (l.1..l.1 + l.2).contains(&at))?;
+    Some((layer.0, (at - layer.1) as u64))
+}
+
+fn layers() -> &'static [(HANDLE, usize, usize)] {
+    // SAFETY: they only change before there are other processes and threads.
+    unsafe {
+        let all = shared();
+        &(&(*all).layers)[..(*all).layers_used]
+    }
+}
+
+/// Puts a file in the memory of all the processes, for ever, and returns its contents. Only
+/// before there are any.
+pub fn add_section(file: &std::fs::File) -> Result<&'static [u8], String> {
+    let failed = || std::io::Error::last_os_error().to_string();
+    let size = file.metadata().map_err(|e| e.to_string())?.len() as usize;
+    let at = layers()
+        .last()
+        .map_or(FIRST_LAYER, |l| (l.1 + l.2).next_multiple_of(1 << 30));
+    let inherit = inherited();
+    // SAFETY: the structure is right; the handles are never closed; nobody else uses the list.
+    unsafe {
+        let all = &mut *shared();
+        if all.layers_used == LAYERS {
+            return Err("too many layers".into());
+        }
+        let handle = file.as_raw_handle();
+        let section = CreateFileMappingW(handle, &inherit, PAGE_EXECUTE_READ, 0, 0, null());
+        if section.is_null() {
+            return Err(failed());
+        }
+        map(section, STORE + at, size, FILE_MAP_READ)?;
+        all.layers[all.layers_used] = (section, at, size);
+        all.layers_used += 1;
+        Ok(std::slice::from_raw_parts((STORE + at) as *const u8, size))
+    }
+}
+
+fn map(section: HANDLE, base: usize, size: usize, access: u32) -> Result<(), String> {
     // SAFETY: at an address that nobody has, or it fails.
-    let view = unsafe {
-        MapViewOfFileEx(
-            section,
-            FILE_MAP_ALL_ACCESS,
-            0,
-            0,
-            size,
-            base as *const c_void,
-        )
-    };
+    let view = unsafe { MapViewOfFileEx(section, access, 0, 0, size, base as *const c_void) };
     if view.Value as usize == base {
         Ok(())
     } else {
@@ -341,13 +402,18 @@ fn map(section: HANDLE, base: usize, size: usize) -> Result<(), String> {
     }
 }
 
-/// Makes the memory of a new container, and returns the handle that its processes need.
-pub fn create() -> Result<HANDLE, String> {
-    let inherit = SECURITY_ATTRIBUTES {
+/// For a handle that the other processes get.
+fn inherited() -> SECURITY_ATTRIBUTES {
+    SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: null_mut(),
         bInheritHandle: 1,
-    };
+    }
+}
+
+/// Makes the memory of a new container, and returns the handle that its processes need.
+pub fn create() -> Result<HANDLE, String> {
+    let inherit = inherited();
     let make = || {
         // SAFETY: the structure is right and there is no name.
         let event = unsafe { CreateEventW(&inherit, 0, 0, null()) };
@@ -371,9 +437,9 @@ pub fn create() -> Result<HANDLE, String> {
         }
     };
     let section = sized(SIZE, PAGE_READWRITE);
-    map(section, BASE, SIZE)?;
+    map(section, BASE, SIZE, FILE_MAP_ALL_ACCESS)?;
     let pages = sized(STORE_SIZE, PAGE_EXECUTE_READWRITE);
-    map(pages, STORE, STORE_SIZE)?;
+    map(pages, STORE, STORE_SIZE, FILE_MAP_ALL_ACCESS)?;
     let mut events = [null_mut(); EVENTS];
     for event in &mut events {
         *event = make()?;
@@ -404,6 +470,8 @@ pub fn create() -> Result<HANDLE, String> {
             given: BASE + STEP,
             free: [0; 256],
             store: Store::default(),
+            layers: [(null_mut(), 0, 0); LAYERS],
+            layers_used: 0,
             kernel: Some(Kernel::default()),
         });
     }
@@ -413,8 +481,11 @@ pub fn create() -> Result<HANDLE, String> {
 
 /// Joins the container that made `section`.
 pub fn join(section: HANDLE) -> Result<(), String> {
-    map(section, BASE, SIZE)?;
-    map(pages(), STORE, STORE_SIZE)?;
+    map(section, BASE, SIZE, FILE_MAP_ALL_ACCESS)?;
+    map(pages(), STORE, STORE_SIZE, FILE_MAP_ALL_ACCESS)?;
+    for &(section, at, size) in layers() {
+        map(section, STORE + at, size, FILE_MAP_READ)?;
+    }
     READY.store(true, Ordering::Release);
     Ok(())
 }

@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::data::Data;
 use crate::errno::Errno;
-use crate::pipe::{Common, Pipe};
+use crate::pack::{Item, Piece};
+use crate::pipe::{Common, Pipe, common};
 use crate::proc::Live;
 use crate::users::{RUN, User, WRITE};
 
@@ -29,6 +30,29 @@ pub enum Device {
     Full,
     /// Endless random bytes.
     Random,
+}
+
+impl Device {
+    /// The one with these numbers, if it is one of ours.
+    pub fn of(major: u32, minor: u32) -> Option<Self> {
+        match (major, minor) {
+            (1, 3) => Some(Self::Null),
+            (1, 5) => Some(Self::Zero),
+            (1, 7) => Some(Self::Full),
+            (1, 8 | 9) => Some(Self::Random),
+            _ => None,
+        }
+    }
+
+    /// Its numbers.
+    pub fn numbers(self) -> (u32, u32) {
+        match self {
+            Self::Null => (1, 3),
+            Self::Zero => (1, 5),
+            Self::Full => (1, 7),
+            Self::Random => (1, 9),
+        }
+    }
 }
 
 /// What a node is.
@@ -153,61 +177,101 @@ impl Tree {
         let mut archive = tar::Archive::new(tar);
         for entry in archive.entries()? {
             let mut entry = entry?;
-            let bad = |e: Errno| std::io::Error::other(format!("a wrong entry in the tar: {e:?}"));
-            let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
-            let Some(name) = parts(&path).next_back() else {
+            let Some(item) = Item::of(&entry)? else {
                 continue;
             };
-            let mut directory = ROOT;
-            let above: Vec<_> = parts(&path).collect();
-            for part in &above[..above.len() - 1] {
-                directory = match self.child(directory, part) {
-                    Ok(id) => id,
-                    Err(_) => self
-                        .add(directory, part, Node::new(self.directory(directory), 0o755))
-                        .map_err(bad)?,
-                };
-            }
-            let target = entry
-                .link_name_bytes()
-                .map(|l| String::from_utf8_lossy(&l).into_owned());
-            let header = entry.header();
-            let kind = header.entry_type();
-            let mode = header.mode()? & 0o7777;
-            let user = header.uid()? as u32;
-            let group = header.gid()? as u32;
-            let changed = (header.mtime()?.cast_signed(), 0);
-            if kind.is_hard_link() {
-                let id = self
-                    .find(ROOT, &target.unwrap_or_default(), false)
-                    .map_err(bad)?;
-                self.name(directory, name, id).map_err(bad)?;
-                continue;
-            }
-            let kind = if kind.is_dir() {
-                if let Ok(id) = self.child(directory, name) {
-                    let node = self.node_mut(id);
-                    (node.mode, node.user, node.group) = (mode, user, group);
-                    continue;
-                }
-                self.directory(directory)
-            } else if kind.is_symlink() {
-                Kind::Link(target.unwrap_or_default())
-            } else if kind.is_file() {
-                let size = entry.size();
-                Kind::File(Data::read(&mut entry, size)?)
-            } else {
-                continue;
+            let data = match item.what {
+                Piece::File(_, size) => Data::read(&mut entry, size)?,
+                _ => Data::default(),
             };
-            let node = Node {
-                user,
-                group,
-                changed,
-                ..Node::new(kind, mode)
-            };
-            self.add(directory, name, node).map_err(bad)?;
+            self.apply(item, data)
+                .map_err(|e| std::io::Error::other(format!("a wrong entry in the tar: {e:?}")))?;
         }
         Ok(())
+    }
+
+    /// Does what an entry of a layer says. `data` is what its file has.
+    pub fn apply(&mut self, item: Item, data: Data) -> Result<(), Errno> {
+        let all: Vec<_> = parts(&item.path).collect();
+        let Some((&name, above)) = all.split_last() else {
+            // The root itself.
+            if item.what == Piece::Directory {
+                let root = self.node_mut(ROOT);
+                (root.mode, root.user, root.group) = (item.mode, item.user, item.group);
+            } else if item.what == Piece::Empty {
+                self.empty(ROOT);
+            }
+            return Ok(());
+        };
+        let removes = matches!(item.what, Piece::Gone | Piece::Empty);
+        let mut directory = ROOT;
+        for part in above {
+            directory = match self.child(directory, part) {
+                Ok(id) => match self.node(id).kind {
+                    // A lower layer may have a link where this one has a directory.
+                    Kind::Link(_) => self.find(directory, part, true)?,
+                    _ => id,
+                },
+                Err(_) if removes => return Ok(()),
+                Err(_) => self.add(directory, part, Node::new(self.directory(directory), 0o755))?,
+            };
+        }
+        let kind = match item.what {
+            Piece::Gone => {
+                if let Ok(id) = self.child(directory, name) {
+                    self.empty(id);
+                    self.entries_mut(directory)?.remove(name);
+                    self.forget(id);
+                }
+                return Ok(());
+            }
+            Piece::Empty => {
+                if let Ok(id) = self.child(directory, name) {
+                    self.empty(id);
+                }
+                return Ok(());
+            }
+            Piece::Name(of) => {
+                let id = self.find(ROOT, &of, false)?;
+                return self.name(directory, name, id);
+            }
+            Piece::Directory => {
+                if let Ok(id) = self.child(directory, name)
+                    && let node = self.node_mut(id)
+                    && matches!(node.kind, Kind::Directory(..))
+                {
+                    (node.mode, node.user, node.group) = (item.mode, item.user, item.group);
+                    node.changed = item.changed;
+                    return Ok(());
+                }
+                self.directory(directory)
+            }
+            Piece::File(..) => Kind::File(data),
+            Piece::Link(target) => Kind::Link(target),
+            Piece::Fifo => Kind::Fifo(common(Pipe::unopened())),
+            Piece::Device(device) => Kind::Device(device),
+        };
+        if let Ok(old) = self.child(directory, name) {
+            self.empty(old);
+        }
+        let node = Node {
+            user: item.user,
+            group: item.group,
+            changed: item.changed,
+            ..Node::new(kind, item.mode)
+        };
+        self.add(directory, name, node).map(drop)
+    }
+
+    /// Takes away all that there is in a directory. Nothing if it is not one.
+    fn empty(&mut self, id: Id) {
+        let Kind::Directory(entries, _) = &mut self.nodes[id].kind else {
+            return;
+        };
+        for id in std::mem::take(entries).into_values() {
+            self.empty(id);
+            self.forget(id);
+        }
     }
 
     /// Adds the devices of every container.
