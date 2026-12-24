@@ -3,13 +3,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, GetLastError};
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-};
-use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
-use windows_sys::Win32::System::Console::{
-    GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 
 use crate::data::Data;
@@ -21,6 +16,8 @@ use crate::pipe::{Address, Common, Pipe, SIZE, common, key};
 use crate::poll::{self, Counter, List, Timer, Waits};
 use crate::proc::{Live, Text};
 use crate::processes;
+use crate::signals::HANG_UP;
+use crate::terminal::Terminal;
 use crate::tree::{Device, Id, Kind, ROOT, Tree, now};
 use crate::users::{READ, RUN, WRITE};
 
@@ -59,8 +56,10 @@ pub const CLOSE_ON_EXEC: u32 = 0o2_000_000;
 /// What an open file leads to.
 #[derive(Debug, Clone)]
 pub enum What {
-    /// One of the three that silobox was started with.
-    Standard(STD_HANDLE),
+    /// A terminal, as programs have it.
+    Terminal(Common<Terminal>),
+    /// The other end, of who has made it.
+    Master(Common<Terminal>),
     /// Something in the tree.
     Node(Id),
     /// A live file, and what it said when it was read.
@@ -116,6 +115,10 @@ pub struct Files {
     pub wakes: Vec<Key>,
     /// What the last call has to wait for.
     pub waits: Waits,
+    /// The group and the session of the process.
+    pub place: (u32, u32),
+    /// Signals to send, and to which group.
+    pub signals: Vec<(u32, u32)>,
     /// Locks that go away with what the last call has closed.
     pub released: Vec<(Owner, Option<Id>)>,
     /// Whether the process may have locks of its own.
@@ -150,29 +153,15 @@ pub fn random(buffer: &mut [u8]) -> Result<(), Errno> {
 impl Files {
     /// With the three standard ones.
     pub fn new() -> Self {
-        let standard = |handle, flags| {
-            Some(Descriptor {
-                open: Rc::new(RefCell::new(Open {
-                    what: What::Standard(handle),
-                    flags,
-                    offset: 0,
-                    listing: Vec::new(),
-                    locked: false,
-                })),
-                close_on_exec: false,
-            })
-        };
         Self {
-            table: vec![
-                standard(STD_INPUT_HANDLE, 0),
-                standard(STD_OUTPUT_HANDLE, WRITE_ONLY),
-                standard(STD_ERROR_HANDLE, WRITE_ONLY),
-            ],
+            table: Vec::new(),
             current: ROOT,
             mask: 0o022,
             wakes: Vec::new(),
             waits: Waits::default(),
             released: Vec::new(),
+            place: (0, 0),
+            signals: Vec::new(),
             has_locks: false,
             opening: Vec::new(),
             opened_before: 0,
@@ -293,7 +282,7 @@ impl Files {
             // A link of `/proc` to something that is not in the tree: the same, opened again.
             (Some(Live::Open(what)), _) => {
                 let what = what.clone();
-                return self.open_again(what, flags);
+                return self.open_again(tree, what, flags);
             }
             (Some(_), Kind::File(_)) => {
                 tree.need(found)?;
@@ -301,6 +290,9 @@ impl Files {
                 let number = self.add(What::Text(found, text), flags & !CLOSE_ON_EXEC, flags)?;
                 tree.hold(found);
                 return Ok(number);
+            }
+            (_, &Kind::Device(device)) if device.is_terminal() => {
+                return self.open_terminal(tree, device, flags);
             }
             (_, Kind::Fifo(pipe)) => {
                 let pipe = pipe.clone();
@@ -419,7 +411,7 @@ impl Files {
     }
 
     /// Opens again what is not in the tree.
-    fn open_again(&mut self, what: What, flags: u32) -> Result<u64, Errno> {
+    fn open_again(&mut self, tree: &Tree, what: What, flags: u32) -> Result<u64, Errno> {
         let writes = flags & 3 != 0;
         let what = match what {
             What::Reader(pipe) | What::Writer(pipe) => {
@@ -436,7 +428,11 @@ impl Files {
                     What::Reader(pipe)
                 }
             }
-            What::Socket(_) => return Err(Errno::NXIO),
+            What::Socket(_) | What::Master(_) => return Err(Errno::NXIO),
+            What::Terminal(terminal) => {
+                self.use_terminal(&terminal, tree, false);
+                What::Terminal(terminal)
+            }
             other => other,
         };
         let how = flags & (3 | NO_WAIT | APPEND);
@@ -526,6 +522,17 @@ impl Files {
                     p.changes += 1;
                     self.wakes.push(key(&pipe));
                 }
+                What::Terminal(terminal) => {
+                    let mut t = terminal.borrow_mut();
+                    t.close();
+                    self.wakes.push(key(&terminal));
+                }
+                What::Master(terminal) => {
+                    if let Some(group) = tree.close_terminal(&terminal) {
+                        self.signals.push((group, HANG_UP));
+                    }
+                    self.wakes.push(key(&terminal));
+                }
                 What::Socket(socket) => {
                     left.extend(socket.borrow_mut().close(&mut self.wakes));
                 }
@@ -583,6 +590,8 @@ impl Files {
             wakes: Vec::new(),
             waits: Waits::default(),
             released: Vec::new(),
+            place: self.place,
+            signals: Vec::new(),
             has_locks: false,
             opening: Vec::new(),
             opened_before: 0,
@@ -700,7 +709,11 @@ impl Files {
                 return Ok(size as u64);
             }
             _ if at.is_some() => return Err(Errno::SPIPE),
-            What::Standard(_) => return Err(Errno::OUTSIDE),
+            What::Terminal(_) | What::Master(_) => {
+                let what = open.what.clone();
+                let answer = self.read_terminal(&what, buffer);
+                return Self::or_again(&open, answer);
+            }
             What::Writer(_) => return Err(Errno::BADF),
             What::Reader(pipe) => {
                 let taken = pipe.borrow_mut().take(buffer, false);
@@ -746,6 +759,8 @@ impl Files {
                 random(buffer)?;
                 Ok(buffer.len() as u64)
             }
+            // Opening them leads to something else.
+            Kind::Device(_) => Err(Errno::IO),
         }
     }
 
@@ -767,7 +782,11 @@ impl Files {
             // What can be changed there is of no use here.
             What::Text(..) => return Ok(bytes.len() as u64),
             _ if at.is_some() => return Err(Errno::SPIPE),
-            What::Standard(_) => return Err(Errno::OUTSIDE),
+            What::Terminal(_) | What::Master(_) => {
+                let what = open.what.clone();
+                let answer = self.write_terminal(&what, bytes);
+                return Self::or_again(&open, answer);
+            }
             What::Reader(_) => return Err(Errno::BADF),
             What::Writer(pipe) => {
                 let given = pipe.borrow_mut().give(bytes, Address::None, Vec::new());
@@ -899,48 +918,5 @@ pub fn resize(tree: &mut Tree, id: Id, size: u64) -> Result<(), Errno> {
         }
         Kind::Directory(..) => Err(Errno::ISDIR),
         _ => Err(Errno::INVAL),
-    }
-}
-
-/// Reads from what silobox was started with. It may wait: not to be called with the lock.
-pub fn read_standard(which: STD_HANDLE, buffer: &mut [u8]) -> Result<u64, Errno> {
-    let size = u32::try_from(buffer.len()).unwrap_or(1 << 30);
-    let mut done = 0;
-    // SAFETY: the buffer has at least the size it says, and nothing is left going on.
-    let ok = unsafe {
-        ReadFile(
-            GetStdHandle(which),
-            buffer.as_mut_ptr(),
-            size,
-            &mut done,
-            std::ptr::null_mut(),
-        )
-    };
-    // SAFETY: takes no arguments.
-    if ok != 0 || unsafe { GetLastError() } == ERROR_BROKEN_PIPE {
-        Ok(u64::from(done))
-    } else {
-        Err(Errno::IO)
-    }
-}
-
-/// Writes to what silobox was started with, also without the lock.
-pub fn write_standard(which: STD_HANDLE, bytes: &[u8]) -> Result<u64, Errno> {
-    let size = u32::try_from(bytes.len()).unwrap_or(1 << 30);
-    let mut done = 0;
-    // SAFETY: as in `read_standard`.
-    let ok = unsafe {
-        WriteFile(
-            GetStdHandle(which),
-            bytes.as_ptr(),
-            size,
-            &mut done,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok != 0 {
-        Ok(u64::from(done))
-    } else {
-        Err(std::io::Error::last_os_error().into())
     }
 }

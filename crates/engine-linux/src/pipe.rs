@@ -60,6 +60,8 @@ pub struct Pipe {
     pub opened: [u64; 2],
     /// The connection to the outside whose data this has.
     pub bridge: Option<u32>,
+    /// The supervisor writes in it.
+    pub host_writes: bool,
 }
 
 /// What has come out of a pipe.
@@ -100,6 +102,7 @@ impl Pipe {
             changes: 0,
             opened: [0; 2],
             bridge: None,
+            host_writes: false,
         }
     }
 

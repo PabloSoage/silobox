@@ -10,6 +10,7 @@ use crate::errno::Errno;
 use crate::pack::{Item, Piece};
 use crate::pipe::{Common, Pipe, common};
 use crate::proc::Live;
+use crate::terminal::Terminal;
 use crate::users::{RUN, User, WRITE};
 
 /// A file, directory... by its place in the list. On Linux, its inode.
@@ -30,6 +31,12 @@ pub enum Device {
     Full,
     /// Endless random bytes.
     Random,
+    /// One of `/dev/pts`.
+    Terminal(u32),
+    /// The terminal of whoever opens it.
+    Control,
+    /// Makes a terminal each time that it is opened.
+    Multiplexer,
 }
 
 impl Device {
@@ -51,7 +58,15 @@ impl Device {
             Self::Zero => (1, 5),
             Self::Full => (1, 7),
             Self::Random => (1, 9),
+            Self::Terminal(number) => (136, number),
+            Self::Control => (5, 0),
+            Self::Multiplexer => (5, 2),
         }
+    }
+
+    /// Whether opening it leads to a terminal.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Terminal(_) | Self::Control | Self::Multiplexer)
     }
 }
 
@@ -138,6 +153,10 @@ pub fn now() -> (i64, u32) {
 /// The files of a container.
 #[derive(Debug)]
 pub struct Tree {
+    /// The terminals, by number.
+    pub terminals: Vec<Option<Common<Terminal>>>,
+    /// The directory where they are.
+    pub pts: Option<Id>,
     nodes: Vec<Node>,
     /// Places in the list that can be used again.
     free: Vec<Id>,
@@ -163,6 +182,8 @@ impl Default for Tree {
             user: None,
             wanted: Cell::new(None),
             fresh: Vec::new(),
+            terminals: Vec::new(),
+            pts: None,
         }
     }
 }
@@ -289,6 +310,8 @@ impl Tree {
             ("zero", Device::Zero),
             ("random", Device::Random),
             ("urandom", Device::Random),
+            ("tty", Device::Control),
+            ("ptmx", Device::Multiplexer),
         ] {
             self.add(directory, name, Node::new(Kind::Device(device), 0o666))
                 .map_err(bad)?;
@@ -304,9 +327,19 @@ impl Tree {
         }
         for (name, mode) in [("shm", 0o1777), ("mqueue", 0o1777), ("pts", 0o755)] {
             let node = Node::new(self.directory(directory), mode);
-            self.add(directory, name, node).map_err(bad)?;
+            let id = self.add(directory, name, node).map_err(bad)?;
+            if name == "pts" {
+                self.pts = Some(id);
+            }
         }
         Ok(())
+    }
+
+    /// Puts the terminal of the container as `/dev/console`.
+    pub fn add_console(&mut self, terminal: u32) -> Result<(), Errno> {
+        let directory = self.child(ROOT, "dev")?;
+        let node = Node::new(Kind::Device(Device::Terminal(terminal)), 0o620);
+        self.add(directory, "console", node).map(drop)
     }
 
     /// Puts a file in a directory of the root, which is made if needed.

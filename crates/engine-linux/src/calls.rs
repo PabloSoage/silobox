@@ -21,8 +21,9 @@ use crate::processes::{self, me};
 use crate::rewrite::Codes;
 use crate::shared::kernel;
 use crate::signals::{Mask, Signals};
+use crate::terminal;
 use crate::thread::Block;
-use crate::tree::{Id, Kind, Node, Tree, now};
+use crate::tree::{Device, Id, Kind, Node, Tree, now};
 use crate::users::{RUN, User, WRITE};
 use crate::{Answer, signals};
 
@@ -94,7 +95,9 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
         if processes::has_signals() {
             let call = (answer == Err(Errno::INTR)).then_some(number);
             let state = block.state();
-            processes::deal_with_signals(block, state, call);
+            if processes::deal_with_signals(block, state, call) {
+                continue;
+            }
         }
         return;
     }
@@ -168,6 +171,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                 let Some(thread) = process.threads.get_mut(&processes::thread()) else {
                     return Err(Errno::SRCH);
                 };
+                process.files.place = (process.group, process.session);
                 process.files.waits.signals = process.signals.pending(&thread.mask);
                 let mut call = Call {
                     memory: &mut process.memory,
@@ -214,71 +218,9 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             if suspended && answer != Err(Errno::INTR) {
                 processes::resume_signals();
             }
-            if answer == Err(Errno::OUTSIDE) {
-                return outside(number, a);
-            }
             answer
         }
     }
-}
-
-/// Reads and writes on what silobox was started with, without the lock: it may take long.
-fn outside(number: u64, a: [u64; 6]) -> Answer {
-    let reads = number == 0 || number == 19;
-    let (which, pieces) = kernel(|k| {
-        me(k, |p| {
-            let What::Standard(which) = p.files.what(a[0])? else {
-                return Err(Errno::BADF);
-            };
-            let mut pieces = Vec::new();
-            if number < 2 {
-                pieces.push((a[1], a[2]));
-            } else {
-                for i in 0..a[2] {
-                    let at = a[1] + i * 16;
-                    pieces.push((p.memory.number(at)?, p.memory.number(at + 8)?));
-                }
-            }
-            if pieces
-                .iter()
-                .all(|&(at, size)| p.memory.allows(at, size, reads))
-            {
-                Ok((which as usize, pieces))
-            } else {
-                Err(Errno::FAULT)
-            }
-        })
-    })?;
-    let which = which as u32;
-    let mut done = 0;
-    for &(at, size) in &pieces {
-        if size == 0 {
-            continue;
-        }
-        // SAFETY: just checked that the program has it, and it is waiting.
-        let part = unsafe {
-            if reads {
-                let buffer = std::slice::from_raw_parts_mut(at as *mut u8, size as usize);
-                files::read_standard(which, buffer)
-            } else {
-                files::write_standard(
-                    which,
-                    std::slice::from_raw_parts(at as *const u8, size as usize),
-                )
-            }
-        };
-        match part {
-            Ok(part) => {
-                done += part;
-                if part < size {
-                    break;
-                }
-            }
-            Err(error) if done == 0 => return Err(error),
-            Err(_) => break,
-        }
-    }
-    Ok(done)
 }
 
 /// Two numbers of the program.
@@ -536,6 +478,12 @@ impl Call<'_> {
             }
             return Ok(match self.files.what(descriptor)? {
                 What::Node(id) | What::Text(id, _) => Facts::of(self.tree, id),
+                What::Terminal(terminal) => Facts::of(self.tree, terminal::node(&terminal)),
+                What::Master(_) => Facts {
+                    mode: 0o020_666,
+                    device: Device::Multiplexer.numbers(),
+                    ..Facts::standard()
+                },
                 What::Socket(_) => Facts {
                     mode: 0o140_777,
                     ..Facts::standard()
@@ -689,14 +637,14 @@ impl Call<'_> {
                 let size = match what {
                     What::Reader(pipe) => pipe.borrow().next_size(),
                     What::Socket(socket) => socket.borrow().next_size(),
-                    _ => return Err(Errno::NOTTY),
+                    other => return self.control_terminal(&other, 0x541b, a[2]),
                 };
                 self.put(a[2], &(size as u32).to_le_bytes())
             }
             // FIOCLEX, FIONCLEX
             0x5451 => self.files.set_close_on_exec(a[0], true).map(|()| 0),
             0x5450 => self.files.set_close_on_exec(a[0], false).map(|()| 0),
-            _ => Err(Errno::NOTTY),
+            request => self.control_terminal(&what, request, a[2]),
         }
     }
 
@@ -721,7 +669,7 @@ impl Call<'_> {
         match self.files.what(descriptor)? {
             What::Socket(_) if at.is_none() => return self.read_socket(descriptor, to, size),
             What::Signals(wanted) => return self.read_signals(wanted, descriptor, to, size),
-            _ => {}
+            what => self.before_reading(&what)?,
         }
         let buffer = self.memory.write(to, size)?;
         self.files.read(self.tree, descriptor, buffer, at)
@@ -729,8 +677,9 @@ impl Call<'_> {
 
     /// Writes at `at`, or where it is.
     pub fn write(&mut self, descriptor: u64, from: u64, size: u64, at: Option<u64>) -> Answer {
-        if at.is_none() && matches!(self.files.what(descriptor)?, What::Socket(_)) {
-            return self.write_socket(descriptor, from, size);
+        match self.files.what(descriptor)? {
+            What::Socket(_) if at.is_none() => return self.write_socket(descriptor, from, size),
+            what => self.before_writing(&what)?,
         }
         let bytes = self.memory.read(from, size)?;
         self.files.write(self.tree, descriptor, bytes, at)
@@ -846,7 +795,8 @@ impl Call<'_> {
         }
     }
 
-    fn put(&mut self, address: u64, bytes: &[u8]) -> Answer {
+    /// Writes in the memory of the program.
+    pub fn put(&mut self, address: u64, bytes: &[u8]) -> Answer {
         self.memory.put(address, bytes).map(|()| 0)
     }
 
@@ -1036,7 +986,7 @@ impl Call<'_> {
                 let ends = (reader | writer << 32).to_le_bytes();
                 self.put(a[0], &ends)
             }
-            // ioctl: there is no terminal yet.
+            // ioctl
             16 => self.device_control(a),
             17 => self.read(a[0], a[1], a[2], Some(a[3])),
             18 => self.write(a[0], a[1], a[2], Some(a[3])),

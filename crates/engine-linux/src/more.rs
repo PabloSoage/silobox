@@ -34,10 +34,6 @@ impl Call<'_> {
 
     /// Moves bytes from a file to anything, without the program seeing them.
     fn send_file(&mut self, to: u64, from: u64, at: u64, count: u64) -> Answer {
-        // What is outside is written without the lock. Programs that get this read and write.
-        if matches!(self.files.what(to)?, What::Standard(_)) {
-            return Err(Errno::INVAL);
-        }
         let mut place = match at {
             0 => None,
             at => Some(self.memory.number(at)?),

@@ -498,10 +498,15 @@ impl Kernel {
         let waits = process.threads.values().all(|t| !t.waits.is_empty());
         let state = match (ended, waits) {
             (true, _) => 'Z',
+            _ if process.stopped.is_some() => 'T',
             (false, true) => 'S',
             (false, false) => 'R',
         };
         let (all, resident) = process.memory.size();
+        let (terminal, front) = match self.tree.terminal_of(process.session) {
+            Some(t) => (136 << 8 | t.borrow().number, i64::from(t.borrow().group())),
+            None => (0, -1),
+        };
         let mut out = String::new();
         // Writing in a string does not fail.
         let _ = match topic {
@@ -525,7 +530,7 @@ impl Kernel {
                 let pages = resident >> 12;
                 writeln!(
                     out,
-                    "{thread} ({name}) {state} {parent} {group} {session} 0 -1 4194304 0 0 0 0 0 0 0 \
+                    "{thread} ({name}) {state} {parent} {group} {session} {terminal} {front} 4194304 0 0 0 0 0 0 0 \
                      0 20 0 {count} 0 {started} {all} {pages} 18446744073709551615 1 1 0 0 0 0 0 0 0 \
                      0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
                 )
@@ -779,7 +784,8 @@ fn name_of(what: &What) -> String {
     match what {
         What::Reader(pipe) | What::Writer(pipe) => format!("pipe:[{}]", number(key(pipe))),
         What::Socket(socket) => format!("socket:[{}]", number(key(socket))),
-        What::Standard(which) => format!("pipe:[{}]", which & 0xffff),
+        What::Terminal(terminal) => format!("/dev/pts/{}", terminal.borrow().number),
+        What::Master(_) => "/dev/ptmx".into(),
         What::Counter(_) => "anon_inode:[eventfd]".into(),
         What::Timer(_) => "anon_inode:[timerfd]".into(),
         What::Signals(_) => "anon_inode:[signalfd]".into(),

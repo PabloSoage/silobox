@@ -61,6 +61,8 @@ struct Shared {
     /// First free block of each size.
     free: [usize; 256],
     store: Store,
+    /// What went wrong in the engine.
+    message: [u8; 256],
     /// The layers of the image: their sections, where they are after [`STORE`] and their size.
     layers: [(HANDLE, usize, usize); LAYERS],
     layers_used: usize,
@@ -79,6 +81,8 @@ thread_local! {
     /// What is allocated is only for this process, even with the lock.
     static PRIVATE: Cell<bool> = const { Cell::new(false) };
 }
+/// Whether this process is the supervisor.
+static FIRST: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
 
 fn shared() -> *mut Shared {
@@ -245,6 +249,12 @@ fn give_up() -> ! {
     unsafe {
         (*shared()).lock.store(BROKEN, Ordering::Release);
         SetEvent((*shared()).lock_event);
+        // Only the supervisor has where to tell it.
+        if FIRST.load(Ordering::Relaxed) {
+            let message = String::from_utf8_lossy(&(*shared()).message).into_owned();
+            let message = message.trim_end_matches('\0');
+            eprintln!("silobox: a mistake in the engine: {message}");
+        }
     }
     std::process::exit(70);
 }
@@ -254,7 +264,13 @@ fn give_up() -> ! {
 pub fn mistake(what: &str) {
     if locked() {
         LOCKED.set(false);
-        eprintln!("silobox: a mistake in the engine: {what}");
+        // SAFETY: with the lock, that nobody is going to have again.
+        unsafe {
+            let place = &mut (*shared()).message;
+            for (to, from) in place.iter_mut().zip(what.bytes()) {
+                *to = from;
+            }
+        }
         give_up();
     }
 }
@@ -438,6 +454,7 @@ pub fn create() -> Result<HANDLE, String> {
     };
     let section = sized(SIZE, PAGE_READWRITE);
     map(section, BASE, SIZE, FILE_MAP_ALL_ACCESS)?;
+    FIRST.store(true, Ordering::Relaxed);
     let pages = sized(STORE_SIZE, PAGE_EXECUTE_READWRITE);
     map(pages, STORE, STORE_SIZE, FILE_MAP_ALL_ACCESS)?;
     let mut events = [null_mut(); EVENTS];
@@ -470,6 +487,7 @@ pub fn create() -> Result<HANDLE, String> {
             given: BASE + STEP,
             free: [0; 256],
             store: Store::default(),
+            message: [0; 256],
             layers: [(null_mut(), 0, 0); LAYERS],
             layers_used: 0,
             kernel: Some(Kernel::default()),

@@ -21,10 +21,10 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::errno::Errno;
-use crate::kernel::{End, Job, Kernel, Key, Process, SUPERVISOR, Thread};
+use crate::kernel::{End, Job, Kernel, Key, News, Process, SUPERVISOR, Thread};
 use crate::memory::{Memory, Snapshot};
 use crate::shared::{self, SLOTS, kernel};
-use crate::signals::{ALARM, Info, Next, PIPE, RAX, Signals, State};
+use crate::signals::{ALARM, CHILD, CONTINUE, Info, Next, PIPE, RAX, Signals, State};
 use crate::thread::{Block, Registers};
 use crate::tree::{Kind, ROOT, Tree};
 use crate::users::RUN;
@@ -61,8 +61,9 @@ pub fn has_signals() -> bool {
     LOOK.replace(true)
         && kernel(|k| {
             me(k, |p| {
+                let stopped = p.stopped.is_some();
                 let (thread, signals, _) = split(p);
-                signals.any(&thread.mask)
+                stopped || signals.any(&thread.mask)
             })
         })
 }
@@ -193,9 +194,14 @@ pub fn wait(
         let mut again = None;
         let answer = kernel(|k| {
             let answer = f(k);
+            let sent = me(k, |p| std::mem::take(&mut p.files.signals));
+            for (group, number) in sent {
+                signal_group(k, group, number);
+            }
             let (wakes, signals) = me(k, |p| {
+                let stopped = p.stopped.is_some();
                 let (thread, signals, _) = split(p);
-                let signals = signals.any(&thread.mask);
+                let signals = stopped || signals.any(&thread.mask);
                 if answer != Err(Errno::WAIT) || signals {
                     thread.waits.clear();
                 }
@@ -345,6 +351,8 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             )]),
             alarm: None,
             ended: None,
+            stopped: None,
+            news: None,
             borrowed: false,
         });
         k.processes.insert(child, new);
@@ -411,6 +419,8 @@ fn lend(block: &mut Block, stack: u64, pointer: Option<u64>) -> u64 {
                 threads: BTreeMap::from([(child, new)]),
                 alarm: None,
                 ended: None,
+                stopped: None,
+                news: None,
                 borrowed: true,
             }
         });
@@ -833,7 +843,67 @@ fn exec_elsewhere(
 
 /// `wait4`.
 fn wait_child(which: i32, status: u64, options: u64) -> Answer {
+    // It always wants to know about the end.
+    wait_for(which, options | ENDED, |p, number, state| {
+        if status != 0 {
+            let value = match state {
+                Change::Ended(End::Code(code)) => u32::from(code) << 8,
+                Change::Ended(End::Signal(signal)) => signal,
+                Change::Alive(News::Stopped(signal)) => signal << 8 | 0x7f,
+                Change::Alive(News::Continued) => 0xffff,
+            };
+            p.memory.put(status, &value.to_le_bytes())?;
+        }
+        Ok(u64::from(number))
+    })
+}
+
+const ENDED: u64 = 4;
+
+/// `waitid`.
+fn wait_id(kind: u64, which: u64, to: u64, options: u64) -> Answer {
+    let which = match kind {
+        0 => -1,
+        1 => which as i32,
+        2 if which == 0 => 0,
+        2 => -(which as i32),
+        _ => return Err(Errno::INVAL),
+    };
+    if to != 0 {
+        kernel(|k| me(k, |p| p.memory.put(to, &[0; 128])))?;
+    }
+    wait_for(which, options, |p, number, state| {
+        let (code, status) = match state {
+            Change::Ended(End::Code(code)) => (1, u32::from(code)),
+            Change::Ended(End::Signal(signal)) => (2, signal),
+            Change::Alive(News::Stopped(signal)) => (5, signal),
+            Change::Alive(News::Continued) => (6, CONTINUE),
+        };
+        if to != 0 {
+            let words = [CHILD, 0, code, 0, number, 0, status];
+            p.memory.put(to, &words.map(u32::to_le_bytes).concat())?;
+        }
+        Ok(0)
+    })
+}
+
+/// How a child is.
+#[derive(Clone, Copy)]
+enum Change {
+    Ended(End),
+    Alive(News),
+}
+
+/// Waits for something to happen to a child, and tells it.
+fn wait_for(
+    which: i32,
+    options: u64,
+    tell: impl Fn(&mut Process, u32, Change) -> Answer,
+) -> Answer {
     const DO_NOT_WAIT: u64 = 1;
+    const STOPPED: u64 = 2;
+    const CONTINUED: u64 = 8;
+    const LEAVE: u64 = 0x100_0000;
     wait(None, Ok(0), |k| {
         let mine = current();
         let group = me(k, |p| p.group);
@@ -846,25 +916,36 @@ fn wait_child(which: i32, status: u64, options: u64) -> Answer {
                 1.. => number == which.unsigned_abs(),
                 _ => process.group == which.unsigned_abs(),
             };
-            if process.parent == mine && number != mine && wanted {
-                any = true;
-                if let Some(end) = process.ended {
-                    found = Some((number, end));
-                    break;
-                }
+            if process.parent != mine || number == mine || !wanted {
+                continue;
             }
+            any = true;
+            found = match (process.ended, process.news) {
+                (Some(end), _) if options & ENDED != 0 => Some((number, Change::Ended(end))),
+                (None, Some(news @ News::Stopped(_))) if options & STOPPED != 0 => {
+                    Some((number, Change::Alive(news)))
+                }
+                (None, Some(news @ News::Continued)) if options & CONTINUED != 0 => {
+                    Some((number, Change::Alive(news)))
+                }
+                _ => continue,
+            };
+            break;
         }
         match found {
-            Some((number, end)) => {
-                if status != 0 {
-                    let value = match end {
-                        End::Code(code) => u32::from(code) << 8,
-                        End::Signal(signal) => signal,
-                    };
-                    me(k, |p| p.memory.put(status, &value.to_le_bytes()))?;
+            Some((number, state)) => {
+                let answer = me(k, |p| tell(p, number, state))?;
+                if options & LEAVE == 0 {
+                    match state {
+                        Change::Ended(_) => drop(k.processes.remove(&number)),
+                        Change::Alive(_) => {
+                            if let Some(process) = k.processes.get_mut(&number) {
+                                process.news = None;
+                            }
+                        }
+                    }
                 }
-                k.processes.remove(&number);
-                Ok(u64::from(number))
+                Ok(answer)
             }
             None if !any => Err(Errno::CHILD),
             None if options & DO_NOT_WAIT != 0 => Ok(0),
@@ -876,8 +957,80 @@ fn wait_child(which: i32, status: u64, options: u64) -> Answer {
     })
 }
 
+/// Sends a signal to all the processes of a group.
+pub fn signal_group(k: &mut Kernel, group: u32, number: u32) {
+    if group == 0 {
+        return;
+    }
+    let all = k.processes.iter().filter(|(_, p)| p.group == group);
+    for target in all.map(|(&n, _)| n).collect::<Vec<_>>() {
+        signal(k, target, None, number);
+    }
+}
+
+/// Makes a process that had stopped go on.
+fn go_on(k: &mut Kernel, number: u32) {
+    let Some(process) = k.processes.get_mut(&number) else {
+        return;
+    };
+    if process.stopped.take().is_some() {
+        process.news = Some(News::Continued);
+        let parent = process.parent;
+        k.wake(&[Key::Continued(number), Key::Child(parent)]);
+        k.raise(parent, None, CHILD);
+    }
+}
+
+/// Stops this process, and tells its parent.
+fn stop(k: &mut Kernel, signal: u32) {
+    let number = current();
+    let (parent, others) = me(k, |p| {
+        p.stopped = Some(signal);
+        p.news = Some(News::Stopped(signal));
+        // The threads that are calculating have to see it too.
+        let others = p.threads.iter().filter(|(_, t)| t.waits.is_empty());
+        let others = others.map(|(&n, _)| n).filter(|&n| n != THREAD.get());
+        (p.parent, others.collect::<Vec<_>>())
+    });
+    if !others.is_empty() {
+        k.interrupts.extend(others.into_iter().map(|n| (number, n)));
+        shared::wake(SUPERVISOR);
+    }
+    k.wake(&[Key::Child(parent)]);
+    let tells = |p: &Process| p.ended.is_none() && p.signals.wants_stops();
+    if k.processes.get(&parent).is_some_and(tells) {
+        k.raise(parent, None, CHILD);
+    }
+}
+
+/// Waits until this process may go on, or has to end.
+fn stay_stopped() {
+    loop {
+        let stays = kernel(|k| {
+            me(k, |p| {
+                let stopped = p.stopped.is_some();
+                let (thread, signals, _) = split(p);
+                let stays = stopped && !signals.is_killed(&thread.mask);
+                thread.waits = if stays {
+                    vec![Key::Continued(current())]
+                } else {
+                    Vec::new()
+                };
+                stays
+            })
+        });
+        if !stays {
+            return;
+        }
+        pause(None);
+    }
+}
+
 /// Sends a signal to a process, or to one of its threads.
-fn signal(k: &mut Kernel, number: u32, thread: Option<u32>, signal: u32) {
+pub fn signal(k: &mut Kernel, number: u32, thread: Option<u32>, signal: u32) {
+    if signal == CONTINUE {
+        go_on(k, number);
+    }
     let Some(process) = k.processes.get_mut(&number) else {
         return;
     };
@@ -886,9 +1039,12 @@ fn signal(k: &mut Kernel, number: u32, thread: Option<u32>, signal: u32) {
         .iter()
         .any(|(&n, t)| thread.is_none_or(|w| w == n) && process.signals.ends_with(&t.mask, signal));
     // The first process only gets the signals it has a handler for.
-    if signal == 0 || process.ended.is_some() || number == 1 && ends {
+    let first = number == 1 && (ends || signal != 0 && process.signals.stops_with(signal));
+    if signal == 0 || process.ended.is_some() || first {
         return;
     }
+    let mut masks = process.threads.values_mut().map(|t| &mut t.mask);
+    process.signals.oppose(&mut masks, signal);
     let waits = process.threads.len() == 1 && process.threads.values().all(|t| !t.waits.is_empty());
     if ends && !waits && number != current() && !process.borrowed {
         // It may be calculating, and never look. As this thread has the lock, that one is not
@@ -964,7 +1120,7 @@ pub fn interrupt() -> bool {
             let Some(thread) = process.threads.get(&thread_number) else {
                 continue;
             };
-            if !process.signals.any(&thread.mask) {
+            if !process.signals.any(&thread.mask) && process.stopped.is_none() {
                 continue;
             }
             let may = |at| memory::is_of_program(at) && !process.memory.is_detour(at);
@@ -981,49 +1137,88 @@ pub fn interrupt() -> bool {
     })
 }
 
-/// Deals with the signals that have come. Returns the one that ends the process, if any.
-fn next_signal(state: &mut State, call: Option<u64>) -> Option<u32> {
-    kernel(|k| {
-        me(k, |p| {
-            let (thread, signals, memory) = split(p);
-            match signals.next(&mut thread.mask) {
-                Next::Nothing => {
-                    thread.mask.resume();
-                    None
+/// What the signals that have come lead to.
+enum Outcome {
+    /// The process ends because of this one.
+    End(u32),
+    /// The registers are now the ones for a handler.
+    Handler,
+    /// There was nothing to do, or the process had stopped and goes on.
+    Nothing,
+    /// The process stops.
+    Stop,
+}
+
+/// Deals with the signals that have come.
+fn next_signal(state: &mut State, call: Option<u64>) -> Outcome {
+    loop {
+        let outcome = kernel(|k| {
+            let mut stops = None;
+            let outcome = me(k, |p| {
+                let stopped = p.stopped.is_some();
+                let (thread, signals, memory) = split(p);
+                if stopped && !signals.is_killed(&thread.mask) {
+                    return Outcome::Stop;
                 }
-                Next::End(signal) => Some(signal),
-                Next::Handle(signal) => {
-                    let info = Info {
-                        signal,
-                        ..Info::default()
-                    };
-                    let entered = signals.enter(&mut thread.mask, memory, state, info, call);
-                    // Without a stack for the handler, the process ends as with a bad access.
-                    entered.err().map(|_| 11)
+                match signals.next(&mut thread.mask) {
+                    Next::Nothing => {
+                        thread.mask.resume();
+                        Outcome::Nothing
+                    }
+                    Next::End(signal) => Outcome::End(signal),
+                    Next::Stop(signal) => {
+                        stops = Some(signal);
+                        Outcome::Stop
+                    }
+                    Next::Handle(signal) => {
+                        let info = Info {
+                            signal,
+                            ..Info::default()
+                        };
+                        match signals.enter(&mut thread.mask, memory, state, info, call) {
+                            Ok(()) => Outcome::Handler,
+                            // Without a stack for the handler, it ends as with a bad access.
+                            Err(_) => Outcome::End(11),
+                        }
+                    }
                 }
+            });
+            if let Some(signal) = stops {
+                stop(k, signal);
             }
-        })
-    })
+            outcome
+        });
+        if !matches!(outcome, Outcome::Stop) {
+            return outcome;
+        }
+        stay_stopped();
+    }
 }
 
 /// Deals with the signals that have come, when a call is over. `call` is its number if a signal
-/// interrupted it.
-pub fn deal_with_signals(block: &mut Block, mut state: State, call: Option<u64>) {
+/// interrupted it. Tells whether it has to be made again.
+pub fn deal_with_signals(block: &mut Block, mut state: State, call: Option<u64>) -> bool {
     match next_signal(&mut state, call) {
-        Some(signal) => finish(block, End::Signal(signal)),
-        None => block.restore(&state),
+        Outcome::End(signal) => finish(block, End::Signal(signal)),
+        // No program has to know that it stopped for a while.
+        Outcome::Nothing if call.is_some() => {
+            block.registers.rax = call.unwrap_or_default();
+            return true;
+        }
+        _ => block.restore(&state),
     }
+    false
 }
 
 /// Deals with the signals that have come to a thread that was calculating. `false` if that ends
 /// the process.
 pub fn see_signals(state: &mut State) -> bool {
     match next_signal(state, None) {
-        Some(signal) => {
+        Outcome::End(signal) => {
             end_all(End::Signal(signal));
             false
         }
-        None => true,
+        _ => true,
     }
 }
 
@@ -1189,6 +1384,7 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
         }
         110 => kernel(|k| me(k, |p| Ok(u64::from(p.parent)))),
         61 => wait_child(a[0] as i32, a[1], a[2]),
+        247 => wait_id(a[0], a[1], a[2], a[3]),
         62 => kill(a[0] as i32, a[1]),
         200 => kill_thread(a[0] as u32, a[1]),
         234 => kill_thread(a[1] as u32, a[2]),

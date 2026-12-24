@@ -12,10 +12,30 @@ pub const CHILD: u32 = 17;
 pub const PIPE: u32 = 13;
 /// The one that timers send.
 pub const ALARM: u32 = 14;
-const KILL: u32 = 9;
+/// The terminal has gone away.
+pub const HANG_UP: u32 = 1;
+/// Ctrl+C.
+pub const INTERRUPT: u32 = 2;
+/// Ctrl+\\.
+pub const QUIT: u32 = 3;
+/// Goes on after having stopped.
+pub const CONTINUE: u32 = 18;
+/// Ctrl+Z.
+pub const TERMINAL_STOP: u32 = 20;
+/// Reading from a terminal that another group has.
+pub const TERMINAL_IN: u32 = 21;
+/// Writing there.
+pub const TERMINAL_OUT: u32 = 22;
+/// The terminal has another size.
+pub const RESIZED: u32 = 28;
+/// The one that nobody can avoid.
+pub const KILL: u32 = 9;
 const STOP: u32 = 19;
+/// The ones that stop a process: a bit for each.
+const STOPS: u64 = 0b1111 << (STOP - 1);
 
 const IGNORE: u64 = 1;
+const NO_STOPS: u64 = 1;
 const NO_WAIT: u64 = 2;
 const ON_STACK: u64 = 0x0800_0000;
 const RESTART: u64 = 0x1000_0000;
@@ -102,6 +122,8 @@ pub enum Next {
     Nothing,
     /// The process ends.
     End(u32),
+    /// The process stops until another one says otherwise.
+    Stop(u32),
     /// The handler of this signal runs.
     Handle(u32),
 }
@@ -221,11 +243,11 @@ impl Mask {
 }
 
 impl Signals {
-    fn is_ignored(&self, signal: u32) -> bool {
+    /// Whether nothing happens when it comes.
+    pub fn is_ignored(&self, signal: u32) -> bool {
         match self.actions[signal as usize].handler {
-            // By default: SIGCHLD, SIGCONT, SIGURG, SIGWINCH, and, until there is a terminal that
-            // stops processes, the ones to stop.
-            0 => matches!(signal, 17..=23 | 28),
+            // By default: SIGCHLD, SIGCONT, SIGURG and SIGWINCH.
+            0 => matches!(signal, 17 | 18 | 23 | 28),
             IGNORE => true,
             _ => false,
         }
@@ -235,6 +257,11 @@ impl Signals {
     pub fn forgets_children(&self) -> bool {
         let action = &self.actions[CHILD as usize];
         action.handler == IGNORE || action.flags & NO_WAIT != 0
+    }
+
+    /// Whether the parent wants to know that its children stop.
+    pub fn wants_stops(&self) -> bool {
+        self.actions[CHILD as usize].flags & NO_STOPS == 0
     }
 
     /// Leaves a signal for a thread, or for any of the process.
@@ -253,7 +280,31 @@ impl Signals {
         signal == KILL
             || self.actions[signal as usize].handler == 0
                 && !self.is_ignored(signal)
+                && bit(signal) & STOPS == 0
                 && mask.blocked & bit(signal) == 0
+    }
+
+    /// Whether a signal stops the process if nothing else is said.
+    pub fn stops_with(&self, signal: u32) -> bool {
+        bit(signal) & STOPS != 0 && self.actions[signal as usize].handler == 0
+    }
+
+    /// Notes that a signal is on its way: the ones to stop and the one to go on are opposite.
+    pub fn oppose(&mut self, masks: &mut dyn Iterator<Item = &mut Mask>, signal: u32) {
+        let gone = match signal {
+            CONTINUE => STOPS,
+            _ if bit(signal) & STOPS != 0 => bit(CONTINUE),
+            _ => return,
+        };
+        self.pending &= !gone;
+        for mask in masks {
+            mask.pending &= !gone;
+        }
+    }
+
+    /// Whether the signal that nobody can avoid has come.
+    pub fn is_killed(&self, mask: &Mask) -> bool {
+        (self.pending | mask.pending) & bit(KILL) != 0
     }
 
     /// Whether there is a signal for a thread to deal with.
@@ -270,13 +321,19 @@ impl Signals {
     pub fn next(&mut self, mask: &mut Mask) -> Next {
         while self.any(mask) {
             let ready = (self.pending | mask.pending) & !mask.blocked;
-            let signal = ready.trailing_zeros() + 1;
+            let signal = if ready & bit(KILL) != 0 {
+                KILL
+            } else {
+                ready.trailing_zeros() + 1
+            };
             self.pending &= !bit(signal);
             mask.pending &= !bit(signal);
             if self.is_ignored(signal) {
                 continue;
             }
-            return if self.actions[signal as usize].handler == 0 {
+            return if self.stops_with(signal) {
+                Next::Stop(signal)
+            } else if self.actions[signal as usize].handler == 0 {
                 Next::End(signal)
             } else {
                 Next::Handle(signal)

@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::process::{Command, ExitCode};
 
-use silobox_engine_linux::{Program, Setup, User, WORKER, pack, run, worker};
+use silobox_engine_linux::{Program, Setup, Streams, User, WORKER, pack, run, worker};
 
 /// Each container needs a process of its own: this same one, started again.
 fn guest(path: &str, arguments: Vec<String>) -> Result<i32, String> {
@@ -23,6 +23,7 @@ fn guest(path: &str, arguments: Vec<String>) -> Result<i32, String> {
             .map(|p| (([127, 0, 0, 1], p).into(), p))
             .into_iter()
             .collect(),
+        terminal: std::env::var_os("SILOBOX_TERMINAL").map(|_| (80, 24)),
     };
     let fill = |tree: &mut Setup| {
         if path.ends_with(".pack") {
@@ -40,7 +41,7 @@ fn guest(path: &str, arguments: Vec<String>) -> Result<i32, String> {
         }
         Ok(())
     };
-    run(fill, &program)
+    run(fill, &program, Streams::own(), |_| ())
 }
 
 fn main() -> ExitCode {

@@ -14,6 +14,7 @@ mod elf;
 mod errno;
 mod files;
 mod futex;
+mod host;
 mod ipc;
 mod kernel;
 mod locks;
@@ -28,16 +29,17 @@ mod processes;
 mod rewrite;
 mod shared;
 mod signals;
+mod terminal;
 mod thread;
 mod tree;
 mod users;
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::ptr::null;
-use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HANDLE;
@@ -47,18 +49,17 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcessId, INFINITE, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    DETACHED_PROCESS, GetCurrentProcessId, INFINITE, WaitForSingleObject,
+};
 
+pub use host::{Started, Streams, signal};
 pub use pack::{Setup, pack};
 pub use users::User;
 
 use crate::errno::Errno;
-use crate::files::Files;
-use crate::kernel::{End, Job, Key, Process, SPARE, SUPERVISOR, Slot, Thread};
-use crate::memory::Memory;
-use crate::proc::Info;
+use crate::kernel::{End, Job, Key, SPARE, SUPERVISOR, Slot};
 use crate::shared::{EVENTS, SLOTS, kernel};
-use crate::signals::Signals;
 use crate::tree::Tree;
 
 /// What a system call answers: a number, or an error.
@@ -83,6 +84,8 @@ pub struct Program {
     pub directory: String,
     /// Addresses of this computer, and the ports of the container where they lead.
     pub ports: Vec<(SocketAddr, u16)>,
+    /// Columns and rows of its terminal, if it has one.
+    pub terminal: Option<(u16, u16)>,
 }
 
 /// Puts the files that say how to use the network and who the container is.
@@ -175,7 +178,9 @@ impl Workers {
                 .arg(WORKER)
                 .arg((self.section as usize).to_string())
                 .arg(slot.to_string())
-                .stdin(Stdio::inherit())
+                // The console, if there is one, is only for the supervisor.
+                .creation_flags(DETACHED_PROCESS)
+                .stdin(Stdio::null())
                 .spawn()
                 .map_err(|e| format!("a process cannot be started: {e}"))?;
             // SAFETY: both handles are valid.
@@ -207,6 +212,22 @@ fn job() -> Result<HANDLE, String> {
     }
 }
 
+impl Workers {
+    /// Ends all the processes, and closes what they had open.
+    fn end(&mut self) {
+        kernel(|k| {
+            // With the lock, none of them is in the middle of a change.
+            for child in self.children.iter_mut().flatten() {
+                let _ = child.kill();
+            }
+            for number in k.processes.keys().copied().collect::<Vec<_>>() {
+                k.end(number, End::Signal(9));
+            }
+        });
+        shared::wake_lock();
+    }
+}
+
 impl Drop for Workers {
     fn drop(&mut self) {
         for child in self.children.iter_mut().flatten() {
@@ -219,10 +240,13 @@ impl Drop for Workers {
 }
 
 /// Runs a program and the ones that it starts, and returns its exit code. `fill` puts the files.
+/// `started` is called when it has started: from then on, [`exec`] and [`signal`] can be used.
 /// Only once per process.
 pub fn run(
     fill: impl FnOnce(&mut Setup) -> Result<(), String>,
     program: &Program,
+    streams: Streams,
+    started: impl FnOnce(&Started),
 ) -> Result<i32, String> {
     thread::prepare()?;
     let low = memory::reserve()?;
@@ -242,64 +266,17 @@ pub fn run(
     for &(at, port) in &program.ports {
         bridge::publish(at, port).map_err(|e| format!("cannot listen at {at}: {e}"))?;
     }
-    // The first process takes the first that is ready.
-    let mut started = false;
+    LOW.set(low).map_err(|_| "only once per process")?;
+    workers.look_after()?;
+    let first = exec(program, streams)?;
+    started(&first);
     loop {
         workers.look_after()?;
-        let ended = kernel(|k| {
-            if !started && let Some(slot) = k.take_idle() {
-                started = true;
-                let number = k.number();
-                let mut files = Files::new();
-                if let Ok(id) = k.tree.find(files.current, &program.directory, true) {
-                    files.current = id;
-                }
-                let first = Process {
-                    memory: Memory::new(low),
-                    files,
-                    signals: Signals::default(),
-                    // Made here, for its memory to be the one that all see.
-                    user: User {
-                        groups: Rc::new(program.user.groups.to_vec()),
-                        ..program.user
-                    },
-                    info: Rc::new(Info {
-                        started: proc::ticks(),
-                        ..Info::default()
-                    }),
-                    parent: 0,
-                    group: 1,
-                    session: 1,
-                    slot,
-                    threads: BTreeMap::from([(
-                        number,
-                        Thread {
-                            event: slot,
-                            ..Thread::default()
-                        },
-                    )]),
-                    alarm: None,
-                    ended: None,
-                    borrowed: false,
-                };
-                k.processes.insert(number, first);
-                let job = Job::Exec {
-                    path: program.path.clone(),
-                    arguments: program.arguments.clone(),
-                    environment: program.environment.clone(),
-                };
-                k.slots[slot].job = Some((number, job));
-                shared::wake(slot);
-            }
-            k.processes.get(&1).and_then(|p| p.ended)
-        });
-        if let Some(end) = ended {
-            drop(workers);
+        if let Some(end) = kernel(|k| k.asked.get(&1).copied().flatten()) {
+            workers.end();
+            first.finish();
             pack::save_codes();
-            return Ok(match end {
-                End::Code(code) => i32::from(code),
-                End::Signal(signal) => 128 + signal as i32,
-            });
+            return Ok(end.code());
         }
         let mut time = Duration::from_millis(50);
         if let Some(next) = processes::alarms() {
@@ -312,6 +289,15 @@ pub fn run(
         // SAFETY: the handle is never closed.
         unsafe { WaitForSingleObject(shared::event(SUPERVISOR), time.as_millis() as u32) };
     }
+}
+
+/// The memory of the first addresses that programs may use.
+static LOW: OnceLock<bool> = OnceLock::new();
+
+/// Starts another program in the container that this process runs.
+pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
+    let low = *LOW.get().ok_or("there is no container")?;
+    host::launch(program, streams, low)
 }
 
 /// Runs programs of the container that started this process, until it is ended. The arguments
@@ -361,9 +347,21 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
             } => match processes::exec(&path, &arguments, &environment) {
                 Ok(registers) => thread::run(registers, 0)?,
                 Err(error) => {
-                    eprintln!("silobox: {path}: {error:?}");
-                    let code = if error == Errno::NOENT { 127 } else { 126 };
-                    kernel(|k| k.end(number, End::Code(code)));
+                    let (code, why) = match error {
+                        Errno::NOENT => (127, "not found".to_owned()),
+                        Errno::ACCES => (126, "it cannot be run".to_owned()),
+                        other => (126, format!("{other:?}")),
+                    };
+                    kernel(|k| {
+                        let text = format!("silobox: {path}: {why}\n");
+                        let process = k.processes.get_mut(&number);
+                        let wakes = process.map(|p| {
+                            let _ = p.files.write(&mut k.tree, 2, text.as_bytes(), None);
+                            std::mem::take(&mut p.files.wakes)
+                        });
+                        k.wake(&wakes.unwrap_or_default());
+                        k.end(number, End::Code(code));
+                    });
                 }
             },
             Job::Go {

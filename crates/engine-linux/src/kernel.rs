@@ -6,14 +6,16 @@ use std::time::{Duration, Instant};
 
 use crate::bridge;
 use crate::files::Files;
+use crate::host::Ends;
 use crate::ipc::Segments;
 use crate::locks::{Locks, Owner};
 use crate::memory::{Memory, Snapshot};
 use crate::net::Net;
 use crate::proc::Info;
+use crate::processes;
 use crate::rewrite::Codes;
 use crate::shared::{self, SLOTS};
-use crate::signals::{CHILD, Mask, Signals};
+use crate::signals::{CHILD, HANG_UP, Mask, Signals};
 use crate::thread::Registers;
 use crate::tree::{Id, Tree};
 use crate::users::User;
@@ -34,6 +36,8 @@ pub enum Key {
     Worker,
     /// A word of the memory that several processes share, by its place there.
     Word(u64),
+    /// This process to go on after having stopped.
+    Continued(u32),
     /// Something for the thread that talks to the outside: a connection, or 0.
     Bridge(u32),
     /// A lock on a file to go away.
@@ -51,6 +55,25 @@ pub enum End {
     Code(u8),
     /// Because of a signal.
     Signal(u32),
+}
+
+impl End {
+    /// As shells tell it.
+    pub fn code(self) -> i32 {
+        match self {
+            Self::Code(code) => i32::from(code),
+            Self::Signal(signal) => 128 + signal.cast_signed(),
+        }
+    }
+}
+
+/// Something that a parent may want to know, besides the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum News {
+    /// A signal has stopped the process.
+    Stopped(u32),
+    /// It goes on.
+    Continued,
 }
 
 /// What a process of Windows has to do.
@@ -128,6 +151,10 @@ pub struct Process {
     pub alarm: Option<(Instant, Duration)>,
     /// Set when it has ended and its parent does not know yet.
     pub ended: Option<End>,
+    /// The signal that has stopped it.
+    pub stopped: Option<u32>,
+    /// What its parent does not know yet.
+    pub news: Option<News>,
     /// Whether it is in the memory of its parent, after a `vfork`.
     pub borrowed: bool,
 }
@@ -172,6 +199,12 @@ pub struct Kernel {
     pub events: Vec<usize>,
     /// Threads that may be calculating and have a signal, for the supervisor to stop them.
     pub interrupts: Vec<(u32, u32)>,
+    /// Threads of the supervisor that wait, by their event, and what for.
+    pub watchers: Vec<(usize, Vec<Key>)>,
+    /// What the supervisor has open.
+    pub ends: Ends,
+    /// Programs started from outside, and how they have ended.
+    pub asked: BTreeMap<u32, Option<End>>,
     /// Last number given to a process.
     pub last: u32,
 }
@@ -182,6 +215,11 @@ impl Kernel {
         for key in keys {
             if let Key::Bridge(id) = key {
                 bridge::kick(&mut self.net, *id);
+            }
+        }
+        for (event, wanted) in &self.watchers {
+            if wanted.iter().any(|k| keys.contains(k)) {
+                shared::wake(*event);
             }
         }
         for process in self.processes.values() {
@@ -278,6 +316,7 @@ impl Kernel {
             return;
         }
         process.ended = Some(end);
+        let is_leader = process.session == number;
         for thread in std::mem::take(&mut process.threads).into_values() {
             if thread.event >= SLOTS && !process.borrowed {
                 self.events.push(thread.event);
@@ -289,6 +328,7 @@ impl Kernel {
             self.slots[process.slot].left = Some(memory);
         }
         process.files.close_all(&mut self.tree);
+        let mut signals = std::mem::take(&mut process.files.signals);
         let mut keys = std::mem::take(&mut process.files.wakes);
         let mut released = std::mem::take(&mut process.files.released);
         if process.files.has_locks {
@@ -318,7 +358,17 @@ impl Kernel {
         } else {
             self.raise(parent, None, CHILD);
         }
+        if let Some(asked) = self.asked.get_mut(&number) {
+            *asked = Some(end);
+        }
+        // Its terminal is not of anybody any more.
+        if is_leader && let Some(terminal) = self.tree.terminal_of(number) {
+            signals.push((terminal.borrow_mut().leave(), HANG_UP));
+        }
         self.wake(&keys);
+        for (group, signal) in signals {
+            processes::signal_group(self, group, signal);
+        }
         if number == 1 {
             shared::wake(SUPERVISOR);
         }

@@ -97,11 +97,19 @@ pub struct List {
 /// How an open file is. Leaves in `waits` what would change it.
 pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
     match &open.what {
-        What::Standard(_) | What::Node(_) | What::Text(..) => Ready {
+        What::Node(_) | What::Text(..) => Ready {
             events: IN | OUT,
             changes: 0,
         },
         What::Never => Ready::default(),
+        What::Terminal(terminal) => {
+            waits.keys.push(key(terminal));
+            terminal.borrow().ready()
+        }
+        What::Master(terminal) => {
+            waits.keys.push(key(terminal));
+            terminal.borrow().ready_master()
+        }
         What::Reader(pipe) => {
             waits.keys.push(key(pipe));
             let p = pipe.borrow();
