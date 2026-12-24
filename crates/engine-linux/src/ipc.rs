@@ -78,7 +78,7 @@ impl Call<'_> {
         let (pages, size) = (segment.pages.clone(), segment.size);
         let at = (at != 0).then_some(at & !(memory::PAGE - 1));
         let rights = Rights(if flags & READ_ONLY == 0 { 3 } else { 1 });
-        self.map_pages(at, size, rights, &pages, 0, false)
+        self.map_pages(at, size, rights, &pages, 0)
     }
 
     fn control_segment(&mut self, number: u64, what: u64, to: u64) -> Answer {

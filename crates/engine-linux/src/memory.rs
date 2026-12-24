@@ -20,9 +20,9 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use crate::data::{Pages, STORE};
+use crate::data::Pages;
 use crate::errno::Errno;
-use crate::rewrite::{self, Codes, Origin};
+use crate::rewrite::{self, Codes, Image};
 use crate::shared;
 
 /// Size of a page.
@@ -85,6 +85,8 @@ enum Contents {
 /// Pages of a file that are in the memory of a program.
 #[derive(Clone)]
 pub struct View {
+    /// Only for them to stay.
+    #[allow(dead_code, reason = "it is what keeps the pages")]
     pages: Rc<Pages>,
     /// Where in the section.
     offset: u64,
@@ -92,8 +94,6 @@ pub struct View {
     own: bool,
     /// Whether the program may have changed something.
     written: bool,
-    /// What this engine has changed: addresses of pages.
-    patched: Rc<Vec<u64>>,
 }
 
 /// How a piece of the addresses is for Windows, which wants each call to stay in one of them.
@@ -194,7 +194,126 @@ pub fn write_to(process: HANDLE, address: u64, bytes: &[u8]) -> Result<(), Errno
     })
 }
 
+/// What a child has to do to have the memory of its parent, and what it had.
+pub struct Snapshot {
+    parts: Vec<Part>,
+    /// All the contents, one after another.
+    contents: Rc<Pages>,
+    from: *const u8,
+}
+
+impl Snapshot {
+    /// The most that is worth copying twice.
+    const MOST: u64 = 4 << 20;
+
+    /// Takes one. `None` if it is too much, and has to be copied in the other way.
+    pub fn new(parts: Vec<Part>) -> Result<Self, Vec<Part>> {
+        let mut size = 0;
+        for part in &parts {
+            size += match part {
+                Part::Piece(..) => 0,
+                Part::Private {
+                    range,
+                    rights: Rights::NONE,
+                    ..
+                } if has_memory(range) => return Err(parts),
+                Part::Private {
+                    rights: Rights::NONE,
+                    ..
+                } => 0,
+                Part::Private { range, from, .. } => range.end - from,
+                Part::View {
+                    rights: Rights::NONE,
+                    changed,
+                    ..
+                } if !changed.is_empty() => return Err(parts),
+                Part::View { changed, .. } => changed.iter().map(|c| c.end - c.start).sum(),
+            };
+        }
+        if size > Self::MOST {
+            return Err(parts);
+        }
+        let Ok((contents, to)) = Pages::scratch(size) else {
+            return Err(parts);
+        };
+        let mut at = to;
+        for range in parts.iter().flat_map(Part::contents) {
+            let bytes = bytes_at(&range);
+            // SAFETY: there is room for all of them.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+                at = at.add(bytes.len());
+            }
+        }
+        Ok(Self {
+            parts,
+            contents,
+            from: to,
+        })
+    }
+
+    /// Puts it in this process.
+    pub fn load(&self) -> Result<(), Errno> {
+        let me = own_process();
+        let mut from = self.from;
+        for part in &self.parts {
+            match part {
+                Part::Private { range, rights, .. } if *rights != Rights::NONE => {
+                    commit(range, Rights::WRITE)?;
+                }
+                Part::Piece(..) => part.copy(me)?,
+                _ => {}
+            }
+            for range in part.contents() {
+                // SAFETY: the snapshot has them, one after another, and there is memory for them.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(from, range.start as *mut u8, length(&range));
+                    from = from.add(length(&range));
+                }
+            }
+            match part {
+                Part::Private { range, rights, .. }
+                    if *rights != Rights::NONE && *rights != Rights::WRITE =>
+                {
+                    set_rights(range, *rights, false)?;
+                }
+                Part::View {
+                    range, rights, own, ..
+                } => set_rights(range, *rights, *own)?,
+                _ => {}
+            }
+        }
+        debug_assert!(self.contents.room() > 0);
+        Ok(())
+    }
+}
+
+/// Whether there is memory in a range that the program cannot use now.
+fn has_memory(range: &Range<u64>) -> bool {
+    let mut at = range.start;
+    while at < range.end {
+        let mut found = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: the structure has the size it says.
+        unsafe { VirtualQuery(at as *const c_void, &mut found, size_of_val(&found)) };
+        if found.State == MEM_COMMIT || found.RegionSize == 0 {
+            return true;
+        }
+        at += found.RegionSize as u64;
+    }
+    false
+}
+
 impl Part {
+    /// What has to be copied.
+    fn contents(&self) -> Vec<Range<u64>> {
+        match self {
+            Self::Private { rights, .. } if *rights == Rights::NONE => Vec::new(),
+            Self::Private { range, from, .. } => vec![*from..range.end],
+            Self::View { changed, .. } => changed.clone(),
+            Self::Piece(..) => Vec::new(),
+        }
+    }
+
     /// Makes it at the same address of another process, where there is nothing.
     pub fn copy(&self, process: HANDLE) -> Result<(), Errno> {
         match self {
@@ -322,14 +441,11 @@ impl View {
 
     /// What in `range` may not be as in the file.
     fn changes(&self, range: &Range<u64>) -> Vec<Range<u64>> {
-        if !self.own {
-            return Vec::new();
+        if self.own && self.written {
+            vec![range.clone()]
+        } else {
+            Vec::new()
         }
-        if self.written {
-            return vec![range.clone()];
-        }
-        let pages = self.patched.iter().filter(|p| range.contains(p));
-        pages.map(|&p| p..p + PAGE).collect()
     }
 }
 
@@ -603,6 +719,90 @@ impl Memory {
         Ok(())
     }
 
+    /// Puts pages of a file in the memory of the program, with code ready to run.
+    pub fn map_file(
+        &mut self,
+        at: Option<u64>,
+        size: u64,
+        rights: Rights,
+        (pages, offset): (&Rc<Pages>, u64),
+        codes: &mut Codes,
+    ) -> Result<u64, Errno> {
+        let size = self::pages(size)?;
+        let origin = match pages.stamp() {
+            Some(stamp) if rights.executes() => (pages.offset() + offset, size as usize, stamp),
+            _ => {
+                let start = self.map_view(at, size, pages, offset, true)?;
+                self.protect(start..start + size, rights, codes)?;
+                return Ok(start);
+            }
+        };
+        let start = match at {
+            Some(at) => at,
+            None => self.find_in(&VIEWS, size)?,
+        };
+        if self.map_image(start, size, rights, codes.images(&origin))? {
+            return Ok(start);
+        }
+        // The first time: a copy, that is changed and kept.
+        self.map_view(Some(start), size, pages, offset, true)?;
+        let range = start..start + size;
+        self.check(&range)?;
+        // SAFETY: just put there, and all rights are given.
+        let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, size as usize) };
+        let mut detours = (start, Vec::new());
+        if let Some(plan) = rewrite::plan(code, start) {
+            let at = self.find_near(&range, self::pages(plan.room() as u64)?)?;
+            detours = (at, plan.apply(code, at).ok_or(Errno::NOEXEC)?);
+        }
+        codes.keep_image(origin, code, start, (detours.0, &detours.1))?;
+        if self.map_image(start, size, rights, codes.images(&origin))? {
+            Ok(start)
+        } else {
+            Err(Errno::NOMEM)
+        }
+    }
+
+    fn map_image(
+        &mut self,
+        start: u64,
+        size: u64,
+        rights: Rights,
+        images: Vec<Image>,
+    ) -> Result<bool, Errno> {
+        for image in images {
+            let at = start.wrapping_add(image.distance);
+            if let Some(detours) = &image.detours {
+                let size = self::pages(detours.size())?;
+                if !self.is_free(&(at..at.saturating_add(size))) {
+                    continue;
+                }
+                self.map_view(Some(at), size, detours, 0, true)?;
+                self.set_region(at, size, Rights(5), Contents::Detours)?;
+            }
+            self.map_view(Some(start), size, &image.code, 0, true)?;
+            self.set_region(start, size, rights, Contents::File)?;
+            image.use_at(start);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Changes what a region that has just been made is.
+    fn set_region(
+        &mut self,
+        at: u64,
+        size: u64,
+        rights: Rights,
+        kind: Contents,
+    ) -> Result<(), Errno> {
+        self.set_rights(&(at..at + size), rights)?;
+        if let Some(region) = self.regions.get_mut(&at) {
+            (region.rights, region.kind) = (rights, kind);
+        }
+        Ok(())
+    }
+
     fn rights_at(&self, address: u64) -> Rights {
         self.overlapping(&(address..address + 1))
             .next()
@@ -695,7 +895,6 @@ impl Memory {
             offset: pages.offset() + offset,
             own,
             written: false,
-            patched: Rc::new(Vec::new()),
         };
         if view.map(own_process(), &range).is_err() {
             self.empty_range(&range)?;
@@ -1079,65 +1278,39 @@ impl Memory {
     fn make_runnable(&mut self, range: &Range<u64>, codes: &mut Codes) -> Result<(), Errno> {
         // SAFETY: committed and writable, and no other thread knows about it yet.
         let code = unsafe { std::slice::from_raw_parts_mut(range.start as *mut u8, length(range)) };
-        let (origin, before) = match self.origin(range) {
-            Some((origin, before)) => (Some(origin), Some(before)),
-            None => (None, None),
-        };
-        let reused = codes.reuse(code, origin, range.start, |at, bytes| {
+        let reused = codes.reuse(code, range.start, |at, bytes| {
             let Ok(size) = pages(bytes.len() as u64) else {
                 return false;
             };
             self.is_free(&(at..at.saturating_add(size)))
                 && self.put_detours(at, size, bytes).is_ok()
         });
-        if let Some(changed) = reused {
-            self.add_patched(range.start, changed);
+        if reused {
+            self.note_changes(range);
             return Ok(());
         }
-        // What is in a file does not need a copy.
-        let copy;
-        let before = match before {
-            Some(before) => before,
-            None => {
-                copy = code.to_vec();
-                &copy
-            }
+        let before = code.to_vec();
+        let Some(plan) = rewrite::plan(code, range.start) else {
+            codes.keep(before, code, range.start, range.start, &[]);
+            return Ok(());
         };
-        let mut at = range.start;
-        let mut detours = Vec::new();
-        if let Some(plan) = rewrite::plan(code, range.start) {
-            let size = pages(plan.room() as u64)?;
-            at = self.find_near(range, size)?;
-            detours = plan.apply(code, at).ok_or(Errno::NOEXEC)?;
-            // Half of the room is usually too much, but the end has to be the same when reused.
-            let size = pages(detours.len().max(1) as u64)?;
-            self.put_detours(at, size, &detours)?;
-        }
-        let changed = codes.keep(before, code, origin, range.start, (at, &detours));
-        self.add_patched(range.start, changed);
+        let size = pages(plan.room() as u64)?;
+        let at = self.find_near(range, size)?;
+        let bytes = plan.apply(code, at).ok_or(Errno::NOEXEC)?;
+        // Half of the room is usually too much, but the end has to be the same when reused.
+        let size = pages(bytes.len().max(1) as u64)?;
+        self.put_detours(at, size, &bytes)?;
+        codes.keep(before, code, range.start, at, &bytes);
+        self.note_changes(range);
         Ok(())
     }
 
-    /// Where code comes from, and how it is there, if it is in a view that the program has not
-    /// changed.
-    fn origin(&self, range: &Range<u64>) -> Option<(Origin, &'static [u8])> {
-        let (start, (end, kind)) = self.pieces.range(..=range.start).next_back()?;
-        let Kind::View(view) = kind else { return None };
-        if view.written || !view.own || *end < range.end {
-            return None;
-        }
-        let offset = view.offset + range.start - start;
-        let origin = (offset, length(range), view.pages.stamp()?);
-        let at = STORE as u64 + offset;
-        Some((origin, bytes_at(&(at..at + length(range) as u64))))
-    }
-
-    /// Notes the pages of a view that this engine has changed.
-    fn add_patched(&mut self, at: u64, changed: Vec<u64>) {
-        if let Some((_, (_, Kind::View(view)))) = self.pieces.range_mut(..=at).next_back()
-            && !changed.is_empty()
-        {
-            Rc::make_mut(&mut view.patched).extend(changed);
+    /// Notes that what is in a view may not be as in the file.
+    fn note_changes(&mut self, range: &Range<u64>) {
+        for (piece, _) in self.pieces_in(range) {
+            if let Some((_, Kind::View(view))) = self.pieces.get_mut(&piece.start) {
+                view.written = true;
+            }
         }
     }
 

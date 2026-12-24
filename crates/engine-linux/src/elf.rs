@@ -137,7 +137,7 @@ fn place(memory: &mut Memory, codes: &mut Codes, file: &Data, elf: &Elf) -> Resu
             let size = up(part.address + part.size) - down(part.address);
             let offset = down(part.contents.start as u64);
             pages.prepare(offset + size)?;
-            memory.map_view(Some(down(to)), size, pages, offset, true)?;
+            memory.map_file(Some(down(to)), size, part.rights, (pages, offset), codes)?;
             continue;
         }
         memory.put(to, &file[part.contents.clone()])?;

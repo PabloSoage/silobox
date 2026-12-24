@@ -25,7 +25,7 @@ use crate::tree::{Id, Kind, Node, Tree, now};
 use crate::{Answer, signals};
 
 /// Pieces of files smaller than this are copied, which is quicker.
-pub const MAP_FROM: u64 = 256 << 10;
+pub const MAP_FROM: u64 = 64 << 10;
 /// The same for what the program is going to change, as each page would be copied on its own.
 const COPY_UP_TO: u64 = 16 << 20;
 /// Stands for the current directory in the place of a descriptor.
@@ -711,7 +711,7 @@ impl Call<'_> {
             // Its children will see the changes: as a file with no name.
             let size = crate::memory::pages(size)?;
             let pages = Data::default().share(size.max(1))?;
-            return self.map_pages(at, size, rights, &pages, 0, false);
+            return self.map_pages(at, size, rights, &pages, 0);
         }
         if flags & ANONYMOUS != 0 {
             return self.memory.map(at, size, rights);
@@ -730,7 +730,7 @@ impl Call<'_> {
             }
             let end = offset.checked_add(size).ok_or(Errno::OVERFLOW)?;
             let pages = contents.share(crate::memory::pages(end)?)?;
-            return self.map_pages(at, size, rights, &pages, offset, false);
+            return self.map_pages(at, size, rights, &pages, offset);
         }
         if let Some(pages) = contents.pages()
             && size
@@ -743,14 +743,15 @@ impl Call<'_> {
             let pages = pages.clone();
             // What is past the end has to be there too.
             if pages.prepare(crate::memory::pages(offset + size)?).is_ok() {
-                return self.map_pages(at, size, rights, &pages, offset, true);
+                let from = (&pages, offset);
+                return self.memory.map_file(at, size, rights, from, self.codes);
             }
         }
         let contents = contents.get(offset as usize..).unwrap_or_default();
         self.memory.map_with(at, size, rights, contents, self.codes)
     }
 
-    /// Puts pages of a file in the memory of the program.
+    /// Puts pages in the memory of the program, that others see change.
     pub fn map_pages(
         &mut self,
         at: Option<u64>,
@@ -758,9 +759,8 @@ impl Call<'_> {
         rights: Rights,
         pages: &Rc<Pages>,
         offset: u64,
-        own: bool,
     ) -> Answer {
-        let start = self.memory.map_view(at, size, pages, offset, own)?;
+        let start = self.memory.map_view(at, size, pages, offset, false)?;
         let end = start + crate::memory::pages(size)?;
         self.memory.protect(start..end, rights, self.codes)?;
         Ok(start)

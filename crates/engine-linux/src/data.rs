@@ -97,6 +97,11 @@ impl Pages {
         (STORE + self.offset() as usize) as *mut u8
     }
 
+    /// How many bytes there are.
+    pub fn size(&self) -> u64 {
+        self.size.get()
+    }
+
     /// How many bytes fit.
     pub fn room(&self) -> u64 {
         PAGE << self.class
@@ -136,6 +141,24 @@ impl Pages {
             self.clean.set(wanted);
         }
         Ok(())
+    }
+
+    /// Pages with these bytes.
+    pub fn with(bytes: &[u8]) -> Result<Rc<Self>, Errno> {
+        let pages = Self::new(bytes.len() as u64)?;
+        pages.set_size(bytes.len() as u64)?;
+        pages.write(0, bytes);
+        Ok(pages)
+    }
+
+    /// Room for `size` bytes, that may have anything at first, and where it is.
+    pub fn scratch(size: u64) -> Result<(Rc<Self>, *mut u8), Errno> {
+        let pages = Self::new(size)?;
+        // For nothing to be cleaned.
+        pages.clean.set(pages.given.get());
+        pages.prepare(size)?;
+        let address = pages.address();
+        Ok((pages, address))
     }
 
     fn set_size(&self, size: u64) -> Result<(), Errno> {

@@ -5,6 +5,7 @@
 //! `syscall` becomes an `int3`, a hundred times slower, that also leads to a detour.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
 
 use iced_x86::{
@@ -12,7 +13,8 @@ use iced_x86::{
     InstructionBlock, InstructionInfoFactory, MemoryOperand, OpKind, Register,
 };
 
-use crate::memory::PAGE;
+use crate::data::Pages;
+use crate::errno::Errno;
 use crate::thread;
 
 const JUMP: usize = 5;
@@ -48,42 +50,55 @@ pub fn trap(address: u64) -> Option<u64> {
 /// contents from the ones that there have been there before.
 pub type Origin = (u64, usize, u64);
 
+/// Code of a file as it is after the changes, for processes to have it without a copy.
+#[derive(Clone)]
+pub struct Image {
+    /// The code.
+    pub code: Rc<Pages>,
+    /// Its detours, and how far from it they have to be.
+    pub detours: Option<Rc<Pages>>,
+    /// The same.
+    pub distance: u64,
+    traps: Rc<Vec<(u64, u64)>>,
+}
+
+impl Image {
+    /// Notes the traps of code that has been put at `base`.
+    pub fn use_at(&self, base: u64) {
+        add_traps(&self.traps, base);
+    }
+}
+
+fn add_traps(new: &[(u64, u64)], base: u64) {
+    if new.is_empty() {
+        return;
+    }
+    let mut traps = TRAPS.lock().unwrap_or_else(PoisonError::into_inner);
+    let new = new.iter();
+    traps
+        .get_or_insert_default()
+        .extend(new.map(|&(from, to)| (base.wrapping_add(from), base.wrapping_add(to))));
+}
+
+/// The traps in `code`, that is at `base`, from there.
+fn traps_of(code: &[u8], base: u64) -> Vec<(u64, u64)> {
+    let end = base + code.len() as u64;
+    traps()
+        .into_iter()
+        .filter(|(from, _)| (base..end).contains(from))
+        .map(|(from, to)| (from - base, to.wrapping_sub(base)))
+        .collect()
+}
+
 /// Code that has already been changed, for the next process that has the same.
 struct Ready {
-    origin: Option<Origin>,
-    /// As it was. Not needed for what has an origin.
     before: Vec<u8>,
-    /// Where it changes, and what goes there.
-    patches: Vec<(u32, Vec<u8>)>,
+    after: Vec<u8>,
     detours: Vec<u8>,
     /// From the code to its detours.
     distance: u64,
     /// From the start of the code.
     traps: Vec<(u64, u64)>,
-}
-
-impl Ready {
-    fn patch(&self, code: &mut [u8]) {
-        for (at, bytes) in &self.patches {
-            let at = *at as usize;
-            code[at..at + bytes.len()].copy_from_slice(bytes);
-        }
-    }
-
-    /// The pages with changes.
-    fn pages(&self, base: u64) -> Vec<u64> {
-        let of = |at: u64| (base + at) & !(PAGE - 1);
-        let mut out: Vec<_> = self
-            .patches
-            .iter()
-            .flat_map(|(at, bytes)| {
-                let at = u64::from(*at);
-                [of(at), of(at + bytes.len() as u64 - 1)]
-            })
-            .collect();
-        out.dedup();
-        out
-    }
 }
 
 /// All the code already changed in a container. All of it is the same wherever it is, if the
@@ -92,6 +107,8 @@ impl Ready {
 pub struct Codes {
     ready: Vec<Ready>,
     size: usize,
+    /// What comes from files. There may be several, with the detours in other places.
+    images: HashMap<Origin, Vec<Image>>,
 }
 
 impl Codes {
@@ -100,77 +117,70 @@ impl Codes {
     const MOST: usize = 256 << 20;
 
     /// Changes `code`, which is at `base`, if it was seen before. `room` tells whether the
-    /// detours can be at an address, and gets them. Returns the pages that have changed.
+    /// detours can be at an address, and gets them.
     pub fn reuse(
         &self,
         code: &mut [u8],
-        origin: Option<Origin>,
         base: u64,
         mut room: impl FnMut(u64, &[u8]) -> bool,
-    ) -> Option<Vec<u64>> {
+    ) -> bool {
         for ready in &self.ready {
-            if ready.origin != origin || origin.is_none() && ready.before != code {
+            if ready.before != code {
                 continue;
             }
-            if ready.patches.is_empty() {
-                return Some(Vec::new());
+            if ready.detours.is_empty() {
+                return true;
             }
             if room(base.wrapping_add(ready.distance), &ready.detours) {
-                ready.patch(code);
-                let mut traps = TRAPS.lock().unwrap_or_else(PoisonError::into_inner);
-                let new = ready.traps.iter();
-                traps.get_or_insert_default().extend(
-                    new.map(|&(from, to)| (base.wrapping_add(from), base.wrapping_add(to))),
-                );
-                return Some(ready.pages(base));
+                code.copy_from_slice(&ready.after);
+                add_traps(&ready.traps, base);
+                return true;
             }
         }
-        None
+        false
     }
 
-    /// Keeps code to use it again. Returns the pages that have changed.
-    pub fn keep(
+    /// Keeps code to use it again.
+    pub fn keep(&mut self, before: Vec<u8>, code: &[u8], base: u64, detours: u64, bytes: &[u8]) {
+        let size = before.len() * 2 + bytes.len();
+        if before.len() < Self::LEAST || self.size + size > Self::MOST {
+            return;
+        }
+        self.size += size;
+        self.ready.push(Ready {
+            before,
+            after: code.to_vec(),
+            detours: bytes.to_vec(),
+            distance: detours.wrapping_sub(base),
+            traps: traps_of(code, base),
+        });
+    }
+
+    /// What there is for the code of a file.
+    pub fn images(&self, origin: &Origin) -> Vec<Image> {
+        self.images.get(origin).cloned().unwrap_or_default()
+    }
+
+    /// Keeps the code of a file, for all the processes to have the same one. `detours` tells
+    /// where they are, and what they have.
+    pub fn keep_image(
         &mut self,
-        before: &[u8],
+        origin: Origin,
         code: &[u8],
-        origin: Option<Origin>,
         base: u64,
         detours: (u64, &[u8]),
-    ) -> Vec<u64> {
-        let mut patches: Vec<(u32, Vec<u8>)> = Vec::new();
-        for (i, (old, new)) in before.chunks(16).zip(code.chunks(16)).enumerate() {
-            if old != new {
-                patches.push(((i * 16) as u32, new.to_vec()));
-            }
-        }
-        let end = base + code.len() as u64;
-        let traps = traps()
-            .into_iter()
-            .filter(|(from, _)| (base..end).contains(from))
-            .map(|(from, to)| (from - base, to.wrapping_sub(base)))
-            .collect();
-        let ready = Ready {
-            origin,
-            before: Vec::new(),
-            patches,
-            detours: detours.1.to_vec(),
+    ) -> Result<(), Errno> {
+        let image = Image {
+            code: Pages::with(code)?,
+            detours: match detours.1 {
+                [] => None,
+                bytes => Some(Pages::with(bytes)?),
+            },
             distance: detours.0.wrapping_sub(base),
-            traps,
+            traps: Rc::new(traps_of(code, base)),
         };
-        let pages = ready.pages(base);
-        let size = detours.1.len() + if origin.is_none() { before.len() } else { 0 };
-        if code.len() >= Self::LEAST && self.size + size <= Self::MOST {
-            self.size += size;
-            self.ready.push(Ready {
-                before: if origin.is_none() {
-                    before.to_vec()
-                } else {
-                    Vec::new()
-                },
-                ..ready
-            });
-        }
-        pages
+        self.images.entry(origin).or_default().push(image);
+        Ok(())
     }
 }
 

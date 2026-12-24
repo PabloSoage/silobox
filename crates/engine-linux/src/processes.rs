@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::errno::Errno;
 use crate::kernel::{End, Job, Kernel, Key, Process, SUPERVISOR, Thread};
-use crate::memory::Memory;
+use crate::memory::{Memory, Snapshot};
 use crate::shared::{self, SLOTS, kernel};
 use crate::signals::{ALARM, Info, Next, PIPE, RAX, Signals, State};
 use crate::thread::{Block, Registers};
@@ -276,18 +276,30 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     }
     let slot = take_worker()?;
     let process = kernel(|k| k.slots[slot].process);
-    let target = open(slot, process);
     let (parts, others) = kernel(|k| {
         me(k, |p| {
             let others = stop_others(p);
-            (p.memory.parts(block.registers.rsp), others)
+            let parts = p.memory.parts(block.registers.rsp);
+            // The quick way: the child puts everything in its place while this one goes on.
+            (Snapshot::new(parts).map(Box::new), others)
         })
     });
+    let (parts, snapshot) = match parts {
+        Ok(snapshot) => (Vec::new(), Some(snapshot)),
+        Err(parts) => (parts, None),
+    };
     // Outside of the lock: only this thread is going to change this memory. Nothing here can ask
     // for memory, as one of the threads that are stopped may have been doing it.
-    let copied = target.and_then(|to| parts.iter().try_for_each(|part| part.copy(to)));
+    let copied = if parts.is_empty() {
+        Ok(())
+    } else {
+        open(slot, process).and_then(|to| parts.iter().try_for_each(|part| part.copy(to)))
+    };
     let_go(&others);
+    // They count who has the pages of the files.
+    kernel(|_| drop(parts));
     if let Err(error) = copied {
+        kernel(|_| drop(snapshot));
         // What it has got is of no use. Another will take its place.
         if let Ok(handle) = open(slot, process) {
             // SAFETY: one of ours, that was waiting.
@@ -335,14 +347,12 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                 registers: Box::new(registers.clone()),
                 pointer,
                 traps: rewrite::traps(),
+                memory: snapshot,
+                number: (flags & CHILD_NUMBER != 0).then_some(a[3]),
             },
         ));
         child
     });
-    if flags & CHILD_NUMBER != 0 {
-        let handle = open(slot, process)?;
-        memory::write_to(handle, a[3], &child.to_le_bytes())?;
-    }
     if flags & PARENT_NUMBER != 0 {
         kernel(|k| me(k, |p| p.memory.put(a[2], &child.to_le_bytes())))?;
     }

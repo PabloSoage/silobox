@@ -306,7 +306,21 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
                 registers,
                 pointer,
                 traps,
+                memory,
+                number: place,
             } => {
+                if let Some(snapshot) = memory {
+                    let loaded = snapshot.load();
+                    // What it has is shared.
+                    kernel(|_| drop(snapshot));
+                    loaded.map_err(|_| "no memory for a new process")?;
+                }
+                if let Some(place) = place {
+                    kernel(|k| {
+                        let process = k.processes.get_mut(&number);
+                        process.map(|p| p.memory.put(place, &number.to_le_bytes()))
+                    });
+                }
                 rewrite::set_traps(&traps);
                 thread::run((*registers).clone(), pointer)?;
             }

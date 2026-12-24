@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::bridge;
 use crate::files::Files;
 use crate::ipc::Segments;
-use crate::memory::Memory;
+use crate::memory::{Memory, Snapshot};
 use crate::net::Net;
 use crate::rewrite::Codes;
 use crate::shared::{self, SLOTS};
@@ -48,7 +48,6 @@ pub enum End {
 }
 
 /// What a process of Windows has to do.
-#[derive(Debug, Clone)]
 pub enum Job {
     /// Start a program.
     Exec {
@@ -59,7 +58,7 @@ pub enum Job {
         /// Its environment.
         environment: Vec<String>,
     },
-    /// Go on from a `fork`. The memory is already there.
+    /// Go on from a `fork`.
     Go {
         /// Where from.
         registers: Box<Registers>,
@@ -67,6 +66,10 @@ pub enum Job {
         pointer: u64,
         /// Where each `int3` leads.
         traps: Vec<(u64, u64)>,
+        /// The memory, if it is not there yet.
+        memory: Option<Box<Snapshot>>,
+        /// Where the program wants its number.
+        number: Option<u64>,
     },
 }
 
