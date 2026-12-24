@@ -175,7 +175,7 @@ fn find(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, Failure> {
             if part.contains(['*', '?']) {
                 if folder.is_dir() {
                     for name in names(&folder)? {
-                        if matches(part, &name.to_string_lossy()) {
+                        if matches(part, &name.to_string_lossy(), false) {
                             next.push(path.join(name));
                         }
                     }
@@ -193,10 +193,17 @@ fn find(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, Failure> {
     Ok(found)
 }
 
-/// Whether `name` is as `pattern` says, where `*` is anything and `?` any one character.
-fn matches(pattern: &str, name: &str) -> bool {
-    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
-    let name: Vec<char> = name.to_lowercase().chars().collect();
+/// Whether `name` is as `pattern` says, where `*` is anything and `?` any one character. `exact`
+/// tells whether capital letters are others.
+pub fn matches(pattern: &str, name: &str, exact: bool) -> bool {
+    let letters = |text: &str| -> Vec<char> {
+        if exact {
+            text.chars().collect()
+        } else {
+            text.to_lowercase().chars().collect()
+        }
+    };
+    let (pattern, name) = (letters(pattern), letters(name));
     // `reach[j]`: the pattern so far can match the first `j` characters.
     let mut reach = vec![false; name.len() + 1];
     reach[0] = true;
@@ -273,7 +280,7 @@ fn covers(rule: &[String], path: &[String]) -> bool {
         Some((first, rest)) if first == "**" => (0..=path.len()).any(|n| covers(rest, &path[n..])),
         Some((first, rest)) => path
             .split_first()
-            .is_some_and(|(name, path)| matches(first, name) && covers(rest, path)),
+            .is_some_and(|(name, path)| matches(first, name, false) && covers(rest, path)),
     }
 }
 
@@ -322,11 +329,12 @@ mod tests {
             ("*", ""),
             ("a*b*c", "aXbXbc"),
         ] {
-            assert!(matches(pattern, name), "{pattern} {name}");
+            assert!(matches(pattern, name, false), "{pattern} {name}");
         }
         for (pattern, name) in [("*.txt", "a.txt.bak"), ("a?c", "ac"), ("", "a")] {
-            assert!(!matches(pattern, name), "{pattern} {name}");
+            assert!(!matches(pattern, name, false), "{pattern} {name}");
         }
+        assert!(!matches("A*", "ab", true));
     }
 
     #[test]

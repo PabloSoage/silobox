@@ -44,16 +44,16 @@ pub enum Instruction {
     /// Add labels.
     Label(Vec<(String, String)>),
     /// Run a command.
-    Run(Line),
-    /// Bring files from the context, or from another stage or image.
-    Copy {
-        /// The stage or image; the context if none.
-        from: Option<String>,
-        /// What to bring.
-        sources: Vec<String>,
-        /// Where to.
-        target: String,
+    Run {
+        /// The command.
+        line: Line,
+        /// What each `--mount` says.
+        mounts: Vec<String>,
+        /// Whether it has no network.
+        alone: bool,
     },
+    /// Bring files from the context, or from another stage or image.
+    Copy(Copy),
     /// Change the directory, making it if needed.
     Workdir(String),
     /// Change the user.
@@ -68,8 +68,44 @@ pub enum Instruction {
     Expose(Vec<String>),
     /// How to check the health.
     Health(Healthcheck),
+    /// The signal that asks the program to end.
+    StopSignal(String),
+    /// Directories with data to be kept. Only information.
+    Volume(Vec<String>),
+    /// An instruction for the images made from this one.
+    OnBuild(String),
     /// Nothing that matters here.
     Ignored,
+}
+
+/// What `COPY` and `ADD` say.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Copy {
+    /// The stage or image; the context if none.
+    pub from: Option<String>,
+    /// What to bring.
+    pub sources: Vec<String>,
+    /// Files whose text is in the Dockerfile itself.
+    pub texts: Vec<Text>,
+    /// Where to.
+    pub target: String,
+    /// `USER:GROUP` of what is copied.
+    pub owner: Option<String>,
+    /// Its permissions, in octal.
+    pub mode: Option<String>,
+    /// Whether it is `ADD`, that unpacks archives and downloads.
+    pub adds: bool,
+}
+
+/// A here-document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Text {
+    /// The word that ends it, which is its name too.
+    pub name: String,
+    /// What it says.
+    pub text: String,
+    /// Whether there are variables to be replaced.
+    pub expands: bool,
 }
 
 /// Reads a whole Dockerfile.
@@ -98,8 +134,32 @@ pub fn parse(text: &str) -> Result<Vec<Step>, Failure> {
             whole.push_str(start.filter(|_| next.is_some()).unwrap_or(line));
         }
         let whole = whole.trim();
-        let instruction =
-            instruction(whole, escape).map_err(|e| format!("Dockerfile, line {number}: {e}"))?;
+        let mut texts = Vec::new();
+        for (mark, trims, expands) in marks(whole) {
+            let mut text = String::new();
+            loop {
+                let (_, line) = lines.next().ok_or_else(|| {
+                    format!("Dockerfile, line {number}: the text up to {mark} does not end")
+                })?;
+                let line = if trims {
+                    line.trim_start_matches('\t')
+                } else {
+                    line
+                };
+                if line == mark {
+                    break;
+                }
+                text += line;
+                text.push('\n');
+            }
+            texts.push(Text {
+                name: mark,
+                text,
+                expands,
+            });
+        }
+        let instruction = instruction(whole, escape, texts)
+            .map_err(|e| format!("Dockerfile, line {number}: {e}"))?;
         steps.push(Step {
             line: number,
             text: whole.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -130,7 +190,60 @@ fn escape(text: &str) -> Result<char, Failure> {
     Ok('\\')
 }
 
-fn instruction(text: &str, escape: char) -> Result<Instruction, Failure> {
+/// The here-documents that an instruction announces: the word that ends each one, whether it
+/// loses its first tabs, and whether its variables are replaced.
+fn marks(whole: &str) -> Vec<(String, bool, bool)> {
+    let whole = match whole.split_once(char::is_whitespace) {
+        Some((onbuild, rest)) if onbuild.eq_ignore_ascii_case("onbuild") => rest.trim_start(),
+        _ => whole,
+    };
+    let (name, rest) = whole.split_once(char::is_whitespace).unwrap_or_default();
+    if !["run", "copy", "add"].contains(&&*name.to_lowercase()) {
+        return Vec::new();
+    }
+    let read = |word: &str| {
+        // A number before it is what the shell calls it.
+        let word = word.trim_start_matches(|c: char| c.is_ascii_digit());
+        let word = word.strip_prefix("<<")?;
+        let (word, trims) = match word.strip_prefix('-') {
+            Some(rest) => (rest, true),
+            None => (word, false),
+        };
+        let bare = ['"', '\'']
+            .iter()
+            .find_map(|&q| word.strip_prefix(q)?.strip_suffix(q));
+        let name = bare.unwrap_or(word);
+        let good = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+        let is_name = !name.is_empty() && name.chars().all(good);
+        is_name.then(|| (name.to_owned(), trims, bare.is_none()))
+    };
+    rest.split_whitespace().filter_map(read).collect()
+}
+
+/// The command of a `RUN` with here-documents. The shell knows them, except when there is nothing
+/// but one: then it is a script.
+fn script(rest: &str, texts: &[Text]) -> String {
+    if let [only] = texts
+        && rest.starts_with("<<")
+        && !rest.contains(char::is_whitespace)
+    {
+        if !only.text.starts_with("#!") {
+            return only.text.clone();
+        }
+        let (name, text) = (&only.name, &only.text);
+        return format!(
+            "f=$(mktemp) && cat > $f <<'{name}'\n{text}{name}\n\
+             chmod +x $f && $f; r=$?; rm -f $f; exit $r"
+        );
+    }
+    let mut out = format!("{rest}\n");
+    for text in texts {
+        out += &format!("{}{}\n", text.text, text.name);
+    }
+    out
+}
+
+fn instruction(text: &str, escape: char, texts: Vec<Text>) -> Result<Instruction, Failure> {
     let (name, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let name = name.to_ascii_uppercase();
     let rest = rest.trim();
@@ -166,38 +279,50 @@ fn instruction(text: &str, escape: char) -> Result<Instruction, Failure> {
         "ENV" => Instruction::Env(pairs(rest, escape)?),
         "LABEL" => Instruction::Label(pairs(rest, escape)?),
         "RUN" => {
-            if rest.starts_with("--") {
-                return Err("options of RUN are not supported".into());
+            let mut rest = rest;
+            let mut mounts = Vec::new();
+            let mut alone = false;
+            while let Some(option) = rest.strip_prefix("--") {
+                let (option, after) = option
+                    .split_once(char::is_whitespace)
+                    .ok_or("RUN needs a command")?;
+                match option.split_once('=') {
+                    Some(("mount", mount)) => mounts.push(mount.to_owned()),
+                    Some(("network", "none")) => alone = true,
+                    Some(("network", "default")) | Some(("security", "sandbox")) => {}
+                    _ => return Err(format!("RUN --{option} is not supported").into()),
+                }
+                rest = after.trim_start();
             }
-            if rest.starts_with("<<") {
-                return Err("here-documents are not supported".into());
+            Instruction::Run {
+                line: if texts.is_empty() {
+                    line(rest)
+                } else {
+                    Line::Shell(script(rest, &texts))
+                },
+                mounts,
+                alone,
             }
-            Instruction::Run(line(rest))
         }
         "COPY" | "ADD" => {
             let (options, mut words) = match exec_after_options(&name, rest, escape)? {
                 Some(both) => both,
-                None => options(&name, rest, &["from", "chown", "chmod", "link"], escape)?,
+                None => options(&name, rest, &COPY, escape)?,
             };
             let target = words.pop().unwrap_or_default();
             if words.is_empty() {
                 return Err(format!("{name} needs a source and a target").into());
             }
-            if name == "ADD" {
-                if let Some(url) = words.iter().find(|w| w.contains("://")) {
-                    return Err(format!("ADD does not download ({url}); use RUN curl.exe").into());
-                }
-                if words.iter().any(|w| is_archive(w)) {
-                    return Err(
-                        "ADD does not unpack archives; use COPY, and RUN tar.exe if needed".into(),
-                    );
-                }
-            }
-            Instruction::Copy {
+            words.retain(|w| marks(&format!("COPY {w}")).is_empty() || texts.is_empty());
+            Instruction::Copy(Copy {
                 from: options.get("from").cloned(),
                 sources: words,
+                texts,
                 target,
-            }
+                owner: options.get("chown").cloned(),
+                mode: options.get("chmod").cloned(),
+                adds: name == "ADD",
+            })
         }
         "WORKDIR" => Instruction::Workdir(one(rest, escape)?),
         "USER" => Instruction::User(one(rest, escape)?),
@@ -209,20 +334,32 @@ fn instruction(text: &str, escape: char) -> Result<Instruction, Failure> {
         },
         "EXPOSE" => Instruction::Expose(words(rest, escape)?),
         "HEALTHCHECK" => Instruction::Health(health(rest, escape)?),
-        // The first two are only information, and Windows has no signals.
-        "MAINTAINER" | "VOLUME" | "STOPSIGNAL" => Instruction::Ignored,
+        "STOPSIGNAL" => Instruction::StopSignal(one(rest, escape)?),
+        "VOLUME" => Instruction::Volume(match line(rest) {
+            Line::Exec(words) => words,
+            Line::Shell(text) => words(&text, escape)?,
+        }),
+        "ONBUILD" => {
+            let next = rest.split_whitespace().next().unwrap_or_default();
+            let next = next.to_ascii_uppercase();
+            if ["ONBUILD", "FROM", "MAINTAINER"].contains(&&*next) {
+                return Err(format!("ONBUILD {next} is not possible").into());
+            }
+            let mut whole = rest.to_owned();
+            for text in &texts {
+                whole += &format!("\n{}{}", text.text, text.name);
+            }
+            // For a mistake to be seen now.
+            instruction(rest, escape, texts)?;
+            Instruction::OnBuild(whole)
+        }
+        "MAINTAINER" => Instruction::Ignored,
         _ => return Err(format!("{name} is not supported").into()),
     })
 }
 
-fn is_archive(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    [
-        ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst",
-    ]
-    .iter()
-    .any(|end| name.ends_with(end))
-}
+/// Options of `COPY` and `ADD`. Layers are never linked to others here, so `--link` is nothing.
+const COPY: [&str; 4] = ["from", "chown", "chmod", "link"];
 
 /// The JSON form if it is one, and otherwise text for the shell, as Docker does.
 fn line(text: &str) -> Line {
@@ -262,7 +399,7 @@ fn options(name: &str, text: &str, known: &[&str], escape: char) -> Result<Words
 
 /// `COPY` with its files as a JSON list, for names with spaces.
 fn exec_after_options(name: &str, text: &str, _escape: char) -> Result<Option<Words>, Failure> {
-    let (options, rest) = split_options(name, text, &["from", "chown", "chmod", "link"])?;
+    let (options, rest) = split_options(name, text, &COPY)?;
     Ok(match line(rest) {
         Line::Exec(words) => Some((options, words)),
         Line::Shell(_) => None,
@@ -456,19 +593,20 @@ mod tests {
     fn windows_paths_survive() {
         assert_eq!(
             only(r"COPY a.txt b\c.txt C:\dir\"),
-            Instruction::Copy {
-                from: None,
+            Instruction::Copy(Copy {
                 sources: strings(&["a.txt", r"b\c.txt"]),
                 target: r"C:\dir\".into(),
-            }
+                ..Copy::default()
+            })
         );
         assert_eq!(
             only(r#"COPY --from=build ["C:\\a b", "C:\\c"]"#),
-            Instruction::Copy {
+            Instruction::Copy(Copy {
                 from: Some("build".into()),
                 sources: strings(&[r"C:\a b"]),
                 target: r"C:\c".into(),
-            }
+                ..Copy::default()
+            })
         );
     }
 
@@ -480,7 +618,11 @@ mod tests {
         );
         assert_eq!(
             only(r#"RUN echo "a  b" [x]"#),
-            Instruction::Run(Line::Shell(r#"echo "a  b" [x]"#.into()))
+            Instruction::Run {
+                line: Line::Shell(r#"echo "a  b" [x]"#.into()),
+                mounts: Vec::new(),
+                alone: false,
+            }
         );
         assert_eq!(
             only("HEALTHCHECK --interval=5s --retries=2 CMD exit 0"),
@@ -490,6 +632,36 @@ mod tests {
                 retries: 2,
                 ..Healthcheck::default()
             })
+        );
+    }
+
+    #[test]
+    fn texts_can_be_inside() {
+        let run = |text: &str| match only(text) {
+            Instruction::Run {
+                line: Line::Shell(line),
+                mounts,
+                ..
+            } => (line, mounts),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(run("RUN <<EOF\na\nb\nEOF").0, "a\nb\n");
+        assert_eq!(run("RUN cat <<-A\n\tx\n\tA").0, "cat <<-A\nx\nA\n");
+        assert!(run("RUN <<E\n#!/bin/x\ny\nE").0.contains("chmod"));
+        // The shift of a number is not one.
+        assert_eq!(run("RUN echo $((1<<2)) 1 << 2").0, "echo $((1<<2)) 1 << 2");
+        let (line, mounts) = run("RUN --mount=type=cache,target=/a --mount=type=tmpfs x");
+        assert_eq!((&*line, mounts.len()), ("x", 2));
+        let Instruction::Copy(copy) = only("COPY --chown=1:2 <<A <<'B' c /d/\n$x\nA\ny\nB") else {
+            panic!("not a copy");
+        };
+        assert_eq!((copy.sources, copy.target), (strings(&["c"]), "/d/".into()));
+        assert_eq!(copy.owner.as_deref(), Some("1:2"));
+        let texts: Vec<_> = copy.texts.iter().map(|t| (&*t.text, t.expands)).collect();
+        assert_eq!(texts, [("$x\n", true), ("y\n", false)]);
+        assert_eq!(
+            only("ONBUILD RUN <<A\nx\nA"),
+            Instruction::OnBuild("RUN <<A\nx\nA".into())
         );
     }
 
@@ -517,12 +689,12 @@ mod tests {
             "FROM a b",
             "FROM a\nFLY x",
             "COPY a",
-            "RUN --mount=type=cache x",
-            "ADD https://x/y C:\\",
-            "ADD x.tar.gz C:\\",
+            "RUN --security=insecure x",
+            "RUN <<EOF\nx",
             "ENV \"A=1",
             "SHELL powershell",
-            "ONBUILD RUN x",
+            "ONBUILD FROM x",
+            "ONBUILD FLY x",
             "# escape=x\nFROM a",
         ] {
             assert!(parse(bad).is_err(), "{bad}");

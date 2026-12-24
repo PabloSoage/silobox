@@ -99,6 +99,16 @@ struct Call<'a> {
 
 type Response = ureq::http::Response<ureq::Body>;
 
+/// Downloads a file from any address.
+pub fn download(url: &str) -> Result<impl std::io::Read, Error> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let response = agent.get(url).call().map_err(Box::new)?;
+    Ok(succeed(response, url)?.into_body().into_reader())
+}
+
 impl Registry {
     /// A client that asks `sign_in` for the name and password of a registry.
     pub fn new(sign_in: impl Fn(&str) -> Option<(String, String)> + Send + Sync + 'static) -> Self {

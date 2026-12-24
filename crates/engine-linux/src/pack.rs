@@ -281,15 +281,34 @@ pub fn open(path: &Path) -> Result<(Vec<Item>, &'static [u8]), String> {
     Ok((items, all))
 }
 
-fn list(all: &[u8]) -> Option<Vec<Item>> {
-    let mut header = all.get(..HEADER as usize)?;
+/// Where the list of a pack is, and its size.
+fn place_of_list(mut header: &[u8]) -> Option<(u64, u64)> {
     if take(&mut header)? != *MARK || u32::from_le_bytes(take(&mut header)?) != VERSION {
         return None;
     }
     take::<4>(&mut header)?;
-    let at = u64::from_le_bytes(take(&mut header)?) as usize;
-    let size = u64::from_le_bytes(take(&mut header)?) as usize;
-    let mut list = all.get(at..at.checked_add(size)?)?;
+    let at = u64::from_le_bytes(take(&mut header)?);
+    Some((at, u64::from_le_bytes(take(&mut header)?)))
+}
+
+fn list(all: &[u8]) -> Option<Vec<Item>> {
+    let (at, size) = place_of_list(all.get(..HEADER as usize)?)?;
+    items(all.get(at as usize..at.checked_add(size)? as usize)?)
+}
+
+/// Only the list of a pack, without putting it in memory.
+pub fn read_list(file: &mut File) -> std::io::Result<Vec<Item>> {
+    let bad = || std::io::Error::other("not a layer, or damaged");
+    let mut header = [0; HEADER as usize];
+    file.read_exact(&mut header)?;
+    let (at, size) = place_of_list(&header).ok_or_else(bad)?;
+    file.seek(SeekFrom::Start(at))?;
+    let mut list = Vec::new();
+    file.take(size).read_to_end(&mut list)?;
+    items(&list).ok_or_else(bad)
+}
+
+fn items(mut list: &[u8]) -> Option<Vec<Item>> {
     let mut items = Vec::new();
     while !list.is_empty() {
         items.push(Item::read(&mut list)?);

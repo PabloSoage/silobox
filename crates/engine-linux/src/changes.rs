@@ -19,7 +19,7 @@ const OURS: [&str; 6] = [
 ];
 
 /// What the layers have at each path. The places of the files are addresses.
-type Below = BTreeMap<String, Item>;
+pub type Below = BTreeMap<String, Item>;
 
 /// Takes a path and all that is under it.
 fn remove(below: &mut Below, path: &str, itself: bool) {
@@ -36,7 +36,7 @@ fn remove(below: &mut Below, path: &str, itself: bool) {
 }
 
 /// The path without links above its last part, as the layers may go through them.
-fn direct(below: &Below, path: &str) -> String {
+pub fn direct(below: &Below, path: &str) -> String {
     let mut left: Vec<String> = path
         .split('/')
         .filter(|p| !p.is_empty() && *p != ".")
@@ -68,7 +68,7 @@ fn direct(below: &Below, path: &str) -> String {
 }
 
 /// All that the layers have. Each one is its list, and where its contents start.
-fn below(layers: Vec<(Vec<Item>, u64)>) -> Below {
+pub fn below(layers: Vec<(Vec<Item>, u64)>) -> Below {
     let mut below = Below::new();
     for (items, start) in layers {
         for mut item in items {

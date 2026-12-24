@@ -5,7 +5,7 @@ mod registry;
 mod store;
 
 pub use reference::Reference;
-pub use registry::{Platform, Registry};
+pub use registry::{Platform, Registry, download};
 pub use store::{Digest, Hashing, NewBlob, Store, Stored};
 
 use serde::{Deserialize, Serialize};

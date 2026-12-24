@@ -324,7 +324,7 @@ impl Project {
                 let reference: Reference = build.name.parse()?;
                 if all || home.store()?.image(&reference)?.is_none() {
                     eprintln!("building {name}");
-                    home.build_image(build)?;
+                    Home::build_image(build)?;
                 }
             }
         }

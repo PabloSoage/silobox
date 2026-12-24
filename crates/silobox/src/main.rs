@@ -3,12 +3,14 @@
 mod archive;
 mod arguments;
 mod attach;
+mod build_linux;
 mod builder;
 mod compose;
 mod container;
 mod context;
 mod control;
 mod dockerfile;
+mod gzip;
 mod home;
 mod linux;
 mod log;
@@ -129,9 +131,12 @@ Usage: silobox build -t NAME [OPTIONS] FOLDER
   --target STAGE          Build only up to this stage
   --no-cache              Do again even what was done before
   --network nat|none      Network for the RUN steps (nat)
+  --platform SYSTEM       linux or windows, if what it starts from has both
+  --secret id=NAME,src=FILE
+                          A file for RUN --mount=type=secret
 
-Not supported yet: options of RUN such as --mount, here-documents, ONBUILD, and
-ADD with addresses or archives.";
+Only with Linux images: RUN --mount, here-documents, and ADD with addresses or
+archives.";
 
 const COMPOSE_USAGE: &str = "\
 Usage: silobox compose [-f FILE] [-p PROJECT] COMMAND
@@ -324,7 +329,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         }
         "build" => {
             let build = parse_build(rest)?;
-            let name = Home::windows()?.build_image(&build)?;
+            let name = Home::build_image(&build)?;
             print_line(&name);
         }
         "compose" => return compose::compose(rest),
@@ -399,6 +404,13 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 return Err(UsageError("place needs a plan".into()).into());
             };
             context::place(std::path::Path::new(plan))?;
+        }
+        // Nor this: it does a `RUN` of Linux.
+        "step" => {
+            let [file] = rest else {
+                return Err(UsageError("step needs a file".into()).into());
+            };
+            return build_linux::run(std::path::Path::new(file));
         }
         // These two are not for people either: `run` uses them.
         "discard" | "supervise" => {

@@ -24,7 +24,7 @@ use crate::quote;
 use crate::record::{Health, Record, Status, now};
 
 /// Where Linux looks for programs if the image does not say.
-const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// What a container of Linux needs besides what all of them do.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

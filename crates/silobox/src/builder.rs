@@ -6,12 +6,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::Duration;
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use serde_json::{Value, json};
 use silobox_engine_windows::{
     Connection, Folder, ProcessSpec, Resources, Scratch, System, catch_interrupts, interrupted,
@@ -20,10 +19,12 @@ use silobox_oci::{Descriptor, Digest, Hashing, Image, Manifest, Reference, RunCo
 
 use crate::Failure;
 use crate::attach::{Output, attend};
+use crate::build_linux;
 use crate::container::{ADMINISTRATOR, new_id, shell_line};
 use crate::context::{Ignored, Plan, absolute, plan};
-use crate::dockerfile::{Instruction, Line, Step, escape_of, expand, parse};
-use crate::home::{Home, Made, lock_container, number};
+use crate::dockerfile::{Copy, Instruction, Line, Step, escape_of, expand, parse};
+use crate::gzip::Gzip;
+use crate::home::{Home, Made, Os, lock_container, number};
 use crate::log::utc;
 use crate::quote;
 use crate::record::now;
@@ -50,6 +51,10 @@ pub struct Build {
     pub no_cache: bool,
     /// No network for `RUN`.
     pub offline: bool,
+    /// The kind of image, if it matters.
+    pub os: Option<Os>,
+    /// Files that a `RUN` may ask for, by their names.
+    pub secrets: BTreeMap<String, PathBuf>,
 }
 
 /// From one `FROM` to the next.
@@ -61,20 +66,20 @@ struct Stage<'a> {
 
 /// An image being made.
 #[derive(Clone)]
-struct Stand {
+pub struct Stand {
     /// The whole configuration, with whatever silobox does not know.
     document: Value,
-    config: RunConfig,
-    layers: Vec<Descriptor>,
+    pub config: RunConfig,
+    pub layers: Vec<Descriptor>,
     /// Everything the files depend on.
-    key: Digest,
+    pub key: Digest,
 }
 
-struct Builder<'a> {
-    home: &'a Home,
-    build: &'a Build,
-    context: PathBuf,
-    ignored: Ignored,
+pub struct Builder<'a> {
+    pub home: Home,
+    pub build: &'a Build,
+    pub context: PathBuf,
+    pub ignored: Ignored,
     escape: char,
     stages: Vec<Stage<'a>>,
     /// Variables declared before the first `FROM`.
@@ -83,8 +88,8 @@ struct Builder<'a> {
 }
 
 impl Home {
-    /// Builds an image and returns its full name.
-    pub fn build_image(&self, build: &Build) -> Result<String, Failure> {
+    /// Builds an image and returns its full name. What it starts from says of which system it is.
+    pub fn build_image(build: &Build) -> Result<String, Failure> {
         let reference: Reference = build.name.parse()?;
         if reference.version.contains(':') {
             return Err("an image cannot be given a digest as its name".into());
@@ -106,13 +111,13 @@ impl Home {
         let steps = parse(&text)?;
         let escape = escape_of(&text);
         let mut builder = Builder {
-            home: self,
+            home: Self::linux()?,
             build,
             context,
             ignored,
             escape,
             stages: Vec::new(),
-            globals: BTreeMap::new(),
+            globals: platform(Os::Linux),
             done: HashMap::new(),
         };
         builder.split(&steps)?;
@@ -123,13 +128,18 @@ impl Home {
                 .ok_or_else(|| format!("no such stage: {target}"))?,
         };
         catch_interrupts()?;
-        let _using = self.using()?;
-        self.sweep()?;
+        let home = builder.choose(last)?;
+        builder.home = home.clone();
+        if home.os == Os::Windows {
+            builder.globals.extend(platform(Os::Windows));
+        }
+        let _using = home.using()?;
+        home.sweep()?;
         let made = builder.make(last)?;
-        let manifest = self.write_image(&made)?;
-        self.store()?.remember(&reference, &manifest)?;
+        let manifest = home.write_image(&made)?;
+        home.store()?.remember(&reference, &manifest)?;
         // It will be wanted at once, and a layer that cannot be unpacked is better known now.
-        self.layers(&made.layers)?;
+        home.layers(&made.layers)?;
         Ok(reference.to_string())
     }
 
@@ -152,6 +162,19 @@ impl Home {
         manifest["mediaType"] = json!("application/vnd.oci.image.manifest.v1+json");
         Ok(manifest.to_string())
     }
+}
+
+/// The variables that say for what a build is.
+fn platform(os: Os) -> BTreeMap<String, String> {
+    let os = os.name();
+    let mut all = BTreeMap::new();
+    for side in ["TARGET", "BUILD"] {
+        all.insert(format!("{side}PLATFORM"), format!("{os}/amd64"));
+        all.insert(format!("{side}OS"), os.into());
+        all.insert(format!("{side}ARCH"), "amd64".into());
+        all.insert(format!("{side}VARIANT"), String::new());
+    }
+    all
 }
 
 /// Puts the fields of `new` in `old`, which keeps the others.
@@ -203,6 +226,21 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// The home for what a stage starts from.
+    fn choose(&self, mut stage: usize) -> Result<Home, Failure> {
+        if let Some(os) = self.build.os {
+            return Home::of(os);
+        }
+        loop {
+            let base = &self.stages[stage].base;
+            match self.stage(base).filter(|&n| n < stage) {
+                Some(earlier) => stage = earlier,
+                None if base == "scratch" => return Home::linux(),
+                None => return Home::for_image(&base.parse()?, None),
+            }
+        }
+    }
+
     /// The value of a variable of the build: the one given, or the default, or the global one.
     fn argument(
         &self,
@@ -227,9 +265,19 @@ impl<'a> Builder<'a> {
     }
 
     /// Where a stage or a `COPY --from` starts: an earlier stage, or an image.
-    fn start(&mut self, name: &str, before: usize) -> Result<Stand, Failure> {
+    pub fn start(&mut self, name: &str, before: usize) -> Result<Stand, Failure> {
         match self.stage(name).filter(|&n| n < before) {
             Some(stage) => self.make(stage),
+            None if name == "scratch" && self.home.os == Os::Linux => Ok(Stand {
+                document: json!({
+                    "architecture": "amd64",
+                    "os": "linux",
+                    "rootfs": {"type": "layers", "diff_ids": []},
+                }),
+                config: RunConfig::default(),
+                layers: Vec::new(),
+                key: Digest::of(b"scratch"),
+            }),
             None => {
                 let reference: Reference = name.parse()?;
                 self.image(&self.home.image(&reference)?)
@@ -257,6 +305,22 @@ impl<'a> Builder<'a> {
         let steps = self.stages[index].steps;
         let mut made = self.start(&base, index)?;
         let mut arguments = BTreeMap::new();
+        // What the base image wants to be done first, and only once.
+        let asked = made.document["config"]
+            .as_object_mut()
+            .and_then(|config| config.remove("OnBuild"));
+        for text in asked
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            for step in &parse(text.as_str().unwrap_or_default())? {
+                eprintln!("[on build] {}", step.text);
+                self.step(index, &mut made, &mut arguments, step)
+                    .map_err(|e| format!("ONBUILD {}: {e}", step.text))?;
+            }
+        }
         for (i, step) in steps.iter().enumerate() {
             eprintln!(
                 "[{}{}/{}] {}",
@@ -282,9 +346,10 @@ impl<'a> Builder<'a> {
         arguments: &mut BTreeMap<String, String>,
         step: &Step,
     ) -> Result<(), Failure> {
-        let known = known(&made.config, arguments);
+        let os = self.home.os;
+        let known = known(&made.config, arguments, os);
         let escape = self.escape;
-        let expand = |text: &str| expand(text, escape, &|n| find_variable(&known, n));
+        let expand = |text: &str| expand(text, escape, &|n| find_variable(&known, n, os));
         let mut layer = None;
         match &step.instruction {
             Instruction::From { .. } | Instruction::Ignored => {}
@@ -301,7 +366,7 @@ impl<'a> Builder<'a> {
                     list.retain(|pair| {
                         !pair
                             .split_once('=')
-                            .is_some_and(|(old, _)| old.eq_ignore_ascii_case(name))
+                            .is_some_and(|(old, _)| is_same(old, name, os))
                     });
                     list.push(format!("{name}={value}"));
                 }
@@ -314,12 +379,23 @@ impl<'a> Builder<'a> {
             }
             Instruction::User(user) => made.config.user = expand(user)?,
             Instruction::Shell(words) => made.config.shell = Some(words.clone()),
-            Instruction::Cmd(line) => made.config.cmd = Some(words(line, &made.config)),
+            Instruction::Cmd(line) => made.config.cmd = Some(words(line, &made.config, os)),
             Instruction::Entrypoint(line) => {
-                made.config.entrypoint = Some(words(line, &made.config));
+                made.config.entrypoint = Some(words(line, &made.config, os));
                 // That of the base image was meant for its own program.
                 made.config.cmd = None;
             }
+            Instruction::StopSignal(signal) => made.config.stop_signal = Some(expand(signal)?),
+            Instruction::Volume(list) => {
+                for path in list {
+                    let path = expand(path)?;
+                    made.document["config"]["Volumes"][path] = json!({});
+                }
+            }
+            Instruction::OnBuild(text) => match made.document["config"]["OnBuild"].as_array_mut() {
+                Some(list) => list.push(json!(text)),
+                None => made.document["config"]["OnBuild"] = json!([text]),
+            },
             Instruction::Health(check) => made.config.healthcheck = Some(check.clone()),
             Instruction::Expose(list) => {
                 for port in list {
@@ -330,6 +406,15 @@ impl<'a> Builder<'a> {
                     let ports = made.config.exposed_ports.get_or_insert_default();
                     ports.insert(port, json!({}));
                 }
+            }
+            Instruction::Workdir(path) if os == Os::Linux => {
+                let path = build_linux::absolute(&made.config.working_dir, &expand(path)?);
+                let path = match path.trim_end_matches('/') {
+                    "" => "/",
+                    path => path,
+                };
+                layer = self.work_in(made, path)?;
+                made.config.working_dir = path.to_owned();
             }
             Instruction::Workdir(path) => {
                 let path = absolute(&made.config.working_dir, &expand(path)?);
@@ -346,7 +431,28 @@ impl<'a> Builder<'a> {
                     builder.place(layers, &plan, None)
                 })?);
             }
-            Instruction::Run(line) => {
+            Instruction::Run {
+                line,
+                mounts,
+                alone,
+            } if os == Os::Linux => {
+                let mounts = mounts
+                    .iter()
+                    .map(|m| expand(m))
+                    .collect::<Result<Vec<_>, _>>()?;
+                layer = Some(self.run_linux(stage, made, line, &mounts, *alone, &known)?);
+            }
+            Instruction::Run {
+                line,
+                mounts,
+                alone,
+            } => {
+                if !mounts.is_empty() {
+                    return Err("--mount is not supported with Windows images".into());
+                }
+                if matches!(line, Line::Shell(text) if text.contains('\n')) {
+                    return Err("here-documents are not supported with Windows images".into());
+                }
                 let command_line = match line {
                     Line::Shell(text) => shell_line(&made.config, text),
                     Line::Exec(words) => quote::join(words),
@@ -361,24 +467,37 @@ impl<'a> Builder<'a> {
                     ..ProcessSpec::default()
                 };
                 let on = serde_json::to_string(&spec)?;
-                let network = !self.build.offline;
+                let network = !self.build.offline && !alone;
                 layer = Some(self.layer(made, &["run", &on], |builder, layers| {
                     builder.run(layers, &spec, network, Vec::new())
                 })?);
             }
-            Instruction::Copy {
-                from,
-                sources,
-                target,
-            } => {
-                let sources = sources
-                    .iter()
-                    .map(|s| expand(s))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let target = absolute(&made.config.working_dir, &expand(target)?);
+            Instruction::Copy(copy) => {
+                let mut copy = copy.clone();
+                for text in copy.sources.iter_mut().chain([&mut copy.target]) {
+                    *text = expand(text)?;
+                }
+                for text in copy.owner.iter_mut().chain(copy.mode.as_mut()) {
+                    *text = expand(text)?;
+                }
+                for text in copy.texts.iter_mut().filter(|t| t.expands) {
+                    text.text = expand(&text.text)?;
+                }
+                if os == Os::Linux {
+                    layer = Some(self.copy(stage, made, &copy)?);
+                    return self.note(made, step, layer);
+                }
+                refuse(&copy)?;
+                let Copy {
+                    from,
+                    sources,
+                    target,
+                    ..
+                } = &copy;
+                let target = absolute(&made.config.working_dir, target);
                 layer = Some(match from {
                     None => {
-                        let mut plan = plan(&self.context, &sources, &target, &self.ignored)?;
+                        let mut plan = plan(&self.context, sources, &target, &self.ignored)?;
                         plan.from = PathBuf::from(r"C:\").join(CONTEXT);
                         let files = self.fingerprint(&plan)?;
                         self.layer(made, &["copy", &files], |builder, layers| {
@@ -390,15 +509,20 @@ impl<'a> Builder<'a> {
                         let on = [
                             "copy from",
                             other.key.hex(),
-                            &serde_json::to_string(&(&sources, &target))?,
+                            &serde_json::to_string(&(sources, &target))?,
                         ];
                         self.layer(made, &on, |builder, layers| {
-                            builder.place_from(&other, layers, &sources, &target)
+                            builder.place_from(&other, layers, sources, &target)
                         })?
                     }
                 });
             }
         }
+        self.note(made, step, layer)
+    }
+
+    /// Adds what a step has done to the configuration.
+    fn note(&self, made: &mut Stand, step: &Step, layer: Option<Made>) -> Result<(), Failure> {
         if let Some(new) = &layer {
             made.layers.push(new.layer.clone());
             let list = &mut made.document["rootfs"]["diff_ids"];
@@ -421,7 +545,7 @@ impl<'a> Builder<'a> {
 
     /// The layer of a step that depends on the files so far and on what `on` says, made with
     /// `make` if there is none from before.
-    fn layer(
+    pub fn layer(
         &self,
         made: &mut Stand,
         on: &[&str],
@@ -444,21 +568,50 @@ impl<'a> Builder<'a> {
             eprintln!("  as before");
             return Ok(step);
         }
-        let layers = self.home.layers(&made.layers)?;
+        let layers = match made.layers[..] {
+            [] => Vec::new(),
+            _ => self.home.layers(&made.layers)?,
+        };
         let step = make(self, &layers)?;
         fs::write(&note, serde_json::to_vec(&step)?)?;
         Ok(step)
     }
 
     /// What the files of a plan depend on: their names and contents.
-    fn fingerprint(&self, plan: &Plan) -> Result<String, Failure> {
-        let mut all = serde_json::to_string(plan)?;
-        for file in &plan.files {
+    pub fn fingerprint(&self, plan: &Plan) -> Result<String, Failure> {
+        let digest = |file: &crate::context::Copy| -> Result<Digest, String> {
             let path = self.context.join(&file.from);
-            let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let bad = |e: std::io::Error| format!("{}: {e}", path.display());
             let mut hash = Hashing::new(std::io::sink());
-            std::io::copy(&mut BufReader::with_capacity(1 << 20, file), &mut hash)?;
-            let (_, digest, _) = hash.finish();
+            let mut file = File::open(&path).map_err(bad)?;
+            std::io::copy(&mut file, &mut hash).map_err(bad)?;
+            Ok(hash.finish().1)
+        };
+        // Most of the time goes in opening them, and that can be done at once.
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut out = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(file) = plan.files.get(i) else {
+                    return Ok::<_, String>(out);
+                };
+                out.push((i, digest(file)?));
+            }
+        };
+        let threads = thread::available_parallelism().map_or(1, |n| n.get());
+        let mut digests = thread::scope(|scope| {
+            let threads = 0..threads.min(plan.files.len());
+            let threads: Vec<_> = threads.map(|_| scope.spawn(work)).collect();
+            let mut all = Vec::new();
+            for thread in threads {
+                all.extend(thread.join().map_err(|_| "a file could not be read")??);
+            }
+            Ok::<_, String>(all)
+        })?;
+        digests.sort_by_key(|d| d.0);
+        let mut all = serde_json::to_string(plan)?;
+        for (_, digest) in digests {
             all.push_str(digest.hex());
         }
         Ok(Digest::of(all.as_bytes()).to_string())
@@ -472,7 +625,7 @@ impl<'a> Builder<'a> {
         plan: &Plan,
         context: Option<&Path>,
     ) -> Result<Made, Failure> {
-        let handed = Handed::new(self.home, plan)?;
+        let handed = Handed::new(&self.home, plan)?;
         let mut folders = vec![shared(&handed.0, HANDED, true)?];
         if let Some(context) = context {
             folders.push(shared(context, CONTEXT, true)?);
@@ -491,7 +644,7 @@ impl<'a> Builder<'a> {
         let from = self.home.layers(&other.layers)?;
         let root = PathBuf::from(r"C:\");
         let handed = Handed::new(
-            self.home,
+            &self.home,
             &Plan {
                 from: root.clone(),
                 gather: sources.to_vec(),
@@ -501,7 +654,7 @@ impl<'a> Builder<'a> {
         )?;
         let files = handed.0.join("files");
         fs::create_dir(&files)?;
-        let container = Container::new(self.home, &from)?;
+        let container = Container::new(&self.home, &from)?;
         container.run(&placer(), false, vec![shared(&handed.0, HANDED, false)?])?;
         drop(container);
         let mut plan = plan(&files, sources, target, &Ignored::default())?;
@@ -517,11 +670,11 @@ impl<'a> Builder<'a> {
         network: bool,
         folders: Vec<Folder>,
     ) -> Result<Made, Failure> {
-        let container = Container::new(self.home, layers)?;
+        let container = Container::new(&self.home, layers)?;
         container.run(spec, network, folders)?;
         let store = self.home.store()?;
         let staging = self.home.build(&format!("{}-layer", container.id));
-        let compressed = GzEncoder::new(store.create()?, Compression::fast());
+        let compressed = Gzip::new(store.create()?);
         let mut tar = Hashing::new(compressed);
         container
             .scratch
@@ -644,8 +797,39 @@ impl<'a> Container<'a> {
     }
 }
 
+/// Fails if a copy asks for what cannot be done with Windows images.
+fn refuse(copy: &Copy) -> Result<(), Failure> {
+    let is_archive = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        let ends = [".tar", ".tgz", ".tbz2", ".txz"];
+        ends.iter().any(|end| name.ends_with(end)) || name.contains(".tar.")
+    };
+    if !copy.texts.is_empty() {
+        return Err("here-documents are not supported with Windows images".into());
+    }
+    if copy.adds && copy.sources.iter().any(|s| s.contains("://")) {
+        return Err("ADD does not download into Windows images; use RUN curl.exe".into());
+    }
+    if copy.adds && copy.sources.iter().any(|s| is_archive(s)) {
+        return Err("ADD does not unpack archives into Windows images; use RUN tar.exe".into());
+    }
+    Ok(())
+}
+
+/// Whether two variables are the same one. For Windows, capital letters do not matter.
+fn is_same(one: &str, other: &str, os: Os) -> bool {
+    match os {
+        Os::Linux => one == other,
+        Os::Windows => one.eq_ignore_ascii_case(other),
+    }
+}
+
 /// Variables that a step sees. Those of the image win over those of the build.
-fn known(config: &RunConfig, arguments: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+fn known(
+    config: &RunConfig,
+    arguments: &BTreeMap<String, String>,
+    os: Os,
+) -> BTreeMap<String, String> {
     let mut all = arguments.clone();
     for (name, value) in config
         .env
@@ -653,22 +837,23 @@ fn known(config: &RunConfig, arguments: &BTreeMap<String, String>) -> BTreeMap<S
         .flatten()
         .filter_map(|pair| pair.split_once('='))
     {
-        all.retain(|old, _| !old.eq_ignore_ascii_case(name));
+        all.retain(|old, _| !is_same(old, name, os));
         all.insert(name.into(), value.into());
     }
     all
 }
 
-fn find_variable(all: &BTreeMap<String, String>, name: &str) -> Option<String> {
+fn find_variable(all: &BTreeMap<String, String>, name: &str, os: Os) -> Option<String> {
     all.iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .find(|(n, _)| is_same(n, name, os))
         .map(|(_, value)| value.clone())
 }
 
 /// The program and arguments that a line means.
-fn words(line: &Line, config: &RunConfig) -> Vec<String> {
+fn words(line: &Line, config: &RunConfig, os: Os) -> Vec<String> {
     match line {
         Line::Exec(words) => words.clone(),
+        Line::Shell(text) if os == Os::Linux => crate::linux::shell(config, text),
         Line::Shell(text) => {
             let mut words = config
                 .shell
@@ -704,9 +889,12 @@ mod tests {
             ..RunConfig::default()
         };
         let arguments = [("Path", "build"), ("V", "1")].map(|(a, b)| (a.into(), b.into()));
-        let all = known(&config, &arguments.into());
-        assert_eq!(find_variable(&all, "path").as_deref(), Some("image"));
-        assert_eq!(find_variable(&all, "V").as_deref(), Some("1"));
+        let all = known(&config, &arguments.into(), Os::Windows);
+        assert_eq!(
+            find_variable(&all, "path", Os::Windows).as_deref(),
+            Some("image")
+        );
+        assert_eq!(find_variable(&all, "V", Os::Windows).as_deref(), Some("1"));
         assert_eq!(all.len(), 2);
     }
 
@@ -714,8 +902,15 @@ mod tests {
     fn shell_commands_go_to_the_shell_of_the_image() {
         let line = Line::Shell("echo a".into());
         let mut config = RunConfig::default();
-        assert_eq!(words(&line, &config), ["cmd", "/S", "/C", "echo a"]);
+        assert_eq!(
+            words(&line, &config, Os::Windows),
+            ["cmd", "/S", "/C", "echo a"]
+        );
+        assert_eq!(
+            words(&line, &config, Os::Linux),
+            ["/bin/sh", "-c", "echo a"]
+        );
         config.shell = Some(vec!["powershell".into()]);
-        assert_eq!(words(&line, &config), ["powershell", "echo a"]);
+        assert_eq!(words(&line, &config, Os::Windows), ["powershell", "echo a"]);
     }
 }

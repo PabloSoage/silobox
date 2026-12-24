@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use silobox_engine_windows::{
     Staged, create_private_dir, create_volume_dir, delete_network, destroy_layer,
@@ -583,7 +583,7 @@ fn open_layer(
     blob: impl Read + Send + 'static,
 ) -> Result<Box<dyn Read>, Failure> {
     if media_type.ends_with("gzip") {
-        Ok(Box::new(Ahead::new(GzDecoder::new(blob))))
+        Ok(Box::new(Ahead::new(MultiGzDecoder::new(blob))))
     } else if media_type.ends_with("tar") {
         Ok(Box::new(blob))
     } else {

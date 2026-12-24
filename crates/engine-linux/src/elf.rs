@@ -247,14 +247,18 @@ pub fn load(
     let mut text = |text: &str| push(&[text.as_bytes(), &[0]].concat());
     let path = text(path)?;
     let platform = text("x86_64")?;
-    let environment = environment
-        .iter()
-        .map(|variable| text(variable))
-        .collect::<Result<Vec<_>, _>>()?;
-    let arguments = arguments
-        .iter()
-        .map(|argument| text(argument))
-        .collect::<Result<Vec<_>, _>>()?;
+    // One after another in memory: some programs write a title for themselves over all of them.
+    let mut all = |list: &[String]| -> Result<Vec<u64>, Errno> {
+        let mut places: Vec<_> = list
+            .iter()
+            .rev()
+            .map(|t| text(t))
+            .collect::<Result<_, _>>()?;
+        places.reverse();
+        Ok(places)
+    };
+    let environment = all(environment)?;
+    let arguments = all(arguments)?;
     let mut seed = [0; 16];
     random(&mut seed)?;
     let seed = push(&seed)?;

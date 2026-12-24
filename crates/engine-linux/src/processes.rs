@@ -1251,6 +1251,9 @@ pub fn see_signals(state: &mut State) -> bool {
 
 /// Deals with something wrong that a thread has done, in the same way.
 pub fn fault(state: &mut State, info: Info) -> bool {
+    if *crate::calls::TRACE {
+        eprintln!("{} {info:x?} {:x?}", current(), state.words);
+    }
     let handled = kernel(|k| {
         me(k, |p| {
             let (thread, signals, memory) = split(p);
@@ -1261,9 +1264,6 @@ pub fn fault(state: &mut State, info: Info) -> bool {
         })
     });
     if !handled {
-        if *crate::calls::TRACE {
-            eprintln!("{} {info:x?} {:x?}", current(), state.words);
-        }
         end_all(End::Signal(info.signal));
     }
     handled

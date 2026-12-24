@@ -19,6 +19,7 @@ mod files;
 mod folders;
 mod futex;
 mod host;
+mod image;
 mod ipc;
 mod kernel;
 mod locks;
@@ -63,6 +64,7 @@ use windows_sys::Win32::System::Threading::{
 
 pub use folders::Folder;
 pub use host::{Started, Streams, signal, stop};
+pub use image::{Image, Kind as ImageKind, Layer, Tag, unpack};
 pub use pack::{Setup, pack};
 
 use crate::errno::Errno;

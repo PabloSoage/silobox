@@ -342,6 +342,18 @@ pub fn parse_build(arguments: &[String]) -> Result<Build, UsageError> {
             "-t" | "--tag" => build.name = reader.value()?.into(),
             "-f" | "--file" => build.file = Some(reader.value()?.into()),
             "--build-arg" => add_variable(&mut build.arguments, reader.value()?)?,
+            "--platform" => build.os = Some(parse_os(reader.value()?)?),
+            "--secret" => {
+                let text = reader.value()?;
+                let part = |names: &[&str]| {
+                    let mut parts = text.split(',').filter_map(|p| p.split_once('='));
+                    parts.find(|p| names.contains(&p.0)).map(|p| p.1)
+                };
+                let (Some(id), Some(file)) = (part(&["id"]), part(&["src", "source"])) else {
+                    return Err(UsageError(format!("not id=NAME,src=FILE: {text}")));
+                };
+                build.secrets.insert(id.into(), file.into());
+            }
             "--target" => build.target = Some(reader.value()?.to_lowercase()),
             "--no-cache" => build.no_cache = true,
             "--network" => {
