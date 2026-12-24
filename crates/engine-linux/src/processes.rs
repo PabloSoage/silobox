@@ -721,6 +721,7 @@ fn exec_in(
     });
     for thread in process.threads.values_mut() {
         thread.name = None;
+        thread.mask.exec();
     }
     process.signals.exec();
     process.files.exec(&mut k.tree);

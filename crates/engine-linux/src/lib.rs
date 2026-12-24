@@ -33,12 +33,19 @@ mod users;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::os::windows::io::AsRawHandle;
 use std::process::{Child, Command, Stdio};
+use std::ptr::null;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetworkParams};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, INFINITE, WaitForSingleObject};
 
 pub use tree::Tree;
@@ -124,6 +131,8 @@ fn name_servers() -> Vec<String> {
 /// The processes of Windows of a container.
 struct Workers {
     section: HANDLE,
+    /// Ends them all when this process ends, however it does.
+    job: HANDLE,
     children: Vec<Option<Child>>,
 }
 
@@ -167,9 +176,32 @@ impl Workers {
                 .stdin(Stdio::inherit())
                 .spawn()
                 .map_err(|e| format!("a process cannot be started: {e}"))?;
+            // SAFETY: both handles are valid.
+            unsafe { AssignProcessToJobObject(self.job, child.as_raw_handle()) };
             self.children[slot] = Some(child);
             kernel(|k| k.starting += 1);
         }
+    }
+}
+
+/// A job whose processes end when nobody has it open, which is only this process.
+fn job() -> Result<HANDLE, String> {
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: the structure is the one of this class, and says its size.
+    unsafe {
+        let job = CreateJobObjectW(null(), null());
+        let size = size_of_val(&limits) as u32;
+        let class = JobObjectExtendedLimitInformation;
+        if job.is_null()
+            || SetInformationJobObject(job, class, (&raw const limits).cast(), size) == 0
+        {
+            return Err(format!(
+                "a job cannot be made: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(job)
     }
 }
 
@@ -201,6 +233,7 @@ pub fn run(
     })?;
     let mut workers = Workers {
         section,
+        job: job()?,
         children: (0..SLOTS).map(|_| None).collect(),
     };
     std::thread::spawn(bridge::run);
@@ -300,7 +333,9 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
     loop {
         let job = kernel(|k| {
             let job = k.slots[slot].job.take();
-            if job.is_none() && !k.idle.contains(&slot) {
+            if job.is_some() {
+                k.slots[slot].taken = false;
+            } else if !k.slots[slot].taken && !k.idle.contains(&slot) {
                 k.idle.push(slot);
                 k.wake(&[Key::Worker]);
                 shared::wake(SUPERVISOR);

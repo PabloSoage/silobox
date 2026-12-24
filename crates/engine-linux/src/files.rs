@@ -92,7 +92,7 @@ pub struct Open {
     pub flags: u32,
     offset: u64,
     /// Of a directory: its entries when it began to be read.
-    listing: Vec<(String, Id)>,
+    listing: Vec<(String, u64, u8)>,
     /// Whether it may have locks.
     pub locked: bool,
 }
@@ -853,13 +853,18 @@ impl Files {
         let entries = tree.entries(id)?;
         if open.offset == 0 {
             // Reading goes on from a copy, for nothing to be missed if entries go meanwhile.
-            open.listing = [(".".to_owned(), id), ("..".to_owned(), tree.parent(id))]
+            open.listing = [(".", id), ("..", tree.parent(id))]
                 .into_iter()
-                .chain(entries.iter().map(|(name, &id)| (name.clone(), id)))
+                .chain(entries.iter().map(|(name, &id)| (name.as_str(), id)))
+                .map(|(name, id)| {
+                    let node = tree.node(id);
+                    let kind = (node.type_bits() >> 12) as u8;
+                    (name.to_owned(), node.number, kind)
+                })
                 .collect();
         }
         let mut out = Vec::new();
-        while let Some((name, id)) = open.listing.get(open.offset as usize) {
+        while let Some((name, node, kind)) = open.listing.get(open.offset as usize) {
             let length = (19 + name.len() + 1).next_multiple_of(8);
             if out.len() + length > size {
                 if out.is_empty() {
@@ -868,10 +873,10 @@ impl Files {
                 break;
             }
             let end = out.len() + length;
-            out.extend((*id as u64 + 1).to_le_bytes());
+            out.extend(node.to_le_bytes());
             out.extend((open.offset + 1).to_le_bytes());
             out.extend((length as u16).to_le_bytes());
-            out.push((tree.node(*id).type_bits() >> 12) as u8);
+            out.push(*kind);
             out.extend(name.as_bytes());
             out.resize(end, 0);
             open.offset += 1;

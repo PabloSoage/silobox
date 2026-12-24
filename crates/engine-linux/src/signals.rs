@@ -139,6 +139,11 @@ impl Mask {
         }
     }
 
+    /// What is left for the next program: the memory of the other stack is not there any more.
+    pub fn exec(&mut self) {
+        self.stack = (0, 0);
+    }
+
     /// Changes the blocked signals while a call waits.
     pub fn suspend(&mut self, blocked: u64) {
         self.before = Some(self.blocked);

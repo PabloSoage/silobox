@@ -61,6 +61,8 @@ pub struct Node {
     pub group: u32,
     /// When it last changed, in seconds and nanoseconds.
     pub changed: (i64, u32),
+    /// What tells it from any other that there is, was or will be.
+    pub number: u64,
     /// How many names it has, and how many open files.
     pub names: u32,
     /// How many of them are open files.
@@ -80,6 +82,7 @@ impl Node {
             user: 0,
             group: 0,
             changed: now(),
+            number: 0,
             names: 0,
             held: 0,
             above: ROOT,
@@ -114,6 +117,8 @@ pub struct Tree {
     nodes: Vec<Node>,
     /// Places in the list that can be used again.
     free: Vec<Id>,
+    /// The last number given to a node.
+    last: u64,
     /// Who makes the current call, unless it may do everything.
     pub user: Option<User>,
     /// What has to be made before trying again, after `REFRESH`.
@@ -126,9 +131,11 @@ impl Default for Tree {
     fn default() -> Self {
         let mut root = Node::new(Kind::Directory(BTreeMap::new(), ROOT), 0o755);
         root.names = 1;
+        root.number = 1;
         Self {
             nodes: vec![root],
             free: Vec::new(),
+            last: 1,
             user: None,
             wanted: Cell::new(None),
             fresh: Vec::new(),
@@ -340,7 +347,9 @@ impl Tree {
         self.nodes[id].kind = Kind::File(text.into());
     }
 
-    fn put_node(&mut self, node: Node) -> Id {
+    fn put_node(&mut self, mut node: Node) -> Id {
+        self.last += 1;
+        node.number = self.last;
         if let Some(id) = self.free.pop() {
             self.nodes[id] = node;
             return id;
@@ -488,7 +497,8 @@ impl Tree {
         let node = &mut self.nodes[id];
         node.names -= 1;
         // Directories may be the current one of somebody.
-        if node.names == 0 && !matches!(node.kind, Kind::Directory(..)) {
+        let stays = node.live.is_none() && matches!(node.kind, Kind::Directory(..));
+        if node.names == 0 && !stays {
             node.kind = Kind::File(Data::default());
             node.live = None;
             self.free.push(id);

@@ -135,6 +135,8 @@ pub struct Process {
 /// A process of Windows.
 #[derive(Default)]
 pub struct Slot {
+    /// Somebody is going to give it something to do.
+    pub taken: bool,
     /// Its number in Windows. 0 if there is none.
     pub process: u32,
     /// What it has to do next, and as which process of Linux.
@@ -258,6 +260,9 @@ impl Kernel {
     /// Takes a process of Windows that has nothing to do, and asks for more if few are left.
     pub fn take_idle(&mut self) -> Option<usize> {
         let slot = self.idle.pop();
+        if let Some(slot) = slot {
+            self.slots[slot].taken = true;
+        }
         if self.idle.len() + self.starting < SPARE {
             shared::wake(SUPERVISOR);
         }

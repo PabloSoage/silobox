@@ -402,7 +402,7 @@ impl Facts {
     fn of(tree: &Tree, id: Id) -> Self {
         let node = tree.node(id);
         Self {
-            number: id as u64 + 1,
+            number: node.number,
             names: u64::from(node.names - node.held),
             mode: node.type_bits() | node.mode,
             user: node.user,
