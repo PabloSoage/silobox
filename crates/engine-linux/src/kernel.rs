@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::bridge;
 use crate::files::Files;
+use crate::ipc::Segments;
 use crate::memory::Memory;
 use crate::net::Net;
 use crate::rewrite::Codes;
@@ -27,6 +28,8 @@ pub enum Key {
     Child(u32),
     /// A process of Windows with nothing to do.
     Worker,
+    /// A word of the memory that several processes share, by its place there.
+    Word(u64),
     /// Something for the thread that talks to the outside: a connection, or 0.
     Bridge(u32),
     /// A signal, even a blocked one.
@@ -80,6 +83,8 @@ pub struct Thread {
     pub waits: Vec<Key>,
     /// When it has to look again, whatever happens.
     pub until: Option<Instant>,
+    /// The word of shared memory that it waits for, and with which bits.
+    pub word: Option<(u64, u32)>,
     /// What it does with signals.
     pub mask: Mask,
     /// Address to clear when it ends.
@@ -128,6 +133,8 @@ pub struct Kernel {
     pub tree: Tree,
     /// The network.
     pub net: Net,
+    /// Memory shared by number.
+    pub segments: Segments,
     /// The processes.
     pub processes: BTreeMap<u32, Process>,
     /// Code already made ready to run.

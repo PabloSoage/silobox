@@ -12,6 +12,7 @@ use iced_x86::{
     InstructionBlock, InstructionInfoFactory, MemoryOperand, OpKind, Register,
 };
 
+use crate::memory::PAGE;
 use crate::thread;
 
 const JUMP: usize = 5;
@@ -43,15 +44,46 @@ pub fn trap(address: u64) -> Option<u64> {
     traps.as_ref()?.get(&address).copied()
 }
 
+/// Where code comes from: the place in the section of the files, the size, and what tells the
+/// contents from the ones that there have been there before.
+pub type Origin = (u64, usize, u64);
+
 /// Code that has already been changed, for the next process that has the same.
 struct Ready {
+    origin: Option<Origin>,
+    /// As it was. Not needed for what has an origin.
     before: Vec<u8>,
-    after: Vec<u8>,
+    /// Where it changes, and what goes there.
+    patches: Vec<(u32, Vec<u8>)>,
     detours: Vec<u8>,
     /// From the code to its detours.
     distance: u64,
     /// From the start of the code.
     traps: Vec<(u64, u64)>,
+}
+
+impl Ready {
+    fn patch(&self, code: &mut [u8]) {
+        for (at, bytes) in &self.patches {
+            let at = *at as usize;
+            code[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+    }
+
+    /// The pages with changes.
+    fn pages(&self, base: u64) -> Vec<u64> {
+        let of = |at: u64| (base + at) & !(PAGE - 1);
+        let mut out: Vec<_> = self
+            .patches
+            .iter()
+            .flat_map(|(at, bytes)| {
+                let at = u64::from(*at);
+                [of(at), of(at + bytes.len() as u64 - 1)]
+            })
+            .collect();
+        out.dedup();
+        out
+    }
 }
 
 /// All the code already changed in a container. All of it is the same wherever it is, if the
@@ -68,53 +100,77 @@ impl Codes {
     const MOST: usize = 256 << 20;
 
     /// Changes `code`, which is at `base`, if it was seen before. `room` tells whether the
-    /// detours can be at an address, and gets them.
+    /// detours can be at an address, and gets them. Returns the pages that have changed.
     pub fn reuse(
         &self,
         code: &mut [u8],
+        origin: Option<Origin>,
         base: u64,
         mut room: impl FnMut(u64, &[u8]) -> bool,
-    ) -> bool {
+    ) -> Option<Vec<u64>> {
         for ready in &self.ready {
-            if ready.before != code {
+            if ready.origin != origin || origin.is_none() && ready.before != code {
                 continue;
             }
-            if ready.detours.is_empty() {
-                return true;
+            if ready.patches.is_empty() {
+                return Some(Vec::new());
             }
             if room(base.wrapping_add(ready.distance), &ready.detours) {
-                code.copy_from_slice(&ready.after);
+                ready.patch(code);
                 let mut traps = TRAPS.lock().unwrap_or_else(PoisonError::into_inner);
                 let new = ready.traps.iter();
                 traps.get_or_insert_default().extend(
                     new.map(|&(from, to)| (base.wrapping_add(from), base.wrapping_add(to))),
                 );
-                return true;
+                return Some(ready.pages(base));
             }
         }
-        false
+        None
     }
 
-    /// Keeps code to use it again.
-    pub fn keep(&mut self, before: Vec<u8>, code: &[u8], base: u64, detours: u64, bytes: &[u8]) {
-        let size = before.len() * 2 + bytes.len();
-        if before.len() < Self::LEAST || self.size + size > Self::MOST {
-            return;
+    /// Keeps code to use it again. Returns the pages that have changed.
+    pub fn keep(
+        &mut self,
+        before: &[u8],
+        code: &[u8],
+        origin: Option<Origin>,
+        base: u64,
+        detours: (u64, &[u8]),
+    ) -> Vec<u64> {
+        let mut patches: Vec<(u32, Vec<u8>)> = Vec::new();
+        for (i, (old, new)) in before.chunks(16).zip(code.chunks(16)).enumerate() {
+            if old != new {
+                patches.push(((i * 16) as u32, new.to_vec()));
+            }
         }
-        self.size += size;
         let end = base + code.len() as u64;
         let traps = traps()
             .into_iter()
             .filter(|(from, _)| (base..end).contains(from))
             .map(|(from, to)| (from - base, to.wrapping_sub(base)))
             .collect();
-        self.ready.push(Ready {
-            before,
-            after: code.to_vec(),
-            detours: bytes.to_vec(),
-            distance: detours.wrapping_sub(base),
+        let ready = Ready {
+            origin,
+            before: Vec::new(),
+            patches,
+            detours: detours.1.to_vec(),
+            distance: detours.0.wrapping_sub(base),
             traps,
-        });
+        };
+        let pages = ready.pages(base);
+        let size = detours.1.len() + if origin.is_none() { before.len() } else { 0 };
+        if code.len() >= Self::LEAST && self.size + size <= Self::MOST {
+            self.size += size;
+            self.ready.push(Ready {
+                before: if origin.is_none() {
+                    before.to_vec()
+                } else {
+                    Vec::new()
+                },
+                ..ready
+            });
+        }
+        pages
     }
 }
 

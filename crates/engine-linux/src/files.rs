@@ -12,6 +12,7 @@ use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 
+use crate::data::Data;
 use crate::errno::Errno;
 use crate::kernel::Key;
 use crate::net::Socket;
@@ -26,8 +27,6 @@ const LARGEST: u64 = 1 << 34;
 
 /// Only to write.
 pub const WRITE_ONLY: u32 = 1;
-/// To read and write.
-pub const READ_WRITE: u32 = 2;
 /// Make it if it is not there.
 pub const CREATE: u32 = 0o100;
 /// Fail if it is there.
@@ -234,7 +233,7 @@ impl Files {
                 }
                 let (directory, name) = tree.place(from, &path)?;
                 let node =
-                    crate::tree::Node::new(Kind::File(Vec::new()), mode & 0o7777 & !self.mask);
+                    crate::tree::Node::new(Kind::File(Data::default()), mode & 0o7777 & !self.mask);
                 tree.add(directory, name, node)?
             }
             Ok(_) if flags & CREATE != 0 && flags & EXCLUSIVE != 0 => return Err(Errno::EXIST),
@@ -246,7 +245,9 @@ impl Files {
             _ if flags & DIRECTORY != 0 => return Err(Errno::NOTDIR),
             Kind::Link(_) => return Err(Errno::LOOP),
             Kind::Socket => return Err(Errno::NXIO),
-            Kind::File(contents) if flags & TRUNCATE != 0 && writes => contents.clear(),
+            Kind::File(contents) if flags & TRUNCATE != 0 && writes => {
+                contents.resize(0)?;
+            }
             Kind::File(_) | Kind::Device(_) => {}
         }
         let open = Open {
@@ -545,10 +546,7 @@ impl Files {
             .filter(|&end| end <= LARGEST)
             .ok_or(Errno::FBIG)?;
         if !bytes.is_empty() {
-            if contents.len() < end as usize {
-                contents.resize(end as usize, 0);
-            }
-            contents[start as usize..end as usize].copy_from_slice(bytes);
+            contents.write(start, bytes)?;
             node.changed = now();
         }
         if at.is_none() {
@@ -629,7 +627,7 @@ pub fn resize(tree: &mut Tree, id: Id, size: u64) -> Result<(), Errno> {
     let node = tree.node_mut(id);
     match &mut node.kind {
         Kind::File(contents) => {
-            contents.resize(size as usize, 0);
+            contents.resize(size)?;
             node.changed = now();
             Ok(())
         }

@@ -16,13 +16,14 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::IO::{CreateIoCompletionPort, PostQueuedCompletionStatus};
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MapViewOfFileEx, PAGE_READWRITE,
-    SEC_RESERVE, VirtualAlloc,
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MapViewOfFileEx, PAGE_EXECUTE_READWRITE,
+    PAGE_READWRITE, SEC_RESERVE, VirtualAlloc,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
 };
 
+use crate::data::{STORE, STORE_SIZE, Store};
 use crate::kernel::Kernel;
 
 const BASE: usize = 0x2000_0000_0000;
@@ -42,12 +43,15 @@ struct Shared {
     lock_event: HANDLE,
     /// Where the supervisor waits for its connections.
     port: HANDLE,
+    /// The section of the files.
+    pages: HANDLE,
     events: [HANDLE; EVENTS],
     /// Where memory never used starts, and the part of it that Windows has given.
     next: usize,
     given: usize,
     /// First free block of each size.
     free: [usize; 256],
+    store: Store,
     kernel: Option<Kernel>,
 }
 
@@ -259,7 +263,22 @@ pub fn wake(slot: usize) {
     unsafe { SetEvent(event(slot)) };
 }
 
-fn map(section: HANDLE) -> Result<(), String> {
+/// The pages of the files that are free. Only with the lock.
+pub fn store() -> &'static mut Store {
+    if !locked() {
+        std::process::abort();
+    }
+    // SAFETY: this thread has the lock, and nobody keeps it.
+    unsafe { &mut (*shared()).store }
+}
+
+/// The section of the files.
+pub fn pages() -> HANDLE {
+    // SAFETY: it does not change after `create`.
+    unsafe { (&raw const (*shared()).pages).read() }
+}
+
+fn map(section: HANDLE, base: usize, size: usize) -> Result<(), String> {
     // SAFETY: at an address that nobody has, or it fails.
     let view = unsafe {
         MapViewOfFileEx(
@@ -267,11 +286,11 @@ fn map(section: HANDLE) -> Result<(), String> {
             FILE_MAP_ALL_ACCESS,
             0,
             0,
-            SIZE,
-            BASE as *const c_void,
+            size,
+            base as *const c_void,
         )
     };
-    if view.Value as usize == BASE {
+    if view.Value as usize == base {
         Ok(())
     } else {
         Err(format!(
@@ -297,18 +316,23 @@ pub fn create() -> Result<HANDLE, String> {
             Ok(event)
         }
     };
-    // SAFETY: as above.
-    let section = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            &inherit,
-            PAGE_READWRITE | SEC_RESERVE,
-            (SIZE >> 32) as u32,
-            SIZE as u32,
-            null(),
-        )
+    let sized = |size: usize, rights| {
+        // SAFETY: as above. Without memory, `map` fails.
+        unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                &inherit,
+                rights | SEC_RESERVE,
+                (size >> 32) as u32,
+                size as u32,
+                null(),
+            )
+        }
     };
-    map(section)?;
+    let section = sized(SIZE, PAGE_READWRITE);
+    map(section, BASE, SIZE)?;
+    let pages = sized(STORE_SIZE, PAGE_EXECUTE_READWRITE);
+    map(pages, STORE, STORE_SIZE)?;
     let mut events = [null_mut(); EVENTS];
     for event in &mut events {
         *event = make()?;
@@ -333,10 +357,12 @@ pub fn create() -> Result<HANDLE, String> {
             lock: AtomicU32::new(0),
             lock_event,
             port,
+            pages,
             events,
             next: BASE + size_of::<Shared>(),
             given: BASE + STEP,
             free: [0; 256],
+            store: Store::default(),
             kernel: Some(Kernel::default()),
         });
     }
@@ -346,7 +372,8 @@ pub fn create() -> Result<HANDLE, String> {
 
 /// Joins the container that made `section`.
 pub fn join(section: HANDLE) -> Result<(), String> {
-    map(section)?;
+    map(section, BASE, SIZE)?;
+    map(pages(), STORE, STORE_SIZE)?;
     READY.store(true, Ordering::Release);
     Ok(())
 }

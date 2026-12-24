@@ -9,10 +9,12 @@
 
 mod bridge;
 mod calls;
+mod data;
 mod elf;
 mod errno;
 mod files;
 mod futex;
+mod ipc;
 mod kernel;
 mod memory;
 mod net;

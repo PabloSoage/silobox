@@ -1,13 +1,16 @@
 //! The system calls.
 
+use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
+use crate::data::{Data, Pages};
 use crate::errno::Errno;
-use crate::files::{self, CLOSE_ON_EXEC, Files, READ_WRITE, What, random};
+use crate::files::{self, CLOSE_ON_EXEC, Files, What, random};
+use crate::ipc::Segments;
 use crate::kernel::{End, Kernel, Key};
 use crate::memory::{Memory, PAGE, Rights};
 use crate::net::Net;
@@ -21,6 +24,8 @@ use crate::thread::Block;
 use crate::tree::{Id, Kind, Node, Tree, now};
 use crate::{Answer, signals};
 
+/// Pieces of files smaller than this are copied, which is quicker.
+const MAP_FROM: u64 = 256 << 10;
 /// Stands for the current directory in the place of a descriptor.
 const HERE: i32 = -100;
 
@@ -159,6 +164,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                     files: &mut process.files,
                     tree: &mut k.tree,
                     net: &mut k.net,
+                    segments: &mut k.segments,
                     codes: &mut k.codes,
                     signals: &mut process.signals,
                     mask: &mut thread.mask,
@@ -458,6 +464,8 @@ pub struct Call<'a> {
     pub tree: &'a mut Tree,
     /// Its network.
     pub net: &'a mut Net,
+    /// Memory shared by number.
+    pub segments: &'a mut Segments,
     codes: &'a mut Codes,
     signals: &'a mut Signals,
     mask: &'a mut Mask,
@@ -697,6 +705,12 @@ impl Call<'_> {
         if at.is_some_and(|at| at % PAGE != 0) || offset % PAGE != 0 {
             return Err(Errno::INVAL);
         }
+        if flags & ANONYMOUS != 0 && flags & SHARED != 0 {
+            // Its children will see the changes: as a file with no name.
+            let size = crate::memory::pages(size)?;
+            let pages = Data::default().share(size.max(1))?;
+            return self.map_pages(at, size, rights, &pages, 0, false);
+        }
         if flags & ANONYMOUS != 0 {
             return self.memory.map(at, size, rights);
         }
@@ -704,15 +718,45 @@ impl Call<'_> {
             Errno::INVAL => Errno::NODEV,
             other => other,
         })?;
-        let Kind::File(contents) = &self.tree.node(id).kind else {
+        let writes = self.files.flags(descriptor)? & 3 != 0;
+        let Kind::File(contents) = &mut self.tree.node_mut(id).kind else {
             return Err(Errno::NODEV);
         };
-        // Changes would have to reach the file. Not yet.
-        if flags & SHARED != 0 && self.files.flags(descriptor)? & READ_WRITE != 0 {
-            return Err(Errno::NODEV);
+        if flags & SHARED != 0 {
+            if rights.0 & 2 != 0 && !writes {
+                return Err(Errno::ACCES);
+            }
+            let end = offset.checked_add(size).ok_or(Errno::OVERFLOW)?;
+            let pages = contents.share(crate::memory::pages(end)?)?;
+            return self.map_pages(at, size, rights, &pages, offset, false);
+        }
+        if let Some(pages) = contents.pages()
+            && size >= MAP_FROM
+        {
+            let pages = pages.clone();
+            // What is past the end has to be there too.
+            if pages.prepare(crate::memory::pages(offset + size)?).is_ok() {
+                return self.map_pages(at, size, rights, &pages, offset, true);
+            }
         }
         let contents = contents.get(offset as usize..).unwrap_or_default();
         self.memory.map_with(at, size, rights, contents, self.codes)
+    }
+
+    /// Puts pages of a file in the memory of the program.
+    pub fn map_pages(
+        &mut self,
+        at: Option<u64>,
+        size: u64,
+        rights: Rights,
+        pages: &Rc<Pages>,
+        offset: u64,
+        own: bool,
+    ) -> Answer {
+        let start = self.memory.map_view(at, size, pages, offset, own)?;
+        let end = start + crate::memory::pages(size)?;
+        self.memory.protect(start..end, rights, self.codes)?;
+        Ok(start)
     }
 
     fn control(&mut self, a: [u64; 6]) -> Answer {
@@ -1038,7 +1082,10 @@ impl Call<'_> {
                 random(self.memory.write(a[0], a[1])?)?;
                 Ok(a[1])
             }
-            _ => self.net(number, a).unwrap_or(Err(Errno::NOSYS)),
+            _ => {
+                let found = self.net(number, a).or_else(|| self.ipc(number, a));
+                found.unwrap_or(Err(Errno::NOSYS))
+            }
         }
     }
 

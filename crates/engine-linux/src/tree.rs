@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::data::Data;
 use crate::errno::Errno;
 
 /// A file, directory... by its place in the list. On Linux, its inode.
@@ -28,7 +29,7 @@ pub enum Device {
 #[derive(Debug)]
 pub enum Kind {
     /// Its contents.
-    File(Vec<u8>),
+    File(Data),
     /// Its entries, and the directory it is in.
     Directory(BTreeMap<String, Id>, Id),
     /// Where it leads.
@@ -154,9 +155,8 @@ impl Tree {
             } else if kind.is_symlink() {
                 Kind::Link(target.unwrap_or_default())
             } else if kind.is_file() {
-                let mut contents = Vec::new();
-                entry.read_to_end(&mut contents)?;
-                Kind::File(contents)
+                let size = entry.size();
+                Kind::File(Data::read(&mut entry, size)?)
             } else {
                 continue;
             };
@@ -198,9 +198,15 @@ impl Tree {
             Ok(id) => Ok(id),
             Err(_) => self.add(ROOT, directory, Node::new(self.directory(ROOT), 0o755)),
         };
-        id.and_then(|id| self.add(id, name, Node::new(Kind::File(bytes.to_vec()), 0o644)))
-            .map(drop)
-            .map_err(|e| format!("/{directory}/{name} cannot be made: {e:?}"))
+        id.and_then(|id| {
+            self.add(
+                id,
+                name,
+                Node::new(Kind::File(bytes.to_vec().into()), 0o644),
+            )
+        })
+        .map(drop)
+        .map_err(|e| format!("/{directory}/{name} cannot be made: {e:?}"))
     }
 
     /// An empty directory, to add to `parent`.
@@ -333,7 +339,7 @@ impl Tree {
         if node.names == 0
             && let Kind::File(contents) = &mut node.kind
         {
-            *contents = Vec::new();
+            *contents = Data::default();
         }
     }
 
@@ -430,7 +436,7 @@ mod tests {
         let mut tree = Tree::default();
         let a = tree.add(ROOT, "a", Node::new(tree.directory(ROOT), 0o755));
         let a = a.unwrap();
-        tree.add(a, "f", Node::new(Kind::File(b"hi".into()), 0o644))
+        tree.add(a, "f", Node::new(Kind::File(b"hi".to_vec().into()), 0o644))
             .unwrap();
         tree.add(ROOT, "l", Node::new(Kind::Link("a".into()), 0o777))
             .unwrap();
@@ -460,7 +466,7 @@ mod tests {
         let f = tree.find(a, "f", true).unwrap();
         tree.hold(f);
         tree.remove(a, "f", false).unwrap();
-        assert!(matches!(&tree.node(f).kind, Kind::File(c) if c == b"hi"));
+        assert!(matches!(&tree.node(f).kind, Kind::File(c) if **c == *b"hi"));
         tree.release(f);
         assert!(matches!(&tree.node(f).kind, Kind::File(c) if c.is_empty()));
     }

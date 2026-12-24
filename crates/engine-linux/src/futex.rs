@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::Answer;
 use crate::errno::Errno;
+use crate::kernel::Key;
 use crate::processes;
 use crate::shared::{self, kernel};
 
@@ -44,15 +45,94 @@ fn list(place: usize) -> MutexGuard<'static, Vec<Waiter>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-fn word(address: u64) -> Result<&'static AtomicU32, Errno> {
+/// The word at an address, and its place if several processes share it.
+fn find(address: u64) -> Result<(&'static AtomicU32, Option<u64>), Errno> {
     if !address.is_multiple_of(4) {
         return Err(Errno::INVAL);
     }
-    if !kernel(|k| processes::me(k, |p| p.memory.allows(address, 4, false))) {
-        return Err(Errno::FAULT);
-    }
+    let place = kernel(|k| {
+        processes::me(k, |p| {
+            let allowed = p.memory.allows(address, 4, false);
+            allowed.then(|| p.memory.place(address)).ok_or(Errno::FAULT)
+        })
+    })?;
     // SAFETY: aligned, and the program has it.
-    Ok(unsafe { &*(address as *const AtomicU32) })
+    Ok((unsafe { &*(address as *const AtomicU32) }, place))
+}
+
+fn word(address: u64) -> Result<&'static AtomicU32, Errno> {
+    Ok(find(address)?.0)
+}
+
+/// Waits for a word that other processes may change. The list is then the one of the container.
+fn wait_shared(
+    word: &AtomicU32,
+    place: u64,
+    value: u32,
+    bits: u32,
+    until: Option<Instant>,
+) -> Answer {
+    let mut started = false;
+    let answer = processes::wait(until, Err(Errno::TIMEDOUT), |k| {
+        if !started && word.load(Ordering::SeqCst) != value {
+            return Err(Errno::AGAIN);
+        }
+        processes::me(k, |p| {
+            let thread = processes::split(p).0;
+            if !started {
+                started = true;
+                thread.word = Some((place, bits));
+            } else if thread.word.is_none() {
+                return Ok(0);
+            }
+            thread.waits = vec![Key::Word(place)];
+            Err(Errno::WAIT)
+        })
+    });
+    if !started || answer.is_ok() {
+        return answer;
+    }
+    // It may have been woken just now.
+    let left = kernel(|k| processes::me(k, |p| processes::split(p).0.word.take()));
+    if left.is_none() { Ok(0) } else { answer }
+}
+
+/// The same as `move_on`, for a word that several processes share.
+fn wake_shared(place: u64, wakes: u32, bits: u32, moves: Option<(u64, u32)>) -> u64 {
+    kernel(|k| {
+        let (mut woken, mut moved) = (0, 0);
+        for thread in k
+            .processes
+            .values_mut()
+            .flat_map(|p| p.threads.values_mut())
+        {
+            let Some((_, wanted)) = thread.word.filter(|w| w.0 == place && w.1 & bits != 0) else {
+                continue;
+            };
+            if woken < wakes {
+                woken += 1;
+                thread.word = None;
+                shared::wake(thread.event);
+            } else if let Some((to, most)) = moves
+                && moved < most
+            {
+                moved += 1;
+                thread.word = Some((to, wanted));
+            } else {
+                break;
+            }
+        }
+        u64::from(woken + moved)
+    })
+}
+
+/// The same as [`find`], but it only tells the place if the program says that it is shared.
+fn place_of(address: u64, operation: u64) -> Result<Option<u64>, Errno> {
+    const PRIVATE: u64 = 128;
+    if operation & PRIVATE != 0 {
+        return Ok(None);
+    }
+    Ok(find(address)?.1)
 }
 
 fn wait(address: u64, value: u32, bits: u32, until: Option<Instant>) -> Answer {
@@ -192,9 +272,8 @@ fn move_on(from: u64, to: u64, wakes: u32, moves: u32, value: Option<u32>) -> An
     Ok(total)
 }
 
-/// Changes a word, wakes those that wait for another and, if the old value was as told, those
-/// that wait for the changed one.
-fn wake_after_change(a: [u64; 6]) -> Answer {
+/// Changes a word as `FUTEX_WAKE_OP` says, and tells whether the old value was as told.
+fn change(a: [u64; 6]) -> Result<bool, Errno> {
     let word = word(a[4])?;
     let what = a[5] as u32;
     let mut value = what >> 12 & 0xfff;
@@ -210,7 +289,7 @@ fn wake_after_change(a: [u64; 6]) -> Answer {
         _ => return Err(Errno::NOSYS),
     };
     let (old, with) = (old.cast_signed(), (what & 0xfff).cast_signed());
-    let also = match what >> 24 & 0xf {
+    Ok(match what >> 24 & 0xf {
         0 => old == with,
         1 => old != with,
         2 => old < with,
@@ -218,7 +297,13 @@ fn wake_after_change(a: [u64; 6]) -> Answer {
         4 => old > with,
         5 => old >= with,
         _ => return Err(Errno::NOSYS),
-    };
+    })
+}
+
+/// Changes a word, wakes those that wait for another and, if the old value was as told, those
+/// that wait for the changed one.
+fn wake_after_change(a: [u64; 6]) -> Answer {
+    let also = change(a)?;
     let mut done = wake(a[0], a[2] as u32, u32::MAX);
     if also {
         done += wake(a[4], a[3] as u32, u32::MAX);
@@ -235,6 +320,7 @@ pub fn serve(
     const REAL_TIME: u64 = 256;
     let operation = a[1] & 0x7f;
     let (count, value) = (a[2] as u32, a[3] as u32);
+    let shared = place_of(a[0], a[1])?;
     match operation {
         0 | 9 => {
             let until = if a[3] == 0 {
@@ -250,7 +336,28 @@ pub fn serve(
             } else {
                 a[5] as u32
             };
-            wait(a[0], count, bits, until)
+            match shared {
+                Some(place) => wait_shared(word(a[0])?, place, count, bits, until),
+                None => wait(a[0], count, bits, until),
+            }
+        }
+        1 if let Some(place) = shared => Ok(wake_shared(place, count, u32::MAX, None)),
+        10 if let Some(place) = shared => Ok(wake_shared(place, count, a[5] as u32, None)),
+        3 | 4 if let Some(place) = shared => {
+            if operation == 4 && word(a[0])?.load(Ordering::SeqCst) != a[5] as u32 {
+                return Err(Errno::AGAIN);
+            }
+            let to = place_of(a[4], a[1])?.ok_or(Errno::INVAL)?;
+            Ok(wake_shared(place, count, u32::MAX, Some((to, value))))
+        }
+        5 if let Some(place) = shared => {
+            let second = place_of(a[4], a[1])?;
+            let also = change(a)?;
+            let mut done = wake_shared(place, count, u32::MAX, None);
+            if let Some(second) = second.filter(|_| also) {
+                done += wake_shared(second, value, u32::MAX, None);
+            }
+            Ok(done)
         }
         1 => Ok(wake(a[0], count, u32::MAX)),
         10 => Ok(wake(a[0], count, a[5] as u32)),
