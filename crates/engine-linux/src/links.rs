@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::Answer;
 use crate::calls::{Call, Structure};
 use crate::errno::Errno;
-use crate::net::{HOST, INET, INET6, Net};
+use crate::net::{HOST, INET, INET6, Net, Passed};
 
 const UP: u32 = 0x1;
 const BROADCAST: u32 = 0x2;
@@ -70,8 +70,8 @@ impl Net {
     }
 
     /// What the system answers to what a program writes in a netlink socket. `port` is the number
-    /// of that socket.
-    pub fn answer(&self, request: &[u8], port: u32) -> Vec<Vec<u8>> {
+    /// of that socket, and `sockets` whether it is for asking about the others.
+    pub fn answer(&self, request: &[u8], port: u32, sockets: bool) -> Vec<Vec<u8>> {
         const ERROR: u16 = 2;
         const DONE: u16 = 3;
         /// The program wants to know that it was done.
@@ -89,7 +89,7 @@ impl Net {
             let body = &rest[16..size];
             rest = &rest[size.next_multiple_of(4).min(rest.len())..];
             // In the requests that change something, these flags mean other things.
-            let all = kind & 3 == 2 && flags & DUMP != 0;
+            let all = (sockets || kind & 3 == 2) && flags & DUMP != 0;
             let message = |kind: u16, flags: u16, body: &[u8]| {
                 Structure::default()
                     .u32(16 + body.len() as u32)
@@ -102,6 +102,8 @@ impl Net {
                     .0
             };
             let found = match kind {
+                20 if sockets && all => self.tell_sockets(body),
+                _ if sockets => Err(Errno::NOENT),
                 // RTM_GETLINK, RTM_GETADDR, RTM_GETROUTE
                 18 => Ok(self.tell_links(body, all)),
                 22 => Ok(self.tell_addresses(body)),
@@ -178,9 +180,20 @@ impl Net {
             put(&mut body, 13, &1000_u32.to_le_bytes());
             put(&mut body, 16, &[if link.is_loopback() { 0 } else { 6 }]);
             put(&mut body, 17, &[0]);
-            // How much has gone through it: nobody counts.
-            put(&mut body, 7, &[0; 96]);
-            put(&mut body, 23, &[0; 200]);
+            // How much has gone through it. The first four are packets and bytes, each way.
+            let Passed { received, sent } = if link.is_loopback() {
+                Passed::default()
+            } else {
+                self.passed.get()
+            };
+            let mut counts = [0; 25];
+            counts[..4].copy_from_slice(&[received[1], sent[1], received[0], sent[0]]);
+            put(
+                &mut body,
+                7,
+                &counts.map(|n| (n as u32).to_le_bytes()).concat()[..96],
+            );
+            put(&mut body, 23, &counts.map(u64::to_le_bytes).concat());
             (16, body)
         };
         self.links().into_iter().filter(wanted).map(tell).collect()
@@ -387,7 +400,7 @@ mod tests {
         let net = Net::default();
         let ask = |kind: u16| {
             let head = Structure::default().u32(17).u16(kind).u16(0x301).u32(7);
-            net.answer(&head.u32(0).bytes(&[0]).0, 9)
+            net.answer(&head.u32(0).bytes(&[0]).0, 9, false)
         };
         let kinds = |answer: &[Vec<u8>]| {
             let mut out = Vec::new();

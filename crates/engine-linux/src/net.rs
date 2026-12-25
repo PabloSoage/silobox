@@ -27,6 +27,9 @@ pub const INET: u16 = 2;
 pub const INET6: u16 = 10;
 /// To ask the system about the network.
 const NETLINK: u16 = 16;
+/// What can be asked there: the interfaces with their routes, and the sockets.
+const ROUTES: u64 = 0;
+const SOCKETS: u64 = 4;
 const STREAM: u32 = 1;
 const PACKETS: u32 = 2;
 
@@ -155,12 +158,41 @@ impl Outside {
     }
 }
 
+/// How much has come and gone through the interface: bytes, and packets as they would be.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Passed {
+    pub received: [u64; 2],
+    pub sent: [u64; 2],
+}
+
+/// Counts something in one of the two ways of [`Passed`].
+pub fn count(way: &mut [u64; 2], bytes: usize) {
+    /// The most that a packet of a stream takes.
+    const PART: usize = 1448;
+    way[0] += bytes as u64;
+    way[1] += bytes.div_ceil(PART).max(1) as u64;
+}
+
+/// What is known about a socket from the outside of it.
+struct Seen {
+    local: SocketAddr,
+    remote: SocketAddr,
+    /// The number that Linux gives to its state.
+    state: u8,
+    /// What waits to be accepted, and how much can.
+    queue: [u32; 2],
+    number: u32,
+}
+
 /// The network of a container.
 #[derive(Debug, Default)]
 pub struct Net {
     /// The sockets with an address: whether they are of streams, and the address.
     bound: Vec<(bool, SocketAddr, Weak<std::cell::RefCell<Socket>>)>,
     names: Vec<(Name, Weak<std::cell::RefCell<Socket>>)>,
+    /// The ones that came to those that listen, only to tell them, and how many of them there
+    /// have to be for looking which are gone.
+    accepted: (Vec<Weak<std::cell::RefCell<Socket>>>, usize),
     /// The ones that see all that comes of ICMP.
     pub raw: Vec<Weak<std::cell::RefCell<Socket>>>,
     last_port: u16,
@@ -183,6 +215,8 @@ pub struct Net {
     pub address: Option<Ipv4Addr>,
     /// Ports where they can come to, now.
     pub open: Vec<u16>,
+    /// What has gone through it.
+    pub passed: std::cell::Cell<Passed>,
 }
 
 impl Net {
@@ -259,6 +293,16 @@ impl Net {
         self.raw.retain(|s| s.strong_count() > 0);
     }
 
+    /// Notes a connection that a program has accepted.
+    fn note_accepted(&mut self, socket: &Common<Socket>) {
+        let (all, limit) = &mut self.accepted;
+        if all.len() >= *limit {
+            all.retain(|s| s.strong_count() > 0);
+            *limit = (all.len() * 2).max(64);
+        }
+        all.push(Rc::downgrade(socket));
+    }
+
     /// Notes a connection with the outside, and what the bridge has to do with it.
     fn add_outside(&mut self, socket: &Common<Socket>, work: Work) {
         self.last += 1;
@@ -314,6 +358,122 @@ impl Net {
         }
     }
 
+    /// The sockets with an address, of streams or of packets, and of one version.
+    fn sockets(&self, stream: bool, six: bool) -> impl Iterator<Item = Seen> {
+        let own = self.own();
+        let bound = self.bound.iter().filter(move |b| b.0 == stream);
+        let bound = bound.filter_map(|b| Some((b.1, b.2.upgrade()?)));
+        let accepted = self.accepted.0.iter().filter(move |_| stream);
+        let accepted = accepted.filter_map(|s| {
+            let socket = s.upgrade()?;
+            let Address::Net(local) = socket.borrow().local else {
+                return None;
+            };
+            Some((local, socket))
+        });
+        let all = bound.chain(accepted).filter(move |s| s.0.is_ipv6() == six);
+        let none = SocketAddr::new(
+            if six {
+                Ipv6Addr::UNSPECIFIED.into()
+            } else {
+                Ipv4Addr::UNSPECIFIED.into()
+            },
+            0,
+        );
+        all.map(move |(mut local, socket)| {
+            let s = socket.borrow();
+            let mut queue = [0; 2];
+            let state = match &s.state {
+                State::Listening(waiting, most) => {
+                    queue = [waiting.len() as u32, *most as u32];
+                    10
+                }
+                State::Connected => 1,
+                State::Connecting => 2,
+                State::New => 7,
+            };
+            let remote = match &s.remote {
+                Address::Net(remote) => widen(*remote, six),
+                _ => none,
+            };
+            let other = remote.ip().to_canonical();
+            if local.ip().is_unspecified() && !other.is_unspecified() {
+                // The one that it goes out from.
+                let ip = if other.is_loopback() {
+                    other
+                } else {
+                    own.into()
+                };
+                local = widen((ip, local.port()).into(), six);
+            }
+            Seen {
+                local,
+                remote,
+                state,
+                queue,
+                number: (Rc::as_ptr(&socket) as usize >> 4) as u32,
+            }
+        })
+    }
+
+    /// The same, as a program that asks the system for them gets them.
+    pub fn tell_sockets(&self, body: &[u8]) -> Result<Vec<(u16, Vec<u8>)>, Errno> {
+        let &[family, protocol, _, _, a, b, c, d, ..] = body else {
+            return Err(Errno::INVAL);
+        };
+        let six = match u16::from(family) {
+            INET => false,
+            INET6 => true,
+            // They look then in `/proc`.
+            _ => return Err(Errno::NOENT),
+        };
+        let states = u32::from_le_bytes([a, b, c, d]);
+        let bytes = |ip: IpAddr| match ip {
+            IpAddr::V4(ip) => [&ip.octets()[..], &[0; 12]].concat(),
+            IpAddr::V6(ip) => ip.octets().to_vec(),
+        };
+        let stream = match protocol {
+            6 => true,
+            17 => false,
+            _ => return Ok(Vec::new()),
+        };
+        let wanted = self.sockets(stream, six);
+        let wanted = wanted.filter(|s| states.checked_shr(s.state.into()).unwrap_or(0) & 1 != 0);
+        let tell = |s: Seen| {
+            let out = Structure::default()
+                .bytes(&[family, s.state, 0, 0])
+                .bytes(&s.local.port().to_be_bytes())
+                .bytes(&s.remote.port().to_be_bytes())
+                .bytes(&bytes(s.local.ip()))
+                .bytes(&bytes(s.remote.ip()))
+                // The interface, and what tells it from others.
+                .u32(0)
+                .u32(s.number)
+                .u32(0)
+                // When something expires, the queues, the user and the number.
+                .u32(0)
+                .u32(s.queue[0])
+                .u32(s.queue[1])
+                .u32(0)
+                .u32(s.number);
+            (20, out.0)
+        };
+        Ok(wanted.map(tell).collect())
+    }
+
+    /// How many sockets there are, as `/proc/net/sockstat` tells it.
+    pub fn socket_counts(&self) -> String {
+        let count =
+            |stream| self.sockets(stream, false).count() + self.sockets(stream, true).count();
+        let (streams, packets) = (count(true), count(false));
+        format!(
+            "sockets: used {}\nTCP: inuse {streams} orphan 0 tw 0 alloc {streams} mem 0\n\
+             UDP: inuse {packets} mem 0\nUDPLITE: inuse 0\nRAW: inuse {}\nFRAG: inuse 0 memory 0\n",
+            streams + packets + self.names.len(),
+            self.raw.len(),
+        )
+    }
+
     /// The sockets with an address, as `/proc/net/tcp` and its family tell them.
     pub fn table(&self, stream: bool, six: bool) -> String {
         let mut out = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when \
@@ -332,36 +492,14 @@ impl Net {
             };
             format!("{ip}:{:04X}", address.port())
         };
-        let mine = |b: &&(bool, SocketAddr, Weak<_>)| b.0 == stream && b.1.is_ipv6() == six;
-        for (i, (_, local, socket)) in self.bound.iter().filter(mine).enumerate() {
-            let Some(socket) = socket.upgrade() else {
-                continue;
-            };
-            let s = socket.borrow();
-            let state = match s.state {
-                State::Listening(..) => 10,
-                State::Connected => 1,
-                State::Connecting => 2,
-                State::New => 7,
-            };
-            let none = SocketAddr::new(
-                if six {
-                    Ipv6Addr::UNSPECIFIED.into()
-                } else {
-                    Ipv4Addr::UNSPECIFIED.into()
-                },
-                0,
-            );
-            let remote = match &s.remote {
-                Address::Net(remote) => widen(*remote, six),
-                _ => none,
-            };
-            let number = Rc::as_ptr(&socket) as usize >> 4 & 0xffff_ffff;
+        for (i, s) in self.sockets(stream, six).enumerate() {
+            let Seen { state, number, .. } = s;
+            let [waiting, _] = s.queue;
             out += &format!(
-                "{i:4}: {} {} {state:02X} 00000000:00000000 00:00000000 00000000     0        0 \
+                "{i:4}: {} {} {state:02X} 00000000:{waiting:08X} 00:00000000 00000000     0        0 \
                  {number} 1 0000000000000000 100 0 0 10 0\n",
-                text(local),
-                text(&remote)
+                text(&s.local),
+                text(&s.remote)
             );
         }
         out
@@ -763,8 +901,8 @@ impl Call<'_> {
         let family = u16::try_from(family).map_err(|_| Errno::AFNOSUPPORT)?;
         let mut base = kind as u32 & 0xf;
         if family == NETLINK {
-            // Only about the network. The other systems that can be asked are not there.
-            if protocol != 0 {
+            // Only about the network and its sockets. The others that can be asked are not there.
+            if !matches!(protocol, ROUTES | SOCKETS) {
                 return Err(Errno::PROTONOSUPPORT);
             }
             base = PACKETS;
@@ -1085,6 +1223,9 @@ impl Call<'_> {
             self.files.wakes.push(key(&socket));
         }
         let remote = unparse(&new.borrow().remote, family);
+        if family != UNIX {
+            self.net.note_accepted(&new);
+        }
         let out = self.add_socket(new, flags)?;
         self.put_address(&remote, address, size)?;
         Ok(out)
@@ -1259,7 +1400,10 @@ impl Call<'_> {
     fn ask_system(&mut self, socket: &Common<Socket>, request: &[u8]) -> Answer {
         let s = socket.borrow();
         let input = s.input.clone().ok_or(Errno::INVAL)?;
-        for answer in self.net.answer(request, s.process) {
+        for answer in self
+            .net
+            .answer(request, s.process, u64::from(s.protocol) == SOCKETS)
+        {
             input
                 .borrow_mut()
                 .give(&answer, Address::None, Vec::new())?;

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, UdpSocket};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +26,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use crate::disk;
 use crate::errno::Errno;
 use crate::jail::{Cell, Jail, Prisoner};
+use crate::net::to_windows;
 use crate::pack::{self, codes_of};
 use crate::shared::{self, SLOTS};
 use crate::wire::{self, Command, Echoed, Order, Reply, Section, Start, Step, Want};
@@ -181,6 +182,8 @@ struct Guard {
     save: Option<PathBuf>,
     /// The files of code that are being written.
     codes: Mutex<HashMap<usize, PathBuf>>,
+    /// Where other containers find this one. While it is held, they know that it is there.
+    place: Option<(Ipv4Addr, Option<UdpSocket>)>,
     /// No program has run yet. Until then the folders that are only to be read can be filled.
     fills: AtomicBool,
 }
@@ -260,7 +263,7 @@ impl Guard {
                     answer!(change.and_then(|()| disk::change_other(&path, kind, owner, written)))
                 }
                 Want::Watch(path) => return self.watch(&path, &mut to),
-                Want::Echo(whom, hops, what) => answer!(echo(whom, hops, &what)),
+                Want::Echo(whom, hops, what) => answer!(self.echo(whom, hops, &what)),
                 Want::Code(layer) => answer!(self.code(layer)),
                 Want::CodeDone(layer, well) => {
                     self.code_done(layer, well);
@@ -335,6 +338,24 @@ impl Guard {
         });
     }
 
+    fn echo(&self, to: Ipv4Addr, hops: u8, data: &[u8]) -> Result<Echoed, Errno> {
+        /// IP_DEST_HOST_UNREACHABLE
+        const NOBODY: u32 = 11_003;
+        if let Some((own, _)) = self.place
+            && own.octets()[..3] == to.octets()[..3]
+            && hold_place(to).is_some()
+        {
+            // Windows would answer for all of them. As in a wire, it takes a while to know.
+            std::thread::sleep(Duration::from_secs(1));
+            return Ok(Echoed {
+                status: NOBODY,
+                from: own.octets(),
+                hops: 64,
+            });
+        }
+        echo(to, hops, data)
+    }
+
     fn code(&self, layer: usize) -> Result<usize, Errno> {
         let path = self.layers.get(layer).ok_or(Errno::INVAL)?;
         let partial = pack::new_code(path);
@@ -362,6 +383,13 @@ impl Guard {
         let (path, partial) = self.partial()?;
         Ok(std::fs::rename(partial, path)?)
     }
+}
+
+/// Takes the place of a container in the network, unless there is one with it.
+fn hold_place(address: Ipv4Addr) -> Option<UdpSocket> {
+    /// Nothing uses it: it was for finding out what services a computer had.
+    const PORT: u16 = 1;
+    UdpSocket::bind((address, PORT)).ok()
 }
 
 /// The servers of names that this computer uses.
@@ -653,6 +681,7 @@ pub fn run(
         layers: std::mem::take(&mut setup.layers),
         save: program.save.clone(),
         codes: Mutex::default(),
+        place: program.address.map(to_windows).map(|a| (a, hold_place(a))),
         fills: AtomicBool::new(true),
     });
     let sent = wire::send(&mut orders, &start);

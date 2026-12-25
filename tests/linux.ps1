@@ -38,6 +38,9 @@ try {
     Test 'interfaces' 'eth0.*172\.30\.0\.' (sb run --rm alpine ip addr)
     Test 'ping' ' 0% packet loss' (sb run --rm alpine sh -c 'ping -c 1 -W 2 $(hostname)')
     Test 'host name' '^me 172\.30\.0\.\d+\s+me$' (sb run --rm --hostname me alpine sh -c 'echo $(hostname) $(grep me /etc/hosts | tail -n 1)')
+    $sockets = 'apk add -q iproute2; nc -l -p 99 & sleep 0.3; ss -tlnH; grep -c "eth0: *[1-9]" /proc/net/dev'
+    Test 'sockets and counts' '^LISTEN.*:99 .* 1$' ((sb run --rm alpine sh -c $sockets) -join ' ')
+    Test 'nobody there' '100% packet loss' (sb run --rm alpine ping -c 1 -W 2 172.30.0.254)
     Test 'packages' 'curl \d' (sb run --rm alpine sh -c 'apk add -q curl && curl --version')
 
     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {

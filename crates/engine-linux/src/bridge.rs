@@ -19,7 +19,7 @@ use windows_sys::Win32::System::IO::{
 use crate::echo;
 use crate::errno::Errno;
 use crate::kernel::Key;
-use crate::net::{HOST, Net, Outside, Work, from_windows, to_windows};
+use crate::net::{HOST, Net, Outside, Passed, Work, count, from_windows, to_windows};
 use crate::pipe::{Address, LARGE, key};
 use crate::shared::{self, kernel};
 
@@ -356,6 +356,13 @@ fn connected(id: u32, how: Result<SocketAddr, Errno>) {
     });
 }
 
+/// Counts what has gone through the network.
+fn note(net: &Net, bytes: usize, way: impl Fn(&mut Passed) -> &mut [u64; 2]) {
+    let mut passed = net.passed.get();
+    count(way(&mut passed), bytes);
+    net.passed.set(passed);
+}
+
 /// Does something with a connection, and wakes those who wait for it.
 fn with<T>(id: u32, f: impl FnOnce(&Outside, &mut Vec<Key>) -> (T, bool)) -> Option<T> {
     kernel(|k| {
@@ -373,6 +380,18 @@ fn with<T>(id: u32, f: impl FnOnce(&Outside, &mut Vec<Key>) -> (T, bool)) -> Opt
 
 /// Something that was going on has finished.
 fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failure: u32) {
+    if failure == 0 && size > 0 {
+        let is_sent = std::ptr::eq(state, &raw const c.sending.state);
+        kernel(|k| {
+            note(&k.net, size, |p| {
+                if is_sent {
+                    &mut p.sent
+                } else {
+                    &mut p.received
+                }
+            });
+        });
+    }
     if std::ptr::eq(state, &raw const c.sending.state) {
         c.sending.going = false;
         if c.connecting {

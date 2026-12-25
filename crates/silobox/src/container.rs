@@ -328,6 +328,16 @@ impl Home {
             }
         }
         ports::choose(&mut record.settings.ports)?;
+        if self.os == Os::Windows {
+            if record.settings.ports.iter().any(|p| p.address.is_some()) {
+                return Err(
+                    "Windows publishes the ports of its containers on every address".into(),
+                );
+            }
+            if !record.settings.resources.only_gpus.is_empty() {
+                return Err("Windows shares all the graphics cards with its containers".into());
+            }
+        }
         for folder in &record.settings.resources.folders {
             if folder.container_path.starts_with('/') != (self.os == Os::Linux) {
                 let path = &folder.container_path;
@@ -468,12 +478,6 @@ impl<'a> Session<'a> {
         let record = self.record().clone();
         let settings = &record.settings;
         // Declared in this order so that they are dropped in the opposite one.
-        if settings.ports.iter().any(|p| p.address.is_some()) {
-            return Err("Windows publishes the ports of its containers on every address".into());
-        }
-        if !settings.resources.only_gpus.is_empty() {
-            return Err("Windows shares all the graphics cards with its containers".into());
-        }
         let connection = if settings.network {
             // The network is shared, and created by the first that needs it.
             let _lock = self.home.lock()?;

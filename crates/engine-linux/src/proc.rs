@@ -15,6 +15,7 @@ use crate::calls::{clock_time, physical_memory};
 use crate::errno::Errno;
 use crate::files::{MOST, What};
 use crate::kernel::{Kernel, Process};
+use crate::net::Passed;
 use crate::pipe::key;
 use crate::processes;
 use crate::tree::{Id, Kind, Node, ROOT, Tree, now};
@@ -79,6 +80,10 @@ pub enum Subject {
     Tcp(bool),
     Udp(bool),
     Unix,
+    Interfaces,
+    Sockets,
+    /// One of the counts of the interface: whether of what comes, and whether in bytes.
+    Passed(bool, bool),
 }
 
 /// What a process says about its program.
@@ -135,6 +140,8 @@ const SYSTEM: &[(&str, Subject)] = &[
     ("net/udp", Subject::Udp(false)),
     ("net/udp6", Subject::Udp(true)),
     ("net/unix", Subject::Unix),
+    ("net/dev", Subject::Interfaces),
+    ("net/sockstat", Subject::Sockets),
     ("sys/kernel/random/uuid", Subject::Uuid),
     ("sys/kernel/hostname", Subject::HostName),
 ];
@@ -159,15 +166,6 @@ const FIXED: &[(&str, &str)] = &[
         "cgroups",
         "#subsys_name\thierarchy\tnum_cgroups\tenabled\n\
          cpuset\t0\t1\t1\ncpu\t0\t1\t1\ncpuacct\t0\t1\t1\nmemory\t0\t1\t1\npids\t0\t1\t1\n",
-    ),
-    (
-        "net/dev",
-        "Inter-|   Receive                                                |  Transmit\n \
-         face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs \
-         drop fifo colls carrier compressed\n    lo:       0       0    0    0    0     0          \
-         0         0        0       0    0    0    0     0       0          0\n  eth0:       0       \
-         0    0    0    0     0          0         0        0       0    0    0    0     0       0          \
-         0\n",
     ),
     (
         "net/route",
@@ -281,6 +279,22 @@ impl Tree {
             for (path, subject) in [
                 ("sys/fs/cgroup/memory.current", Subject::GroupMemory),
                 ("sys/fs/cgroup/cpu.stat", Subject::GroupTime),
+                (
+                    "sys/class/net/eth0/statistics/rx_bytes",
+                    Subject::Passed(true, true),
+                ),
+                (
+                    "sys/class/net/eth0/statistics/rx_packets",
+                    Subject::Passed(true, false),
+                ),
+                (
+                    "sys/class/net/eth0/statistics/tx_bytes",
+                    Subject::Passed(false, true),
+                ),
+                (
+                    "sys/class/net/eth0/statistics/tx_packets",
+                    Subject::Passed(false, false),
+                ),
             ] {
                 self.put_at(ROOT, path, file(Live::System(subject), 0o444))?;
             }
@@ -832,6 +846,35 @@ impl Kernel {
             Subject::HostName => {
                 out = format!("{}\n", self.net.name);
                 Ok(())
+            }
+            Subject::Interfaces => {
+                let Passed { received, sent } = self.net.passed.get();
+                out += "Inter-|   Receive                                                \
+                        |  Transmit\n face |bytes    packets errs drop fifo frame compressed \
+                        multicast|bytes    packets errs drop fifo colls carrier compressed\n";
+                let mut one = |name: &str, r: [u64; 2], s: [u64; 2]| {
+                    writeln!(
+                        out,
+                        "{name:>6}: {:7} {:7}    0    0    0     0          0         0 {:8} {:7}    \
+                         0    0    0     0       0          0",
+                        r[0], r[1], s[0], s[1]
+                    )
+                };
+                let _ = one("lo", [0; 2], [0; 2]);
+                if self.net.alone {
+                    Ok(())
+                } else {
+                    one("eth0", received, sent)
+                }
+            }
+            Subject::Sockets => {
+                out = self.net.socket_counts();
+                Ok(())
+            }
+            Subject::Passed(comes, bytes) => {
+                let Passed { received, sent } = self.net.passed.get();
+                let way = if comes { received } else { sent };
+                writeln!(out, "{}", way[usize::from(!bytes)])
             }
             Subject::Unix => {
                 out = self.net.names_table();
