@@ -955,6 +955,11 @@ impl Socket {
         self.error = Some(Errno::CONNRESET);
     }
 
+    /// Whether it is one of the names in this computer.
+    pub fn is_local(&self) -> bool {
+        self.family == UNIX
+    }
+
     /// Where the answers of the system come to it, if it is one to ask it.
     pub fn system_input(&self) -> Option<Common<Pipe>> {
         self.input.clone().filter(|_| self.family == NETLINK)
@@ -1378,6 +1383,7 @@ impl Call<'_> {
         {
             let mut s = socket.borrow_mut();
             if s.kind != PACKETS {
+                self.files.waits.limit = s.limits[1];
                 if !s.told && !matches!(s.state, State::Connecting) {
                     s.told = true;
                     return match s.error.take() {

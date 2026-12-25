@@ -125,6 +125,8 @@ pub struct Terminal {
     /// Whether a program has had it.
     used: bool,
     locked: bool,
+    /// Whether what is read from the master goes after a byte that tells what it is.
+    packets: bool,
     /// When whoever reads began to wait.
     since: Option<Instant>,
     changes: u64,
@@ -576,10 +578,15 @@ impl Files {
                 (t, answer)
             }
             What::Master(t) => {
-                let answer = match t.borrow_mut().watch(buffer) {
+                let mut master = t.borrow_mut();
+                // 0 is what programs have written. The keys that stop it are not told.
+                let start = usize::from(master.packets).min(buffer.len());
+                buffer[..start].fill(0);
+                let answer = match master.watch(&mut buffer[start..]) {
                     Ok(0) => Err(Errno::IO),
-                    other => other,
+                    other => other.map(|size| size + start as u64),
                 };
+                drop(master);
                 (t, answer)
             }
             _ => return Err(Errno::BADF),
@@ -725,9 +732,16 @@ impl Call<'_> {
                 self.files.wakes.push(key(terminal));
                 Ok(0)
             }
-            // TCSBRK, TCSBRKP, TIOCEXCL, TIOCNXCL, TIOCPKT without packets
+            // TCSBRK, TCSBRKP, TIOCEXCL, TIOCNXCL
             0x5409 | 0x5425 | 0x540c | 0x540d => Ok(0),
-            0x5420 if self.memory.read(to, 4)?.iter().all(|&b| b == 0) => Ok(0),
+            // TIOCPKT
+            0x5420 => {
+                let What::Master(terminal) = what else {
+                    return Err(Errno::NOTTY);
+                };
+                terminal.borrow_mut().packets = self.memory.read(to, 4)?.iter().any(|&b| b != 0);
+                Ok(0)
+            }
             // TCXONC
             0x540a => {
                 match to {

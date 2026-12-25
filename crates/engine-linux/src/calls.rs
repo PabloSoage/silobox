@@ -305,6 +305,13 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                 // A signal has come, or there is nobody any more, when a part had already gone.
                 answer = Ok(written.get());
             }
+            if answer == Err(Errno::AGAIN) && number == 42 {
+                // It was too late for SO_SNDTIMEO, but it goes on.
+                let what = kernel(|k| me(k, |p| p.files.what(a[0])));
+                if matches!(what, Ok(What::Socket(s)) if !s.borrow().is_local()) {
+                    answer = Err(Errno::INPROGRESS);
+                }
+            }
             if answer == Err(Errno::INTR) && number == 72 {
                 kernel(|k| k.locks.stop_waiting(processes::current()));
             }
