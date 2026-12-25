@@ -4,10 +4,11 @@ def new(kind, *options):
     s = S.socket(S.AF_INET, kind)
     for o in options: s.setsockopt(S.SOL_SOCKET, o, 1)
     s.settimeout(1); return s
-def tell(name, f):
-    try: print(name, f())
-    except TimeoutError: print(name, 'nothing')
-    except OSError as e: print(name, errno.errorcode[e.errno])
+def ask(name, f):
+    try: return f'{name} {f()}'
+    except TimeoutError: return f'{name} nothing'
+    except OSError as e: return f'{name} {errno.errorcode[e.errno]}'
+def tell(name, f): print(ask(name, f))
 A, P, U, T = S.SO_REUSEADDR, S.SO_REUSEPORT, S.SOCK_DGRAM, S.SOCK_STREAM
 at = ('127.0.0.1', 5301)
 one = new(U, A); one.bind(('', 5301))
@@ -40,9 +41,11 @@ four.bind(('', 5304)); six.bind(('::', 5304)); four.listen(); six.listen()
 c = S.create_connection(('127.0.0.1', 5304)); tell('each version', lambda: four.accept()[1] == c.getsockname())
 import threading, time
 for how in (S.SHUT_WR, S.SHUT_RD, S.SHUT_RDWR):
-    s = new(T, A); s.bind(('', 5305)); s.listen(); s.settimeout(None)
-    w = threading.Thread(target=lambda: tell('accept', lambda: s.accept()[1][0]), daemon=True); w.start(); time.sleep(0.2)
+    s = new(T, A); s.bind(('', 5305)); s.listen(); s.settimeout(None); said = []
+    w = threading.Thread(target=lambda: said.append(ask('accept', lambda: s.accept()[1][0])), daemon=True); w.start(); time.sleep(0.2)
     tell('shutdown', lambda: s.shutdown(how)); w.join(0.5); print('waits', w.is_alive())
-    if w.is_alive(): S.create_connection(('127.0.0.1', 5305)); w.join()
-    else: tell('again', lambda: (s.listen(), S.create_connection(('127.0.0.1', 5305)) and 'listens'))
+    ends = not w.is_alive()
+    if not ends: S.create_connection(('127.0.0.1', 5305)); w.join()
+    print(*said)
+    if ends: tell('again', lambda: (s.listen(), S.create_connection(('127.0.0.1', 5305)) and 'listens'))
     s.close()

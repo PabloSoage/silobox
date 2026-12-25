@@ -19,10 +19,10 @@ shutdown None
 waits True
 accept 127.0.0.1
 shutdown None
-accept EINVAL
 waits False
+accept EINVAL
 again (None, 'listens')
 shutdown None
-accept EINVAL
 waits False
+accept EINVAL
 again (None, 'listens')
