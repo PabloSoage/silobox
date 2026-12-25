@@ -120,6 +120,37 @@ pub enum Kind {
     Hole,
 }
 
+/// Which file is in a piece of memory.
+#[derive(Debug, Clone, Copy)]
+pub struct Mapped {
+    /// Its place in the tree, and its number.
+    pub id: usize,
+    pub number: u64,
+    /// Where in the file.
+    pub offset: u64,
+}
+
+impl Mapped {
+    /// The same file, from `more` bytes on.
+    fn from(self, more: u64) -> Self {
+        Self {
+            offset: self.offset + more,
+            ..self
+        }
+    }
+}
+
+/// How memory may change its place.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Move {
+    /// Whether it may.
+    pub may: bool,
+    /// Where it has to go.
+    pub to: Option<u64>,
+    /// Whether the old place stays, without what it had.
+    pub leaves: bool,
+}
+
 /// The address space.
 #[derive(Clone)]
 pub struct Memory {
@@ -127,6 +158,8 @@ pub struct Memory {
     pieces: BTreeMap<u64, (u64, Kind)>,
     /// By the address where they start. They do not overlap.
     regions: BTreeMap<u64, Region>,
+    /// The files that are in memory, only to tell the program: where each starts and ends.
+    files: BTreeMap<u64, (u64, Mapped)>,
     /// Start and current end of the heap that `brk` moves.
     heap: Range<u64>,
     stack: Range<u64>,
@@ -650,6 +683,7 @@ impl Memory {
         Self {
             pieces,
             regions: BTreeMap::new(),
+            files: BTreeMap::new(),
             // Everything else is given from the other end.
             heap: HIGH.start..HIGH.start,
             stack: 0..0,
@@ -1196,6 +1230,20 @@ impl Memory {
 
     /// Takes `range` out of the regions, cutting those that are only partly in it.
     fn cut(&mut self, range: &Range<u64>) {
+        let files: Vec<_> = self.files_in(range).map(|(part, _)| part).collect();
+        for part in files {
+            let Some((&start, &(end, file))) = self.files.range(..=part.start).next_back() else {
+                continue;
+            };
+            self.files.remove(&start);
+            if start < part.start {
+                self.files.insert(start, (part.start, file));
+            }
+            if part.end < end {
+                self.files
+                    .insert(part.end, (end, file.from(part.end - start)));
+            }
+        }
         let found: Vec<_> = self.overlapping(range).collect();
         for (start, region) in found {
             self.regions.remove(&start);
@@ -1267,9 +1315,9 @@ impl Memory {
     }
 
     /// Changes the size of a piece of memory, in its place or in another.
-    pub fn resize(&mut self, at: u64, old: u64, new: u64, may_move: bool) -> Result<u64, Errno> {
+    pub fn resize(&mut self, at: u64, old: u64, new: u64, how: Move) -> Result<u64, Errno> {
         let (old, new) = (pages(old)?, pages(new)?);
-        if !at.is_multiple_of(PAGE) || new == 0 || old == 0 {
+        if !at.is_multiple_of(PAGE) || new == 0 || old == 0 || how.leaves && old != new {
             return Err(Errno::INVAL);
         }
         let range = at..at.checked_add(old).ok_or(Errno::FAULT)?;
@@ -1279,32 +1327,121 @@ impl Memory {
             .next()
             .ok_or(Errno::FAULT)?
             .1;
-        if new <= old {
-            if new < old {
-                self.unmap(at + new..range.end)?;
+        if how.to.is_none() && !how.leaves {
+            if new <= old {
+                if new < old {
+                    self.unmap(at + new..range.end)?;
+                }
+                return Ok(at);
             }
-            return Ok(at);
+            if region.kind != Contents::Shared && self.is_free(&(range.end..at + new)) {
+                self.map(Some(range.end), new - old, region.rights)?;
+                return Ok(at);
+            }
+            if !how.may {
+                return Err(Errno::NOMEM);
+            }
         }
-        if region.kind != Contents::Shared && self.is_free(&(range.end..at + new)) {
-            self.map(Some(range.end), new - old, region.rights)?;
-            return Ok(at);
+        if let Some(to) = how.to {
+            let there = to..to.checked_add(new).ok_or(Errno::INVAL)?;
+            if !to.is_multiple_of(PAGE) || there.start < range.end && range.start < there.end {
+                return Err(Errno::INVAL);
+            }
+            self.check(&there)?;
         }
-        if !may_move || region.rights.0 & 1 == 0 || region.kind == Contents::Shared {
+        let kept = range.start..range.start + old.min(new);
+        let files: Vec<_> = self.files_in(&kept).collect();
+        let to = if region.kind == Contents::Shared {
+            self.move_shared(&kept, new, how.to)?
+        } else {
+            self.move_own(&kept, new, how.to)?
+        };
+        for (part, file) in files {
+            let start = part.start - at + to;
+            self.note_file(start..start + (part.end - part.start), file);
+        }
+        if !how.leaves {
+            self.unmap(range)?;
+        } else if region.kind == Contents::Nothing {
+            self.renew(range)?;
+        }
+        Ok(to)
+    }
+
+    /// Puts in another place what others see too.
+    fn move_shared(&mut self, from: &Range<u64>, new: u64, to: Option<u64>) -> Result<u64, Errno> {
+        let (piece, kind) = self.pieces_in(from).swap_remove(0);
+        let Kind::View(View {
+            pages: Some(pages),
+            offset,
+            ..
+        }) = kind
+        else {
+            return Err(Errno::NOMEM);
+        };
+        let offset = offset - pages.offset() + (from.start - piece.start);
+        if piece.end < from.end || offset + new > pages.room() {
             return Err(Errno::NOMEM);
         }
-        let to = self.map(None, new, Rights::WRITE)?;
-        // SAFETY: the old one is there and can be read, and the new one is larger.
-        unsafe {
-            std::ptr::copy_nonoverlapping(at as *const u8, to as *mut u8, old as usize);
+        let parts: Vec<_> = self.overlapping(from).collect();
+        let to = self.map_view(to, new, &pages, offset, false)?;
+        for (i, (start, region)) in parts.iter().enumerate() {
+            let last = i + 1 == parts.len();
+            let end = if last { from.start + new } else { region.end };
+            let part = (*start).max(from.start) - from.start + to..end - from.start + to;
+            self.set_rights(&part, region.rights)?;
+            self.cut(&part);
+            let end = part.end;
+            self.regions.insert(part.start, Region { end, ..*region });
         }
-        if region.rights != Rights::WRITE {
-            self.set_rights(&(to..to + new), region.rights)?;
-            if let Some(new) = self.regions.get_mut(&to) {
-                new.rights = region.rights;
-            }
-        }
-        self.unmap(range)?;
         Ok(to)
+    }
+
+    /// Copies to another place what only this process has.
+    fn move_own(&mut self, from: &Range<u64>, new: u64, to: Option<u64>) -> Result<u64, Errno> {
+        let parts: Vec<_> = self.overlapping(from).collect();
+        // Code has jumps to what is near it, and what cannot be read may have something.
+        let good =
+            |r: &Region| r.rights.0 & 1 != 0 && !r.rights.executes() && r.kind != Contents::Shared;
+        if !parts.iter().all(|(_, region)| good(region)) {
+            return Err(Errno::NOMEM);
+        }
+        let to = self.map(to, new, Rights::WRITE)?;
+        let all = to..to + new;
+        for (i, (start, region)) in parts.iter().enumerate() {
+            let start = (*start).max(from.start);
+            let there = start - from.start + to;
+            let end = region.end.min(from.end);
+            // SAFETY: the old one is there and can be read, and there is room in the new one.
+            unsafe {
+                let size = (end - start) as usize;
+                std::ptr::copy_nonoverlapping(start as *const u8, there as *mut u8, size);
+            }
+            let last = i + 1 == parts.len();
+            let part = there..if last { all.end } else { there + (end - start) };
+            if region.rights != Rights::WRITE {
+                self.set_rights(&part, region.rights)?;
+            }
+            self.cut(&part);
+            let end = part.end;
+            self.regions.insert(part.start, Region { end, ..*region });
+        }
+        Ok(to)
+    }
+
+    /// Takes note of the file that is in `range`, to tell it to the program.
+    pub fn note_file(&mut self, range: Range<u64>, file: Mapped) {
+        self.files.insert(range.start, (range.end, file));
+    }
+
+    /// The files in `range`, and where each is.
+    pub fn files_in(&self, range: &Range<u64>) -> impl Iterator<Item = (Range<u64>, Mapped)> {
+        let before = self.files.range(..range.start).next_back();
+        let all = before.into_iter().chain(self.files.range(range.clone()));
+        all.filter_map(|(&start, &(end, file))| {
+            let part = start.max(range.start)..end.min(range.end);
+            (part.start < part.end).then(|| (part.clone(), file.from(part.start - start)))
+        })
     }
 
     /// Whether all of `range` is free.

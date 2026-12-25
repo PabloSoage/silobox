@@ -8,7 +8,7 @@ use crate::calls::MAP_FROM;
 use crate::data::Data;
 use crate::errno::Errno;
 use crate::files::random;
-use crate::memory::{Memory, PAGE, Rights};
+use crate::memory::{Mapped, Memory, PAGE, Rights};
 use crate::rewrite::Codes;
 use crate::tree::{Kind, ROOT, Tree};
 use crate::users::User;
@@ -152,7 +152,12 @@ pub fn code(file: &[u8]) -> Option<Vec<Range<u64>>> {
 }
 
 /// Puts the parts in memory. Returns how much they have moved from the addresses they say.
-fn place(memory: &mut Memory, codes: &mut Codes, file: &Data, elf: &Elf) -> Result<u64, Errno> {
+fn place(
+    memory: &mut Memory,
+    codes: &mut Codes,
+    (file, mapped): (&Data, Mapped),
+    elf: &Elf,
+) -> Result<u64, Errno> {
     let down = |address: u64| address & !(PAGE - 1);
     let up = |address: u64| down(address + PAGE - 1);
     let low = elf.parts.iter().map(|p| down(p.address)).min().unwrap_or(0);
@@ -200,24 +205,33 @@ fn place(memory: &mut Memory, codes: &mut Codes, file: &Data, elf: &Elf) -> Resu
         let done = memory.protect(start..end, part.rights, codes);
         codes.look_anywhere();
         done?;
+        if !part.contents.is_empty() {
+            let end = base.wrapping_add(up(part.address + part.contents.len() as u64));
+            let offset = down(part.contents.start as u64);
+            memory.note_file(start..end, Mapped { offset, ..mapped });
+        }
     }
     Ok(base)
 }
 
-fn contents<'a>(tree: &'a Tree, path: &str) -> Result<&'a Data, Errno> {
+fn contents<'a>(tree: &'a Tree, path: &str) -> Result<(&'a Data, Mapped), Errno> {
     let id = tree.find(ROOT, path, true)?;
     tree.ready_all(id)?;
     let node = tree.node(id);
     match &node.kind {
-        Kind::File(contents) if node.mode & 0o111 != 0 => Ok(contents),
+        Kind::File(contents) if node.mode & 0o111 != 0 => {
+            let number = node.number;
+            let offset = 0;
+            Ok((contents, Mapped { id, number, offset }))
+        }
         _ => Err(Errno::ACCES),
     }
 }
 
 /// Looks for mistakes in a program without loading it.
 pub fn check(tree: &Tree, path: &str) -> Result<(), Errno> {
-    if let Some(interpreter) = read(contents(tree, path)?)?.interpreter {
-        read(contents(tree, &interpreter)?)?;
+    if let Some(interpreter) = read(contents(tree, path)?.0)?.interpreter {
+        read(contents(tree, &interpreter)?.0)?;
     }
     Ok(())
 }
@@ -233,14 +247,14 @@ pub fn load(
     user: &User,
 ) -> Result<Start, Errno> {
     let file = contents(tree, path)?;
-    let elf = read(file)?;
+    let elf = read(file.0)?;
     let base = place(memory, codes, file, &elf)?;
     let own_entry = base.wrapping_add(elf.entry);
     let mut entry = own_entry;
     let mut interpreter_base = 0;
     if let Some(path) = &elf.interpreter {
         let file = contents(tree, path)?;
-        let interpreter = read(file)?;
+        let interpreter = read(file.0)?;
         interpreter_base = place(memory, codes, file, &interpreter)?;
         entry = interpreter_base.wrapping_add(interpreter.entry);
     }

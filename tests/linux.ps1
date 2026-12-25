@@ -129,6 +129,26 @@ def work():
 t = threading.Thread(target=work); t.start(); own = time.clock_gettime(time.pthread_getcpuclockid(t.ident)); t.join()
 clock = ctypes.c_int(); print(libc.clock_getcpuclockid(0, ctypes.byref(clock)), clock.value)
 whole = time.clock_gettime(time.CLOCK_PROCESS_CPUTIME_ID)
+libc.mremap.restype = ctypes.c_size_t
+libc.mremap.argtypes = [ctypes.c_size_t] * 3 + [ctypes.c_int, ctypes.c_size_t]
+page = 4096; size = 8 * page; to = good[0] + (1 << 28)
+def look(at, count=1): return ctypes.string_at(at, count)
+for shared in (0, 1):
+    at = libc.mmap(0, size, 3, 0x22 - shared, -1, 0)
+    for i in range(8): ctypes.memset(at + i * page, 65 + i, page)
+    libc.mprotect(ctypes.c_void_p(at + page), ctypes.c_size_t(page), 1)
+    assert libc.mremap(at, size, size, 3, to) == to
+    assert [look(to + i * page) for i in range(8)] == [bytes([65 + i]) for i in range(8)]
+    assert libc.mremap(to, size, size, 3, to + page) == 2**64 - 1 or ctypes.get_errno() == 22
+    if not shared:
+        new = libc.mremap(to, size, size, 5, 0)
+        assert new != to and look(new + 7 * page) == b'H' and look(to + 7 * page) == b'\0'
+        more = libc.mremap(new, size, 4 * size, 1, 0)
+        assert look(more + 7 * page) == b'H' and look(more + size) == b'\0'
+with open('/s/asks.py', 'rb') as f:
+    m = mmap.mmap(f.fileno(), 0, prot=1)
+    maps = open('/proc/self/maps').read()
+assert '/s/asks.py' in maps and ' r-xp ' in maps and maps.count('/libpython3.12.so') > 1, maps
 print(whole > 0.2, time.thread_time() < whole - 0.15, abs(time.clock_gettime(clock.value) - whole) < 0.1, own >= 0)
 "@
     $asks | Set-Content "$folder\asks.py" -Encoding utf8NoBOM

@@ -593,8 +593,15 @@ impl Kernel {
             Topic::Maps => {
                 for (range, rights, note) in process.memory.regions() {
                     let may = |bit: u32, letter| if rights & bit != 0 { letter } else { '-' };
+                    let file = process.memory.files_in(&range).next();
+                    let file = file.filter(|(part, f)| {
+                        part.start == range.start && self.tree.node(f.id).number == f.number
+                    });
+                    let (offset, number) =
+                        file.as_ref().map_or((0, 0), |f| (f.1.offset, f.1.number));
+                    let device = if file.is_some() { "00:01" } else { "00:00" };
                     let line = format!(
-                        "{:x}-{:x} {}{}{}{} 00000000 00:00 0 ",
+                        "{:08x}-{:08x} {}{}{}{} {offset:08x} {device} {number} ",
                         range.start,
                         range.end,
                         may(1, 'r'),
@@ -602,7 +609,12 @@ impl Kernel {
                         may(4, 'x'),
                         if note == "shared" { 's' } else { 'p' }
                     );
-                    if note.starts_with('[') {
+                    let place = file.and_then(|f| self.tree.place_of(f.1.id));
+                    if let Some((directory, name)) = place {
+                        let above = self.tree.path(directory);
+                        let above = above.trim_end_matches('/');
+                        let _ = writeln!(out, "{line:<73}{above}/{name}");
+                    } else if note.starts_with('[') {
                         let _ = writeln!(out, "{line:<73}{note}");
                     } else {
                         let _ = writeln!(out, "{line}");

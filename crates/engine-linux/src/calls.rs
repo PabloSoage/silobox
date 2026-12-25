@@ -825,6 +825,23 @@ impl Call<'_> {
     }
 
     fn map(&mut self, a: [u64; 6]) -> Answer {
+        const ANONYMOUS: u64 = 0x20;
+        let at = self.map_any(a)?;
+        if a[3] & ANONYMOUS == 0
+            && let Ok(id) = self.files.node(a[4])
+        {
+            let file = crate::memory::Mapped {
+                id,
+                number: self.tree.node(id).number,
+                offset: a[5],
+            };
+            let end = at + crate::memory::pages(a[1])?;
+            self.memory.note_file(at..end, file);
+        }
+        Ok(at)
+    }
+
+    fn map_any(&mut self, a: [u64; 6]) -> Answer {
         const SHARED: u64 = 1;
         const FIXED: u64 = 0x10;
         const ANONYMOUS: u64 = 0x20;
@@ -1121,7 +1138,18 @@ impl Call<'_> {
             }
             12 => Ok(self.memory.brk(a[0])),
             // mremap
-            25 => self.memory.resize(a[0], a[1], a[2], a[3] & 1 != 0),
+            // mremap, whose flags are `MAYMOVE`, `FIXED` and `DONTUNMAP`.
+            25 => {
+                let how = crate::memory::Move {
+                    may: a[3] & 1 != 0,
+                    to: (a[3] & 2 != 0).then_some(a[4]),
+                    leaves: a[3] & 4 != 0,
+                };
+                if a[3] > 7 || a[3] > 1 && !how.may {
+                    return Err(Errno::INVAL);
+                }
+                self.memory.resize(a[0], a[1], a[2], how)
+            }
             // madvise, when it says that the contents are not needed.
             28 if a[2] == 4 => {
                 let end = a[0].checked_add(crate::memory::pages(a[1])?);
