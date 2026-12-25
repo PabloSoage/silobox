@@ -1,0 +1,17 @@
+udp without EADDRINUSE
+udp port only EADDRINUSE
+udp both None
+connected gets b'b'
+connected again nothing
+the other gets b'c'
+the other again nothing
+answer (b'd', ('127.0.0.1', 5301))
+after close b'e'
+peer of any (None, ('127.0.0.1', 5301))
+tcp both None
+tcp second listen EADDRINUSE
+tcp third EADDRINUSE
+tcp shared 40 True
+tcp without EADDRINUSE
+options [False, True]
+each version True

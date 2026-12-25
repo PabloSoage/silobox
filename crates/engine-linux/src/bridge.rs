@@ -246,7 +246,11 @@ fn open(all: &mut HashMap<u16, SOCKET>, port: u16) {
                 all.insert(port, socket);
                 kernel(|k| k.net.open.push(port));
             }
-            Err(e) => eprintln!("silobox: other containers cannot come to port {port}: {e}"),
+            Err(e) => {
+                // Told once.
+                all.insert(port, INVALID_SOCKET);
+                eprintln!("silobox: other containers cannot come to port {port}: {e}");
+            }
         }
     } else if !listens && let Some(socket) = all.remove(&port) {
         // SAFETY: the thread that has it ends with this, and does not close it.
@@ -414,11 +418,21 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
         if failure == 0 {
             let from = seen(load(&c.from));
             let bytes = &c.receiving.buffer[..size];
-            with(id, |o, keys| {
-                show(o, bytes, Some(from), keys);
-                let from = o.seen_from(Address::Net(from));
-                let _ = o.input.borrow_mut().give(bytes, from, Vec::new());
-                ((), true)
+            kernel(|k| {
+                let Some(outside) = k.net.outside.get(&id) else {
+                    return;
+                };
+                let mut keys = vec![key(&outside.output)];
+                if let Some(socket) = k.net.target(outside, from) {
+                    socket.borrow().show_arrived(bytes, Some(from), &mut keys);
+                    let from = Outside::seen_from(&socket, Address::Net(from));
+                    if let Some(input) = socket.borrow().input() {
+                        let _ = input.borrow_mut().give(bytes, from, Vec::new());
+                        keys.push(key(&input));
+                    }
+                    keys.push(key(&socket));
+                }
+                k.wake(&keys);
             });
         }
     } else if failure != 0 {
@@ -427,7 +441,7 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
         c.ended = size == 0;
         let bytes = &c.receiving.buffer[..size];
         with(id, |o, keys| {
-            show(o, bytes, None, keys);
+            show(o, bytes, keys);
             let mut input = o.input.borrow_mut();
             if bytes.is_empty() {
                 input.writers = 0;
@@ -441,11 +455,11 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
 }
 
 /// Shows what has come to those who look at the packets.
-fn show(o: &Outside, bytes: &[u8], from: Option<SocketAddr>, keys: &mut Vec<Key>) {
+fn show(o: &Outside, bytes: &[u8], keys: &mut Vec<Key>) {
     if shared::taps().any()
         && let Some(socket) = o.socket.upgrade()
     {
-        socket.borrow().show_arrived(bytes, from, keys);
+        socket.borrow().show_arrived(bytes, None, keys);
     }
 }
 
@@ -478,6 +492,10 @@ fn advance(all: &mut HashMap<u32, Box<Connection>>, id: u32) {
             ((input.can_write(), input.readers > 0), false)
         })
         .unwrap_or((false, false));
+        // The program may have closed it with others at the same port.
+        if c.packets && !readers && kernel(|k| k.net.inherit(id)) {
+            return advance(all, id);
+        }
         left = readers;
         if room && readers && !c.receiving.going && !c.ended {
             receive(c, id);

@@ -104,6 +104,8 @@ pub struct Socket {
     tap: Option<Common<Tap>>,
     /// If it is for `ping`.
     pub echo: Option<Echo>,
+    /// `SO_REUSEADDR` and `SO_REUSEPORT`.
+    shares: [bool; 2],
 }
 
 /// What a name of a local socket is.
@@ -146,11 +148,8 @@ pub struct Outside {
 
 impl Outside {
     /// An address of the outside as the socket sees it.
-    pub fn seen_from(&self, address: Address) -> Address {
-        let six = self
-            .socket
-            .upgrade()
-            .is_some_and(|s| s.borrow().family == INET6);
+    pub fn seen_from(socket: &Common<Socket>, address: Address) -> Address {
+        let six = socket.borrow().family == INET6;
         match address {
             Address::Net(a) => Address::Net(widen(a, six)),
             other => other,
@@ -234,7 +233,7 @@ impl Net {
 
     /// Whether somebody listens at a port for others to come.
     pub fn listens(&self, port: u16) -> bool {
-        self.find(true, (self.own(), port).into()).is_some()
+        self.find(true, (self.own(), port).into(), None).is_some()
     }
 
     /// Asks the bridge to look again at the ports where nobody listens any more.
@@ -251,9 +250,15 @@ impl Net {
         any
     }
 
-    fn find(&self, stream: bool, to: SocketAddr) -> Option<Common<Socket>> {
+    /// The socket that gets what comes to an address `from` another, if that is known.
+    fn find(
+        &self,
+        stream: bool,
+        to: SocketAddr,
+        from: Option<SocketAddr>,
+    ) -> Option<Common<Socket>> {
         let ip = to.ip().to_canonical();
-        self.bound.iter().find_map(|(s, at, socket)| {
+        let all = self.bound.iter().filter_map(|(s, at, socket)| {
             let mine = at.ip().to_canonical();
             let same = mine == ip
                 || mine.is_unspecified() && (at.is_ipv6() || ip.is_ipv4())
@@ -262,8 +267,140 @@ impl Net {
                 return None;
             }
             let socket = socket.upgrade()?;
-            let ready = !stream || matches!(socket.borrow().state, State::Listening(..));
-            ready.then_some(socket)
+            let connected = {
+                let s = socket.borrow();
+                if stream && !matches!(s.state, State::Listening(..)) {
+                    return None;
+                }
+                match (&s.remote, from) {
+                    (Address::Net(remote), Some(from)) if !stream => {
+                        if !is_same(*remote, from) {
+                            return None;
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            // Programs that listen in both versions of the protocol expect each in its own.
+            let version = at.is_ipv4() == ip.is_ipv4();
+            Some(((connected, mine == ip, version), socket))
+        });
+        // Those that know best what they want go first. If several share it, the last one, or each
+        // time one if that is what they have asked for.
+        let mut best: Vec<Common<Socket>> = Vec::new();
+        let mut most = (false, false, false);
+        for (how, socket) in all {
+            if how > most {
+                best.clear();
+                most = how;
+            }
+            if how == most {
+                best.push(socket);
+            }
+        }
+        let last = best.len().checked_sub(1)?;
+        let place = if best[last].borrow().shares[1] {
+            usize::from(from.map_or(self.last_port, |f| f.port())) % best.len()
+        } else {
+            last
+        };
+        Some(best.swap_remove(place))
+    }
+
+    /// Where a packet that has come from outside through a connection has to be left. `None` if
+    /// nobody wants it.
+    pub fn target(&self, outside: &Outside, from: SocketAddr) -> Option<Common<Socket>> {
+        let first = outside.socket.upgrade()?;
+        let (local, wants) = {
+            let s = first.borrow();
+            let wants = match &s.remote {
+                Address::Net(remote) => is_same(*remote, from),
+                _ => true,
+            };
+            if wants && s.shares == [false; 2] {
+                drop(s);
+                return Some(first);
+            }
+            (s.local.clone(), wants)
+        };
+        let found = match local {
+            Address::Net(local) => {
+                let to = SocketAddr::new(self.own().into(), local.port());
+                self.find(false, to, Some(from))
+            }
+            _ => None,
+        };
+        found.or(wants.then_some(first))
+    }
+
+    /// Lets a socket use the connections of another that has the same port. Windows would not let
+    /// both have it.
+    fn share(&self, socket: &Common<Socket>, port: u16) -> bool {
+        let mut all = self.bound.iter().filter(|b| !b.0 && b.1.port() == port);
+        let first = all.find_map(|b| {
+            let other = b.2.upgrade()?;
+            let good = !Rc::ptr_eq(&other, socket) && {
+                let o = other.borrow();
+                !o.write_shut && (o.output.is_some() || o.near.is_some())
+            };
+            good.then_some(other)
+        });
+        let Some(first) = first else { return false };
+        let (first, mut s) = (first.borrow(), socket.borrow_mut());
+        for output in [&first.output, &first.near].into_iter().flatten() {
+            output.borrow_mut().writers += 1;
+        }
+        s.output.clone_from(&first.output);
+        s.near.clone_from(&first.near);
+        if let (Some(theirs), Some(input)) = (&first.input, &s.input) {
+            input.borrow_mut().bridges = theirs.borrow().bridges;
+        }
+        true
+    }
+
+    /// Gives a connection whose socket is gone to another that shared it. Returns whether there is
+    /// one.
+    pub fn inherit(&mut self, id: u32) -> bool {
+        let Some(outside) = self.outside.get_mut(&id) else {
+            return false;
+        };
+        let heir = self.bound.iter().find_map(|b| {
+            let socket = b.2.upgrade().filter(|_| !b.0)?;
+            let s = socket.borrow();
+            let mut outputs = [&s.output, &s.near].into_iter().flatten();
+            let is = !s.read_shut && outputs.any(|o| Rc::ptr_eq(o, &outside.output));
+            let input = s.input.clone().filter(|_| is)?;
+            Some((Rc::downgrade(&socket), input))
+        });
+        let Some((socket, input)) = heir else {
+            return false;
+        };
+        (outside.socket, outside.input) = (socket, input);
+        true
+    }
+
+    /// Whether what is at `at` lets this other socket be there too.
+    fn is_taken(&self, socket: &Socket, to: SocketAddr, listens: bool) -> bool {
+        let stream = socket.is_stream();
+        self.bound.iter().any(|b| {
+            let same = b.1.ip() == to.ip() || b.1.ip().is_unspecified() || to.ip().is_unspecified();
+            if b.0 != stream || b.1.port() != to.port() || !same || b.1.is_ipv6() != to.is_ipv6() {
+                return false;
+            }
+            let Some(other) = b.2.upgrade() else {
+                return false;
+            };
+            // The one that asks may be there already.
+            let Ok(other) = other.try_borrow() else {
+                return false;
+            };
+            let both = |i: usize| socket.shares[i] && other.shares[i];
+            let is_listening = matches!(other.state, State::Listening(..));
+            if listens {
+                return is_listening && !both(1);
+            }
+            !(both(1) || both(0) && !(stream && is_listening))
         })
     }
 
@@ -532,7 +669,7 @@ impl Net {
     /// Returns whom to wake.
     pub fn accept(&mut self, port: u16, from: SocketAddr, handle: usize) -> Option<Vec<Key>> {
         let to = SocketAddr::new(self.own().into(), port);
-        let listener = self.find(true, to)?;
+        let listener = self.find(true, to, Some(from))?;
         let mut l = listener.borrow_mut();
         let six = l.family == INET6;
         if !matches!(&l.state, State::Listening(queue, most) if queue.len() <= *most) {
@@ -559,6 +696,11 @@ impl Net {
         drop(l);
         Some(wakes)
     }
+}
+
+/// Whether two addresses are the same one, of whichever version.
+fn is_same(one: SocketAddr, other: SocketAddr) -> bool {
+    one.port() == other.port() && one.ip().to_canonical() == other.ip().to_canonical()
 }
 
 /// An address as a socket of the other version sees it.
@@ -590,6 +732,7 @@ impl Socket {
             process,
             tap: None,
             echo: None,
+            shares: [false; 2],
         }
     }
 
@@ -1012,14 +1155,7 @@ impl Call<'_> {
                 if to.port() == 0 {
                     to.set_port(self.net.free_port(stream)?);
                 } else {
-                    let taken = self.net.bound.iter().any(|b| {
-                        let same = b.1.ip() == to.ip()
-                            || b.1.ip().is_unspecified()
-                            || to.ip().is_unspecified();
-                        let versions = b.1.is_ipv6() == to.is_ipv6();
-                        b.0 == stream && b.1.port() == to.port() && same && versions
-                    });
-                    if taken {
+                    if self.net.is_taken(&socket.borrow(), to, false) {
                         return Err(Errno::ADDRINUSE);
                     }
                 }
@@ -1059,6 +1195,9 @@ impl Call<'_> {
             _ => 0,
         };
         socket.borrow_mut().local = address;
+        if port != 0 && self.net.share(socket, port) {
+            return Ok(0);
+        }
         if let Some(&(_, at)) = self.net.published.iter().find(|p| p.0 == port) {
             self.net.add_outside(socket, Work::Packets(true, Some(at)));
             self.files.wakes.push(Key::Bridge(0));
@@ -1124,7 +1263,16 @@ impl Call<'_> {
                 self.named(path)?;
                 s = socket.borrow_mut();
             }
-            s.remote = address;
+            s.remote = match address {
+                Address::Net(to) if to.ip().to_canonical().is_unspecified() => {
+                    let ip: IpAddr = match to {
+                        SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+                        SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+                    };
+                    Address::Net((ip, to.port()).into())
+                }
+                other => other,
+            };
             return Ok(0);
         }
         let listener = match &address {
@@ -1149,7 +1297,7 @@ impl Call<'_> {
                     }
                     return Err(Errno::INPROGRESS);
                 }
-                let found = self.net.find(true, *to);
+                let found = self.net.find(true, *to, None);
                 if found.is_none() && shared::taps().any() {
                     self.bind_any(&socket, &address)?;
                     if let Address::Net(local) = socket.borrow().local {
@@ -1460,8 +1608,22 @@ impl Call<'_> {
                 return socket.borrow().output.clone().ok_or(Errno::INVAL);
             }
             Address::Net(to) => {
-                *from = socket.borrow().local.clone();
-                self.net.find(false, *to).ok_or(Errno::CONNREFUSED)?
+                let Address::Net(mut own) = socket.borrow().local.clone() else {
+                    return Err(Errno::INVAL);
+                };
+                if own.ip().to_canonical().is_unspecified() {
+                    // The address that it goes out from.
+                    let ip = to.ip().to_canonical();
+                    own.set_ip(match ip {
+                        _ if ip.is_loopback() => ip,
+                        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+                        IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+                        IpAddr::V4(_) => self.net.own().into(),
+                    });
+                }
+                *from = Address::Net(own);
+                let target = self.net.find(false, *to, Some(own));
+                target.ok_or(Errno::CONNREFUSED)?
             }
         };
         let six = target.borrow().family == INET6;
@@ -1645,6 +1807,12 @@ impl Call<'_> {
             }
             return Ok(0);
         }
+        if a[1] == 1 && matches!(a[2], 2 | 15) {
+            let value = self.memory.read(a[3], 4)?;
+            let value = value.iter().any(|&b| b != 0);
+            socket.borrow_mut().shares[usize::from(a[2] == 15)] = value;
+            return Ok(0);
+        }
         if a[1] == 1 && matches!(a[2], 20 | 21 | 66 | 67) {
             if a[4] < 16 {
                 return Err(Errno::INVAL);
@@ -1737,6 +1905,8 @@ impl Call<'_> {
         let value = match (a[1], a[2]) {
             (SOCKET, 3) if s.tap.as_ref().is_some_and(|t| !t.borrow().bare) => 3,
             (SOCKET, 3) => s.kind,
+            (SOCKET, 2) => s.shares[0].into(),
+            (SOCKET, 15) => s.shares[1].into(),
             (SOCKET, 4) => s.error.take().map_or(0, |e| e.0 as u32),
             (SOCKET, 7 | 8) => 212_992,
             (SOCKET, 30) => u32::from(matches!(s.state, State::Listening(..))),
@@ -1905,6 +2075,11 @@ impl Call<'_> {
         let mut s = socket.borrow_mut();
         let most = (most as u32 as usize).clamp(1, 4096);
         let has_address = s.local != Address::None;
+        if let (Address::Net(at), State::New) = (&s.local, &s.state)
+            && self.net.is_taken(&s, *at, true)
+        {
+            return Err(Errno::ADDRINUSE);
+        }
         match &mut s.state {
             State::Listening(_, old) => *old = most,
             State::New if has_address => {

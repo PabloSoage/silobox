@@ -303,6 +303,11 @@ print(seen > 25, good)
     $code = 'import ctypes as c; m = c.CDLL(None).mmap; m.restype = c.c_void_p; m.argtypes = [c.c_void_p, c.c_size_t] + [c.c_int] * 3 + [c.c_long]; print(m(1 << 32, 127 << 30, 3, 0x4032, -1, 0) == 1 << 32)'
     $all = 1..12 | ForEach-Object { sb run --rm python:3.12-alpine python -c $code }
     Test 'low addresses are always free' '^(True ?){12}$' ($all -join ' ')
+    # Sockets that share a port: who may, and who gets what.
+    $text = (sb run --rm -v "$PSScriptRoot\ports.py:/ports.py:ro" python:3.12-alpine python /ports.py) -join "`n"
+    $good = (Get-Content "$PSScriptRoot\ports.txt") -join "`n"
+    Test 'shared ports' '^True$' ($text -eq $good)
+    if ($text -ne $good) { $text }
     # What was cut and grew again is zeros in the disk too, and not what it had.
     sb run --rm -v test-cut:/v alpine sh -c 'yes | head -c 700 > /v/a; sync; truncate -s 411 /v/a; truncate -s 2000 /v/a' | Out-Null
     Test 'a file that was cut and grew' '^2000 411$' ((sb run --rm -v test-cut:/v alpine sh -c 'cat /v/a | wc -c; tr -d "\0" < /v/a | wc -c') -join ' ')
