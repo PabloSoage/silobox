@@ -20,6 +20,7 @@ use iced_x86::{
 
 use crate::data::{Data, Pages};
 use crate::errno::Errno;
+use crate::memory::{has_libraries, is_apart};
 use crate::pack::{Item, Piece, Writer};
 use crate::thread;
 
@@ -29,7 +30,7 @@ const AROUND: usize = 4;
 /// How many to look at before a call that is in no function that is known.
 const LOOK: usize = 12;
 /// To be changed each time that this file makes code in another way.
-const VERSION: u32 = 9;
+const VERSION: u32 = 11;
 /// The most a detour can take: a few instructions, larger when they move, and the way out.
 const DETOUR: usize = 160;
 
@@ -194,10 +195,7 @@ impl Codes {
             if ready.before != code {
                 continue;
             }
-            if ready.detours.is_empty() {
-                return true;
-            }
-            if room(base.wrapping_add(ready.distance), &ready.detours) {
+            if ready.detours.is_empty() || room(base.wrapping_add(ready.distance), &ready.detours) {
                 code.copy_from_slice(&ready.after);
                 add_traps(&ready.traps, base);
                 return true;
@@ -224,8 +222,8 @@ impl Codes {
 
     /// Which code can be used again by another container: the one made for the same slots.
     pub fn mark() -> String {
-        let [block, pointer, scratch, _] = thread::slot_numbers();
-        format!("{VERSION}-{block}-{pointer}-{scratch}")
+        let [block, pointer, scratch, other, _] = thread::slot_numbers();
+        format!("{VERSION}-{block}-{pointer}-{scratch}-{other}")
     }
 
     /// Whether a mark is of another silobox, which made code in another way.
@@ -392,7 +390,9 @@ pub fn plan(
     let all = 0..code.len();
     let mut parts = parts.unwrap_or_else(|| Vec::from([all]));
     // Reading a whole program is slow, and much of what is mapped to run has nothing to change.
-    let suspicious = |w: &[u8]| w[0] == 0x0f && w[1] == 0x05 || w[0] == 0x64;
+    // `e` is in all texts, but not before these.
+    let is_other = |w: &[u8]| w[0] == 0x65 && (w[1] >= 0x80 || w[1] >> 4 == 4);
+    let suspicious = |w: &[u8]| w[0] == 0x0f && w[1] == 0x05 || w[0] == 0x64 || is_other(w);
     parts.retain_mut(|part| {
         *part = part.start.min(code.len())..part.end.min(code.len());
         code[part.clone()].windows(2).any(suspicious)
@@ -532,11 +532,20 @@ impl Reader<'_> {
         let is_call = i.code() == Code::Syscall;
         if !is_call {
             let far = i.memory_displacement64().cast_signed();
-            let is_near = (-0x10_0000..0x1000).contains(&far);
+            let is_near = (-0x10_0000..0x2000).contains(&far);
             let is_whole = i.memory_size().size() == 8;
+            // A fixed place in `gs`: nothing else has these bytes, and it is wrong to leave it.
+            if is_near && i.memory_base() == Register::None && is_other(i) {
+                return true;
+            }
+            // `dLite`, among the names that the libraries of Windows have next to their code, is
+            // one too.
+            let bytes = &self.code[at..at + i.len()];
+            let is_text = bytes.iter().all(|b| matches!(b, 0 | b' '..=b'~'));
             // Without changing it, it only is slower. So if the file tells its functions, that is
             // all that counts.
             if !self.functions.is_empty()
+                || is_text
                 || !is_near
                 || i.memory_base() != Register::None && !is_whole
                 || !self.may_be(i)
@@ -591,7 +600,7 @@ impl Reader<'_> {
             && (prefixes.iter().enumerate().any(is_twice)
                 || prefixes
                     .iter()
-                    .any(|p| matches!(p, 0x26 | 0x36 | 0x65 | 0x67)))
+                    .any(|p| matches!(p, 0x26 | 0x36 | 0x67) || *p == 0x65 && !is_other(i)))
         {
             return false;
         }
@@ -622,8 +631,12 @@ impl Reader<'_> {
             FlowControl::ConditionalBranch
             | FlowControl::Call
             | FlowControl::UnconditionalBranch => {
+                // Of the libraries of Windows there may be only a page here.
+                const REACH: u64 = 16 << 20;
+                let to = i.near_branch64();
                 i.op0_kind() == OpKind::NearBranch64
-                    && ((i.near_branch64().wrapping_sub(self.base)) as usize) < self.code.len()
+                    && ((to.wrapping_sub(self.base) as usize) < self.code.len()
+                        || is_apart(self.base) && to.abs_diff(i.ip()) < REACH)
             }
             FlowControl::Next | FlowControl::Return => {
                 !i.is_privileged() || i.mnemonic() == Mnemonic::Hlt
@@ -724,15 +737,90 @@ fn loads_canary(i: &Instruction) -> bool {
         && i.memory_displacement64() == 0x28
 }
 
+/// Whether it uses what is in `gs`, that programs of Linux leave alone. Those with code of
+/// Windows inside, such as SQL Server, do not. What silobox has put there does not count. It never
+/// does it among those libraries, which may have the same numbers for things of their own.
+fn is_other(i: &Instruction) -> bool {
+    /// What .NET puts in its code until it knows which one to use. It looks at what is there before
+    /// it changes it.
+    const NOT_YET: u64 = 0x1480;
+    let at = i.memory_displacement64();
+    i.segment_prefix() == Register::GS
+        && !(i.memory_base() == Register::None
+            && i.memory_index() == Register::None
+            && (at == NOT_YET || !has_libraries(i.ip()) && thread::is_slot(at)))
+}
+
+/// Where there are instructions that use a fixed place of `gs`, found by their bytes alone. For
+/// memory with data among the code, where nothing else can be told apart: hardly anything that is
+/// not one of these looks like it.
+pub fn fixed_places(code: &[u8]) -> Vec<Range<usize>> {
+    /// All the places that Windows has there for a thread.
+    const PLACES: u32 = 0x2000;
+    /// `TlsSlots`.
+    const NUMBERED: Range<u32> = 0x1480..0x1680;
+    const LOAD: u8 = 0x8b;
+    const LEA: u8 = 0x8d;
+    let one = |at: usize| {
+        let rest = &code[at + 1..];
+        let mut next = 0;
+        while matches!(rest.get(next)?, 0x66 | 0x40..=0x4f) {
+            next += 1;
+        }
+        let operation = *rest.get(next)?;
+        next += if operation == 0x0f { 2 } else { 1 };
+        let place = u32::from_le_bytes(*rest.get(next + 2..)?.first_chunk()?);
+        // An address that is alone. With an index, only to load one of the numbered places: the first
+        // byte may be the last of the instruction before.
+        let is_fixed = match *rest.get(next + 1)? {
+            0x25 => operation != LEA,
+            index => index & 7 == 5 && operation == LOAD && NUMBERED.contains(&place),
+        };
+        if rest.get(next)? & 0xc7 != 4 || !is_fixed || place >= PLACES || next > 4 {
+            return None;
+        }
+        let i = Decoder::new(64, &code[at..], DecoderOptions::NONE).decode();
+        (!i.is_invalid()).then(|| at..at + i.len())
+    };
+    let starts = code.iter().enumerate().filter(|(_, b)| **b == 0x65);
+    starts.filter_map(|(at, _)| one(at)).collect()
+}
+
+/// The instruction to put in the place of one of a library of Windows that loads something of the
+/// thread: a call, of the same size, that finds where to go in `gs`. Nothing has to be near it,
+/// which matters because who loads these libraries gives addresses around them without asking. In
+/// Windows nobody has anything below the stack, so there is room for where to come back.
+fn direct(i: &Instruction) -> Option<Vec<u8>> {
+    let size = match i.code() {
+        Code::Mov_r64_rm64 => 8,
+        Code::Mov_r32_rm32 => 4,
+        _ => return None,
+    };
+    let is_load = i.op1_kind() == OpKind::Memory
+        && i.memory_base() == Register::None
+        && i.memory_index() == Register::None
+        && is_other(i)
+        && has_libraries(i.ip());
+    if !is_load {
+        return None;
+    }
+    let slot = thread::load_slot(i.memory_displacement64(), size, i.op0_register().number())?;
+    // What is before the operation does nothing in a call.
+    let start: &[u8] = match i.len() {
+        8 => &[0x65],
+        9 => &[0x65, 0x48],
+        _ => return None,
+    };
+    Some([start, &[0xff, 0x14, 0x25], &slot.to_le_bytes()].concat())
+}
+
 /// Whether it uses the memory of the thread, in a way that can be changed. Windows forgets where
 /// that is each time that another thread has its turn. The fault that follows would be enough to
 /// put it right, but Windows writes some kilobytes on the stack for it, and programs in Go have
 /// stacks with less than that.
 fn uses_thread(i: &Instruction) -> bool {
     let is_wide = |r: Register| r == Register::None || r.is_gpr64();
-    i.segment_prefix() == Register::FS
-        && !loads_pointer(i)
-        && !loads_canary(i)
+    (i.segment_prefix() == Register::FS && !loads_pointer(i) && !loads_canary(i) || is_other(i))
         && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)
         && i.flow_control() == FlowControl::Next
         && is_wide(i.memory_base())
@@ -771,7 +859,11 @@ fn without_segment(i: &Instruction, address: u64) -> Option<Vec<u8>> {
     };
     let mut out = Vec::new();
     slot(&mut out, 0x89, thread::scratch_slot());
-    slot(&mut out, 0x8b, thread::pointer_slot());
+    let from = match i.segment_prefix() {
+        Register::GS => thread::other_slot(),
+        _ => thread::pointer_slot(),
+    };
+    slot(&mut out, 0x8b, from);
     let mut list = Vec::new();
     let mut new = *i;
     new.set_segment_prefix(Register::None);
@@ -801,6 +893,7 @@ fn can_move(i: &Instruction) -> bool {
         && i.flow_control() == FlowControl::Next
         && i.code() != Code::Syscall
         && i.segment_prefix() != Register::FS
+        && !is_other(i)
 }
 
 /// Takes instructions around the call until a jump fits. No jump may lead to the middle.
@@ -848,9 +941,10 @@ fn moved(list: &[Instruction], address: u64) -> Option<Vec<u8>> {
 }
 
 impl Plan {
-    /// Room to give to the detours.
+    /// Room to give to the detours, if there are any.
     pub fn room(&self) -> usize {
-        self.sites.len().max(1) * DETOUR
+        let is_far = |s: &&Site| direct(&s.call).is_none();
+        self.sites.iter().filter(is_far).count() * DETOUR
     }
 
     /// Changes `code`, and returns the detours, to be put at `detours`. `None` if they are out
@@ -858,6 +952,11 @@ impl Plan {
     pub fn apply(&self, code: &mut [u8], detours: u64) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(self.room());
         for site in &self.sites {
+            if let Some(new) = direct(&site.call) {
+                let offset = (site.call.ip() - self.base) as usize;
+                code[offset..offset + new.len()].copy_from_slice(&new);
+                continue;
+            }
             let start = detours + out.len() as u64;
             let is_call = site.call.code() == Code::Syscall;
             let mut site = site;
@@ -924,6 +1023,21 @@ impl Site {
 fn distance(from: u64, to: u64) -> Option<[u8; 4]> {
     let distance = i32::try_from(to.wrapping_sub(from).cast_signed()).ok()?;
     Some(distance.to_le_bytes())
+}
+
+/// Whether the instruction at an address uses the register of the thread, `fs`.
+///
+/// # Safety
+/// There has to be one there.
+pub unsafe fn is_with_pointer(mut at: u64) -> bool {
+    loop {
+        // SAFETY: as every one before is a prefix, this one is of the same instruction.
+        match unsafe { *(at as *const u8) } {
+            0x64 => return true,
+            0x26 | 0x2e | 0x36 | 0x3e | 0x40..=0x4f | 0x65..=0x67 | 0xf0 | 0xf2 | 0xf3 => at += 1,
+            _ => return false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1010,6 +1124,33 @@ mod tests {
             let sure = plan(table, BASE, None, Vec::new);
             assert!(sure.is_none_or(|p| p.sites.is_empty()), "{table:x?}");
         }
+    }
+
+    #[test]
+    fn only_fixed_places_of_gs_are_found() {
+        // mov r11, gs:[0x58]; its name; mov eax, gs:[0x7fffffff]; movzx eax, byte gs:[0x10]
+        let code = b"\x90\x65\x4c\x8b\x1c\x25\x58\0\0\0elet%\x65\x8b\x04\x25\xff\xff\xff\x7f\
+            \x65\x0f\xb6\x04\x25\x10\0\0\0\x65\x48";
+        assert_eq!(fixed_places(code), [1..10, 23..32]);
+        // mov rax, gs:[rcx*8 + 0x1480]; and what is `lea rax, [rcx*8]` after another byte
+        let code = b"\x65\x48\x8b\x04\xcd\x80\x14\0\0\x65\x48\x8d\x04\xcd\0\0\0\0";
+        assert_eq!(fixed_places(code), [Range { start: 0, end: 9 }]);
+    }
+
+    #[test]
+    fn names_among_the_code_stay() {
+        let names = b"SharedLite\0ExLocalTimeToSystemTime\0ExMaximum\0";
+        // From where `dLite` starts.
+        for start in 0..12 {
+            let sure = plan(&names[start..], BASE, None, Vec::new);
+            assert!(sure.is_none_or(|p| p.sites.is_empty()), "{start}");
+        }
+        // mov rax, gs:[0x30]; mov [rsp+8], rax; ret
+        let code = [
+            0x65, 0x48, 0x8b, 4, 0x25, 0x30, 0, 0, 0, 0x48, 0x89, 0x44, 0x24, 8, 0xc3,
+        ];
+        let sure = plan(&code, BASE, None, Vec::new);
+        assert_eq!(sure.map(|p| p.sites.len()), Some(1));
     }
 
     #[test]

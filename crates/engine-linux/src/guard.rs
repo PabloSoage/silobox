@@ -225,6 +225,13 @@ impl Guard {
             let sent = match want {
                 Want::Line => answer!(self.line()),
                 Want::Worker(slot) => answer!(self.start_worker(slot)),
+                Want::Exceptions(slot) => {
+                    let process = match hold(&self.children).get(slot) {
+                        Some(Some(child)) => Ok(child.handle() as usize),
+                        _ => Err(Errno::INVAL),
+                    };
+                    answer!(process.and_then(|p| crate::deep::watch(p as HANDLE)))
+                }
                 Want::List(path) => {
                     let list = self.check(&path, false, false);
                     answer!(list.and_then(|()| disk::list(&path)))

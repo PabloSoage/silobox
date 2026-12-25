@@ -35,7 +35,7 @@ use crate::data::{FILES, STORE, STORE_SIZE, Store};
 use crate::kernel::Kernel;
 use crate::packets::Taps;
 
-const BASE: usize = 0x2000_0000_0000;
+const BASE: usize = 0x6000_0000_0000;
 const SIZE: usize = 4 << 30;
 /// Memory is taken from Windows in pieces of this size at least.
 const STEP: usize = 1 << 20;
@@ -332,12 +332,19 @@ fn is_over(process: u32) -> bool {
 }
 
 /// Leaves written what went wrong.
-fn tell(what: &str) {
+pub fn tell(what: &str) {
     // SAFETY: only text, and nobody goes on after it.
     let place = unsafe { &mut (*shared()).message };
     for (to, from) in place.iter_mut().zip(what.bytes()) {
         *to = from;
     }
+}
+
+/// What [`tell`] has left.
+pub fn told() -> String {
+    // SAFETY: only text.
+    let message = String::from_utf8_lossy(unsafe { &(*shared()).message });
+    message.trim_end_matches('\0').to_owned()
 }
 
 /// Ends this process, and in turn the others, as nobody can use the state any more.
@@ -348,9 +355,7 @@ fn give_up() -> ! {
         SetEvent((*shared()).lock_event);
         // Only the supervisor has where to tell it.
         if FIRST.load(Ordering::Relaxed) {
-            let message = String::from_utf8_lossy(&(*shared()).message).into_owned();
-            let message = message.trim_end_matches('\0');
-            eprintln!("silobox: a mistake in the engine: {message}");
+            eprintln!("silobox: a mistake in the engine: {}", told());
         }
     }
     std::process::exit(70);

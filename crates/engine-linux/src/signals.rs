@@ -80,7 +80,8 @@ pub const RIP: usize = 16;
 pub struct Info {
     /// The signal.
     pub signal: u32,
-    /// The mistake that goes with it, which is almost always none.
+    /// The mistake that goes with it, which is almost always none. If it is for something wrong that
+    /// a program did, what the processor says of it.
     pub error: i32,
     /// The kind of cause.
     pub code: i32,
@@ -490,9 +491,16 @@ impl Signals {
         mask: &mut Mask,
         memory: &mut Memory,
         state: &mut State,
-        info: Info,
+        mut info: Info,
         call: Option<u64>,
     ) -> Result<(), Errno> {
+        const WRONG: u32 = 11;
+        // `err` and `trapno`.
+        let processor = match (info.signal, info.code) {
+            (WRONG, 1 | 2) => (std::mem::take(&mut info.error) as u64, 14),
+            (WRONG, 128) => (0, 13),
+            _ => (0, 0),
+        };
         let action = self.actions[info.signal as usize];
         let again = call.filter(|&c| action.flags & RESTART != 0 && !only_waits(c));
         let old = state.words[RSP];
@@ -525,6 +533,10 @@ impl Signals {
         put(8 + STACK + 8, u64::from(is_on_stack));
         put(8 + STACK + 16, mask.stack.1);
         put(8 + VECTORS, vectors);
+        // The segments of code and of the stack, the same in Linux as in Windows.
+        put(8 + REGISTERS + 18 * 8, 0x2b << 48 | 0x33);
+        put(8 + REGISTERS + 19 * 8, processor.0);
+        put(8 + REGISTERS + 20 * 8, processor.1);
         // The address again, as the processor tells it.
         put(8 + REGISTERS + 22 * 8, info.address);
         put(8 + BLOCKED, mask.before.take().unwrap_or(mask.blocked));

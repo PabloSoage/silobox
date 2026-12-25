@@ -15,36 +15,46 @@ use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, Writ
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_DECOMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
     MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
-    MapViewOfFile3, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+    MapViewOfFile3, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
     PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, UnmapViewOfFile2, VirtualAlloc,
     VirtualAlloc2, VirtualAllocEx, VirtualFree, VirtualFreeEx, VirtualProtectEx, VirtualQuery,
-    VirtualUnlock,
+    VirtualQueryEx, VirtualUnlock,
 };
 use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::data::{FILES, Pages};
 use crate::errno::Errno;
+use crate::pe;
 use crate::rewrite::{self, Codes, Image};
 use crate::shared;
 
 /// Size of a page.
 pub const PAGE: u64 = 4096;
-/// The large range. Always the same, for the processes of a container to agree.
-const HIGH: Range<u64> = 0x0800_0000_0000..0x1800_0000_0000;
+/// The large range. Always the same, for the processes of a container to agree. As in Linux, what
+/// nobody has given a place to is high: SQL Server refuses to start if there is something below
+/// `0x4000_0000_0000`, which it wants for itself.
+const HIGH: Range<u64> = 0x4800_0000_0000..0x5800_0000_0000;
 /// Where files go. Windows has it as holes, which are quick to fill and to leave.
-const VIEWS: Range<u64> = 0x1800_0000_0000..0x1c00_0000_0000;
+const VIEWS: Range<u64> = 0x5800_0000_0000..0x5c00_0000_0000;
 /// More places, only for those that ask for them. There are allocators that keep a mark in the bits
 /// 42 to 44 of the addresses (tcmalloc), and the other ranges do not have all the marks.
-const FAR: [Range<u64>; 2] = [
+const FAR: [Range<u64>; 3] = [
+    0x0800_0000_0000..0x4000_0000_0000,
     0x4000_0000_0000..0x4800_0000_0000,
     0x5c00_0000_0000..0x6000_0000_0000,
 ];
 /// Where programs that cannot be moved go. Windows keeps a page of its own at 0x7ffe0000.
 const LOW: Range<u64> = 0x40_0000..0x7000_0000;
+/// Where Windows puts its own at random. Programs that want an address there have it if it is free,
+/// as SQL Server does for the libraries of Windows that it has inside.
+const BETWEEN: Range<u64> = 0x8000_0000..0x0800_0000_0000;
 /// Where the libraries of graphics cards want addresses that are the same for the card. Windows may
 /// have put something there, so only those containers have it.
 const CARDS: Range<u64> = 0x2_0000_0000..0x42_0000_0000;
+
+/// Where the addresses for programs end in Linux.
+const TOP: u64 = (1 << 47) - PAGE;
 
 /// What the program may do with a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +103,9 @@ enum Contents {
     Shared,
     /// Code of this engine.
     Detours,
+    /// Pages that may be written and run, but for Windows only one of the two at a time: so what
+    /// they have is looked at before it runs. See [`Memory::turn`].
+    Either,
 }
 
 /// Pages of a file that are in the memory of a program.
@@ -165,11 +178,27 @@ pub struct Memory {
     stack: Range<u64>,
     low: bool,
     cards: bool,
+    /// What it has of [`BETWEEN`], besides the ones for the cards.
+    more: Vec<Range<u64>>,
+    /// The program has libraries of Windows inside: it has asked for `gs`, which others do not
+    /// use.
+    libraries: bool,
 }
 
 /// Rounds up to whole pages.
 pub fn pages(size: u64) -> Result<u64, Errno> {
     Ok(size.checked_add(PAGE - 1).ok_or(Errno::NOMEM)? & !(PAGE - 1))
+}
+
+/// Whether a program with libraries of Windows inside may have them there. Linux puts nothing in
+/// those places on its own.
+pub fn is_apart(address: u64) -> bool {
+    !(HIGH.start..VIEWS.end).contains(&address)
+}
+
+/// Whether what may be at an address is only for those: programs that cannot move are elsewhere.
+pub fn has_libraries(address: u64) -> bool {
+    is_apart(address) && !LOW.contains(&address)
 }
 
 fn windows(ok: bool) -> Result<(), Errno> {
@@ -212,6 +241,8 @@ pub fn reserve_for_cards(process: HANDLE) -> bool {
 
 /// Something to do for a child to have the same memory.
 pub enum Part {
+    /// Addresses to reserve.
+    Place(Range<u64>),
     /// How a piece of the addresses has to be.
     Piece(Range<u64>, Kind),
     /// Memory to copy.
@@ -252,6 +283,25 @@ pub fn write_to(process: HANDLE, address: u64, bytes: &[u8]) -> Result<(), Errno
     })
 }
 
+/// Whether all of `range` can be written in another process.
+pub fn is_writable(process: HANDLE, range: Range<u64>) -> bool {
+    const WRITABLE: u32 =
+        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    let mut at = range.start;
+    while at < range.end {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        let size = size_of_val(&info);
+        // SAFETY: the structure can be written, and has that size.
+        let done = unsafe { VirtualQueryEx(process, at as *const c_void, &mut info, size) };
+        let is_guard = info.Protect & PAGE_GUARD != 0;
+        if done == 0 || info.State != MEM_COMMIT || info.Protect & WRITABLE == 0 || is_guard {
+            return false;
+        }
+        at = info.BaseAddress as u64 + info.RegionSize as u64;
+    }
+    true
+}
+
 /// What a child has to do to have the memory of its parent, and what it had.
 pub struct Snapshot {
     parts: Vec<Part>,
@@ -270,7 +320,7 @@ impl Snapshot {
             size += match part {
                 // The child does not have those files yet.
                 Part::Piece(_, Kind::View(v)) if v.offset >= FILES => return Err(parts),
-                Part::Piece(..) => 0,
+                Part::Piece(..) | Part::Place(_) => 0,
                 Part::Private {
                     range,
                     rights: Rights::NONE,
@@ -316,7 +366,7 @@ impl Snapshot {
                 Part::Private { range, rights, .. } if *rights != Rights::NONE => {
                     commit(range, Rights::WRITE)?;
                 }
-                Part::Piece(..) => part.copy(me)?,
+                Part::Piece(..) | Part::Place(_) => part.copy(me)?,
                 Part::View { changed, own, .. } => {
                     for range in changed {
                         set_rights(range, Rights::WRITE, *own)?;
@@ -369,13 +419,14 @@ impl Part {
             Self::Private { rights, .. } if *rights == Rights::NONE => Vec::new(),
             Self::Private { used, .. } => used.clone(),
             Self::View { changed, .. } => changed.clone(),
-            Self::Piece(..) => Vec::new(),
+            Self::Piece(..) | Self::Place(_) => Vec::new(),
         }
     }
 
     /// Makes it at the same address of another process, where there is nothing.
     pub fn copy(&self, process: HANDLE) -> Result<(), Errno> {
         match self {
+            Self::Place(range) => windows(take(process, range)),
             Self::Piece(range, kind) => {
                 // It fails if the hole has just this size, and then there is no need.
                 let _ = split(process, range);
@@ -660,12 +711,6 @@ fn bytes_at(range: &Range<u64>) -> &'static [u8] {
     unsafe { std::slice::from_raw_parts(range.start as *const u8, length(range)) }
 }
 
-/// Whether an address is where programs are.
-pub fn is_of_program(address: u64) -> bool {
-    let others = [LOW, CARDS].into_iter().chain(FAR);
-    (HIGH.start..VIEWS.end).contains(&address) || { others }.any(|r| r.contains(&address))
-}
-
 impl Memory {
     /// Nothing yet. `low` is what [`reserve`] said, and `cards` whether the container uses them.
     pub fn new(low: bool, cards: bool) -> Self {
@@ -689,6 +734,38 @@ impl Memory {
             stack: 0..0,
             low,
             cards,
+            more: Vec::new(),
+            libraries: false,
+        }
+    }
+
+    /// Whether an address is where programs are.
+    pub fn has(&self, address: u64) -> bool {
+        let piece = self.pieces.range(..=address).next_back();
+        piece.is_some_and(|p| address < p.1.0)
+    }
+
+    /// Takes these addresses, if they are not of the program yet and Windows has nothing there.
+    /// If it is not possible, whoever asks for them will know when it uses them.
+    pub fn reach(&mut self, range: &Range<u64>) {
+        /// Windows only gives addresses in pieces of this size.
+        const STEP: u64 = 64 << 10;
+        if range.is_empty() || range.start < BETWEEN.start || range.end > BETWEEN.end {
+            return;
+        }
+        let range = range.start / STEP * STEP..range.end.next_multiple_of(STEP);
+        let mut at = range.start;
+        let mut gaps = Vec::new();
+        for (piece, _) in self.pieces_in(&range) {
+            gaps.push(at..piece.start);
+            at = piece.end;
+        }
+        gaps.push(at..range.end);
+        for gap in gaps {
+            if !gap.is_empty() && take(own_process(), &gap) {
+                self.pieces.insert(gap.start, (gap.end, Kind::Hole));
+                self.more.push(gap);
+            }
         }
     }
 
@@ -728,6 +805,11 @@ impl Memory {
             if there {
                 self.make_hole(&range)?;
             }
+        }
+        for range in std::mem::take(&mut self.more) {
+            self.make_hole(&range)?;
+            // SAFETY: the hole is all of it, and nobody has it any more.
+            unsafe { VirtualFree(range.start as *mut c_void, 0, MEM_RELEASE) };
         }
         *self = Self::new(self.low, self.cards);
         Ok(())
@@ -770,7 +852,7 @@ impl Memory {
     /// matter, and is most of it.
     pub fn parts(&self, stack: u64) -> Vec<Part> {
         let used = stack.saturating_sub(128) & !(PAGE - 1);
-        let mut parts = Vec::new();
+        let mut parts: Vec<_> = self.more.iter().cloned().map(Part::Place).collect();
         for (&start, (end, kind)) in &self.pieces {
             let range = start..*end;
             let private = matches!(kind, Kind::Private);
@@ -785,7 +867,10 @@ impl Memory {
             };
             for (at, region) in self.overlapping(&range) {
                 let range = at.max(range.start)..region.end.min(range.end);
-                let rights = region.rights;
+                let rights = match region.kind {
+                    Contents::Either => Rights::WRITE,
+                    _ => region.rights,
+                };
                 if private {
                     let in_stack = self.stack.contains(&stack) && range.contains(&used);
                     let from = if in_stack { used } else { range.start };
@@ -830,7 +915,7 @@ impl Memory {
                         add_written(&range, changed);
                     }
                 }
-                Part::Piece(..) => {}
+                Part::Piece(..) | Part::Place(_) => {}
             }
         }
         parts
@@ -999,7 +1084,10 @@ impl Memory {
         if let Some(plan) =
             shared::privately(|| rewrite::plan(code, start, codes.parts(0), || codes.functions(0)))
         {
-            let at = self.find_near(&range, self::pages(plan.room() as u64)?)?;
+            let at = match self::pages(plan.room() as u64)? {
+                0 => start,
+                size => self.find_near(&range, size)?,
+            };
             detours = (at, plan.apply(code, at).ok_or(Errno::NOEXEC)?);
         }
         codes.keep_image(origin, code, start, (detours.0, &detours.1))?;
@@ -1167,8 +1255,21 @@ impl Memory {
             && (inside(&(HIGH.start..VIEWS.end))
                 || FAR.iter().any(inside)
                 || self.low && inside(&LOW)
-                || self.cards && inside(&CARDS));
+                || self.cards && inside(&CARDS)
+                || !self.more.is_empty() && self.is_whole(range));
         if ok { Ok(()) } else { Err(Errno::NOMEM) }
+    }
+
+    /// Whether there is no gap in a range.
+    fn is_whole(&self, range: &Range<u64>) -> bool {
+        let mut at = range.start;
+        for (piece, _) in self.pieces_in(range) {
+            if piece.start > at {
+                return false;
+            }
+            at = piece.end;
+        }
+        at >= range.end
     }
 
     /// The free place of `size` bytes nearest to the top of the large range.
@@ -1196,7 +1297,7 @@ impl Memory {
     }
 
     /// A free place of `size` bytes within reach of a jump from all of `code`.
-    fn find_near(&self, code: &Range<u64>, size: u64) -> Result<u64, Errno> {
+    fn find_near(&mut self, code: &Range<u64>, size: u64) -> Result<u64, Errno> {
         const REACH: u64 = i32::MAX as u64 - (1 << 20);
         let lowest = code.end.saturating_sub(REACH);
         let highest = code.start + REACH;
@@ -1206,16 +1307,37 @@ impl Memory {
             candidates.extend(start.checked_sub(size));
         }
         candidates.sort_by_key(|c| c.abs_diff(code.start));
-        candidates
-            .into_iter()
-            .find(|&at| {
-                let range = at..at + size;
-                at >= lowest
-                    && range.end <= highest
-                    && self.check(&range).is_ok()
-                    && self.overlapping(&range).next().is_none()
-            })
-            .ok_or(Errno::NOMEM)
+        if FAR[0].contains(&code.start) {
+            // Whoever has code there believes that all of it is its own, and goes on putting
+            // things near without asking.
+            candidates.extend([
+                lowest.next_multiple_of(PAGE),
+                (highest - size) & !(PAGE - 1),
+            ]);
+            candidates.reverse();
+        }
+        let is_good = |memory: &Self, at: u64| {
+            let range = at..at + size;
+            at >= lowest
+                && range.end <= highest
+                && memory.check(&range).is_ok()
+                && memory.overlapping(&range).next().is_none()
+        };
+        if BETWEEN.contains(&code.start) {
+            // The same here, where most is of nobody yet. SQL Server puts each of its processes at
+            // the start of 2 GB, so the end of them is the best.
+            const STEP: usize = 1 << 20;
+            let top = (code.start + 1).next_multiple_of(1 << 31).min(highest);
+            let top = (top - size) & !(STEP as u64 - 1);
+            for at in (lowest.max(BETWEEN.start)..=top).rev().step_by(STEP) {
+                self.reach(&(at..at + size));
+                if is_good(self, at) {
+                    return Ok(at);
+                }
+            }
+        }
+        let mut candidates = candidates.into_iter();
+        candidates.find(|&at| is_good(self, at)).ok_or(Errno::NOMEM)
     }
 
     fn overlapping(&self, range: &Range<u64>) -> impl Iterator<Item = (u64, Region)> {
@@ -1274,15 +1396,19 @@ impl Memory {
         self.check(&range)?;
         self.unmap(range.clone())?;
         self.fill_holes(&range)?;
+        let (kind, real) = match self.is_either(start, rights) {
+            true => (Contents::Either, Rights::WRITE),
+            false => (Contents::Nothing, rights),
+        };
         if rights != Rights::NONE {
-            self.commit(&range, rights, true)?;
+            self.commit(&range, real, true)?;
         }
         self.regions.insert(
             start,
             Region {
                 end: range.end,
                 rights,
-                kind: Contents::Nothing,
+                kind,
             },
         );
         Ok(start)
@@ -1494,6 +1620,16 @@ impl Memory {
         if !self.allows(address, size, true) {
             return Err(Errno::FAULT);
         }
+        if is_apart(address) {
+            let end = pages(address + size)?;
+            let range = address & !(PAGE - 1)..end;
+            let either = self.overlapping(&range);
+            let either: Vec<_> = either.filter(|r| r.1.kind == Contents::Either).collect();
+            for (start, region) in either {
+                let part = start.max(range.start)..region.end.min(range.end);
+                self.set_rights(&part, Rights::WRITE)?;
+            }
+        }
         // SAFETY: as in `read`, and the program may write it.
         Ok(unsafe { std::slice::from_raw_parts_mut(address as *mut u8, size as usize) })
     }
@@ -1544,7 +1680,10 @@ impl Memory {
 
     /// Takes memory back. What was not given is not a mistake.
     pub fn unmap(&mut self, range: Range<u64>) -> Result<(), Errno> {
-        self.check(&range).map_err(|_| Errno::INVAL)?;
+        let is_page = |at: u64| at.is_multiple_of(PAGE);
+        if range.is_empty() || range.end > TOP || !is_page(range.start) || !is_page(range.end) {
+            return Err(Errno::INVAL);
+        }
         if self.overlapping(&range).next().is_some() {
             self.empty_range(&range)?;
             self.cut(&range);
@@ -1579,25 +1718,104 @@ impl Memory {
             if region.rights == rights {
                 continue;
             }
-            let is_new = !region.rights.executes() || region.kind == Contents::File;
-            let is_code = rights.executes() && is_new && region.kind != Contents::Shared;
+            // The libraries of Windows change their own code. Programs of Linux that make theirs
+            // have nothing in it that matters here.
+            let is_shared = region.kind == Contents::Shared;
+            let is_either = self.is_either(start, rights) && !is_shared;
+            let is_new = !region.rights.executes()
+                || matches!(region.kind, Contents::File | Contents::Either);
+            let is_code = rights.executes() && is_new && !is_shared && !is_either;
             // Memory never used until now may have no pages behind it.
             self.commit(&part, Rights::WRITE, is_code)?;
             if is_code {
                 self.make_runnable(&part, part.start - range.start, codes)?;
             }
-            self.set_rights(&part, rights)?;
+            let (kind, real) = match region.kind {
+                _ if is_either => (Contents::Either, Rights::WRITE),
+                Contents::Either => (Contents::Nothing, rights),
+                kind => (kind, rights),
+            };
+            self.set_rights(&part, real)?;
             self.cut(&part);
             self.regions.insert(
                 part.start,
                 Region {
                     end: part.end,
                     rights,
-                    kind: region.kind,
+                    kind,
                 },
             );
         }
         Ok(())
+    }
+
+    /// To be told that the program has libraries of Windows.
+    pub fn has_libraries(&mut self) {
+        self.libraries = true;
+    }
+
+    /// Whether memory with these rights has to be [`Contents::Either`].
+    fn is_either(&self, start: u64, rights: Rights) -> bool {
+        self.libraries && rights.0 & 6 == 6 && is_apart(start)
+    }
+
+    /// Whether the program has something at an address.
+    pub fn is_given(&self, address: u64) -> bool {
+        address < TOP && self.overlapping(&(address..address + 1)).next().is_some()
+    }
+
+    /// Lets the program do what it wanted at an address, if it is in pages that Windows only lets
+    /// write or run. `from` is the instruction that wanted it. Returns whether it was that.
+    pub fn turn(&mut self, address: u64, runs: bool, from: u64) -> Result<bool, Errno> {
+        if address >= TOP {
+            return Ok(false);
+        }
+        let page = address & !(PAGE - 1);
+        let found = self.overlapping(&(page..page + PAGE)).next();
+        let Some((start, region)) = found.filter(|(_, r)| r.kind == Contents::Either) else {
+            return Ok(false);
+        };
+        if !runs {
+            // One that writes in its own page needs both. It has already been looked at.
+            let rights = match (page..page + PAGE).contains(&from) {
+                true => Rights(7),
+                false => Rights::WRITE,
+            };
+            self.set_rights(&(page..page + PAGE), rights)?;
+            return Ok(true);
+        }
+        // An instruction may be in two pages.
+        let first = page.saturating_sub(PAGE).max(start);
+        let range = first..(page + 2 * PAGE).min(region.end);
+        self.set_rights(&range, Rights::WRITE)?;
+        // SAFETY: committed and writable. Other threads may be writing, as with any code that is
+        // changed while it can run.
+        let code =
+            unsafe { std::slice::from_raw_parts_mut(range.start as *mut u8, length(&range)) };
+        let plan = shared::privately(|| {
+            let parts = rewrite::fixed_places(code);
+            rewrite::plan(code, range.start, Some(parts), Vec::new)
+        });
+        if let Some(plan) = plan {
+            let at = match pages(plan.room() as u64)? {
+                0 => 0,
+                size => self.find_near(&range, size)?,
+            };
+            let bytes = plan.apply(code, at).ok_or(Errno::NOEXEC)?;
+            if !bytes.is_empty() {
+                self.put_detours(at, pages(bytes.len() as u64)?, &bytes)?;
+            }
+        }
+        self.set_rights(&range, Rights(5))?;
+        // SAFETY: only takes addresses.
+        unsafe {
+            FlushInstructionCache(
+                GetCurrentProcess(),
+                range.start as *const c_void,
+                length(&range),
+            );
+        }
+        Ok(true)
     }
 
     /// Makes sure that there is memory in `range`, all of which is of the program. Files are
@@ -1652,23 +1870,73 @@ impl Memory {
             return Ok(());
         }
         let before = code.to_vec();
+        let parts = codes.parts(after).or_else(|| self.library_parts(range));
         let Some(plan) = shared::privately(|| {
-            rewrite::plan(code, range.start, codes.parts(after), || {
-                codes.functions(after)
-            })
+            rewrite::plan(code, range.start, parts, || codes.functions(after))
         }) else {
             codes.keep(before, code, range.start, range.start, &[]);
             return Ok(());
         };
-        let size = pages(plan.room() as u64)?;
-        let at = self.find_near(range, size)?;
+        let at = match pages(plan.room() as u64)? {
+            0 => range.start,
+            size => self.find_near(range, size)?,
+        };
         let bytes = plan.apply(code, at).ok_or(Errno::NOEXEC)?;
         // Half of the room is usually too much, but the end has to be the same when reused.
-        let size = pages(bytes.len().max(1) as u64)?;
-        self.put_detours(at, size, &bytes)?;
+        if !bytes.is_empty() {
+            self.put_detours(at, pages(bytes.len() as u64)?, &bytes)?;
+        }
         codes.keep(before, code, range.start, at, &bytes);
         self.note_changes(range);
         Ok(())
+    }
+
+    /// Where there is code in `range`, from its start, if it is of a library of Windows. Those who
+    /// load them may let all of it run.
+    fn library_parts(&self, range: &Range<u64>) -> Option<Vec<Range<usize>>> {
+        /// Where a library may start, and how large it may be.
+        const STEP: usize = 64 << 10;
+        const LARGEST: u64 = 1 << 30;
+        // Linux does not put them where the rest is.
+        if !is_apart(range.start) {
+            return None;
+        }
+        let mut lowest = range.start;
+        let before = self.regions.range(..=range.start).rev();
+        for (&start, region) in before {
+            if region.end < lowest || range.start - start > LARGEST {
+                break;
+            }
+            lowest = start;
+        }
+        let top = range.start & !(STEP as u64 - 1);
+        for base in (lowest.next_multiple_of(STEP as u64)..=top)
+            .rev()
+            .step_by(STEP)
+        {
+            let header = base..base + pe::HEADER as u64;
+            let can_read = |(_, r): (u64, Region)| r.rights.0 & 1 != 0;
+            if !self.overlapping(&header).all(can_read) || !self.is_whole(&header) {
+                continue;
+            }
+            if let Some((size, parts)) = pe::code(bytes_at(&header), |at| {
+                self.number(base + at).ok().map(|n| n as u32)
+            }) {
+                let from = |at: u64| (base + at).clamp(range.start, range.end) - range.start;
+                let parts = parts
+                    .iter()
+                    .map(|p| from(p.start) as usize..from(p.end) as usize);
+                let mut places = Vec::new();
+                for part in parts.filter(|p| !p.is_empty()) {
+                    let at = range.start + part.start as u64..range.start + part.end as u64;
+                    // All of it has just been got ready to change it.
+                    let found = rewrite::fixed_places(bytes_at(&at)).into_iter();
+                    places.extend(found.map(|p| p.start + part.start..p.end + part.start));
+                }
+                return (base + size > range.start).then_some(places);
+            }
+        }
+        None
     }
 
     /// Notes that what is in a view may not be as in the file.

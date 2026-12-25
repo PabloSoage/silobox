@@ -16,8 +16,8 @@ use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess,
     GetCurrentThread, INFINITE, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
     PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, ResumeThread,
-    SetWaitableTimer, SuspendThread, TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects,
-    WaitForSingleObject,
+    SetThreadAffinityMask, SetWaitableTimer, SuspendThread, TIMER_ALL_ACCESS, TerminateProcess,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 
 use crate::errno::Errno;
@@ -31,7 +31,7 @@ use crate::timers::Timers;
 use crate::tree::{Kind, ROOT, Tree};
 use crate::usage::{Spent, Usage};
 use crate::users::RUN;
-use crate::{Answer, elf, filters, futex, memory, proc, rewrite, thread, usage};
+use crate::{Answer, elf, filters, futex, proc, rewrite, thread, usage};
 
 /// The slot of this process.
 static SLOT: AtomicUsize = AtomicUsize::new(0);
@@ -143,10 +143,78 @@ pub fn begin(block: u64) -> bool {
         thread
             .map(|t| {
                 (t.handle, t.block) = (handle, block);
+                use_processors(t.processors);
                 filters::begin(&t.rules);
             })
             .is_some()
     })
+}
+
+/// A bit for each processor. Of those over 64, which Windows has in groups, nothing is told.
+fn all_processors() -> u64 {
+    u64::MAX >> (64 - proc::processors().clamp(1, 64))
+}
+
+/// Makes this thread use only some processors, or all again.
+fn use_processors(which: Option<u64>) {
+    thread_local! {
+        static SOME: Cell<bool> = const { Cell::new(false) };
+    }
+    if SOME.replace(which.is_some()) || which.is_some() {
+        // SAFETY: only takes numbers. If it is not possible, all is as before.
+        unsafe { SetThreadAffinityMask(GetCurrentThread(), which.unwrap_or(!0) as usize) };
+    }
+}
+
+/// `sched_setaffinity`. The threads of other processes only have it for those that they start.
+fn set_processors(number: u32, size: u64, at: u64) -> Answer {
+    let number = if number == 0 { THREAD.get() } else { number };
+    let which = kernel(|k| {
+        let mut mask = [0; 8];
+        let size = size.min(8);
+        me(k, |p| {
+            mask[..size as usize].copy_from_slice(p.memory.read(at, size)?);
+            Ok::<_, Errno>(())
+        })?;
+        let which = u64::from_le_bytes(mask) & all_processors();
+        if which == 0 {
+            return Err(Errno::INVAL);
+        }
+        let own = current();
+        let mut all = k.processes.iter_mut();
+        let found = all.find_map(|(&p, process)| Some((p, process.threads.get_mut(&number)?)));
+        let (process, thread) = found.ok_or(Errno::SRCH)?;
+        thread.processors = Some(which);
+        if process == own && number != THREAD.get() && thread.handle != 0 {
+            // SAFETY: the handle is of this process, for as long as the thread is known.
+            unsafe { SetThreadAffinityMask(thread.handle as HANDLE, which as usize) };
+        }
+        Ok(which)
+    })?;
+    if number == THREAD.get() {
+        use_processors(Some(which));
+    }
+    Ok(0)
+}
+
+/// `sched_getaffinity`.
+fn processors_of(number: u32, size: u64, at: u64) -> Answer {
+    let number = if number == 0 { THREAD.get() } else { number };
+    let count = proc::processors();
+    let mut mask = vec![0_u8; 8 * count.div_ceil(64)];
+    if (size as usize) < mask.len() || !size.is_multiple_of(8) {
+        return Err(Errno::INVAL);
+    }
+    (0..count).for_each(|i| mask[i / 8] |= 1 << (i % 8));
+    kernel(|k| {
+        let thread = k.processes.values().find_map(|p| p.threads.get(&number));
+        if let Some(some) = thread.ok_or(Errno::SRCH)?.processors {
+            mask.fill(0);
+            mask[..8].copy_from_slice(&some.to_le_bytes());
+        }
+        me(k, |p| p.memory.put(at, &mask))
+    })?;
+    Ok(mask.len() as u64)
 }
 
 /// Says which process this one runs from now on.
@@ -155,6 +223,24 @@ pub fn set_current(process: u32) {
     CURRENT.set(process);
     THREAD.set(process);
     EVENT.set(SLOT.load(Ordering::Relaxed));
+}
+
+/// Makes sure that somebody takes care of the [exceptions](crate::deep) of this process.
+pub fn be_watched() {
+    let slot = SLOT.load(Ordering::Relaxed);
+    if kernel(|k| k.slots[slot].watched) {
+        return;
+    }
+    kernel(|k| {
+        if !k.to_watch.contains(&slot) {
+            k.to_watch.push(slot);
+        }
+        shared::wake(SUPERVISOR);
+    });
+    // It takes some milliseconds, once.
+    while !kernel(|k| k.slots[slot].watched) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Says which slot this process has.
@@ -392,6 +478,7 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                     event: slot,
                     mask: split(p).0.mask.fork(),
                     rules: split(p).0.rules.clone(),
+                    processors: split(p).0.processors,
                     clear: if flags & CLEAR != 0 { a[3] } else { 0 },
                     ..Thread::default()
                 },
@@ -423,16 +510,33 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     Ok(u64::from(child))
 }
 
-/// A process of Windows with nothing to do.
+/// A process of Windows with nothing to do. There is always one soon.
 fn take_worker() -> Result<usize, Errno> {
-    let slot = wait(None, Ok(0), |k| match k.take_idle() {
-        Some(slot) => Ok(slot as u64),
-        None => {
-            set_waits(k, vec![Key::Worker]);
-            Err(Errno::WAIT)
+    loop {
+        let slot = wait(None, Ok(0), |k| match k.take_idle() {
+            Some(slot) => Ok(slot as u64),
+            None => {
+                set_waits(k, vec![Key::Worker]);
+                Err(Errno::WAIT)
+            }
+        });
+        match slot {
+            // On Linux no signal makes these calls fail. It is dealt with when they end.
+            Err(Errno::INTR) => {
+                let is_killed = kernel(|k| {
+                    me(k, |p| {
+                        let (thread, signals, _) = split(p);
+                        signals.is_killed(&thread.mask)
+                    })
+                });
+                if is_killed {
+                    return Err(Errno::INTR);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            slot => return slot.map(|slot| slot as usize),
         }
-    })?;
-    Ok(slot as usize)
+    }
 }
 
 /// `vfork`: this thread goes on as the child, in the memory of its parent, until it runs another
@@ -452,6 +556,7 @@ fn lend(block: &mut Block, stack: u64, pointer: Option<u64>) -> u64 {
                 event: EVENT.get(),
                 mask: mine.mask.fork(),
                 rules: mine.rules.clone(),
+                processors: mine.processors,
                 ..Thread::default()
             };
             Process {
@@ -557,6 +662,7 @@ fn add_thread(block: &mut Block, flags: u64, a: [u64; 6]) -> Answer {
                 event,
                 mask: thread.mask.child(),
                 rules: thread.rules.clone(),
+                processors: thread.processors,
                 clear: if flags & CLEAR != 0 { a[3] } else { 0 },
                 ..Thread::default()
             };
@@ -850,6 +956,7 @@ pub fn exec_call(block: &mut Block, a: [u64; 6]) -> Answer {
     }
     block.registers = exec(&path, &arguments, &environment)?;
     block.set_pointer(0);
+    crate::thread::set_other_pointer(0);
     Ok(0)
 }
 
@@ -884,10 +991,12 @@ fn exec_elsewhere(
             p.borrowed = false;
             let mask = split(p).0.mask.clone();
             let rules = split(p).0.rules.clone();
+            let processors = split(p).0.processors;
             let new = Thread {
                 event: slot,
                 mask,
                 rules,
+                processors,
                 ..Thread::default()
             };
             p.slot = slot;
@@ -1267,7 +1376,7 @@ pub fn interrupt() -> bool {
             if !process.signals.any(&thread.mask) && process.stopped.is_none() {
                 continue;
             }
-            let may = |at| memory::is_of_program(at) && !process.memory.is_detour(at);
+            let may = |at| process.memory.has(at) && !process.memory.is_detour(at);
             let done = thread.handle != 0
                 && open(process.slot, k.slots[process.slot].process)
                     .is_ok_and(|p| thread::interrupt(p, thread.handle, thread.block, may));
@@ -1366,9 +1475,44 @@ pub fn see_signals(state: &mut State) -> bool {
 }
 
 /// Deals with something wrong that a thread has done, in the same way.
-pub fn fault(state: &mut State, info: Info) -> bool {
-    if *crate::calls::TRACE {
+pub fn fault(state: &mut State, mut info: Info) -> bool {
+    if (info.signal, info.code) == (11, 1) {
+        const RUNS: i32 = 8;
+        let (at, runs) = (info.address, info.error == RUNS);
+        let from = state.words[crate::signals::RIP];
+        let (done, there) = kernel(|k| {
+            me(k, |p| {
+                let done = p.memory.turn(at, runs, from)?;
+                Ok::<_, Errno>((done, p.memory.is_given(at)))
+            })
+        })
+        .unwrap_or_default();
+        if done {
+            return true;
+        }
+        // Of a program, and which page, what it did and whether there is one.
+        info.error = 4 | i32::from(there) | (info.error & 1) << 1 | i32::from(runs) << 4;
+        info.code += i32::from(there);
+    }
+    if *crate::calls::FAULTS {
         eprintln!("{} {info:x?} {:x?}", current(), state.words);
+        // The last calls are among these.
+        let stack: Vec<u64> = kernel(|k| {
+            me(k, |p| {
+                let words =
+                    (0..32).map(|i| p.memory.number(state.words[crate::signals::RSP] + i * 8));
+                Ok::<Vec<u64>, Errno>(words.map_while(Result::ok).collect())
+            })
+        })
+        .unwrap_or_default();
+        eprintln!("{stack:x?}");
+        let code = kernel(|k| {
+            me(k, |p| {
+                let at = state.words[crate::signals::RIP].wrapping_sub(16);
+                p.memory.read(at, 32).map(<[u8]>::to_vec)
+            })
+        });
+        eprintln!("{code:02x?}");
     }
     let handled = kernel(|k| {
         me(k, |p| {
@@ -1450,6 +1594,8 @@ fn processor_clock(k: &mut Kernel, clock: i32) -> Option<Result<Duration, Errno>
 /// Serves the calls of this file, or says that it is another one.
 pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
     let answer = match number {
+        203 => set_processors(a[0] as u32, a[1], a[2]),
+        204 => processors_of(a[0] as u32, a[1], a[2]),
         13 => kernel(|k| me(k, |p| p.signals.action(&mut p.memory, a[0], a[1], a[2]))).map(|()| 0),
         14 => kernel(|k| {
             me(k, |p| {

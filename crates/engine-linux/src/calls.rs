@@ -39,7 +39,11 @@ pub const MAP_FROM: u64 = 64 << 10;
 const COPY_UP_TO: u64 = 16 << 20;
 
 /// Whether to tell every call on the standard error, to look for mistakes in this engine.
-pub static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("SILOBOX_TRACE").is_some());
+pub static TRACE: LazyLock<bool> =
+    LazyLock::new(|| *FAULTS && std::env::var_os("SILOBOX_TRACE").is_none_or(|v| v != "faults"));
+
+/// The same for what programs do wrong. With `faults`, it is only this.
+pub static FAULTS: LazyLock<bool> = LazyLock::new(|| std::env::var_os("SILOBOX_TRACE").is_some());
 
 /// Serves the system call in the registers of `block`.
 pub unsafe extern "C" fn serve(block: *mut Block) {
@@ -322,7 +326,19 @@ fn arch_prctl(block: &mut Block, a: [u64; 6]) -> Answer {
             block.set_pointer(a[1]);
             Ok(0)
         }
-        0x1002 => Err(Errno::PERM),
+        0x1001 if a[1] >> 47 == 0 => {
+            crate::thread::set_other_pointer(a[1]);
+            kernel(|k| {
+                me(k, |p| p.memory.has_libraries());
+            });
+            crate::processes::be_watched();
+            Ok(0)
+        }
+        0x1001 | 0x1002 => Err(Errno::PERM),
+        0x1004 => {
+            let pointer = crate::thread::other_pointer();
+            kernel(|k| me(k, |p| p.memory.put(a[1], &pointer.to_le_bytes()))).map(|()| 0)
+        }
         0x1003 => {
             let pointer = block.pointer();
             kernel(|k| me(k, |p| p.memory.put(a[1], &pointer.to_le_bytes()))).map(|()| 0)
@@ -886,6 +902,9 @@ impl Call<'_> {
         let end = crate::memory::pages(size)?
             .checked_add(address)
             .ok_or(Errno::NOMEM)?;
+        if flags & (FIXED | NO_REPLACE) != 0 {
+            self.memory.reach(&(address..end));
+        }
         let at = if flags & NO_REPLACE != 0 {
             if !self.memory.is_free(&(address..end)) {
                 return Err(Errno::EXIST);
@@ -1235,19 +1254,9 @@ impl Call<'_> {
                 3 => Ok(u64::from(!self.user.is_closed)),
                 _ => Err(Errno::INVAL),
             },
-            204 => {
-                let count = std::thread::available_parallelism().map_or(1, |n| n.get());
-                let mut mask = vec![0_u8; 8 * count.div_ceil(64)];
-                if (a[1] as usize) < mask.len() {
-                    return Err(Errno::INVAL);
-                }
-                (0..count).for_each(|i| mask[i / 8] |= 1 << (i % 8));
-                self.put(a[2], &mask)?;
-                Ok(mask.len() as u64)
-            }
-            // sched_setaffinity, sched_setparam, sched_setscheduler, mlock and its family,
+            // sched_setparam, sched_setscheduler, mlock and its family,
             // setpriority
-            203 | 142 | 144 | 149..=152 | 141 | 325 => Ok(0),
+            142 | 144 | 149..=152 | 141 | 325 => Ok(0),
             // sched_getparam, sched_getscheduler, getpriority, sched_get_priority_max, _min
             143 => self.put(a[1], &[0; 4]),
             145..=147 => Ok(0),

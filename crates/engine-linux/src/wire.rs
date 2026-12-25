@@ -33,6 +33,8 @@ pub enum Want {
     Line,
     /// A process to run programs.
     Worker(usize),
+    /// To take care of the exceptions of one of those: see [`crate::deep`].
+    Exceptions(usize),
     /// What there is in a directory.
     List(String),
     /// How something is.

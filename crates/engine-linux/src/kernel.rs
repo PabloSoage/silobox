@@ -129,6 +129,8 @@ pub struct Thread {
     pub clear: u64,
     /// Its name, if it has given itself one.
     pub name: Option<String>,
+    /// The processors that it may use, a bit for each, if they are not all.
+    pub processors: Option<u64>,
 }
 
 /// A process of Linux.
@@ -178,6 +180,8 @@ pub struct Slot {
     pub job: Option<(u32, Job)>,
     /// The memory of the program that has just ended, to take it back.
     pub left: Option<Memory>,
+    /// Somebody takes care of its [exceptions](crate::deep).
+    pub watched: bool,
 }
 
 /// The state of a container.
@@ -202,11 +206,13 @@ pub struct Kernel {
     /// How many are starting.
     pub starting: usize,
     /// What [`crate::thread::slot_numbers`] says in the first process.
-    pub thread_slots: [u64; 4],
+    pub thread_slots: [u64; 5],
     /// Events that no thread has.
     pub events: Vec<usize>,
     /// Threads that may be calculating and have a signal, for the supervisor to stop them.
     pub interrupts: Vec<(u32, u32)>,
+    /// Slots that need somebody to take care of their exceptions.
+    pub to_watch: Vec<usize>,
     /// Threads of the supervisor that wait, by their event, and what for.
     pub watchers: Vec<(usize, Vec<Key>)>,
     /// What the supervisor has open.

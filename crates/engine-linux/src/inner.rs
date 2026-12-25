@@ -119,6 +119,12 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         if processes::interrupt() {
             until = until.min(Instant::now() + Duration::from_millis(1));
         }
+        for slot in kernel(|k| std::mem::take(&mut k.to_watch)) {
+            if let Err(error) = wire::ask::<()>(&Want::Exceptions(slot)) {
+                eprintln!("silobox: some exceptions may end a program: {error:?}");
+            }
+            kernel(|k| k.slots[slot].watched = true);
+        }
         // From time to time, to see those that ended without saying.
         processes::pause_for(SUPERVISOR, Some(until));
     }
@@ -296,7 +302,10 @@ impl Workers {
                     .collect::<Vec<_>>()
             });
             for number in lost {
-                eprintln!("silobox: process {number} was lost ({status:#x})");
+                eprintln!(
+                    "silobox: process {number} was lost ({status:#x}) {}",
+                    shared::told()
+                );
                 kernel(|k| k.end(number, End::Signal(11)));
             }
         }

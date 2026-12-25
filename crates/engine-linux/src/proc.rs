@@ -591,6 +591,8 @@ impl Kernel {
                     'S' => "sleeping",
                     _ => "running",
                 };
+                let allowed = process.threads.get(&thread).and_then(|t| t.processors);
+                let allowed = allowed.unwrap_or(u64::MAX >> (64 - processors().clamp(1, 64)));
                 let capabilities = if user.effective.0 == 0 {
                     "000001ffffffffff"
                 } else {
@@ -611,7 +613,7 @@ impl Kernel {
                      SigBlk:\t{blocked:016x}\nSigIgn:\t{ignored:016x}\nSigCgt:\t{caught:016x}\n\
                      CapInh:\t0000000000000000\nCapPrm:\t{capabilities}\nCapEff:\t{capabilities}\n\
                      CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\n\
-                     Seccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed_list:\t0-{}\nvoluntary_ctxt_switches:\t0\n\
+                     Seccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed_list:\t{}\nvoluntary_ctxt_switches:\t0\n\
                      nonvoluntary_ctxt_switches:\t0",
                     process.files.mask,
                     process.parent,
@@ -625,7 +627,7 @@ impl Kernel {
                     u32::from(more_rights),
                     way,
                     filters,
-                    processors() - 1,
+                    list(allowed),
                 )
             }
             Topic::Maps => {
@@ -1009,3 +1011,17 @@ fn times() -> (u64, u64, u64) {
 
 /// The text of a live file.
 pub type Text = Rc<Vec<u8>>;
+
+/// The numbers of the bits that are set, as Linux writes them: `0-3,8`.
+fn list(bits: u64) -> String {
+    let has = |n: u32| n < 64 && bits >> n & 1 != 0;
+    let mut out = Vec::new();
+    for first in (0..64).filter(|&n| has(n) && (n == 0 || !has(n - 1))) {
+        let last = (first..64).find(|&n| !has(n + 1)).unwrap_or(first);
+        out.push(match last == first {
+            true => first.to_string(),
+            false => format!("{first}-{last}"),
+        });
+    }
+    out.join(",")
+}

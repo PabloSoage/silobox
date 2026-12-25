@@ -4,7 +4,7 @@
 //! [`enter`], which leaves the registers in the [`Block`] of the thread and goes on in the stack
 //! that Windows gave the thread, where Rust can run.
 
-use std::arch::{asm, naked_asm};
+use std::arch::{asm, global_asm, naked_asm};
 use std::mem::offset_of;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
@@ -16,12 +16,14 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_XSTATE_AMD64,
-    EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, GetThreadContext,
-    GetXStateFeaturesMask, LocateXStateFeature, ReadProcessMemory, SetThreadContext,
+    EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, EXCEPTION_RECORD,
+    GetThreadContext, GetXStateFeaturesMask, LocateXStateFeature, ReadProcessMemory,
+    SetThreadContext,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT,
-    THREAD_SUSPEND_RESUME, TlsAlloc, TlsGetValue, TlsSetValue,
+    THREAD_SUSPEND_RESUME, TlsAlloc, TlsFree, TlsGetValue, TlsSetValue,
 };
 
 use crate::signals::{Info, RIP, RSP, State};
@@ -46,13 +48,13 @@ pub struct Block {
     /// How to go on after a system call: one of the constants below.
     way: u64,
     /// What [`Registers`] do not have, for when everything has to be as it was.
-    rip: u64,
     r11: u64,
-    flags: u64,
-    /// Where the last of them are read from.
-    last: u64,
+    /// What `iretq` takes: the address, the flags and the stack, with the segments between them.
+    exact: [u64; 5],
     /// Where the program was when the supervisor stopped it.
     stopped: [u64; 2],
+    /// If it was for an [exception](rescue), what it was: one, its code, its kind and its address.
+    wrong: [u64; 4],
     /// What an exception found, for [`after_exception`].
     found: Option<(State, Option<Info>)>,
 }
@@ -119,7 +121,12 @@ impl Block {
             rcx: w[14],
             rsp: w[15],
         };
-        (self.r11, self.rip, self.flags) = (w[3], w[RIP], w[17]);
+        /// The segments of all the programs of 64 bits in Windows.
+        const SEGMENTS: [u64; 2] = [0x33, 0x2b];
+        // An address that the processor does not take is wrong there, and not here.
+        let to = if w[RIP] >> 47 == 0 { w[RIP] } else { 0 };
+        self.r11 = w[3];
+        self.exact = [to, SEGMENTS[0], w[17], w[RSP], SEGMENTS[1]];
         self.way = EXACT;
         if !state.vectors.is_empty() {
             let size = state.vectors.len().min(self.vectors.len());
@@ -161,6 +168,7 @@ impl Block {
 struct Slots {
     block: u32,
     pointer: u32,
+    other: u32,
     scratch: u32,
 }
 
@@ -184,6 +192,105 @@ pub fn pointer_slot() -> u32 {
     SLOTS.get().map_or(place(0), |s| place(s.pointer))
 }
 
+/// The same for [`set_other_pointer`].
+pub fn other_slot() -> u32 {
+    SLOTS.get().map_or(place(0), |s| place(s.other))
+}
+
+/// Whether something at this place of `gs` is of silobox.
+pub fn is_slot(at: u64) -> bool {
+    let slots = SLOTS.get();
+    slots.is_some_and(|s| {
+        [s.block, s.pointer, s.other, s.scratch]
+            .iter()
+            .any(|&s| u64::from(place(s)) == at)
+    })
+}
+
+/// Sets what the program believes that `gs` is. The real one is of Windows, so only the code that
+/// has been changed sees it.
+pub fn set_other_pointer(address: u64) {
+    // SAFETY: the slot is ours. The rest is the room that Windows gives to each thread to put its
+    // drawing together, and no thread of a program draws.
+    unsafe {
+        TlsSetValue(slots().other, address as *const _);
+        if address != 0 {
+            asm!("mov gs:[{}], {}", const LOADS_FROM, in(reg) address, options(nostack));
+            let first = silobox_loads as *const () as u64;
+            for index in 0..LOADS.len() as u32 * 16 {
+                asm!(
+                    "mov gs:[{0:r}], {1}",
+                    in(reg) u64::from(LOADS_AT + index * 8),
+                    in(reg) first + u64::from(index) * 16,
+                    options(nostack),
+                );
+            }
+        }
+    }
+}
+
+/// The places that libraries of Windows load from `gs` with one instruction, almost always the
+/// same few, and how many bytes.
+const LOADS: [(u64, usize); 8] = [
+    (0x58, 8),
+    (0x30, 8),
+    (0x60, 8),
+    (0x10, 8),
+    (0x20, 8),
+    (0x08, 8),
+    (0x48, 8),
+    (0x48, 4),
+];
+/// Where, in the real `gs`, there is the address of the function for each of them and each
+/// register: `GdiTebBatch.Buffer`. After them, what the program believes that `gs` is.
+const LOADS_AT: u32 = 0x300;
+const LOADS_FROM: u32 = LOADS_AT + LOADS.len() as u32 * 16 * 8;
+
+/// What to call, through the real `gs`, instead of loading `size` bytes of `place` into a register.
+pub fn load_slot(place: u64, size: usize, register: usize) -> Option<u32> {
+    let index = LOADS.iter().position(|&l| l == (place, size))?;
+    Some(LOADS_AT + (index * 16 + register) as u32 * 8)
+}
+
+// The functions, 16 bytes each, in the order of `LOADS` and of the numbers of the registers.
+// Nothing changes but the register that is loaded.
+global_asm!(
+    ".balign 16",
+    ".globl silobox_loads",
+    "silobox_loads:",
+    ".irp place, 0x58, 0x30, 0x60, 0x10, 0x20, 0x08, 0x48",
+    ".irp register, rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15",
+    ".balign 16",
+    "mov \\register, gs:[{from}]",
+    "mov \\register, [\\register + \\place]",
+    "ret",
+    ".endr",
+    ".endr",
+    ".irp register, ax, cx, dx, bx, sp, bp, si, di",
+    ".balign 16",
+    "mov r\\register, gs:[{from}]",
+    "mov e\\register, [r\\register + 0x48]",
+    "ret",
+    ".endr",
+    ".irp register, r8, r9, r10, r11, r12, r13, r14, r15",
+    ".balign 16",
+    "mov \\register, gs:[{from}]",
+    "mov \\register\\()d, [\\register + 0x48]",
+    "ret",
+    ".endr",
+    from = const LOADS_FROM,
+);
+
+unsafe extern "C" {
+    fn silobox_loads();
+}
+
+/// What [`set_other_pointer`] set.
+pub fn other_pointer() -> u64 {
+    // SAFETY: the slot is ours.
+    unsafe { TlsGetValue(slots().other) as u64 }
+}
+
 /// Where a detour can keep a register for a moment, in `gs`.
 pub fn scratch_slot() -> u32 {
     SLOTS.get().map_or(place(0), |s| place(s.scratch))
@@ -195,18 +302,32 @@ pub fn take_slots() -> Result<(), String> {
     if SLOTS.get().is_some() {
         return Ok(());
     }
-    let slot = || {
+    // The last ones that there are. Code of Windows inside a program has its own, from the first
+    // on, and with the same numbers it could not be told from this.
+    let mut all = Vec::new();
+    loop {
         // SAFETY: takes no arguments.
         let slot = unsafe { TlsAlloc() };
-        if slot < 64 {
-            Ok(slot)
-        } else {
-            Err("Windows has no room for the state of the threads".to_owned())
+        all.push(slot);
+        if slot >= 63 {
+            break;
         }
+    }
+    let mut mine: Vec<_> = all.iter().copied().filter(|&s| s < 64).collect();
+    let mine = mine.split_off(mine.len().saturating_sub(4));
+    for &slot in all.iter().filter(|s| !mine.contains(s)) {
+        // SAFETY: just taken, and nobody knows.
+        unsafe { TlsFree(slot) };
+    }
+    let mut mine = mine.into_iter();
+    let mut slot = || {
+        let slot = mine.next();
+        slot.ok_or("Windows has no room for the state of the threads".to_owned())
     };
     let slots = Slots {
         block: slot()?,
         pointer: slot()?,
+        other: slot()?,
         scratch: slot()?,
     };
     SLOTS.set(slots).map_err(|_| "prepared twice".into())
@@ -388,16 +509,6 @@ unsafe extern "C" fn other_way() {
         "xrstor64 [r11 + {vectors}]",
         "2:",
         "mov qword ptr [r11 + {way}], {normal}",
-        // The last three come from the stack, under what the program may have there.
-        "mov rdx, [r11 + {rsp}]",
-        "mov rax, [r11 + {rip}]",
-        "mov [rdx - 136], rax",
-        "mov rax, [r11 + {flags}]",
-        "mov [rdx - 144], rax",
-        "mov rax, [r11 + {r11}]",
-        "mov [rdx - 152], rax",
-        "sub rdx, 152",
-        "mov [r11 + {last}], rdx",
         "mov rax, [r11 + {rax}]",
         "mov rbx, [r11 + {rbx}]",
         "mov rcx, [r11 + {rcx}]",
@@ -412,19 +523,17 @@ unsafe extern "C" fn other_way() {
         "mov r13, [r11 + {r13}]",
         "mov r14, [r11 + {r14}]",
         "mov r15, [r11 + {r15}]",
-        "mov rsp, [r11 + {last}]",
-        "pop r11",
-        "popfq",
-        "ret 128",
+        // Nothing is written in the stack of the program, which may have no room.
+        "lea rsp, [r11 + {exact}]",
+        "mov r11, [r11 + {r11}]",
+        "iretq",
         way = const offset_of!(Block, way),
         end = const LEAVE,
         normal = const BACK,
         vectors_too = const EXACT_WITH_VECTORS,
         vectors = const offset_of!(Block, vectors),
-        rip = const offset_of!(Block, rip),
         r11 = const offset_of!(Block, r11),
-        flags = const offset_of!(Block, flags),
-        last = const offset_of!(Block, last),
+        exact = const offset_of!(Block, exact),
         leave = sym leave,
         rax = const REGISTERS + offset_of!(Registers, rax),
         rbx = const REGISTERS + offset_of!(Registers, rbx),
@@ -433,7 +542,6 @@ unsafe extern "C" fn other_way() {
         rsi = const REGISTERS + offset_of!(Registers, rsi),
         rdi = const REGISTERS + offset_of!(Registers, rdi),
         rbp = const REGISTERS + offset_of!(Registers, rbp),
-        rsp = const REGISTERS + offset_of!(Registers, rsp),
         r8 = const REGISTERS + offset_of!(Registers, r8),
         r9 = const REGISTERS + offset_of!(Registers, r9),
         r10 = const REGISTERS + offset_of!(Registers, r10),
@@ -524,11 +632,10 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
         host_stack: 0,
         pointer: 0,
         way: BACK,
-        rip: 0,
         r11: 0,
-        flags: 0,
-        last: 0,
+        exact: [0; 5],
         stopped: [0; 2],
+        wrong: [0; 4],
         found: None,
     });
     block.set_pointer(pointer);
@@ -550,12 +657,13 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
 
 /// The slots, which have to be the same in all the processes of a container, as they are in the
 /// code of the programs.
-pub fn slot_numbers() -> [u64; 4] {
+pub fn slot_numbers() -> [u64; 5] {
     let slots = slots();
     [
         u64::from(slots.block),
         u64::from(slots.pointer),
         u64::from(slots.scratch),
+        u64::from(slots.other),
         stop as *const () as u64,
     ]
 }
@@ -603,6 +711,78 @@ pub fn interrupt(process: HANDLE, thread: usize, block: u64, may: impl Fn(u64) -
         ResumeThread(handle);
         CloseHandle(handle);
         done
+    }
+}
+
+/// Takes a thread of another process that has an exception to the stack of Windows, if it has
+/// none where it could be written. `place` is where Windows keeps what it knows of the thread.
+/// Returns whether that was so.
+///
+/// # Safety
+/// The handles have all rights, and the thread is stopped.
+pub unsafe fn rescue(
+    process: HANDLE,
+    thread: HANDLE,
+    place: u64,
+    record: &EXCEPTION_RECORD,
+) -> bool {
+    /// More than Windows writes, with all the registers there may be.
+    const NEEDED: u64 = 8192;
+    let read = |at: u64| {
+        let mut out = 0_u64;
+        // SAFETY: only writes there, or it fails.
+        let done = unsafe {
+            ReadProcessMemory(
+                process,
+                at as *const _,
+                (&raw mut out).cast(),
+                8,
+                std::ptr::null_mut(),
+            )
+        };
+        (done != 0).then_some(out)
+    };
+    // SAFETY: the structures are right, and the thread does not run meanwhile.
+    unsafe {
+        let mut context: Context = std::mem::zeroed();
+        context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+        if GetThreadContext(thread, &mut context.0) == 0 {
+            return false;
+        }
+        let stack = context.0.Rsp;
+        if memory::is_writable(process, stack.saturating_sub(NEEDED)..stack) {
+            return false;
+        }
+        // As in [`exception`]: not if it is a mistake of this engine.
+        let (Some(top), Some(bottom)) = (read(place + 8), read(place + 0x1478)) else {
+            return false;
+        };
+        let slot = place + 0x1480 + u64::from(slots().block) * 8;
+        let block = read(slot).filter(|&b| b != 0 && !(bottom..top).contains(&stack));
+        let Some(block) = block else {
+            return false;
+        };
+        let Some(host) = read(block + offset_of!(Block, host_stack) as u64) else {
+            return false;
+        };
+        let what = [
+            context.0.Rip,
+            stack,
+            1,
+            u64::from(record.ExceptionCode as u32),
+            record.ExceptionInformation[0] as u64,
+            record.ExceptionInformation[1] as u64,
+        ];
+        const {
+            assert!(offset_of!(Block, wrong) == offset_of!(Block, stopped) + 16);
+        }
+        let bytes = what.map(u64::to_le_bytes).concat();
+        if memory::write_to(process, block + offset_of!(Block, stopped) as u64, &bytes).is_err() {
+            return false;
+        }
+        context.0.Rip = stop as *const () as u64;
+        context.0.Rsp = host - 1024;
+        SetThreadContext(thread, &context.0) != 0
     }
 }
 
@@ -673,6 +853,53 @@ fn words(c: &CONTEXT) -> [u64; 18] {
     ]
 }
 
+/// What Windows tells of a wrong address that was to be run.
+const EXECUTE: usize = 8;
+
+/// What Windows makes of `int 0x2c`, which on Linux is as any other that is not allowed.
+const ASSERTION: i32 = 0xc000_0420_u32 as i32;
+
+/// The signal of an exception. `kind` and `address` are what Windows tells of a wrong address.
+fn explain(code: i32, kind: u64, address: u64, state: &mut State) -> Option<Info> {
+    // What Windows tells when the processor does not say which address it was, as with those that
+    // cannot be. For Linux it is as an instruction that is not allowed.
+    let is_unknown = code == EXCEPTION_ACCESS_VIOLATION && address == u64::MAX;
+    let code = if is_unknown {
+        EXCEPTION_PRIV_INSTRUCTION
+    } else {
+        code
+    };
+    let (signal, cause) = match code {
+        EXCEPTION_ACCESS_VIOLATION => (11, 1),
+        EXCEPTION_ILLEGAL_INSTRUCTION => (4, 2),
+        EXCEPTION_INT_DIVIDE_BY_ZERO | EXCEPTION_INT_OVERFLOW => (8, 1),
+        EXCEPTION_BREAKPOINT | EXCEPTION_SINGLE_STEP => (5, 1),
+        EXCEPTION_PRIV_INSTRUCTION | ASSERTION => (11, 128),
+        EXCEPTION_DATATYPE_MISALIGNMENT => (7, 1),
+        _ => return None,
+    };
+    let at = state.words[RIP];
+    if code == EXCEPTION_BREAKPOINT {
+        // On Linux it is already after the instruction.
+        state.words[RIP] += 1;
+    }
+    Some(Info {
+        signal,
+        // 1 to write, and 8 to run.
+        error: match code {
+            EXCEPTION_ACCESS_VIOLATION => kind as i32,
+            _ => 0,
+        },
+        code: cause,
+        address: match code {
+            EXCEPTION_ACCESS_VIOLATION => address,
+            EXCEPTION_PRIV_INSTRUCTION | ASSERTION => 0,
+            _ => at,
+        },
+        value: 0,
+    })
+}
+
 /// Deals with the exceptions of the program.
 unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: Windows passes valid pointers.
@@ -703,8 +930,31 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
         context.Rip = detour;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    if !stopped && !memory::is_of_program(context.Rsp) {
+    let (bottom, top): (u64, u64);
+    // SAFETY: only reads where the stack of Windows is, from what it documents (`NT_TIB`) and from
+    // `DeallocationStack`, which has not moved since the first Windows of 64 bits.
+    unsafe {
+        asm!("mov {}, gs:[8]", "mov {}, gs:[0x1478]", out(reg) top, out(reg) bottom);
+    }
+    if !stopped && (bottom..top).contains(&context.Rsp) {
         // A mistake in this engine.
+        // SAFETY: this stack is there up to its top, and the module is loaded.
+        let (base, words) = unsafe {
+            let base = GetModuleHandleW(std::ptr::null()) as u64;
+            let count = ((top - context.Rsp) / 8).min(256) as usize;
+            (
+                base,
+                std::slice::from_raw_parts(context.Rsp as *const u64, count),
+            )
+        };
+        // Whoever called is among these, as in any `silobox.pdb`.
+        let callers = words.iter().map(|w| w.wrapping_sub(base));
+        let callers: Vec<_> = callers.filter(|&w| w < 32 << 20).take(24).collect();
+        shared::tell(&format!(
+            "exception {code:x} at {:x} for {:x?} from {callers:x?}",
+            context.Rip.wrapping_sub(base),
+            &record.ExceptionInformation[..2],
+        ));
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if code == EXCEPTION_ACCESS_VIOLATION {
@@ -712,7 +962,11 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: only reads a register, which `prepare` made sure there is.
         unsafe { asm!("rdfsbase {}", out(reg) current) };
         // Windows forgot it when another thread had its turn. The program tries again.
-        if current != block.pointer {
+        // Only for what uses it: with a debugger, Windows forgets it at every exception.
+        let runs = record.ExceptionInformation[0] == EXECUTE;
+        // SAFETY: it was running, so it is there. An instruction may end in another page, but not
+        // its prefixes.
+        if current != block.pointer && !runs && unsafe { rewrite::is_with_pointer(context.Rip) } {
             // SAFETY: Windows does not use this register.
             unsafe { asm!("wrfsbase {}", in(reg) block.pointer) };
             return EXCEPTION_CONTINUE_EXECUTION;
@@ -730,33 +984,26 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
             // It is done again when the program goes on, and so is its exception.
             state.words[RIP] = at;
         }
-        None
-    } else {
-        let (signal, kind) = match code {
-            EXCEPTION_ACCESS_VIOLATION => (11, 1),
-            EXCEPTION_ILLEGAL_INSTRUCTION => (4, 2),
-            EXCEPTION_INT_DIVIDE_BY_ZERO | EXCEPTION_INT_OVERFLOW => (8, 1),
-            EXCEPTION_BREAKPOINT | EXCEPTION_SINGLE_STEP => (5, 1),
-            EXCEPTION_PRIV_INSTRUCTION => (11, 128),
-            EXCEPTION_DATATYPE_MISALIGNMENT => (7, 1),
-            _ => return EXCEPTION_CONTINUE_SEARCH,
-        };
-        if code == EXCEPTION_BREAKPOINT {
-            // On Linux it is already after the instruction.
-            state.words[RIP] += 1;
+        let [is_wrong, code, kind, address] = std::mem::take(&mut block.wrong);
+        // SAFETY: as above. If it was the register, it is done again.
+        let is_pointer = is_wrong != 0
+            && code == u64::from(EXCEPTION_ACCESS_VIOLATION as u32)
+            && kind != EXECUTE as u64
+            && unsafe { rewrite::is_with_pointer(state.words[RIP]) };
+        match is_wrong != 0 && !is_pointer {
+            true => explain(code as i32, kind, address, &mut state),
+            false => None,
         }
-        let address = if code == EXCEPTION_ACCESS_VIOLATION {
-            record.ExceptionInformation[1] as u64
-        } else {
-            context.Rip
+    } else {
+        let [kind, address] = [
+            record.ExceptionInformation[0],
+            record.ExceptionInformation[1],
+        ]
+        .map(|n| n as u64);
+        let Some(info) = explain(code, kind, address, &mut state) else {
+            return EXCEPTION_CONTINUE_SEARCH;
         };
-        Some(Info {
-            signal,
-            error: 0,
-            code: kind,
-            address,
-            value: 0,
-        })
+        Some(info)
     };
     // Windows has left all this on the stack of the program, where the signal has to write. So
     // the rest is done from the other stack.
