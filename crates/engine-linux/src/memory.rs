@@ -34,6 +34,12 @@ pub const PAGE: u64 = 4096;
 const HIGH: Range<u64> = 0x0800_0000_0000..0x1800_0000_0000;
 /// Where files go. Windows has it as holes, which are quick to fill and to leave.
 const VIEWS: Range<u64> = 0x1800_0000_0000..0x1c00_0000_0000;
+/// More places, only for those that ask for them. There are allocators that keep a mark in the bits
+/// 42 to 44 of the addresses (tcmalloc), and the other ranges do not have all the marks.
+const FAR: [Range<u64>; 2] = [
+    0x4000_0000_0000..0x4800_0000_0000,
+    0x5c00_0000_0000..0x6000_0000_0000,
+];
 /// Where programs that cannot be moved go. Windows keeps a page of its own at 0x7ffe0000.
 const LOW: Range<u64> = 0x40_0000..0x7000_0000;
 /// Where the libraries of graphics cards want addresses that are the same for the card. Windows may
@@ -141,7 +147,8 @@ fn windows(ok: bool) -> Result<(), Errno> {
 /// Reserves the ranges in this process. Returns whether the low one is there.
 pub fn reserve() -> Result<bool, String> {
     let process = own_process();
-    if take(process, &HIGH) && fill(process, &HIGH).is_ok() && take(process, &VIEWS) {
+    let large = take(process, &HIGH) && fill(process, &HIGH).is_ok() && take(process, &VIEWS);
+    if large && FAR.iter().all(|range| take(process, range)) {
         Ok(take(process, &LOW))
     } else {
         Err("the addresses for the program are taken".into())
@@ -622,7 +629,8 @@ fn bytes_at(range: &Range<u64>) -> &'static [u8] {
 
 /// Whether an address is where programs are.
 pub fn is_of_program(address: u64) -> bool {
-    (HIGH.start..VIEWS.end).contains(&address) || LOW.contains(&address) || CARDS.contains(&address)
+    let others = [LOW, CARDS].into_iter().chain(FAR);
+    (HIGH.start..VIEWS.end).contains(&address) || { others }.any(|r| r.contains(&address))
 }
 
 impl Memory {
@@ -632,6 +640,7 @@ impl Memory {
             (HIGH.start, (HIGH.end, Kind::Private)),
             (VIEWS.start, (VIEWS.end, Kind::Hole)),
         ]);
+        pieces.extend(FAR.map(|range| (range.start, (range.end, Kind::Hole))));
         if low {
             pieces.insert(LOW.start, (LOW.end, Kind::Hole));
         }
@@ -679,7 +688,9 @@ impl Memory {
             self.make_hole(&HIGH)?;
             fill(own_process(), &HIGH)?;
         }
-        for (range, there) in [(VIEWS, true), (LOW, self.low), (CARDS, self.cards)] {
+        let far = FAR.map(|range| (range, true));
+        let others = [(VIEWS, true), (LOW, self.low), (CARDS, self.cards)];
+        for (range, there) in others.into_iter().chain(far) {
             if there {
                 self.make_hole(&range)?;
             }
@@ -1118,6 +1129,7 @@ impl Memory {
             && range.start.is_multiple_of(PAGE)
             && range.end.is_multiple_of(PAGE)
             && (inside(&(HIGH.start..VIEWS.end))
+                || FAR.iter().any(inside)
                 || self.low && inside(&LOW)
                 || self.cards && inside(&CARDS));
         if ok { Ok(()) } else { Err(Errno::NOMEM) }

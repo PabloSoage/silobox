@@ -1395,6 +1395,32 @@ pub fn after_end(block: &mut Block) {
     }
 }
 
+/// The time of the processor that a process or a thread has had, as the clock with this number
+/// tells it. `None` if it is not one of those clocks.
+fn processor_clock(k: &mut Kernel, clock: i32) -> Option<Result<Duration, Errno>> {
+    const PROCESS: i32 = 2;
+    if clock >= 0 && clock != PROCESS {
+        return None;
+    }
+    // Of whom it is goes above the three last bits, the other way round.
+    let (whose, of_thread, only_program) = match clock {
+        PROCESS => (0, false, false),
+        _ if clock & 3 == 3 => return Some(Err(Errno::INVAL)),
+        _ => (!(clock >> 3) as u32, clock & 4 != 0, clock & 3 == 1),
+    };
+    let spent = if of_thread && (whose == 0 || whose == THREAD.get()) {
+        Ok(usage::of_thread())
+    } else if of_thread {
+        let handle = me(k, |p| p.threads.get(&whose).map(|t| t.handle));
+        handle.map(usage::of_this).ok_or(Errno::INVAL)
+    } else {
+        let whose = if whose == 0 { current() } else { whose };
+        let process = k.processes.get(&whose);
+        process.map(|p| p.usage.spent()).ok_or(Errno::INVAL)
+    };
+    Some(spent.map(|s| if only_program { s.user } else { s.all() }))
+}
+
 /// Serves the calls of this file, or says that it is another one.
 pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
     let answer = match number {
@@ -1447,6 +1473,22 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
                 Ok(()) => wait(None, Ok(0), |_| Err(Errno::WAIT)),
                 Err(error) => Err(error),
             }
+        }
+        // clock_gettime, clock_getres, for the clocks of the processor
+        228 | 229 if a[0] == 2 || (a[0] as i32) < 0 => {
+            return kernel(|k| {
+                let time = match processor_clock(k, a[0] as i32)? {
+                    Ok(time) => time,
+                    Err(error) => return Some(Err(error)),
+                };
+                let time = match number {
+                    228 => (time.as_secs().cast_signed(), time.subsec_nanos()),
+                    _ if a[1] == 0 => return Some(Ok(0)),
+                    _ => (0, 1),
+                };
+                let time = crate::calls::Structure::default().time(time).0;
+                Some(me(k, |p| p.memory.put(a[1], &time)).map(|()| 0))
+            });
         }
         39 => Ok(u64::from(current())),
         // getrusage, times

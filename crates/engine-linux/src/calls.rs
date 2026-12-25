@@ -387,7 +387,7 @@ impl Structure {
         self.0.extend(value.to_le_bytes());
         self
     }
-    fn time(self, (seconds, nanoseconds): (i64, u32)) -> Self {
+    pub fn time(self, (seconds, nanoseconds): (i64, u32)) -> Self {
         self.u64(seconds.cast_unsigned())
             .u64(u64::from(nanoseconds))
     }

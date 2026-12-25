@@ -113,6 +113,27 @@ configs:
     $inner = 'ls /etc/apk | grep -c repositories; ls /etc | wc -l'
     Test 'a volume in a folder' '^1 1$' ((sb run --rm -v "$folder\outer:/etc" -v /etc/apk alpine sh -c $inner) -join ' ')
 
+    # What allocators and databases ask of a Linux: addresses in many places, and clocks of the processor.
+    $asks = @"
+import ctypes, mmap, time, threading
+libc = ctypes.CDLL(None, use_errno=True); libc.mmap.restype = ctypes.c_size_t
+libc.mmap.argtypes = [ctypes.c_size_t, ctypes.c_size_t] + [ctypes.c_int] * 3 + [ctypes.c_long]
+for mark in range(8):
+    places = [top << 45 | mark << 42 | 1 << 30 for top in range(4)]
+    good = [p for p in places if libc.mmap(p, 1 << 21, 3, 0x100022, -1, 0) == p]
+    if not good: print('no place for', mark)
+    for p in good: ctypes.memset(p, 7, 4096)
+end = time.monotonic() + 0.4
+def work():
+    while time.monotonic() < end: pass
+t = threading.Thread(target=work); t.start(); own = time.clock_gettime(time.pthread_getcpuclockid(t.ident)); t.join()
+clock = ctypes.c_int(); print(libc.clock_getcpuclockid(0, ctypes.byref(clock)), clock.value)
+whole = time.clock_gettime(time.CLOCK_PROCESS_CPUTIME_ID)
+print(whole > 0.2, time.thread_time() < whole - 0.15, abs(time.clock_gettime(clock.value) - whole) < 0.1, own >= 0)
+"@
+    $asks | Set-Content "$folder\asks.py" -Encoding utf8NoBOM
+    Test 'addresses and clocks' '^0 -6 True True True True$' ((sb run --rm -v "${folder}:/s" python:3.12-alpine python /s/asks.py) -join ' ')
+
     # Names of the same file, and a volume that a second container begins to use.
     $two = 'cd /v; mkdir c; echo one > c/x; ln c/x b/y; ln c/x z; mv z c/w; echo two >> b/y; rm c/x; stat -c %h c/w'
     Test 'several names' '^2$' (sb run --rm -v test-names:/v alpine sh -c $two)

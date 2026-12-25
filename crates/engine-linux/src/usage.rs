@@ -127,6 +127,12 @@ pub fn of_thread() -> Spent {
     unsafe { ask(GetThreadTimes, GetCurrentThread()) }
 }
 
+/// What another thread of this process of Windows has used, by its handle.
+pub fn of_this(thread: usize) -> Spent {
+    // SAFETY: Windows checks the handle.
+    unsafe { ask(GetThreadTimes, thread as HANDLE) }
+}
+
 fn of(process: u32) -> Spent {
     // SAFETY: the handle is closed here, if there is one.
     unsafe {
