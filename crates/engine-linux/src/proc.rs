@@ -207,6 +207,7 @@ const FIXED: &[(&str, &str)] = &[
     ("sys/net/core/wmem_max", "212992\n"),
     ("sys/net/ipv4/ip_local_port_range", "32768\t60999\n"),
     ("sys/net/ipv4/ip_unprivileged_port_start", "0\n"),
+    ("sys/net/ipv4/ping_group_range", "0\t2147483647\n"),
     ("sys/net/ipv4/tcp_max_syn_backlog", "4096\n"),
     ("sys/net/ipv4/tcp_keepalive_time", "7200\n"),
     ("sys/net/ipv4/tcp_rmem", "4096\t131072\t6291456\n"),

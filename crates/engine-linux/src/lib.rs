@@ -13,6 +13,7 @@ mod calls;
 mod changes;
 mod data;
 mod disk;
+mod echo;
 mod elf;
 mod errno;
 mod files;

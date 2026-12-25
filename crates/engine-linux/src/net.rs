@@ -11,6 +11,7 @@ use std::time::Duration;
 use crate::Answer;
 use crate::calls::{Call, Structure};
 use crate::data::Pages;
+use crate::echo::{self, Echo};
 use crate::errno::Errno;
 use crate::files::{Descriptor, NO_WAIT, What};
 use crate::kernel::Key;
@@ -98,6 +99,8 @@ pub struct Socket {
     process: u32,
     /// What it sees, if it is for looking at packets.
     tap: Option<Common<Tap>>,
+    /// If it is for `ping`.
+    pub echo: Option<Echo>,
 }
 
 /// What a name of a local socket is.
@@ -121,6 +124,8 @@ pub enum Work {
     Near(SocketAddr),
     /// Go on with a connection that came from the outside.
     Accepted(usize),
+    /// Ask whether somebody is there.
+    Echo(echo::Question),
     /// Let other containers come to a port, as long as somebody listens there.
     Listen(u16),
 }
@@ -156,6 +161,8 @@ pub struct Net {
     /// The sockets with an address: whether they are of streams, and the address.
     bound: Vec<(bool, SocketAddr, Weak<std::cell::RefCell<Socket>>)>,
     names: Vec<(Name, Weak<std::cell::RefCell<Socket>>)>,
+    /// The ones that see all that comes of ICMP.
+    pub raw: Vec<Weak<std::cell::RefCell<Socket>>>,
     last_port: u16,
     /// Connections with the outside.
     pub outside: BTreeMap<u32, Outside>,
@@ -184,7 +191,7 @@ impl Net {
         self.address.unwrap_or(OWN)
     }
 
-    fn is_inside(&self, ip: IpAddr) -> bool {
+    pub fn is_inside(&self, ip: IpAddr) -> bool {
         match ip.to_canonical() {
             IpAddr::V4(ip) => ip.is_loopback() || ip == self.own() || ip.is_unspecified(),
             IpAddr::V6(ip) => ip.is_loopback() || ip.is_unspecified(),
@@ -249,6 +256,7 @@ impl Net {
     fn clean(&mut self) {
         self.bound.retain(|b| b.2.strong_count() > 0);
         self.names.retain(|n| n.1.strong_count() > 0);
+        self.raw.retain(|s| s.strong_count() > 0);
     }
 
     /// Notes a connection with the outside, and what the bridge has to do with it.
@@ -443,7 +451,13 @@ impl Socket {
             changes: 0,
             process,
             tap: None,
+            echo: None,
         }
+    }
+
+    /// Where what comes is left.
+    pub fn input(&self) -> Option<Common<Pipe>> {
+        self.input.clone()
     }
 
     fn is_stream(&self) -> bool {
@@ -771,6 +785,19 @@ impl Call<'_> {
             socket.tap = Some(tap);
             return Ok(socket);
         }
+        if family == INET && protocol == 1 && matches!(base, 2 | 3) {
+            if base == 3 && self.user.effective.0 != 0 {
+                return Err(Errno::PERM);
+            }
+            let mut socket = Socket::new(family, PACKETS, 1, process);
+            socket.echo = Some(Echo {
+                raw: base == 3,
+                hops: 64,
+                tells: false,
+                last: 0,
+            });
+            return Ok(socket);
+        }
         let good = match (family, base) {
             (UNIX, 1 | 2 | 5) | (INET | INET6, 1 | 2) | (NETLINK, _) => true,
             (UNIX | INET | INET6, _) => return Err(Errno::SOCKTNOSUPPORT),
@@ -821,6 +848,11 @@ impl Call<'_> {
             let done = self.bind_tap(&tap, &address)?;
             socket.borrow_mut().local = address;
             return Ok(done);
+        }
+        if socket.borrow().echo.is_some() {
+            // It has no port that others could find.
+            socket.borrow_mut().local = address;
+            return Ok(0);
         }
         let wants_port = matches!(&address, Address::Net(to) if to.port() != 0);
         let (stream, family) = {
@@ -1145,6 +1177,20 @@ impl Call<'_> {
         if socket.borrow().tap.is_some() {
             return Err(Errno::OPNOTSUPP);
         }
+        if socket.borrow().echo.is_some() {
+            let to = to.unwrap_or_else(|| socket.borrow().remote.clone());
+            let Address::Net(to) = to else {
+                return Err(Errno::DESTADDRREQ);
+            };
+            let bytes = match (given, one) {
+                (Some(given), _) => given,
+                (_, Some((at, size))) => self.memory.read(at, size)?,
+                _ => &bytes,
+            };
+            let wakes = echo::ask(self.net, &socket, to.ip(), bytes)?;
+            self.files.wakes.extend(wakes);
+            return Ok(bytes.len() as u64);
+        }
         let rights = self.rights(message.control)?;
         let kind = socket.borrow().kind;
         let mut target = None;
@@ -1411,6 +1457,17 @@ impl Call<'_> {
                 self.memory.put(message.control.0 + 16, &numbers)?;
             }
         }
+        let echo = self.socket(number)?.borrow().echo;
+        if let Some(echo) = echo.filter(|e| e.tells)
+            && message.control.0 != 0
+            && message.control.1 >= 24
+        {
+            // IP_TTL
+            control = 24;
+            let head = Structure::default().u64(20).u32(0).u32(2);
+            let head = head.u32(echo.last.into()).zeros(24);
+            self.memory.put(message.control.0, &head.0)?;
+        }
         self.memory.put(at + 40, &control.to_le_bytes())?;
         self.memory.put(at + 48, &out.to_le_bytes())?;
         Ok(size)
@@ -1429,6 +1486,20 @@ impl Call<'_> {
             && let Some(answer) = self.set_tap(&mut tap.borrow_mut(), a)
         {
             return answer;
+        }
+        // IP_TTL and IP_RECVTTL
+        if a[1] == 0
+            && matches!(a[2], 2 | 12)
+            && let Some(echo) = &mut socket.borrow_mut().echo
+        {
+            let value = self.memory.read(a[3], a[4].min(4))?;
+            let value = value.first().copied().unwrap_or(0);
+            match a[2] {
+                12 => echo.tells = value != 0,
+                _ if value == 0 => return Err(Errno::INVAL),
+                _ => echo.hops = value,
+            }
+            return Ok(0);
         }
         if a[1] == 1 && matches!(a[2], 20 | 21 | 66 | 67) {
             if a[4] < 16 {
@@ -1578,7 +1649,12 @@ impl Call<'_> {
     pub fn net(&mut self, number: u64, a: [u64; 6]) -> Option<Answer> {
         Some(match number {
             41 => self.new_socket(a[0], a[1], a[2]).and_then(|s| {
+                let is_raw = s.echo.is_some_and(|e| e.raw);
                 let socket = common(s);
+                if is_raw {
+                    self.net.clean();
+                    self.net.raw.push(Rc::downgrade(&socket));
+                }
                 self.add_socket(socket, a[1])
             }),
             // They have the number of the process as address, whatever they ask for.

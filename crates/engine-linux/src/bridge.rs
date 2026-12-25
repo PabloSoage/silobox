@@ -16,6 +16,7 @@ use windows_sys::Win32::System::IO::{
     CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
 };
 
+use crate::echo;
 use crate::errno::Errno;
 use crate::kernel::Key;
 use crate::net::{HOST, Net, Outside, Work, from_windows, to_windows};
@@ -207,12 +208,19 @@ pub fn run() {
                     std::mem::take(&mut k.net.kicks),
                 )
             });
-            for (id, work) in &work {
+            for (id, work) in work {
+                let work = match work {
+                    Work::Echo(question) => {
+                        echo::send(question);
+                        continue;
+                    }
+                    other => other,
+                };
                 if let Work::Listen(port) = work {
-                    open(&mut listeners, *port);
+                    open(&mut listeners, port);
                     continue;
                 }
-                start(&mut all, *id, work, port);
+                start(&mut all, id, &work, port);
             }
             for &id in &kicks {
                 advance(&mut all, id);
@@ -253,7 +261,7 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
         Work::Packets(six, _) => (true, *six),
         // They only have the fourth.
         Work::Near(_) => (true, false),
-        Work::Accepted(_) | Work::Listen(_) => (false, false),
+        Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) => (false, false),
     };
     // SAFETY: takes no pointers but an empty one.
     let socket = unsafe {
@@ -311,7 +319,7 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
                 let failed = bind(socket, (&raw const address).cast(), size) != 0;
                 failed.then(|| WSAGetLastError() as u32)
             }
-            Work::Accepted(_) | Work::Listen(_) => None,
+            Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) => None,
         }
     };
     if let Some(number) = failure {

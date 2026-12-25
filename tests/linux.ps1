@@ -36,6 +36,7 @@ try {
     Test 'memory' '^67108864$' (sb run --rm -m 64m alpine cat /sys/fs/cgroup/memory.max)
     Test 'no network' 'unreachable' (sb run --rm --network none alpine wget -T 2 http://1.1.1.1)
     Test 'interfaces' 'eth0.*172\.30\.0\.' (sb run --rm alpine ip addr)
+    Test 'ping' ' 0% packet loss' (sb run --rm alpine sh -c 'ping -c 1 -W 2 $(hostname)')
     Test 'host name' '^me 172\.30\.0\.\d+\s+me$' (sb run --rm --hostname me alpine sh -c 'echo $(hostname) $(grep me /etc/hosts | tail -n 1)')
     Test 'packages' 'curl \d' (sb run --rm alpine sh -c 'apk add -q curl && curl --version')
 

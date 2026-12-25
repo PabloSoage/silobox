@@ -527,6 +527,15 @@ impl Flow {
         });
     }
 
+    /// A message of ICMP.
+    pub fn echo(self, goes: bool, bytes: &[u8], wakes: &mut Vec<Key>) {
+        self.show(goes, wakes, |_, frames| {
+            let mut bytes = bytes.to_vec();
+            bytes[2..4].fill(0);
+            frames.push((1, 2, bytes));
+        });
+    }
+
     fn has_six(&self) -> bool {
         let six = |a: SocketAddr| a.ip().to_canonical().is_ipv6();
         six(self.local) || six(self.remote)
@@ -580,8 +589,12 @@ impl Flow {
             frame.extend(from_hardware);
             frame.extend(protocol.to_be_bytes());
             taps.number = taps.number.wrapping_add(1);
-            let ends = head(&mut frame, (from, to), six, kind, &body, taps.number);
-            let start = add(add(u32::from(kind) + body.len() as u32, &ends), &body);
+            let ends = head(&mut frame, (from, to), six, (kind, 64), &body, taps.number);
+            let start = match kind {
+                1 => 0,
+                _ => add(u32::from(kind) + body.len() as u32, &ends),
+            };
+            let start = add(start, &body);
             let sum = match fold(start) {
                 // 0 is for those without one.
                 0 if kind == 17 => 0xffff,
@@ -617,12 +630,30 @@ fn after(bytes: u64) -> u32 {
     (bytes as u32).wrapping_add(1)
 }
 
+/// A message of ICMP like `bytes`, but of another kind.
+pub fn message(kind: [u8; 2], bytes: &[u8]) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    out[..4].copy_from_slice(&[kind[0], kind[1], 0, 0]);
+    let sum = fold(add(0, &out));
+    out[2..4].copy_from_slice(&sum.to_be_bytes());
+    out
+}
+
+/// The same with the header of the network.
+pub fn whole(from: Ipv4Addr, to: Ipv4Addr, hops: u8, bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20 + bytes.len());
+    let ends = (from.into(), to.into());
+    head(&mut out, ends, false, (1, hops), bytes, 0);
+    out.extend(bytes);
+    out
+}
+
 /// Adds the header of the network. Returns the addresses as they are there.
 fn head(
     out: &mut Vec<u8>,
     (from, to): (IpAddr, IpAddr),
     six: bool,
-    kind: u8,
+    (kind, hops): (u8, u8),
     body: &[u8],
     number: u16,
 ) -> Vec<u8> {
@@ -635,7 +666,7 @@ fn head(
         let ends = [wide(from), wide(to)].concat();
         out.extend([0x60, 0, 0, 0]);
         out.extend((body.len() as u16).to_be_bytes());
-        out.extend([kind, 64]);
+        out.extend([kind, hops]);
         out.extend(&ends);
         return ends;
     }
@@ -644,7 +675,7 @@ fn head(
     out.extend((20 + body.len() as u16).to_be_bytes());
     out.extend(number.to_be_bytes());
     // Not to be cut.
-    out.extend([0x40, 0, 64, kind, 0, 0]);
+    out.extend([0x40, 0, hops, kind, 0, 0]);
     out.extend(&ends);
     let sum = fold(add(0, &out[start..]));
     out[start + 10..start + 12].copy_from_slice(&sum.to_be_bytes());
@@ -684,7 +715,7 @@ mod tests {
     fn sums_are_the_ones_of_the_protocol() {
         let mut out = Vec::new();
         let ends = ([10, 0, 0, 1].into(), [10, 0, 0, 2].into());
-        assert_eq!(head(&mut out, ends, false, 6, &[0; 20], 1).len(), 8);
+        assert_eq!(head(&mut out, ends, false, (6, 64), &[0; 20], 1).len(), 8);
         // With its sum in it, all adds up to nothing.
         assert_eq!((out.len(), fold(add(0, &out))), (20, 0));
         assert_eq!(fold(add(0, &[1])), !0x100);
