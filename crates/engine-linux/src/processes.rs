@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Threading::{
 use crate::errno::Errno;
 use crate::folders::{Asking, settle};
 use crate::kernel::{End, Handle, Job, Kernel, Key, News, Process, SUPERVISOR, Thread};
-use crate::memory::{Access, Memory, Snapshot};
+use crate::memory::{Access, Memory, PAGE, Snapshot};
 use crate::pipe::common;
 use crate::shared::{self, SLOTS, kernel};
 use crate::signals::{CHILD, CONTINUE, Info, Next, RAX, Signals, State};
@@ -135,19 +135,19 @@ fn handle() -> usize {
 }
 
 /// Says that this thread starts running a program. `false` if the process has already ended.
-pub fn begin(block: u64) -> bool {
+pub fn begin(block: u64, stack: u64) -> bool {
     let handle = handle();
     shared::asleep(EVENT.get()).store(false, Ordering::Relaxed);
     kernel(|k| {
         let process = k.processes.get_mut(&current());
-        let (memory, threads) = process.map(|p| (&p.memory, &mut p.threads)).unzip();
+        let (memory, threads) = process.map(|p| (&mut p.memory, &mut p.threads)).unzip();
         let thread = threads.and_then(|t| t.get_mut(&THREAD.get()));
         thread
             .map(|t| {
                 if let Some(memory) = memory
                     && t.mask.has_stack()
                 {
-                    memory.watch_stack();
+                    memory.watch_stack(stack);
                 }
                 (t.handle, t.block) = (handle, block);
                 use_processors(t.processors);
@@ -1865,7 +1865,7 @@ pub fn fault(state: &mut State, mut info: Info) -> bool {
             me(k, |p| {
                 if p.memory.is_under_stack(at) {
                     // For the next time, as it has just been opened.
-                    p.memory.watch_stack();
+                    p.memory.watch_stack(at + PAGE);
                     return Ok((false, true));
                 }
                 let done = p.memory.turn(at, how, from)?;

@@ -4,7 +4,7 @@
 //! pages: a large one, and the low addresses that programs not made to be moved want.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::ptr::{null, null_mut};
@@ -217,6 +217,10 @@ pub struct Memory {
     /// Start and current end of the heap that `brk` moves.
     heap: Range<u64>,
     stack: Range<u64>,
+    /// The ones that have [`UNDER_STACK`] bytes more below: where each starts.
+    with_room: BTreeSet<u64>,
+    /// The pages that tell that a stack has overflowed.
+    watched: BTreeSet<u64>,
     low: bool,
     cards: bool,
     /// What it has of [`BETWEEN`] and [`ABOVE`], besides [`early`].
@@ -823,6 +827,8 @@ impl Memory {
             // Everything else is given from the other end.
             heap: HIGH.start..HIGH.start,
             stack: 0..0,
+            with_room: BTreeSet::new(),
+            watched: BTreeSet::new(),
             low,
             cards,
             more: Vec::new(),
@@ -958,20 +964,56 @@ impl Memory {
         self.stack = stack;
     }
 
-    /// Makes the first stack tell when it overflows. Windows writes every exception where the
-    /// stack of the thread is, and ends the process if it cannot. So there is some room under the
-    /// stack, and before it a page that Windows opens as it tells that it was used.
+    /// Somewhere for the stack of a thread, with [`UNDER_STACK`] bytes below, for nothing else.
+    pub fn map_stack(
+        &mut self,
+        size: u64,
+        rights: Rights,
+        codes: &mut Codes,
+    ) -> Result<u64, Errno> {
+        let all = size.checked_add(UNDER_STACK).ok_or(Errno::NOMEM)?;
+        let below = self.map(None, all, rights)?;
+        let start = below + UNDER_STACK;
+        self.protect(below..start, Rights::NONE, codes)?;
+        self.with_room.insert(start);
+        Ok(start)
+    }
+
+    /// Makes the stack where `at` is tell when it overflows. Windows writes every exception where
+    /// the stack of the thread is, and ends the process if it cannot. So some room under the
+    /// stack, where the program has nothing, is opened for it, and before it goes a page that
+    /// Windows opens as it tells that it was used.
     ///
-    /// Only for programs that have another stack to be told in, and in their own process.
-    pub fn watch_stack(&self) {
-        let below = self.stack.start.wrapping_sub(UNDER_STACK)..self.stack.start;
-        let is_ours = |(start, region): (u64, Region)| {
-            start <= below.start && region.end >= below.end && region.rights == Rights::NONE
+    /// Only for threads that have another stack to be told in, and in their own process.
+    pub fn watch_stack(&mut self, at: u64) {
+        let Some((mut start, _)) = self.overlapping(&(at..at + 1)).next() else {
+            return;
         };
-        if self.stack.is_empty() || !self.overlapping(&below).any(is_ours) {
+        // Down to where the program cannot write.
+        let writes = |r: &Region| r.rights.0 & Rights::WRITE.0 == Rights::WRITE.0;
+        while let Some((&before, region)) = self.regions.range(..start).next_back()
+            && region.end == start
+            && writes(region)
+        {
+            start = before;
+        }
+        let below = start.saturating_sub(UNDER_STACK)..start;
+        let mut free = below.start;
+        for (from, region) in self.overlapping(&below) {
+            if from > free || region.rights != Rights::NONE {
+                return;
+            }
+            free = region.end;
+        }
+        // In one piece of private memory.
+        let is_private = |(_, piece): (&u64, &(u64, Kind))| {
+            matches!(piece.1, Kind::Private) && piece.0 >= below.end
+        };
+        let piece = self.pieces.range(..=below.start).next_back();
+        if free < below.end || !piece.is_some_and(is_private) {
             return;
         }
-        let guard = (below.end - PAGE) as *mut c_void;
+        let guard = below.end - PAGE;
         let mut old = 0;
         // SAFETY: it is memory of the program where it has nothing. If it fails, the process ends
         // when its stack overflows, as without all this.
@@ -979,14 +1021,16 @@ impl Memory {
             let size = UNDER_STACK as usize;
             if !VirtualAlloc(below.start as *const _, size, MEM_COMMIT, PAGE_READWRITE).is_null() {
                 let how = PAGE_READWRITE | PAGE_GUARD;
-                VirtualProtectEx(own_process(), guard, PAGE as usize, how, &mut old);
+                let place = guard as *const c_void;
+                VirtualProtectEx(own_process(), place, PAGE as usize, how, &mut old);
+                self.watched.insert(guard);
             }
         }
     }
 
-    /// Whether an address is in the page that tells that the first stack has overflowed.
+    /// Whether an address is in a page that tells that a stack has overflowed.
     pub fn is_under_stack(&self, address: u64) -> bool {
-        (self.stack.start.wrapping_sub(PAGE)..self.stack.start).contains(&address)
+        self.watched.contains(&(address & !(PAGE - 1)))
     }
 
     /// What a child needs. What is under `stack`, where the program is in its stack, does not
@@ -1507,6 +1551,7 @@ impl Memory {
     /// Takes `range` out of the regions, cutting those that are only partly in it.
     fn cut(&mut self, range: &Range<u64>) {
         self.now.take();
+        self.watched.retain(|page| !range.contains(page));
         let files: Vec<_> = self.files_in(range).map(|(part, _)| part).collect();
         for part in files {
             let Some((&start, &(end, file))) = self.files.range(..=part.start).next_back() else {
@@ -1886,12 +1931,15 @@ impl Memory {
     }
 
     /// Takes memory back. What was not given is not a mistake.
-    pub fn unmap(&mut self, range: Range<u64>) -> Result<(), Errno> {
+    pub fn unmap(&mut self, mut range: Range<u64>) -> Result<(), Errno> {
         let is_page = |at: u64| at.is_multiple_of(PAGE);
         if range.is_empty() || range.end > TOP || !is_page(range.start) || !is_page(range.end) {
             return Err(Errno::INVAL);
         }
         if self.overlapping(&range).next().is_some() {
+            if self.with_room.remove(&range.start) {
+                range.start -= UNDER_STACK;
+            }
             self.empty_range(&range)?;
             self.cut(&range);
         }

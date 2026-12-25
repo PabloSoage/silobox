@@ -190,7 +190,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                 let stack = block.registers.rsp;
                 thread.mask.change_stack(memory, a[0], a[1], stack)?;
                 if a[0] != 0 && thread.mask.has_stack() {
-                    memory.watch_stack();
+                    memory.watch_stack(stack);
                 }
                 Ok(())
             })
@@ -1121,6 +1121,7 @@ impl Call<'_> {
         const FIXED: u64 = 0x10;
         const ANONYMOUS: u64 = 0x20;
         const BELOW_2_GB: u64 = 0x40;
+        const STACK: u64 = 0x2_0000;
         const HUGE_PAGES: u64 = 0x4_0000;
         const NO_REPLACE: u64 = 0x10_0000;
         let [address, size, rights, flags, descriptor, offset] = a;
@@ -1161,6 +1162,10 @@ impl Call<'_> {
         }
         if is_for_later(&a) {
             return self.memory.map_later(at, size);
+        }
+        if flags & (ANONYMOUS | STACK) == ANONYMOUS | STACK && at.is_none() && !rights.executes() {
+            let size = crate::memory::pages(size)?;
+            return self.memory.map_stack(size, rights, self.codes);
         }
         if flags & ANONYMOUS != 0 {
             return self.memory.map(at, size, rights);

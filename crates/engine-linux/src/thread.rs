@@ -645,7 +645,7 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
         if TlsSetValue(slots().block, place.cast()) == 0 {
             return Err("the state of the thread could not be set".into());
         }
-        if processes::begin(place as u64) {
+        if processes::begin(place as u64, block.registers.rsp) {
             asm!("wrfsbase {}", in(reg) pointer);
             start(place);
         }
