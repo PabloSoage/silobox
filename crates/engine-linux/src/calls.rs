@@ -27,7 +27,7 @@ use crate::thread::Block;
 use crate::tree::{Device, Id, Kind, Node, Tree, now};
 use crate::usage::Usage;
 use crate::users::{RUN, User, WRITE};
-use crate::{Answer, signals};
+use crate::{Answer, gpu, signals};
 
 /// The last thing that Linux may let a program do without being root.
 const LAST_CAPABILITY: u64 = 40;
@@ -82,15 +82,30 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             }
             return;
         }
+        if let Some(status) = gpu::serve(number, a[0]) {
+            block.registers.rax = status;
+            return;
+        }
         let answer = answer(block, number, a);
         if *TRACE {
             {
                 let (s, n) = clock_time(1).unwrap_or_default();
+                // Those that take a path say which one.
+                let path = match number {
+                    2 | 4 | 6 | 21 | 83 | 87 | 89 => a[0],
+                    257 | 262 | 263 | 267 | 269 | 332 | 437 | 439 => a[1],
+                    _ => 0,
+                };
+                let path = kernel(|k| {
+                    let process = k.processes.get(&processes::current())?;
+                    process.memory.text(path).ok()
+                });
                 eprintln!(
-                    "{}.{:06} {} [{number}] {a:x?} = {answer:x?}",
+                    "{}.{:06} {} [{number}] {a:x?} = {answer:x?} {}",
                     s % 1000,
                     n / 1000,
-                    processes::current()
+                    processes::current(),
+                    path.unwrap_or_default()
                 );
             }
         }
@@ -144,6 +159,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             std::thread::yield_now();
             Ok(0)
         }
+        16 if a[1] >> 8 & 0xff == 0x47 && is_graphics(a[0]) => gpu::control(a[1], a[2]),
         35 => sleep(0, 0, a[0]),
         230 => sleep(a[0], a[1], a[2]),
         _ => {
@@ -243,6 +259,17 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             answer
         }
     }
+}
+
+/// Whether a descriptor is of `/dev/dxg`.
+fn is_graphics(descriptor: u64) -> bool {
+    kernel(|k| {
+        let file = me(k, |p| p.files.what(descriptor));
+        let Ok(files::What::Node(id)) = file else {
+            return false;
+        };
+        matches!(k.tree.node(id).kind, Kind::Device(Device::Graphics))
+    })
 }
 
 /// Puts a part of a file in memory: where, how much of it, and with which rights.
@@ -809,7 +836,10 @@ impl Call<'_> {
             }
             Some(address)
         } else {
-            (flags & FIXED != 0).then_some(address)
+            // Without `MAP_FIXED` it is where the program would like it to be.
+            let place = address..end;
+            let good = address.is_multiple_of(PAGE) && self.memory.is_free(&place);
+            (flags & FIXED != 0 || good).then_some(address)
         };
         if at.is_some_and(|at| at % PAGE != 0) || offset % PAGE != 0 {
             return Err(Errno::INVAL);

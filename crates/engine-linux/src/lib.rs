@@ -18,6 +18,7 @@ mod errno;
 mod files;
 mod folders;
 mod futex;
+mod gpu;
 mod host;
 mod image;
 mod ipc;
@@ -106,6 +107,8 @@ pub struct Program {
     pub terminal: Option<(u16, u16)>,
     /// Where to leave what it has changed in the files, for [`Setup::add_changes`].
     pub save: Option<PathBuf>,
+    /// Whether it can use the graphics cards.
+    pub graphics: bool,
     /// Folders and files of Windows that it uses.
     pub folders: Vec<Folder>,
 }
@@ -403,15 +406,23 @@ pub fn run(
         k.events = (SLOTS..EVENTS).collect();
         k.net.alone = program.alone;
         k.net.address = program.address;
+        k.graphics = program.graphics;
         fill(&mut Setup(k))?;
+        if program.graphics {
+            gpu::install(&mut k.tree)?;
+        }
         add_limits(&mut k.tree, program).map_err(|e| format!("/sys cannot be made: {e:?}"))
     })?;
-    folders::mount(&program.folders)?;
+    let mut folders = program.folders.clone();
+    if program.graphics {
+        folders.extend(gpu::folders()?);
+    }
+    folders::mount(&folders)?;
     let job = job(program)?;
     let mut workers = Workers {
         section,
         job,
-        jail: Jail::new(job, shared::handles(section))?,
+        jail: Jail::new(job, shared::handles(section), program.graphics)?,
         children: (0..SLOTS).map(|_| None).collect(),
     };
     let _ = JOB.set((workers.job as usize, Instant::now()));
@@ -487,6 +498,9 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
     let process = unsafe { GetCurrentProcessId() };
     if kernel(|k| k.thread_slots) != thread::slot_numbers() {
         return Err("Windows has not started two processes in the same way".into());
+    }
+    if kernel(|k| k.graphics) {
+        gpu::functions();
     }
     jail::lock()?;
     kernel(|k| {

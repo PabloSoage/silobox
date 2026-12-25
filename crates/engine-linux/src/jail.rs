@@ -48,6 +48,8 @@ use windows_sys::Win32::System::Threading::{
     TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
+use crate::memory;
+
 /// What `GetTokenInformation` tells about a group that only serves to deny.
 const DENY_ONLY: u32 = 0x10;
 const IS_INTEGRITY: u32 = 0x20;
@@ -149,11 +151,13 @@ pub struct Jail {
     program: Vec<u16>,
     environment: Vec<u16>,
     directory: Vec<u16>,
+    /// Whether they use graphics cards.
+    graphics: bool,
 }
 
 impl Jail {
     /// For processes that belong to `job` and have `handles`.
-    pub fn new(job: HANDLE, mut handles: Vec<HANDLE>) -> Result<Self, String> {
+    pub fn new(job: HANDLE, mut handles: Vec<HANDLE>, graphics: bool) -> Result<Self, String> {
         let mut own = null_mut();
         // SAFETY: the pointer can be written.
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own) } == 0 {
@@ -290,11 +294,25 @@ impl Jail {
             program: wide(program),
             environment,
             directory: wide(root),
+            graphics,
         })
     }
 
     /// Starts one with these arguments, which have to be simple words.
     pub fn start(&self, arguments: &[&str]) -> Result<Prisoner, String> {
+        /// Windows chooses where it puts its own, and one time in four it is where the libraries
+        /// of the cards want to be.
+        const TRIES: u32 = 40;
+        for _ in 0..TRIES {
+            if let Some(prisoner) = self.try_start(arguments)? {
+                return Ok(prisoner);
+            }
+        }
+        Err("the addresses for the graphics cards are taken".into())
+    }
+
+    /// Returns nothing if Windows has put something where it cannot be.
+    fn try_start(&self, arguments: &[&str]) -> Result<Option<Prisoner>, String> {
         let mut line = wide(format!("silobox {}", arguments.join(" ")));
         let (jobs, no_children) = ([self.job], [1_u32]);
         let mut attributes = Attributes::new(3)?;
@@ -340,6 +358,10 @@ impl Jail {
         }
         let prisoner = Prisoner(Owned(made.hProcess));
         let thread = Owned(made.hThread);
+        if self.graphics && !memory::reserve_for_cards(prisoner.0.0) {
+            prisoner.kill();
+            return Ok(None);
+        }
         // SAFETY: both handles are valid, and the thread has not started.
         let ready = unsafe {
             SetThreadToken(&thread.0, self.first.0) != 0 && load_in_one_thread(prisoner.0.0)
@@ -351,7 +373,7 @@ impl Jail {
         }
         // SAFETY: as above.
         unsafe { ResumeThread(thread.0) };
-        Ok(prisoner)
+        Ok(Some(prisoner))
     }
 }
 
@@ -575,7 +597,7 @@ mod tests {
 
     #[test]
     fn nothing_of_windows_can_be_used() {
-        let jail = Jail::new(null_mut(), Vec::new()).unwrap();
+        let jail = Jail::new(null_mut(), Vec::new(), false).unwrap();
         set_integrity(jail.token.0).unwrap();
         let mut token = null_mut();
         // SAFETY: the token is valid and the pointer can be written.

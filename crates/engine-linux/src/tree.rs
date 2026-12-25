@@ -38,6 +38,8 @@ pub enum Device {
     Control,
     /// Makes a terminal each time that it is opened.
     Multiplexer,
+    /// Tells that there are graphics cards: they are used in another way.
+    Graphics,
 }
 
 impl Device {
@@ -62,6 +64,7 @@ impl Device {
             Self::Terminal(number) => (136, number),
             Self::Control => (5, 0),
             Self::Multiplexer => (5, 2),
+            Self::Graphics => (10, 125),
         }
     }
 

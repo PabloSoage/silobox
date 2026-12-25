@@ -124,10 +124,6 @@ pub fn fill(record: &mut Record, request: &Request, image: &Image) -> Result<(),
         environment,
         stop_signal,
     });
-    let settings = &record.settings;
-    if settings.resources.gpus {
-        return Err("--gpus is not possible yet with Linux images".into());
-    }
     Ok(())
 }
 
@@ -287,6 +283,7 @@ impl Session<'_> {
             processor: settings.resources.processor,
             terminal: terminal.then(terminal_size),
             save: record.keep.then_some(next),
+            graphics: settings.resources.gpus,
             folders,
         };
         let hosts = self.hosts()?;

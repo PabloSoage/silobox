@@ -629,6 +629,11 @@ unsafe fn terminate(process: HANDLE) {
     }
 }
 
+/// Says that this process of Windows cannot be used for another program.
+pub fn use_up() {
+    MANY.store(true, Ordering::Relaxed);
+}
+
 /// Ends this process of Windows, when it had several threads: it cannot be left as new.
 fn vanish() -> ! {
     // SAFETY: the other threads are stopped, and none has the lock of the container.

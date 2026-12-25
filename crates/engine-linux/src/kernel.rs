@@ -211,6 +211,8 @@ pub struct Kernel {
     pub ends: Ends,
     /// Programs started from outside, and how they have ended.
     pub asked: BTreeMap<u32, Option<End>>,
+    /// Whether programs can use the graphics cards.
+    pub graphics: bool,
     /// Last number given to a process.
     pub last: u32,
 }

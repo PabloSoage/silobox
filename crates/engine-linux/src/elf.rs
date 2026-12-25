@@ -297,3 +297,92 @@ pub fn load(
     memory.put(stack, &bytes)?;
     Ok(Start { entry, stack })
 }
+
+/// Makes a library with functions that need nothing: their names and their code.
+pub fn library(name: &str, functions: &[(String, Vec<u8>)]) -> Vec<u8> {
+    const NAMES: usize = 24;
+    let page = PAGE as usize;
+    // The names, one after another. The first one is empty.
+    let mut texts = vec![0];
+    let mut text = |name: &str| {
+        let at = texts.len();
+        texts.extend(name.bytes().chain([0]));
+        at as u64
+    };
+    let own = text(name);
+    let mut table = vec![0; NAMES];
+    let mut code = Vec::new();
+    // A single list of all the functions, which is short: number of lists and of names, the first
+    // of the list, and which one follows each.
+    let count = functions.len() as u32;
+    let mut lists = vec![1, count + 1, 1, 0];
+    let head = FILE_HEADER + 5 * PART_HEADER;
+    let lists_size = (lists.len() + functions.len()) * 4;
+    let table_at = (head + lists_size).next_multiple_of(8);
+    let texts_at = table_at + (functions.len() + 1) * NAMES;
+    let size = functions.iter().map(|(n, _)| n.len() + 1).sum::<usize>() + name.len() + 2;
+    let code_at = (texts_at + size).next_multiple_of(page);
+    for (i, (name, body)) in functions.iter().enumerate() {
+        table.extend((text(name) as u32).to_le_bytes());
+        // A function that anyone may use, in some section.
+        table.extend([0x12, 0, 1, 0]);
+        table.extend(((code_at + code.len()) as u64).to_le_bytes());
+        table.extend((body.len() as u64).to_le_bytes());
+        code.extend(body);
+        let next = i as u32 + 2;
+        lists.push(if next > count { 0 } else { next });
+    }
+    let facts_at = (code_at + code.len()).next_multiple_of(page);
+    let facts = [
+        (14, own),
+        (4, head as u64),
+        (5, texts_at as u64),
+        (6, table_at as u64),
+        (10, texts.len() as u64),
+        (11, NAMES as u64),
+        (0, 0),
+    ];
+    let facts: Vec<u8> = facts
+        .iter()
+        .flat_map(|&(kind, value): &(u64, u64)| [kind.to_le_bytes(), value.to_le_bytes()])
+        .flatten()
+        .collect();
+
+    // For x86-64, a library, without sections.
+    let mut out = b"\x7fELF\x02\x01\x01".to_vec();
+    out.resize(16, 0);
+    out.extend([3, 0, 62, 0, 1, 0, 0, 0]);
+    for value in [0, FILE_HEADER as u64, 0] {
+        out.extend(value.to_le_bytes());
+    }
+    out.extend([0; 4]);
+    for value in [FILE_HEADER as u16, PART_HEADER as u16, 5, 64, 0, 0] {
+        out.extend(value.to_le_bytes());
+    }
+    let (read, write, run) = (4, 2, 1);
+    for (kind, rights, at, size, align) in [
+        (1_u32, read, 0, texts_at + texts.len(), page),
+        (1, read | run, code_at, code.len(), page),
+        (1, read | write, facts_at, facts.len(), page),
+        (2, read | write, facts_at, facts.len(), 8),
+        // Its stack needs no code.
+        (0x6474_e551, read | write, 0, 0, 16),
+    ] {
+        out.extend(kind.to_le_bytes());
+        out.extend(u32::to_le_bytes(rights));
+        for value in [at, at, at, size, size, align] {
+            out.extend((value as u64).to_le_bytes());
+        }
+    }
+    out.extend(lists.iter().flat_map(|n: &u32| n.to_le_bytes()));
+    for (at, part) in [
+        (table_at, table),
+        (texts_at, texts),
+        (code_at, code),
+        (facts_at, facts),
+    ] {
+        out.resize(at, 0);
+        out.extend(part);
+    }
+    out
+}

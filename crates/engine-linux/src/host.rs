@@ -194,7 +194,7 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
     };
     files.current = directory;
     let process = Process {
-        memory: Memory::new(low),
+        memory: Memory::new(low, k.graphics),
         files,
         signals: Signals::default(),
         // Made here, for its memory to be the one that all see.

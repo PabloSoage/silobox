@@ -33,6 +33,9 @@ const HIGH: Range<u64> = 0x0800_0000_0000..0x1800_0000_0000;
 const VIEWS: Range<u64> = 0x1800_0000_0000..0x1c00_0000_0000;
 /// Where programs that cannot be moved go. Windows keeps a page of its own at 0x7ffe0000.
 const LOW: Range<u64> = 0x40_0000..0x7000_0000;
+/// Where the libraries of graphics cards want addresses that are the same for the card. Windows may
+/// have put something there, so only those containers have it.
+const CARDS: Range<u64> = 0x2_0000_0000..0x42_0000_0000;
 
 /// What the program may do with a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +122,7 @@ pub struct Memory {
     heap: Range<u64>,
     stack: Range<u64>,
     low: bool,
+    cards: bool,
 }
 
 /// Rounds up to whole pages.
@@ -133,26 +137,34 @@ fn windows(ok: bool) -> Result<(), Errno> {
 
 /// Reserves the ranges in this process. Returns whether the low one is there.
 pub fn reserve() -> Result<bool, String> {
-    let take = |range: Range<u64>| {
-        // SAFETY: only takes addresses that nobody has, or fails.
-        !unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                range.start as *const c_void,
-                length(&range),
-                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
-                PAGE_NOACCESS,
-                null_mut(),
-                0,
-            )
-        }
-        .is_null()
-    };
-    if take(HIGH) && fill(own_process(), &HIGH).is_ok() && take(VIEWS) {
-        Ok(take(LOW))
+    let process = own_process();
+    if take(process, &HIGH) && fill(process, &HIGH).is_ok() && take(process, &VIEWS) {
+        Ok(take(process, &LOW))
     } else {
         Err("the addresses for the program are taken".into())
     }
+}
+
+fn take(process: HANDLE, range: &Range<u64>) -> bool {
+    // SAFETY: only takes addresses that nobody has, or fails.
+    !unsafe {
+        VirtualAlloc2(
+            process,
+            range.start as *const c_void,
+            length(range),
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            null_mut(),
+            0,
+        )
+    }
+    .is_null()
+}
+
+/// Reserves the addresses for graphics cards in a process that has not started. Returns whether
+/// they were free.
+pub fn reserve_for_cards(process: HANDLE) -> bool {
+    take(process, &CARDS)
 }
 
 /// Something to do for a child to have the same memory.
@@ -518,18 +530,21 @@ fn bytes_at(range: &Range<u64>) -> &'static [u8] {
 
 /// Whether an address is where programs are.
 pub fn is_of_program(address: u64) -> bool {
-    (HIGH.start..VIEWS.end).contains(&address) || LOW.contains(&address)
+    (HIGH.start..VIEWS.end).contains(&address) || LOW.contains(&address) || CARDS.contains(&address)
 }
 
 impl Memory {
-    /// Nothing yet. `low` is what [`reserve`] said.
-    pub fn new(low: bool) -> Self {
+    /// Nothing yet. `low` is what [`reserve`] said, and `cards` whether the container uses them.
+    pub fn new(low: bool, cards: bool) -> Self {
         let mut pieces = BTreeMap::from([
             (HIGH.start, (HIGH.end, Kind::Private)),
             (VIEWS.start, (VIEWS.end, Kind::Hole)),
         ]);
         if low {
             pieces.insert(LOW.start, (LOW.end, Kind::Hole));
+        }
+        if cards {
+            pieces.insert(CARDS.start, (CARDS.end, Kind::Hole));
         }
         Self {
             pieces,
@@ -538,12 +553,13 @@ impl Memory {
             heap: HIGH.start..HIGH.start,
             stack: 0..0,
             low,
+            cards,
         }
     }
 
     /// Another with nothing, for the same process of Windows.
     pub fn empty(&self) -> Self {
-        Self::new(self.low)
+        Self::new(self.low, self.cards)
     }
 
     /// Lets go of the pages of the files, for the rest to be done without the lock: who counts
@@ -571,12 +587,12 @@ impl Memory {
             self.make_hole(&HIGH)?;
             fill(own_process(), &HIGH)?;
         }
-        for range in [VIEWS, LOW] {
-            if range == VIEWS || self.low {
+        for (range, there) in [(VIEWS, true), (LOW, self.low), (CARDS, self.cards)] {
+            if there {
                 self.make_hole(&range)?;
             }
         }
-        *self = Self::new(self.low);
+        *self = Self::new(self.low, self.cards);
         Ok(())
     }
 
@@ -957,7 +973,9 @@ impl Memory {
         let ok = range.start < range.end
             && range.start.is_multiple_of(PAGE)
             && range.end.is_multiple_of(PAGE)
-            && (inside(&(HIGH.start..VIEWS.end)) || self.low && inside(&LOW));
+            && (inside(&(HIGH.start..VIEWS.end))
+                || self.low && inside(&LOW)
+                || self.cards && inside(&CARDS));
         if ok { Ok(()) } else { Err(Errno::NOMEM) }
     }
 
