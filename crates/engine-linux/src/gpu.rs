@@ -41,6 +41,7 @@ const FUNCTIONS: &[(&str, &str, u8)] = &[
     ("CreateHwQueue", "", 0x18),
     ("CreateKeyedMutex2", "", 0x00),
     ("CreatePagingQueue", "", 0x07),
+    (MAKE_OLD, "", 0x00),
     (
         "CreateSynchronizationObject2",
         "CreateSynchronizationObject",
@@ -113,6 +114,8 @@ const FUNCTIONS: &[(&str, &str, u8)] = &[
     ("WaitForSynchronizationObjectFromGpu", "", 0x3b),
 ];
 
+/// The first version, which only has less to say.
+const MAKE_OLD: &str = "CreateSynchronizationObject";
 const ENUM: &str = "EnumAdapters2";
 /// The same, after a number that tells which ones.
 const ENUM_BY_KIND: &str = "EnumAdapters3";
@@ -384,6 +387,52 @@ fn function(name: &str) -> Option<Function> {
     functions()[i]
 }
 
+/// Makes something to wait for, as the first version of the function did. Windows itself only has
+/// the second, and its library goes from one to the other.
+unsafe fn make_old(function: Function, structure: u64) -> i32 {
+    /// `D3DKMT_CREATESYNCHRONIZATIONOBJECT`: the device, what kind of object, how it starts, and
+    /// the answer.
+    #[repr(C)]
+    struct Old {
+        device: u32,
+        kind: u32,
+        start: [u32; 16],
+        object: u32,
+    }
+    /// The second one, that has flags and somebody to share it with.
+    #[repr(C)]
+    struct New {
+        device: u32,
+        unused: u32,
+        kind: u32,
+        flags: u32,
+        start: [u32; 16],
+        shared: [u32; 2],
+        object: u32,
+        end: u32,
+    }
+    let place = structure as *mut Old;
+    // SAFETY: the caller says that it is in the memory of the program.
+    let old = unsafe { place.read_unaligned() };
+    let mut new = New {
+        device: old.device,
+        unused: 0,
+        kind: old.kind,
+        flags: 0,
+        start: old.start,
+        shared: [0; 2],
+        object: 0,
+        end: 0,
+    };
+    // SAFETY: the structure is ours, and as Windows wants it.
+    let status = unsafe { function((&raw mut new) as u64) };
+    if status >= 0 {
+        // SAFETY: as above.
+        unsafe { (&raw mut (*place).object).write_unaligned(new.object) };
+    }
+    status
+}
+
 /// Lists the cards. Those that only are a screen, or a program, are of no use here, and the
 /// libraries do not expect them.
 unsafe fn list(list: Function, structure: u64) -> i32 {
@@ -499,6 +548,7 @@ fn call(i: usize, structure: u64) -> i32 {
             QUERY => query(f, at),
             ENUM | ENUM_BY_KIND => list(f, at),
             TELL => tell(f, at),
+            MAKE_OLD => make_old(f, at),
             _ => f(at),
         }
     });

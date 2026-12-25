@@ -558,10 +558,26 @@ impl Call<'_> {
         self.tree.find(self.from(descriptor, &path)?, &path, follow)
     }
 
-    fn facts(&self, descriptor: u64, path: u64, flags: u64) -> Result<Facts, Errno> {
+    /// Whether a call is about the descriptor itself, as it can be with an empty path.
+    fn is_itself(&self, path: u64, flags: u64) -> Result<bool, Errno> {
         const EMPTY: u64 = 0x1000;
+        Ok(flags & EMPTY != 0 && (path == 0 || self.memory.text(path)?.is_empty()))
+    }
+
+    /// The same as `find`, with the flags that several calls have.
+    fn find_with(&self, descriptor: u64, path: u64, flags: u64) -> Result<Id, Errno> {
+        if self.is_itself(path, flags)? {
+            if descriptor as i32 == HERE as i32 {
+                return Ok(self.files.current);
+            }
+            return self.files.node(descriptor);
+        }
         const NO_FOLLOW: u64 = 0x100;
-        if flags & EMPTY != 0 && (path == 0 || self.memory.text(path)?.is_empty()) {
+        self.find(descriptor, path, flags & NO_FOLLOW == 0)
+    }
+
+    fn facts(&self, descriptor: u64, path: u64, flags: u64) -> Result<Facts, Errno> {
+        if self.is_itself(path, flags)? {
             if descriptor as i32 == HERE as i32 {
                 return Ok(Facts::of(self.tree, self.files.current));
             }
@@ -580,7 +596,7 @@ impl Call<'_> {
                 _ => Facts::standard(),
             });
         }
-        let id = self.find(descriptor, path, flags & NO_FOLLOW == 0)?;
+        let id = self.find_with(descriptor, path, flags)?;
         Ok(Facts::of(self.tree, id))
     }
 
@@ -623,7 +639,11 @@ impl Call<'_> {
     }
 
     fn link(&mut self, old: (u64, u64), new: (u64, u64), flags: u64) -> Answer {
-        let id = self.find(old.0, old.1, flags & 0x400 != 0)?;
+        let id = if self.is_itself(old.1, flags)? {
+            self.files.node(old.0)?
+        } else {
+            self.find(old.0, old.1, flags & 0x400 != 0)?
+        };
         if matches!(self.tree.node(id).kind, Kind::Directory(..)) {
             return Err(Errno::PERM);
         }
@@ -1349,11 +1369,12 @@ impl Call<'_> {
             }
             89 => self.read_link(HERE, a[0], a[1], a[2]),
             267 => self.read_link(a[0], a[1], a[2], a[3]),
-            // chmod, fchmod, fchmodat
-            90 | 91 | 268 => {
+            // chmod, fchmod, fchmodat, fchmodat2
+            90 | 91 | 268 | 452 => {
                 let (id, mode) = match number {
                     90 => (self.find(HERE, a[0], true)?, a[1]),
                     91 => (self.files.node(a[0])?, a[1]),
+                    452 => (self.find_with(a[0], a[1], a[3])?, a[2]),
                     _ => (self.find(a[0], a[1], true)?, a[2]),
                 };
                 self.tree.allow_owner(id)?;
@@ -1373,7 +1394,7 @@ impl Call<'_> {
                 self.change_owner(id, a[1], a[2])
             }
             260 => {
-                let id = self.find(a[0], a[1], a[4] & 0x100 == 0)?;
+                let id = self.find_with(a[0], a[1], a[4])?;
                 self.change_owner(id, a[2], a[3])
             }
             95 => {
@@ -1414,7 +1435,7 @@ impl Call<'_> {
                 let id = if a[1] == 0 {
                     self.files.node(a[0])?
                 } else {
-                    self.find(a[0], a[1], a[3] & 0x100 == 0)?
+                    self.find_with(a[0], a[1], a[3])?
                 };
                 self.tree.may_change(id)?;
                 self.tree.node_mut(id).changed = self.time_to_set(a[2])?.unwrap_or_else(now);

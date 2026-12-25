@@ -495,10 +495,24 @@ impl Process {
     }
 }
 
-/// Ends a process.
+/// Ends a process, or its input, from another thread.
 pub struct Killer(Arc<ProcessHandle>);
 
 impl Killer {
+    /// Tells it that nothing else is going to come. To close our end of the pipe is not enough.
+    pub fn close_input(&self) -> Result<(), Error> {
+        let request = json!({
+            "Operation": "CloseHandle",
+            "CloseHandle": {"Handle": "StdIn"},
+        });
+        let request = wide(request.to_string());
+        let operation = Operation::new()?;
+        // SAFETY: both handles are live and the text is NUL-terminated.
+        let code = unsafe { HcsModifyProcess(self.0.0, operation.0, request.as_ptr()) };
+        operation.finish("HcsModifyProcess", code)?;
+        Ok(())
+    }
+
     /// Ends it at once.
     pub fn terminate(&self) -> Result<(), Error> {
         let operation = Operation::new()?;

@@ -67,6 +67,7 @@ pub fn attend(
     if let Some(mut stdin) = process.console.stdin.take() {
         // Not waited for: it may be reading a terminal nobody writes to any more.
         let keys = terminal.is_some();
+        let killer = process.killer();
         thread::spawn(move || {
             let steps = AtomicU64::new(0);
             if keys {
@@ -74,6 +75,9 @@ pub fn attend(
             } else {
                 forward(&mut io::stdin(), &mut stdin, &steps);
             }
+            drop(stdin);
+            // It may have ended before, and then it does not matter.
+            let _ = killer.close_input();
         });
     }
     let steps = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);

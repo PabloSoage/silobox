@@ -63,9 +63,12 @@ impl Inside {
     fn exec(&self, command: &[&str]) -> Result<Command, Failure> {
         let mut exec = Command::new(std::env::current_exe()?);
         exec.args(["exec", "-i"]);
-        if self.os == Os::Linux {
-            exec.args(["-u", "0"]);
-        }
+        // Whoever can write anywhere, as in Docker.
+        let user = match self.os {
+            Os::Linux => "0",
+            Os::Windows => "ContainerAdministrator",
+        };
+        exec.args(["-u", user]);
         exec.arg(&self.id).args(command);
         Ok(exec)
     }

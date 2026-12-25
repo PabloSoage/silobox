@@ -70,6 +70,7 @@ jobs:
             Get-Process silobox -ErrorAction Ignore
           }
           if ((sb exec on cmd /c 'echo again') -notmatch 'again') { throw 'startup now' }
+          if (('b', 'a' | sb exec -i on sort) -join ' ' -ne 'a b') { throw 'input' }
           'here' | Set-Content here.txt
           sb cp here.txt on:C:\there.txt
           sb cp on:C:\there.txt back.txt
