@@ -427,6 +427,8 @@ impl Tree {
     pub fn add_live(&mut self, directory: Id, name: &str, mut node: Node) -> Result<Id, Errno> {
         node.names = 1;
         node.above = directory;
+        // All that is about a process is of whoever runs it.
+        (node.user, node.group) = (self.nodes[directory].user, self.nodes[directory].group);
         if let Kind::Directory(_, parent) = &mut node.kind {
             *parent = directory;
         }
@@ -438,6 +440,22 @@ impl Tree {
             self.forget(old);
         }
         Ok(id)
+    }
+
+    /// Gives a live directory, and all in it, to somebody else.
+    pub fn give_live(&mut self, id: Id, owner: (u32, u32)) {
+        let node = &mut self.nodes[id];
+        if (node.user, node.group) == owner {
+            return;
+        }
+        (node.user, node.group) = owner;
+        let below: Vec<_> = match self.entries_as_they_are(id) {
+            Some(entries) => entries.values().copied().collect(),
+            None => return,
+        };
+        for id in below {
+            self.give_live(id, owner);
+        }
     }
 
     /// Takes something out of a live directory.

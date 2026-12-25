@@ -80,6 +80,8 @@ pub const RIP: usize = 16;
 pub struct Info {
     /// The signal.
     pub signal: u32,
+    /// The mistake that goes with it, which is almost always none.
+    pub error: i32,
     /// The kind of cause.
     pub code: i32,
     /// The address that was wrong. If it was no mistake, the process and the user that sent it, or
@@ -94,6 +96,7 @@ impl Info {
     pub fn bytes(&self) -> [u8; 128] {
         let mut out = [0; 128];
         out[..4].copy_from_slice(&self.signal.to_le_bytes());
+        out[4..8].copy_from_slice(&self.error.to_le_bytes());
         out[8..12].copy_from_slice(&self.code.to_le_bytes());
         out[16..24].copy_from_slice(&self.address.to_le_bytes());
         out[24..32].copy_from_slice(&self.value.to_le_bytes());
@@ -525,7 +528,10 @@ impl Signals {
         // The address again, as the processor tells it.
         put(8 + REGISTERS + 22 * 8, info.address);
         put(8 + BLOCKED, mask.before.take().unwrap_or(mask.blocked));
-        put(8 + CONTEXT, u64::from(info.signal));
+        put(
+            8 + CONTEXT,
+            u64::from(info.signal) | u64::from(info.error as u32) << 32,
+        );
         put(8 + CONTEXT + 8, u64::from(info.code as u32));
         put(8 + CONTEXT + 16, info.address);
         put(8 + CONTEXT + 24, info.value);

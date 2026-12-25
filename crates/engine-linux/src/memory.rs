@@ -996,7 +996,9 @@ impl Memory {
         // SAFETY: just put there, and all rights are given.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, size as usize) };
         let mut detours = (start, Vec::new());
-        if let Some(plan) = shared::privately(|| rewrite::plan(code, start, codes.parts(0))) {
+        if let Some(plan) =
+            shared::privately(|| rewrite::plan(code, start, codes.parts(0), || codes.functions(0)))
+        {
             let at = self.find_near(&range, self::pages(plan.room() as u64)?)?;
             detours = (at, plan.apply(code, at).ok_or(Errno::NOEXEC)?);
         }
@@ -1650,8 +1652,11 @@ impl Memory {
             return Ok(());
         }
         let before = code.to_vec();
-        let Some(plan) = shared::privately(|| rewrite::plan(code, range.start, codes.parts(after)))
-        else {
+        let Some(plan) = shared::privately(|| {
+            rewrite::plan(code, range.start, codes.parts(after), || {
+                codes.functions(after)
+            })
+        }) else {
             codes.keep(before, code, range.start, range.start, &[]);
             return Ok(());
         };

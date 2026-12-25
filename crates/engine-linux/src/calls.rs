@@ -10,6 +10,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 use crate::data::{Data, Pages};
 use crate::errno::Errno;
 use crate::files::{self, CLOSE_ON_EXEC, Files, HERE, What, random};
+use crate::filters::{self, Verdict};
 use crate::folders::settle;
 use crate::ipc::Segments;
 use crate::kernel::{End, Kernel, Key};
@@ -48,6 +49,14 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
         let r = &block.registers;
         let number = r.rax;
         let a = [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9];
+        match filters::look(block, number, a) {
+            Verdict::Go => {}
+            Verdict::Done => return,
+            Verdict::Answer(error) => {
+                block.registers.rax = i64::from(-error.0).cast_unsigned();
+                return;
+            }
+        }
         // rt_sigreturn: the registers are the ones of before, and nothing else is to be done.
         if number == 15 {
             let old = kernel(|k| {
@@ -276,7 +285,7 @@ fn is_graphics(descriptor: u64) -> bool {
 fn map_file(
     memory: &mut Memory,
     codes: &mut Codes,
-    contents: &[u8],
+    contents: &Data,
     (at, size, rights): (Option<u64>, u64, Rights),
     from: (&Rc<Pages>, u64),
 ) -> Answer {
@@ -918,6 +927,12 @@ impl Call<'_> {
                 && let Some(table) = crate::elf::sections(contents)
             {
                 self.tree.ready(id, table.start, table.end)?;
+                if let Some(names) = crate::elf::names(contents) {
+                    self.tree.ready(id, names.start, names.end)?;
+                }
+                if let Some((_, frames)) = crate::elf::frames(contents) {
+                    self.tree.ready(id, frames.start, frames.end)?;
+                }
                 for part in crate::elf::code(contents).unwrap_or_default() {
                     let end = part.end.min(offset.saturating_add(size));
                     if part.start < end {
@@ -1178,7 +1193,12 @@ impl Call<'_> {
                 23 => Ok(1),
                 // PR_CAP_AMBIENT: none, and only PR_CAP_AMBIENT_CLEAR_ALL has no number.
                 47 if a[1] != 4 && a[2] > LAST_CAPABILITY => Err(Errno::INVAL),
-                1 | 4 | 24 | 36 | 38 | 39 | 41 | 47 => Ok(0),
+                1 | 24 | 36 | 41 | 47 => Ok(0),
+                // PR_SET_DUMPABLE
+                4 if a[1] < 2 => {
+                    self.user.is_closed = a[1] == 0;
+                    Ok(0)
+                }
                 // PR_GET_PDEATHSIG: none
                 2 => self.put(a[1], &[0; 4]),
                 // PR_GET_KEEPCAPS, PR_SET_KEEPCAPS, and as a bit of others
@@ -1192,7 +1212,7 @@ impl Call<'_> {
                     self.user.keeps = a[1] & 1 << 4 != 0;
                     Ok(0)
                 }
-                3 => Ok(1),
+                3 => Ok(u64::from(!self.user.is_closed)),
                 _ => Err(Errno::INVAL),
             },
             204 => {

@@ -20,6 +20,7 @@ mod echo;
 mod elf;
 mod errno;
 mod files;
+mod filters;
 mod folders;
 mod futex;
 mod gpu;

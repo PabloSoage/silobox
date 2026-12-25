@@ -33,6 +33,8 @@ pub struct User {
     pub able: bool,
     /// Whether that is going to be so.
     pub keeps: bool,
+    /// Whether it has asked for others not to see its memory.
+    pub is_closed: bool,
 }
 
 /// CAP_SETGID and CAP_SETUID.

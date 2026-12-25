@@ -15,10 +15,10 @@ use std::sync::{Mutex, PoisonError};
 
 use iced_x86::{
     BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, FlowControl, Instruction,
-    InstructionBlock, InstructionInfoFactory, MemoryOperand, OpKind, Register,
+    InstructionBlock, InstructionInfoFactory, MemoryOperand, Mnemonic, OpKind, Register,
 };
 
-use crate::data::Pages;
+use crate::data::{Data, Pages};
 use crate::errno::Errno;
 use crate::pack::{Item, Piece, Writer};
 use crate::thread;
@@ -26,8 +26,10 @@ use crate::thread;
 const JUMP: usize = 5;
 /// How many instructions at each side of a call may be needed for a jump to fit.
 const AROUND: usize = 4;
+/// How many to look at before a call that is in no function that is known.
+const LOOK: usize = 12;
 /// To be changed each time that this file makes code in another way.
-const VERSION: u32 = 5;
+const VERSION: u32 = 9;
 /// The most a detour can take: a few instructions, larger when they move, and the way out.
 const DETOUR: usize = 160;
 
@@ -121,17 +123,21 @@ pub struct Codes {
     images: HashMap<Origin, Vec<Image>>,
     /// Where there is code in the file that is being put in memory, and where in it that starts.
     parts: Option<(Vec<Range<u64>>, u64)>,
+    /// That file.
+    file: Data,
 }
 
 impl Codes {
     /// Tells where there is code in the file that is going to memory, from `offset` on.
-    pub fn look_in(&mut self, file: &[u8], offset: u64) {
+    pub fn look_in(&mut self, file: &Data, offset: u64) {
         self.parts = crate::elf::code(file).map(|parts| (parts, offset));
+        self.file = file.same();
     }
 
     /// Forgets the file.
     pub fn look_anywhere(&mut self) {
         self.parts = None;
+        self.file = Data::default();
     }
 
     /// The same for what is `after` that start.
@@ -140,6 +146,17 @@ impl Codes {
         let from = |at: u64| at.saturating_sub(offset + after) as usize;
         let parts = parts.iter().map(|p| from(p.start)..from(p.end));
         Some(parts.filter(|p| !p.is_empty()).collect())
+    }
+
+    /// Where the functions that the file tells about are, in the same way.
+    pub fn functions(&self, after: u64) -> Vec<Range<usize>> {
+        let Some((_, offset)) = &self.parts else {
+            return Vec::new();
+        };
+        let from = |at: u64| at.saturating_sub(offset + after) as usize;
+        let all = crate::elf::functions(&self.file).into_iter();
+        let all = all.map(|f| from(f.start)..from(f.end));
+        all.filter(|f| !f.is_empty()).collect()
     }
 
     /// The whole pages, of the first `size` bytes, out of which there is no code.
@@ -364,8 +381,14 @@ pub struct Plan {
 /// Finds what has to change in `code`, which is at `base`. Nothing if it can run as it is.
 ///
 /// `parts` are the places where there is code, if they are known: in many libraries there are tables
-/// between it, which may look like it.
-pub fn plan(code: &[u8], base: u64, parts: Option<Vec<Range<usize>>>) -> Option<Plan> {
+/// between it, which may look like it. `functions` tells the ones that are known. Out of them only
+/// what is surely code changes.
+pub fn plan(
+    code: &[u8],
+    base: u64,
+    parts: Option<Vec<Range<usize>>>,
+    functions: impl FnOnce() -> Vec<Range<usize>>,
+) -> Option<Plan> {
     let all = 0..code.len();
     let mut parts = parts.unwrap_or_else(|| Vec::from([all]));
     // Reading a whole program is slow, and much of what is mapped to run has nothing to change.
@@ -374,9 +397,13 @@ pub fn plan(code: &[u8], base: u64, parts: Option<Vec<Range<usize>>>) -> Option<
         *part = part.start.min(code.len())..part.end.min(code.len());
         code[part.clone()].windows(2).any(suspicious)
     });
+    if parts.is_empty() {
+        return None;
+    }
     let reader = Reader {
         code,
         base,
+        functions: functions(),
         targets: (0..code.len().div_ceil(64))
             .map(|_| AtomicU64::new(0))
             .collect(),
@@ -422,6 +449,8 @@ type Edge = Vec<u64>;
 struct Reader<'a> {
     code: &'a [u8],
     base: u64,
+    /// The functions that are known, in order.
+    functions: Vec<Range<usize>>,
     /// Where jumps lead: a bit for each byte.
     targets: Vec<AtomicU64>,
 }
@@ -487,6 +516,124 @@ impl Reader<'_> {
         (calls, pointers)
     }
 
+    /// Whether what is at `at` is in a function that is known.
+    fn is_known(&self, at: usize) -> bool {
+        let next = self.functions.partition_point(|f| f.start <= at);
+        next > 0 && at < self.functions[next - 1].end
+    }
+
+    /// Whether there is code around an instruction, and not a table that looks like it. `before`
+    /// has what was read until there.
+    fn is_sure(&self, i: &Instruction, before: &VecDeque<Instruction>) -> bool {
+        let at = (i.ip() - self.base) as usize;
+        if self.is_known(at) {
+            return true;
+        }
+        let is_call = i.code() == Code::Syscall;
+        if !is_call {
+            let far = i.memory_displacement64().cast_signed();
+            let is_near = (-0x10_0000..0x1000).contains(&far);
+            let is_whole = i.memory_size().size() == 8;
+            // Without changing it, it only is slower. So if the file tells its functions, that is
+            // all that counts.
+            if !self.functions.is_empty()
+                || !is_near
+                || i.memory_base() != Register::None && !is_whole
+                || !self.may_be(i)
+            {
+                return false;
+            }
+        }
+        for previous in before
+            .iter()
+            .rev()
+            .take(if is_call { LOOK } else { AROUND })
+        {
+            // A function may start after these.
+            if !self.may_be(previous) {
+                return false;
+            }
+            if matches!(
+                previous.flow_control(),
+                FlowControl::Return | FlowControl::UnconditionalBranch
+            ) {
+                break;
+            }
+            // The number of the call: what follows may then be anything.
+            if is_call
+                && matches!(previous.op0_register(), Register::EAX | Register::RAX)
+                && matches!(
+                    previous.mnemonic(),
+                    Mnemonic::Mov | Mnemonic::Xor | Mnemonic::Lea | Mnemonic::Pop
+                )
+            {
+                return true;
+            }
+        }
+        let rest = &self.code[at + i.len()..];
+        let next = Decoder::with_ip(64, rest, i.next_ip(), DecoderOptions::NONE);
+        next.into_iter().take(2).all(|n| self.may_be(&n))
+    }
+
+    /// Whether a compiler, or a person, would write an instruction.
+    fn may_be(&self, i: &Instruction) -> bool {
+        let at = (i.ip() - self.base) as usize;
+        let bytes = &self.code[at..(at + i.len()).min(self.code.len())];
+        if i.is_invalid() || bytes.starts_with(&[0, 0]) {
+            return false;
+        }
+        // The ones that change how the next is read: none twice, and not those for little else.
+        let is_prefix = |b: &u8| matches!(b, 0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf0..=0xf3);
+        let prefixes: Vec<_> = bytes.iter().copied().take_while(is_prefix).collect();
+        let is_nop = matches!(i.mnemonic(), Mnemonic::Nop | Mnemonic::Endbr64);
+        let is_twice = |(n, p): (usize, &u8)| prefixes[..n].contains(p);
+        if !is_nop
+            && (prefixes.iter().enumerate().any(is_twice)
+                || prefixes
+                    .iter()
+                    .any(|p| matches!(p, 0x26 | 0x36 | 0x65 | 0x67)))
+        {
+            return false;
+        }
+        // Nor what is for the oldest processors, near what these are.
+        let is_old = bytes
+            .get(prefixes.len())
+            .is_some_and(|b| (0xd8..=0xdf).contains(b));
+        let halves = Register::AH..=Register::BH;
+        let is_half =
+            |n: u32| i.op_kind(n) == OpKind::Register && halves.contains(&i.op_register(n));
+        if is_old || (0..i.op_count()).any(is_half) {
+            return false;
+        }
+        let has_memory = (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory);
+        // With addresses of 64 bits, nobody writes one of 32 alone.
+        if has_memory
+            && !is_nop
+            && i.memory_base() == Register::None
+            && i.memory_index() == Register::None
+            && i.segment_prefix() == Register::None
+        {
+            return false;
+        }
+        if i.code() == Code::Syscall {
+            return true;
+        }
+        match i.flow_control() {
+            FlowControl::ConditionalBranch
+            | FlowControl::Call
+            | FlowControl::UnconditionalBranch => {
+                i.op0_kind() == OpKind::NearBranch64
+                    && ((i.near_branch64().wrapping_sub(self.base)) as usize) < self.code.len()
+            }
+            FlowControl::Next | FlowControl::Return => {
+                !i.is_privileged() || i.mnemonic() == Mnemonic::Hlt
+            }
+            FlowControl::IndirectBranch | FlowControl::IndirectCall => true,
+            FlowControl::Interrupt => i.mnemonic() == Mnemonic::Int3,
+            _ => i.mnemonic() == Mnemonic::Ud2,
+        }
+    }
+
     /// Reads a piece of a part.
     fn read(&self, part: &Range<usize>, piece: &Range<usize>) -> Found {
         let from = piece.start.saturating_sub(Self::BEFORE).max(part.start);
@@ -495,14 +642,27 @@ impl Reader<'_> {
         let code = &self.code[from..part.end];
         let mut out = Found::default();
         // The last ones, and how many of the next ones the last call still wants.
-        let mut last: VecDeque<Instruction> = VecDeque::with_capacity(AROUND + 1);
+        let mut last: VecDeque<Instruction> = VecDeque::with_capacity(LOOK + 1);
         let mut missing = 0;
         let edge = |last: &VecDeque<Instruction>, next: &Instruction| {
             let all = last.iter().chain([next]);
             all.map(Instruction::ip).collect()
         };
-        for instruction in Decoder::with_ip(64, code, address(from), DecoderOptions::NONE) {
+        let mut decoder = Decoder::with_ip(64, code, address(from), DecoderOptions::NONE);
+        let mut starts = self.functions.iter().map(|f| f.start).peekable();
+        while decoder.can_decode() {
+            let instruction = decoder.decode();
             let here = instruction.ip();
+            // After a table, reading goes on in the middle of anything until a function starts.
+            let at = (here - self.base) as usize;
+            while starts.next_if(|&s| s <= at).is_some() {}
+            if let Some(&start) = starts.peek()
+                && start < at + instruction.len()
+                && decoder.set_position(start - from).is_ok()
+            {
+                decoder.set_ip(address(start));
+                continue;
+            }
             if here >= mine.start && out.start.is_empty() {
                 out.start = edge(&last, &instruction);
             }
@@ -525,15 +685,18 @@ impl Reader<'_> {
                     }
                 }
                 if instruction.code() == Code::Syscall || uses_thread(&instruction) {
-                    let mut list: Vec<_> = last.iter().copied().collect();
-                    list.push(instruction);
-                    out.calls.push((list, last.len()));
-                    missing = AROUND;
-                } else if loads_pointer(&instruction) {
+                    if self.is_sure(&instruction, &last) {
+                        let near = last.len().saturating_sub(AROUND);
+                        let mut list: Vec<_> = last.iter().skip(near).copied().collect();
+                        list.push(instruction);
+                        out.calls.push((list, last.len() - near));
+                        missing = AROUND;
+                    }
+                } else if loads_pointer(&instruction) && self.is_sure(&instruction, &last) {
                     out.pointers.push(here);
                 }
             }
-            if last.len() == AROUND {
+            if last.len() == LOOK {
                 last.pop_front();
             }
             last.push_back(instruction);
@@ -770,7 +933,7 @@ mod tests {
     const BASE: u64 = 0x1000;
 
     fn site(code: &[u8]) -> (u64, u64) {
-        let plan = plan(code, BASE, None).unwrap();
+        let plan = plan(code, BASE, None, Vec::new).unwrap();
         (plan.sites[0].start() - BASE, plan.sites[0].end() - BASE)
     }
 
@@ -786,6 +949,7 @@ mod tests {
         let reader = Reader {
             code: &code,
             base: BASE,
+            functions: Vec::new(),
             targets: (0..code.len().div_ceil(64))
                 .map(|_| AtomicU64::new(0))
                 .collect(),
@@ -815,7 +979,7 @@ mod tests {
     fn without_room_it_is_a_trap() {
         // syscall; ret
         let mut code = [0x0f, 5, 0xc3];
-        let plan = plan(&code, BASE, None).unwrap();
+        let plan = plan(&code, BASE, None, Vec::new).unwrap();
         plan.apply(&mut code, 0x2000).unwrap();
         assert_eq!(code, [0xcc, 0x90, 0xc3]);
         assert_eq!(trap(BASE), Some(0x2000));
@@ -824,14 +988,56 @@ mod tests {
     #[test]
     fn what_looks_like_a_call_inside_another_instruction_stays() {
         // mov eax, 0x050f; ret
-        assert!(plan(&[0xb8, 0x0f, 5, 0, 0, 0xc3], BASE, None).is_none());
+        assert!(plan(&[0xb8, 0x0f, 5, 0, 0, 0xc3], BASE, None, Vec::new).is_none());
+    }
+
+    #[test]
+    fn tables_among_the_code_stay() {
+        // Of the ones of AES, of the curve P-256, and a text, all in `.text` of OpenSSL.
+        for table in [
+            &[
+                0x56, 0x64, 0x32, 0x32, 0x56, 0x74, 0x3a, 0x3a, 0x4e, 0x74, 0x3a, 0x3a, 0x4e,
+            ][..],
+            &[0x28, 0xaa, 0x3f, 7, 0x1f, 2, 0x0f, 5, 9, 0xe6, 0x92, 0, 0],
+            &[
+                0xe7, 0x65, 0x4e, 0x2e, 0x64, 9, 0x41, 0xf2, 0x1f, 0xff, 0xa2,
+            ],
+            b"expand 32-byte k",
+            &[
+                0x85, 0x86, 0x85, 0x64, 0x8b, 0x5b, 0x48, 0x54, 0x69, 0x57, 0xaa,
+            ],
+        ] {
+            let sure = plan(table, BASE, None, Vec::new);
+            assert!(sure.is_none_or(|p| p.sites.is_empty()), "{table:x?}");
+        }
+    }
+
+    #[test]
+    fn what_follows_a_sure_call_may_be_anything() {
+        for code in [
+            // Go: mov eax, 60; syscall; int 3; jmp to itself
+            &[0xb8, 60, 0, 0, 0, 0x0f, 5, 0xcd, 3, 0xeb, 0xfe][..],
+            // musl: mov eax, 72; syscall; test ah, 4
+            &[0xb8, 72, 0, 0, 0, 0x0f, 5, 0xf6, 0xc4, 4, 0x75, 0x12],
+        ] {
+            assert_eq!(plan(code, BASE, None, Vec::new).unwrap().sites.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_function_is_read_from_its_start() {
+        // A byte of a table that would take the first ones of: mov eax, 39; syscall; ret
+        let code = [0xe8, 0xb8, 39, 0, 0, 0, 0x0f, 5, 0xc3, 0, 0];
+        let plan = plan(&code, BASE, None, || std::iter::once(1..9).collect()).unwrap();
+        let site = &plan.sites[0];
+        assert_eq!((site.start(), site.end()), (BASE + 1, BASE + 8));
     }
 
     #[test]
     fn addresses_relative_to_the_code_are_corrected() {
         // lea rsi, [rip+0x10]; syscall; ret
         let mut code = [0x48, 0x8d, 0x35, 0x10, 0, 0, 0, 0x0f, 5, 0xc3];
-        let plan = plan(&code, BASE, None).unwrap();
+        let plan = plan(&code, BASE, None, Vec::new).unwrap();
         let out = plan.apply(&mut code, 0x5000).unwrap();
         let moved = Decoder::with_ip(64, &out, 0x5000, DecoderOptions::NONE).decode();
         assert_eq!(moved.memory_displacement64(), BASE + 7 + 0x10);
@@ -843,7 +1049,7 @@ mod tests {
         let mut code = [
             0x64, 0x48, 0x8b, 0x0c, 0x25, 0xf8, 0xff, 0xff, 0xff, 0x64, 1, 0x48, 0x10, 0xc3,
         ];
-        let plan = plan(&code, BASE, None).unwrap();
+        let plan = plan(&code, BASE, None, Vec::new).unwrap();
         // The second is too short, and what follows it cannot move.
         assert_eq!(plan.sites.len(), 1);
         let out = plan.apply(&mut code, 0x5000).unwrap();
@@ -861,7 +1067,7 @@ mod tests {
     fn the_thread_pointer_comes_from_the_other_segment() {
         // mov rax, fs:0
         let mut code = [0x64, 0x48, 0x8b, 4, 0x25, 0, 0, 0, 0];
-        plan(&code, BASE, None)
+        plan(&code, BASE, None, Vec::new)
             .unwrap()
             .apply(&mut code, 0x5000)
             .unwrap();

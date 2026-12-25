@@ -331,6 +331,18 @@ pub enum Data {
     Away(u64),
 }
 
+impl Data {
+    /// The same contents, which are copied only if they are few.
+    pub fn same(&self) -> Self {
+        match self {
+            Self::Bytes(bytes) => Self::Bytes(bytes.clone()),
+            Self::Pages(pages) => Self::Pages(pages.clone()),
+            &Self::Fixed(at, size) => Self::Fixed(at, size),
+            &Self::Away(size) => Self::Away(size),
+        }
+    }
+}
+
 impl Default for Data {
     fn default() -> Self {
         Self::Bytes(Vec::new())

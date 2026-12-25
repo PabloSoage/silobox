@@ -131,6 +131,11 @@ pub fn sections(file: &[u8]) -> Option<Range<u64>> {
 pub fn code(file: &[u8]) -> Option<Vec<Range<u64>>> {
     const SECTION: usize = 64;
     const RUNS: u64 = 4;
+    // The libraries of .NET have the format of Windows, and all of the file is in memory as code,
+    // with many tables. What there is for the processor never calls the system.
+    if file.starts_with(b"MZ") {
+        return Some(Vec::new());
+    }
     if file.get(..6)? != b"\x7fELF\x02\x01" {
         return None;
     }
@@ -149,6 +154,148 @@ pub fn code(file: &[u8]) -> Option<Vec<Range<u64>>> {
     }
     parts.sort_by_key(|p| p.start);
     (!parts.is_empty()).then_some(parts)
+}
+
+/// A section of a file: where its name is, its address, its place and its size.
+type Section = (usize, u64, u64, u64);
+
+/// The sections, those that run apart, and where the names are.
+fn all_sections(file: &[u8]) -> Option<(Vec<Section>, Vec<Section>, Range<u64>)> {
+    let table = sections(file)?;
+    let get = |at: u64, size| number(file, at as usize, size).ok();
+    let (mut all, mut run) = (Vec::new(), Vec::new());
+    for at in table.clone().step_by(64) {
+        let section = (
+            get(at, 4)? as usize,
+            get(at + 16, 8)?,
+            get(at + 24, 8)?,
+            get(at + 32, 8)?,
+        );
+        if get(at + 4, 4)? == 1 && get(at + 8, 8)? & 4 != 0 {
+            run.push(section);
+        }
+        all.push(section);
+    }
+    let names = all.get(get(62, 2)? as usize)?;
+    Some((all.clone(), run, names.2..names.2.checked_add(names.3)?))
+}
+
+/// Where the names of its sections are in a file.
+pub fn names(file: &[u8]) -> Option<Range<u64>> {
+    Some(all_sections(file)?.2)
+}
+
+/// Where a file tells how to leave each function: its address, and its place.
+pub fn frames(file: &[u8]) -> Option<(u64, Range<u64>)> {
+    let (all, _, names) = all_sections(file)?;
+    let is_it = |s: &&Section| {
+        let name = names.start as usize + s.0;
+        file.get(name..name + 10) == Some(b".eh_frame\0")
+    };
+    let &(_, address, start, size) = all.iter().find(is_it)?;
+    Some((address, start..start.checked_add(size)?))
+}
+
+/// Where the functions of a file are in it, in order, by what it says of how to leave them. What
+/// is out of them may be tables, also among the code. Nothing if it does not say.
+pub fn functions(file: &[u8]) -> Vec<Range<u64>> {
+    let mut found = Vec::new();
+    let Some((address, place)) = frames(file) else {
+        return found;
+    };
+    let Some((_, run, _)) = all_sections(file) else {
+        return found;
+    };
+    let Some(all) = file.get(place.start as usize..place.end as usize) else {
+        return found;
+    };
+    let get = |at: usize, size| number(all, at, size).ok();
+    // The last one of the shared parts, as many functions in a row have the same.
+    let mut known = (usize::MAX, None);
+    let mut at = 0;
+    while let Some(size @ 1..) = get(at, 4) {
+        let start = at + 4;
+        // The larger form is for sections that no program has.
+        if size == 0xffff_ffff {
+            break;
+        }
+        at = start + size as usize;
+        let Some(back) = get(start, 4).filter(|&b| b != 0) else {
+            continue;
+        };
+        let Some(shared) = start.checked_sub(back as usize) else {
+            continue;
+        };
+        if known.0 != shared {
+            known = (shared, way(all, shared));
+        }
+        let Some((kind, is_signal)) = known.1 else {
+            continue;
+        };
+        let field = start + 4;
+        let wide = if kind & 7 == 0 || kind & 7 == 4 { 8 } else { 4 };
+        let (Some(first), Some(length)) = (get(field, wide), get(field + wide, wide)) else {
+            break;
+        };
+        let first = if kind & 0xf == 0xb {
+            i64::from(first as u32 as i32).cast_unsigned()
+        } else {
+            first
+        };
+        let mut first = match kind & 0x70 {
+            0 => first,
+            0x10 => first.wrapping_add(address + field as u64),
+            _ => continue,
+        };
+        let end = first.wrapping_add(length);
+        // The one for handlers of signals starts a byte before, for those that look for it.
+        first += u64::from(is_signal);
+        let section = run.iter().find(|s| (s.1..s.1 + s.3).contains(&first));
+        if let Some(&(_, address, place, size)) = section
+            && end > first
+        {
+            let end = end.min(address + size);
+            found.push(first - address + place..end - address + place);
+        }
+    }
+    found.sort_unstable_by_key(|f| f.start);
+    found
+}
+
+/// How the addresses of functions are written, by the part of the frames at `at`, and whether
+/// they are of handlers of signals.
+fn way(all: &[u8], at: usize) -> Option<(u8, bool)> {
+    // Its size, a mark and its version.
+    let text = all.get(at + 9..)?;
+    let end = text.iter().position(|&b| b == 0)?;
+    let letters = &text[..end];
+    let mut rest = text[end + 1..].iter().copied();
+    if letters.first() != Some(&b'z') {
+        return letters.is_empty().then_some((0, false));
+    }
+    let mut skip = || rest.by_ref().find(|b| b & 0x80 == 0).map(|_| ());
+    // Three numbers of any size, and the size of what follows.
+    for _ in 0..4 {
+        skip()?;
+    }
+    let (mut kind, mut is_signal) = (0, false);
+    for letter in &letters[1..] {
+        match letter {
+            b'R' => kind = rest.next()?,
+            b'L' => _ = rest.next()?,
+            b'P' => {
+                let size = match rest.next()? & 7 {
+                    0 | 4 => 8,
+                    2 => 2,
+                    _ => 4,
+                };
+                rest.nth(size - 1)?;
+            }
+            b'S' => is_signal = true,
+            _ => return None,
+        }
+    }
+    Some((kind, is_signal))
 }
 
 /// Puts the parts in memory. Returns how much they have moved from the addresses they say.

@@ -123,6 +123,8 @@ pub struct Thread {
     pub word: Option<(u64, u32)>,
     /// What it does with signals.
     pub mask: Mask,
+    /// Which calls it cannot make.
+    pub rules: crate::filters::Rules,
     /// Address to clear when it ends.
     pub clear: u64,
     /// Its name, if it has given itself one.
@@ -331,6 +333,7 @@ impl Kernel {
         if let Some(parent) = self.processes.get_mut(&parent) {
             parent.signals.explain(signals::Info {
                 signal: CHILD,
+                error: 0,
                 code,
                 address: u64::from(child) | u64::from(user) << 32,
                 value: status.into(),

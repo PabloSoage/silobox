@@ -18,6 +18,7 @@ use crate::kernel::{Kernel, Process};
 use crate::pipe::key;
 use crate::processes;
 use crate::tree::{Id, Kind, Node, ROOT, Tree, now};
+use crate::usage::Spent;
 
 /// What makes a node of the tree live.
 #[derive(Debug, Clone)]
@@ -73,6 +74,8 @@ pub enum Subject {
     Load,
     Uuid,
     HostName,
+    GroupMemory,
+    GroupTime,
     Tcp(bool),
     Udp(bool),
     Unix,
@@ -142,7 +145,7 @@ const FIXED: &[(&str, &str)] = &[
     ("cmdline", "\n"),
     (
         "filesystems",
-        "nodev\tproc\nnodev\ttmpfs\nnodev\toverlay\n\text4\n",
+        "nodev\tproc\nnodev\ttmpfs\nnodev\tcgroup2\nnodev\toverlay\n\text4\n",
     ),
     ("swaps", "Filename\tType\t\tSize\tUsed\tPriority\n"),
     (
@@ -151,6 +154,12 @@ const FIXED: &[(&str, &str)] = &[
     ),
     ("partitions", "major minor  #blocks  name\n\n"),
     ("modules", ""),
+    // Java does not believe in the limits of a container without this one.
+    (
+        "cgroups",
+        "#subsys_name\thierarchy\tnum_cgroups\tenabled\n\
+         cpuset\t0\t1\t1\ncpu\t0\t1\t1\ncpuacct\t0\t1\t1\nmemory\t0\t1\t1\npids\t0\t1\t1\n",
+    ),
     (
         "net/dev",
         "Inter-|   Receive                                                |  Transmit\n \
@@ -268,6 +277,12 @@ impl Tree {
             }
             for &(path, subject) in SYSTEM {
                 self.put_at(root, path, file(Live::System(subject), 0o444))?;
+            }
+            for (path, subject) in [
+                ("sys/fs/cgroup/memory.current", Subject::GroupMemory),
+                ("sys/fs/cgroup/cpu.stat", Subject::GroupTime),
+            ] {
+                self.put_at(ROOT, path, file(Live::System(subject), 0o444))?;
             }
             self.add(root, "mounts", link("self/mounts".into(), None))?;
             self.node_mut(root).live = Some(Live::Root);
@@ -436,6 +451,8 @@ impl Kernel {
             for (name, text) in [
                 ("oom_score_adj", "0\n"),
                 ("oom_score", "0\n"),
+                // What would go to a copy of a program that fails, which is never made.
+                ("coredump_filter", "00000033\n"),
                 ("loginuid", "4294967295"),
                 ("setgroups", "allow\n"),
                 ("uid_map", "         0          0 4294967295\n"),
@@ -457,6 +474,7 @@ impl Kernel {
             return;
         }
         let current = process.files.current;
+        self.tree.give_live(id, process.user.effective);
         let path = process.info.path.clone();
         let program = self.tree.find(ROOT, &path, true).ok();
         let here = self.tree.path(current);
@@ -549,6 +567,9 @@ impl Kernel {
                 let groups: Vec<_> = user.groups.iter().map(u32::to_string).collect();
                 let mask = process.threads.get(&thread).map(|t| &t.mask);
                 let blocked = mask.map_or(0, |m| m.blocked);
+                let rules = process.threads.get(&thread).map(|t| &t.rules);
+                let more_rights = rules.is_some_and(|r| r.no_more_rights);
+                let (way, filters) = rules.map_or((0, 0), |r| r.kind());
                 let (own, shared) = process.signals.waiting(mask);
                 let (ignored, caught) = process.signals.sets();
                 let state_name = match state {
@@ -575,8 +596,8 @@ impl Kernel {
                      SigPnd:\t{own:016x}\nShdPnd:\t{shared:016x}\n\
                      SigBlk:\t{blocked:016x}\nSigIgn:\t{ignored:016x}\nSigCgt:\t{caught:016x}\n\
                      CapInh:\t0000000000000000\nCapPrm:\t{capabilities}\nCapEff:\t{capabilities}\n\
-                     CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\n\
-                     Seccomp:\t0\nCpus_allowed_list:\t0-{}\nvoluntary_ctxt_switches:\t0\n\
+                     CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\n\
+                     Seccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed_list:\t0-{}\nvoluntary_ctxt_switches:\t0\n\
                      nonvoluntary_ctxt_switches:\t0",
                     process.files.mask,
                     process.parent,
@@ -587,6 +608,9 @@ impl Kernel {
                     resident >> 10,
                     resident >> 10,
                     process.threads.len(),
+                    u32::from(more_rights),
+                    way,
+                    filters,
                     processors() - 1,
                 )
             }
@@ -690,6 +714,24 @@ impl Kernel {
     fn system(&self, subject: Subject) -> String {
         let mut out = String::new();
         let _ = match subject {
+            Subject::GroupMemory => {
+                let used = self.processes.values().map(|p| p.memory.size().1);
+                writeln!(out, "{}", used.sum::<u64>())
+            }
+            Subject::GroupTime => {
+                let all = self.processes.values().map(|p| &p.usage);
+                let all = all.fold(Spent::default(), |sum, u| {
+                    sum.and(u.spent()).and(u.children)
+                });
+                writeln!(
+                    out,
+                    "usage_usec {}\nuser_usec {}\nsystem_usec {}\n\
+                     nr_periods 0\nnr_throttled 0\nthrottled_usec 0",
+                    all.all().as_micros(),
+                    all.user.as_micros(),
+                    all.system.as_micros()
+                )
+            }
             Subject::Processors => {
                 let brand = brand();
                 let count = processors();
@@ -808,6 +850,11 @@ const MOUNTS: &[(&str, &str, &str)] = &[
     ("devpts", "/dev/pts", "rw,nosuid,noexec,relatime,mode=620"),
     ("sysfs", "/sys", "ro,nosuid,nodev,noexec,relatime"),
     ("tmpfs", "/dev/shm", "rw,nosuid,nodev,noexec,relatime"),
+    (
+        "cgroup2",
+        "/sys/fs/cgroup",
+        "ro,nosuid,nodev,noexec,relatime",
+    ),
 ];
 
 fn name_of(what: &What) -> String {

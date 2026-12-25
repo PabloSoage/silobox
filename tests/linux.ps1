@@ -152,7 +152,78 @@ assert '/s/asks.py' in maps and ' r-xp ' in maps and maps.count('/libpython3.12.
 print(whole > 0.2, time.thread_time() < whole - 0.15, abs(time.clock_gettime(clock.value) - whole) < 0.1, own >= 0)
 "@
     $asks | Set-Content "$folder\asks.py" -Encoding utf8NoBOM
-    Test 'addresses and clocks' '^0 -6 True True True True$' ((sb run --rm -v "${folder}:/s" python:3.12-alpine python /s/asks.py) -join ' ')
+    Test 'addresses and clocks' '(^| )0 -6 True True True True$' ((sb run --rm -v "${folder}:/s" python:3.12-alpine python /s/asks.py) -join ' ')
+
+    # Programs that forbid calls to themselves, with filters.
+    $forbid = @"
+import ctypes, os, signal, struct, threading, time
+libc = ctypes.CDLL(None, use_errno=True)
+def filter(*steps):
+    code = ctypes.create_string_buffer(b''.join(struct.pack('<HBBI', *s) for s in steps))
+    return ctypes.create_string_buffer(struct.pack('<HxxxxxxQ', len(steps), ctypes.addressof(code))), code
+# If the call is that one, it says that; if not, all is well.
+def when(call, say): return filter((0x20, 0, 0, 0), (0x15, 0, 1, call), (6, 0, 0, say), (6, 0, 0, 0x7fff0000))
+def child(work):
+    pid = os.fork()
+    if pid == 0:
+        work(); os._exit(0)
+    state = os.waitpid(pid, 0)[1]
+    return os.WEXITSTATUS(state) if os.WIFEXITED(state) else -os.WTERMSIG(state)
+def install(call, say, flags=0):
+    f, keep = when(call, say); return libc.syscall(317, 1, flags, f)
+def status(name): return [l.split()[1] for l in open('/proc/self/status') if l.startswith(name + ':')][0]
+UNAME = 63
+def answers():
+    assert libc.prctl(22, 2, 0, 0, 0) == -1 and ctypes.get_errno() == 14
+    assert libc.prctl(38, 1, 0, 0, 0) == 0 and libc.prctl(39, 0, 0, 0, 0) == 1
+    assert install(UNAME, 0x50000 | 77) == 0 and libc.prctl(21, 0, 0, 0, 0) == 2
+    assert status('Seccomp') == '2' and status('NoNewPrivs') == '1'
+    try: os.uname(); os._exit(1)
+    except OSError as e: assert e.errno == 77
+    # Its children too, whatever they run.
+    os._exit(os.waitstatus_to_exitcode(os.system('grep -q "Seccomp:.2" /proc/self/status')) + 40)
+def killed(): install(UNAME, 0x80000000); os.uname()
+def threads():
+    said = []; go = threading.Event()
+    def other():
+        go.wait()
+        try: os.uname()
+        except OSError as e: said.append(e.errno)
+    t = threading.Thread(target=other); t.start()
+    assert install(UNAME, 0x50000 | 5, 1) == 0; go.set(); t.join(); os._exit(len(said) and said[0])
+def user():
+    os.setuid(1000); os._exit(ctypes.get_errno() if install(UNAME, 0) == -1 else 0)
+def strict(): libc.prctl(22, 1); os.getpid(); libc.syscall(39)
+def endless(): f, keep = filter((5, 0, 0, 0)); os._exit(ctypes.get_errno() if libc.syscall(317, 1, 0, f) == -1 else 0)
+def trapped():
+    code = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+    def handler(number, info, context):
+        info = ctypes.string_at(info, 32); os._exit(struct.unpack_from('<i', info, 4)[0] + struct.unpack_from('<i', info, 24)[0])
+    keep = code(handler); act = ctypes.create_string_buffer(256); struct.pack_into('<Q', act, 0, ctypes.cast(keep, ctypes.c_void_p).value)
+    struct.pack_into('<i', act, 136, 4); libc.sigaction(31, act, None); install(UNAME, 0x30000 | 9); os.uname()
+print(child(answers), child(killed), child(threads), child(user), child(strict), child(endless), child(trapped))
+"@
+    $forbid | Set-Content "$folder\forbid.py" -Encoding utf8NoBOM
+    Test 'filters of calls' '(^| )40 -31 5 13 -9 22 72$' ((sb run --rm -v "${folder}:/s" python:3.12-alpine timeout 20 python /s/forbid.py) -join ' ')
+
+    Test 'what is about a process is of its user' '^1000 -17$' ((sb run --rm -u 1000 alpine sh -c 'cd /proc/self; echo -17 > oom_score_adj; echo $(stat -c %u status) $(cat oom_score_adj)') -join ' ')
+
+    # A thread that only calculates sees every signal.
+    $busy = @"
+import hashlib, signal, threading, time
+seen = 0
+def handler(*_):
+    global seen; seen += 1
+signal.signal(signal.SIGUSR1, handler)
+def send():
+    for _ in range(50): signal.pthread_kill(threading.main_thread().ident, signal.SIGUSR1); time.sleep(0.01)
+t = threading.Thread(target=send); t.start()
+data = bytes(8 << 20); first = hashlib.sha512(data).digest(); good = True
+while t.is_alive(): good &= hashlib.sha512(data).digest() == first
+print(seen > 25, good)
+"@
+    $busy | Set-Content "$folder\busy.py" -Encoding utf8NoBOM
+    Test 'signals while it calculates' '(^| )True True$' ((sb run --rm -v "${folder}:/s" python:3.12-alpine timeout 20 python /s/busy.py) -join ' ')
 
     # Names of the same file, and a volume that a second container begins to use.
     $two = 'cd /v; mkdir c; echo one > c/x; ln c/x b/y; ln c/x z; mv z c/w; echo two >> b/y; rm c/x; stat -c %h c/w'

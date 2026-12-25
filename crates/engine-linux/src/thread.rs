@@ -742,6 +742,7 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
         };
         Some(Info {
             signal,
+            error: 0,
             code: kind,
             address,
             value: 0,

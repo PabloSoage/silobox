@@ -14,9 +14,10 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess,
-    GetCurrentThread, INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, ResumeThread, SetWaitableTimer,
-    SuspendThread, TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+    GetCurrentThread, INFINITE, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, ResumeThread,
+    SetWaitableTimer, SuspendThread, TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 
 use crate::errno::Errno;
@@ -30,7 +31,7 @@ use crate::timers::Timers;
 use crate::tree::{Kind, ROOT, Tree};
 use crate::usage::{Spent, Usage};
 use crate::users::RUN;
-use crate::{Answer, elf, futex, memory, proc, rewrite, thread, usage};
+use crate::{Answer, elf, filters, futex, memory, proc, rewrite, thread, usage};
 
 /// The slot of this process.
 static SLOT: AtomicUsize = AtomicUsize::new(0);
@@ -140,13 +141,17 @@ pub fn begin(block: u64) -> bool {
             .get_mut(&current())
             .and_then(|p| p.threads.get_mut(&THREAD.get()));
         thread
-            .map(|t| (t.handle, t.block) = (handle, block))
+            .map(|t| {
+                (t.handle, t.block) = (handle, block);
+                filters::begin(&t.rules);
+            })
             .is_some()
     })
 }
 
 /// Says which process this one runs from now on.
 pub fn set_current(process: u32) {
+    filters::forget();
     CURRENT.set(process);
     THREAD.set(process);
     EVENT.set(SLOT.load(Ordering::Relaxed));
@@ -286,6 +291,7 @@ fn open(slot: usize, process: u32) -> Result<HANDLE, Errno> {
         unsafe { CloseHandle(handle as HANDLE) };
     }
     let rights = PROCESS_SYNCHRONIZE
+        | PROCESS_DUP_HANDLE
         | PROCESS_VM_OPERATION
         | PROCESS_VM_READ
         | PROCESS_VM_WRITE
@@ -385,6 +391,7 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                 Thread {
                     event: slot,
                     mask: split(p).0.mask.fork(),
+                    rules: split(p).0.rules.clone(),
                     clear: if flags & CLEAR != 0 { a[3] } else { 0 },
                     ..Thread::default()
                 },
@@ -444,6 +451,7 @@ fn lend(block: &mut Block, stack: u64, pointer: Option<u64>) -> u64 {
                 block: place,
                 event: EVENT.get(),
                 mask: mine.mask.fork(),
+                rules: mine.rules.clone(),
                 ..Thread::default()
             };
             Process {
@@ -548,6 +556,7 @@ fn add_thread(block: &mut Block, flags: u64, a: [u64; 6]) -> Answer {
             let new = Thread {
                 event,
                 mask: thread.mask.child(),
+                rules: thread.rules.clone(),
                 clear: if flags & CLEAR != 0 { a[3] } else { 0 },
                 ..Thread::default()
             };
@@ -758,11 +767,13 @@ fn exec_in(
     // From here on nothing of `/proc` is needed, so this is not going to be done twice.
     process.memory.clear()?;
     (process.user.able, process.user.keeps) = (false, false);
+    process.user.is_closed = false;
     let program = tree.node(tree.find(ROOT, &path, true)?);
-    if program.mode & 0o4000 != 0 {
+    let more_rights = !split(process).0.rules.no_more_rights;
+    if program.mode & 0o4000 != 0 && more_rights {
         process.user.effective.0 = program.user;
     }
-    if program.mode & 0o2000 != 0 {
+    if program.mode & 0o2000 != 0 && more_rights {
         process.user.effective.1 = program.group;
     }
     process.user.saved = process.user.effective;
@@ -872,9 +883,11 @@ fn exec_elsewhere(
             }
             p.borrowed = false;
             let mask = split(p).0.mask.clone();
+            let rules = split(p).0.rules.clone();
             let new = Thread {
                 event: slot,
                 mask,
+                rules,
                 ..Thread::default()
             };
             p.slot = slot;
@@ -1169,6 +1182,7 @@ fn sent(k: &mut Kernel, signal: u32, code: i32) -> Info {
     let user = me(k, |p| p.user.real.0);
     Info {
         signal,
+        error: 0,
         code,
         address: u64::from(current()) | u64::from(user) << 32,
         value: 0,
@@ -1193,6 +1207,7 @@ fn queue(process: u32, thread: Option<u32>, number: u64, at: u64) -> Answer {
         };
         let info = Info {
             signal: number as u32,
+            error: 0,
             code: get(8)? as i32,
             address: get(16)?,
             value: get(24)?,
@@ -1474,6 +1489,7 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
                 Err(error) => Err(error),
             }
         }
+        157 | 317 => return kernel(|k| me(k, |p| filters::serve(p, number, a))),
         // clock_gettime, clock_getres, for the clocks of the processor
         228 | 229 if a[0] == 2 || (a[0] as i32) < 0 => {
             return kernel(|k| {

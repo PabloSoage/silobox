@@ -96,6 +96,7 @@ pub fn look() -> Option<Instant> {
                 {
                     let info = Info {
                         signal,
+                        error: 0,
                         // SI_TIMER
                         code: -2,
                         address: u64::from(number) | u64::from(timer.late) << 32,
