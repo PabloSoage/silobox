@@ -735,13 +735,16 @@ impl<'a> Builder<'a> {
     ) -> Result<Made, Failure> {
         let container = Container::new(&self.home, layers)?;
         container.run(spec, network, folders)?;
-        let store = self.home.store()?;
-        let staging = self.home.build(&format!("{}-layer", container.id));
-        let compressed = Gzip::new(store.create()?);
-        let mut tar = Hashing::new(compressed);
-        container
-            .scratch
-            .export(&staging, &[HANDED, CONTEXT], &mut tar)?;
+        self.home.keep_changes(container.scratch, &container.id)
+    }
+}
+
+impl Home {
+    /// Makes a layer of what a container of a Windows image has changed.
+    pub fn keep_changes(&self, scratch: Scratch, id: &str) -> Result<Made, Failure> {
+        let staging = self.build(&format!("{id}-layer"));
+        let mut tar = Hashing::new(Gzip::new(self.store()?.create()?));
+        scratch.export(&staging, &[HANDED, CONTEXT], &mut tar)?;
         let (compressed, diff_id, _) = tar.finish();
         let (digest, size) = compressed.finish()?.finish()?;
         Ok(Made {

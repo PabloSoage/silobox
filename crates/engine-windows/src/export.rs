@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -93,6 +93,59 @@ pub(crate) fn write_tar(staging: &Path, skip: &[&str], out: impl Write) -> Resul
     }
     tar.finish()?;
     Ok(())
+}
+
+/// What has happened to a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// It was not there.
+    New,
+    /// It was there, with something else in it.
+    Changed,
+    /// It is not there any more.
+    Gone,
+}
+
+/// Lists the files of the layer exported to `staging`, which goes over `parents`.
+pub(crate) fn list_changes(
+    staging: &Path,
+    parents: &[PathBuf],
+) -> Result<Vec<(Change, String)>, Error> {
+    let root = verbatim(staging);
+    let files = root.join("Files");
+    let parents: Vec<_> = parents.iter().map(|p| verbatim(p).join("Files")).collect();
+    let mut all = Vec::new();
+    let mut pending = vec![String::new()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(files.join(&directory))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".$wcidirs$") {
+                continue;
+            }
+            let path = match directory.as_str() {
+                "" => name,
+                above => format!(r"{above}\{name}"),
+            };
+            let was_there = parents
+                .iter()
+                .any(|p| p.join(&path).symlink_metadata().is_ok());
+            if entry.file_type()?.is_dir() {
+                pending.push(path.clone());
+            }
+            let change = if was_there {
+                Change::Changed
+            } else {
+                Change::New
+            };
+            all.push((change, path));
+        }
+    }
+    let deleted = fs::read_to_string(root.join("tombstones.txt"))?;
+    let gone = deleted.lines().skip(1);
+    all.extend(gone.map(|path| (Change::Gone, path.trim_start_matches('\\').to_owned())));
+    all.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(all)
 }
 
 /// Adds one file or directory. `seen` knows the first name of the files that have several.

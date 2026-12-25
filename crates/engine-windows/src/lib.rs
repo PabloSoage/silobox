@@ -16,7 +16,10 @@ mod timing;
 mod win;
 
 pub use capture::Capture;
-pub use compute::{Console, Exit, Folder, Killer, Process, ProcessSpec, Resources, System, Usage};
+pub use compute::{
+    Console, Exit, Folder, Killer, Process, ProcessSpec, Resources, Running, System, Usage,
+};
+pub use export::Change;
 pub use interrupt::{catch_interrupts, interrupted};
 pub use layer::{Staged, import};
 pub use network::{Connection, Port, Protocol, delete_network, discard_connection};

@@ -141,6 +141,19 @@ pub struct Usage {
     pub memory: u64,
 }
 
+/// A program that runs in a container.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Running {
+    /// Its number, the same as outside.
+    pub id: u32,
+    /// The name of its file.
+    pub name: String,
+    /// Processor time that it has used.
+    pub processor: Duration,
+    /// Memory in use that is only its own, in bytes.
+    pub memory: u64,
+}
+
 /// A running container. Dropping the one that created it stops everything inside.
 pub struct System {
     handle: Handle,
@@ -223,12 +236,21 @@ impl System {
 
     /// What it is using now.
     pub fn usage(&self) -> Result<Usage, Error> {
+        parse_usage(&self.properties("Statistics")?)
+    }
+
+    /// The programs that run in it.
+    pub fn processes(&self) -> Result<Vec<Running>, Error> {
+        parse_processes(&self.properties("ProcessList")?)
+    }
+
+    fn properties(&self, kind: &str) -> Result<String, Error> {
         let operation = Operation::new()?;
-        let query = wide(r#"{"PropertyTypes":["Statistics"]}"#);
+        let query = wide(json!({"PropertyTypes": [kind]}).to_string());
         // SAFETY: both handles are live and the text is NUL-terminated.
         let code =
             unsafe { HcsGetComputeSystemProperties(self.handle, operation.0, query.as_ptr()) };
-        parse_usage(&operation.finish("HcsGetComputeSystemProperties", code)?)
+        operation.finish("HcsGetComputeSystemProperties", code)
     }
 
     /// Starts it.
@@ -559,6 +581,34 @@ fn parse_usage(text: &str) -> Result<Usage, Error> {
         processor: ticks(read.statistics.processor.total),
         memory: read.statistics.memory.private,
     })
+}
+
+fn parse_processes(text: &str) -> Result<Vec<Running>, Error> {
+    #[derive(Deserialize, Default)]
+    #[serde(rename_all = "PascalCase", default)]
+    struct Properties {
+        process_list: Vec<Details>,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(rename_all = "PascalCase", default)]
+    struct Details {
+        process_id: u32,
+        image_name: String,
+        #[serde(rename = "UserTime100ns")]
+        user: u64,
+        #[serde(rename = "KernelTime100ns")]
+        kernel: u64,
+        memory_working_set_private_bytes: u64,
+    }
+    let read: Properties =
+        serde_json::from_str(text).map_err(|e| Error::Answer(format!("{e}: {text}")))?;
+    let all = read.process_list.into_iter().map(|p| Running {
+        id: p.process_id,
+        name: p.image_name,
+        processor: Duration::from_nanos((p.user + p.kernel).saturating_mul(100)),
+        memory: p.memory_working_set_private_bytes,
+    });
+    Ok(all.collect())
 }
 
 fn parse_exit(text: &str) -> Result<Exit, Error> {

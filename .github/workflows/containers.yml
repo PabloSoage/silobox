@@ -78,6 +78,17 @@ jobs:
           sb rename on other
           if (-not ((sb ps) -match ' other\s*$')) { throw 'rename' }
           sb rename other on
+          $text = (sb top on) -join ' '
+          if ($text -notmatch 'PING.EXE') { throw "top: $text" }
+          sb exec -u ContainerAdministrator on cmd /c 'mkdir C:\new& echo kept> C:\new\kept.txt& del C:\there.txt& reg add HKLM\SOFTWARE\test /v one /d two /f'
+          sb stop on
+          $text = (sb diff on) -join "`n"
+          if ($text -notmatch '(?m)^A C:\\new\\kept.txt$') { throw "diff: $text" }
+          sb commit --change 'ENV WHO=me' -m 'by hand' on kept:1
+          $text = (sb run --rm --network none kept:1 cmd /c 'type C:\new\kept.txt& echo %WHO%& reg query HKLM\SOFTWARE\test /v one') -join ' '
+          if ($text -notmatch 'kept.*me.*two') { throw "commit: $text" }
+          sb start on
+          if ((sb exec on cmd /c 'type C:\new\kept.txt') -notmatch 'kept') { throw 'after commit' }
           sb startup off --platform windows
           if ((sb startup --platform windows) -ne 'off') { throw 'startup off' }
           sb rm -f on

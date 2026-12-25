@@ -76,11 +76,12 @@ Containers:
            Those of Windows images have to be running
   inspect  Print everything about containers or images, as the JSON of Docker;
            -f '{{.State.Status}}', only that
-  top      List the programs that run in a container (Linux)
-  diff     List the files that a container has changed (Linux)
+  top      List the programs that run in a container
+  diff     List the files that a container has changed. One of a Windows image
+            has to end first, and for commit too
   export   Write all the files of a container as a tar; -o FILE (Linux)
   commit   Make an image from a container: commit NAME IMAGE; -m TEXT; -a AUTHOR;
-           --change 'USER www', as in a Dockerfile (Linux)
+           --change 'USER www', as in a Dockerfile
   stats    Print the processor and memory that containers use, once
   port     Tell where the ports of a container are published: port NAME [PORT]
   capture  Save the packets of a container for Wireshark: capture -w FILE NAME;

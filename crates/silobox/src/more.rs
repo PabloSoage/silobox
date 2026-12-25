@@ -3,15 +3,17 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde_json::Value;
 use silobox_engine_linux::{Change, Image};
+use silobox_engine_windows::{self as files, Scratch, System};
 use silobox_oci::Reference;
 
 use crate::build_linux::Temporary;
 use crate::builder::Stand;
 use crate::control;
-use crate::home::{Home, Os, is_attended};
+use crate::home::{Home, Os, is_attended, lock_container};
 use crate::linux;
 use crate::manage::{print_line, shorten, size, table};
 use crate::quote;
@@ -29,20 +31,26 @@ impl Home {
 
     /// Prints the programs that run in a container.
     pub fn top(&self, record: &Record) -> Result<(), Failure> {
-        self.only_linux("top")?;
+        if self.os == Os::Windows {
+            let mut rows = vec![["PID", "TIME", "MEMORY", "COMMAND"].map(String::from)];
+            for process in System::open(&record.id)?.processes()? {
+                rows.push([
+                    process.id.to_string(),
+                    clock(process.processor),
+                    size(process.memory),
+                    process.name,
+                ]);
+            }
+            print!("{}", table(&rows));
+            return Ok(());
+        }
         let mut rows = vec![["PID", "PPID", "USER", "TIME", "COMMAND"].map(String::from)];
         for process in control::processes(&record.id)? {
-            let seconds = process.time.as_secs();
             rows.push([
                 process.number.to_string(),
                 process.parent.to_string(),
                 process.user.to_string(),
-                format!(
-                    "{}:{:02}:{:02}",
-                    seconds / 3600,
-                    seconds / 60 % 60,
-                    seconds % 60
-                ),
+                clock(process.time),
                 quote::join(&process.arguments),
             ]);
         }
@@ -61,9 +69,43 @@ impl Home {
         Ok(Some(copy))
     }
 
+    /// The files of a container of a Windows image, which has to have ended, and the mark that
+    /// says that it is in use. Nothing if it has never started.
+    fn ended(&self, record: &Record) -> Result<Option<(Scratch, File)>, Failure> {
+        if self.is_going_on(record)? {
+            let name = record.title();
+            return Err(
+                format!("{name} is running: with Windows images it has to end first").into(),
+            );
+        }
+        let path = self.container(&record.id);
+        let lock = lock_container(&path)?;
+        if !path.is_dir() {
+            return Ok(None);
+        }
+        self.recover(&record.id)?;
+        let mut scratch = Scratch::open(&path, &record.layers)?;
+        scratch.keep();
+        Ok(Some((scratch, lock)))
+    }
+
     /// Prints what a container has changed in the files of its image.
     pub fn diff(&self, record: &Record) -> Result<(), Failure> {
-        self.only_linux("diff")?;
+        if self.os == Os::Windows {
+            let Some((scratch, _lock)) = self.ended(record)? else {
+                return Ok(());
+            };
+            let staging = self.build(&format!("{}-diff", record.id));
+            for (change, path) in scratch.changes(&staging)? {
+                let letter = match change {
+                    files::Change::New => 'A',
+                    files::Change::Changed => 'C',
+                    files::Change::Gone => 'D',
+                };
+                print_line(&format!(r"{letter} C:\{path}"));
+            }
+            return Ok(());
+        }
         let folder = Temporary::new(self)?;
         if let Some(changes) = self.changes(record, &folder)? {
             for (change, path) in Image::open(&record.layers)?.changes(&changes)? {
@@ -107,7 +149,6 @@ impl Home {
         author: Option<&str>,
         changes: &[&str],
     ) -> Result<String, Failure> {
-        self.only_linux("commit")?;
         let reference: Reference = name.parse()?;
         if reference.version.contains(':') {
             return Err("an image cannot be given a digest as its name".into());
@@ -121,7 +162,11 @@ impl Home {
             return Err(format!("{from} is not the image that the container was made from").into());
         }
         let folder = Temporary::new(self)?;
-        if let Some(changes) = self.changes(record, &folder)? {
+        if self.os == Os::Windows {
+            if let Some((scratch, _lock)) = self.ended(record)? {
+                made.note(note, Some(self.keep_changes(scratch, &record.id)?));
+            }
+        } else if let Some(changes) = self.changes(record, &folder)? {
             // The container goes on from its own one.
             let copy = folder.0.join("layer");
             fs::copy(&changes, &copy)?;
@@ -163,6 +208,13 @@ impl Home {
         home.tell("image", "import", &reference.to_string(), []);
         Ok(reference.to_string())
     }
+}
+
+/// Hours, minutes and seconds.
+fn clock(time: Duration) -> String {
+    let seconds = time.as_secs();
+    let (hours, minutes) = (seconds / 3600, seconds / 60 % 60);
+    format!("{hours}:{minutes:02}:{:02}", seconds % 60)
 }
 
 /// Prints how an image was made, the last step first.

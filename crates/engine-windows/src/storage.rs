@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use windows_sys::core::GUID;
 
-use crate::export::write_tar;
+use crate::export::{Change, list_changes, write_tar};
 use crate::timing::mark;
 use crate::win::{Error, check, wide};
 
@@ -211,7 +211,22 @@ impl Scratch {
     /// Writes what changed over the parents to `out`, as the tar of a layer, and deletes the
     /// container's own. `staging` is a directory to use meanwhile, which must not exist. The
     /// container must have ended. Directories of the root called as in `skip` are left out.
-    pub fn export(mut self, staging: &Path, skip: &[&str], out: impl Write) -> Result<(), Error> {
+    pub fn export(self, staging: &Path, skip: &[&str], out: impl Write) -> Result<(), Error> {
+        self.exported(staging, |_| write_tar(staging, skip, out))
+    }
+
+    /// The files that changed over the parents: whether each is new, changed or gone, and its
+    /// path from the root. The same as for [`Scratch::export`] goes for the rest.
+    pub fn changes(self, staging: &Path) -> Result<Vec<(Change, String)>, Error> {
+        self.exported(staging, |parents| list_changes(staging, parents))
+    }
+
+    /// Writes the changes to `staging`, as Windows does, for `then` to do something with them.
+    fn exported<T>(
+        mut self,
+        staging: &Path,
+        then: impl FnOnce(&[PathBuf]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let id = self.path.as_ptr();
         // SAFETY: the path is NUL-terminated and the layer is prepared.
         check("UnprepareLayer", unsafe {
@@ -234,8 +249,8 @@ impl Scratch {
             })
         });
         mark("ExportLayer");
-        let result = exported.and_then(|()| write_tar(staging, skip, out));
-        mark("layer to tar");
+        let result = exported.and_then(|()| then(&paths));
+        mark("changes read");
         std::fs::remove_dir_all(staging)?;
         result
     }
