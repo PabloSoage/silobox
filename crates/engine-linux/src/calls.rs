@@ -423,7 +423,7 @@ impl Facts {
         Self {
             mount: u64::from(tree.mount_of(id)) + 1,
             number: node.number,
-            names: u64::from(node.names - node.held),
+            names: u64::from(node.names - node.held + tree.names_elsewhere(id)),
             mode: node.type_bits() | node.mode,
             user: node.user,
             group: node.group,

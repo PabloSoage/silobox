@@ -59,6 +59,12 @@ jobs:
           if ((sb startup --platform windows) -ne 'on') { throw 'startup' }
           schtasks /run /tn silobox
           foreach ($i in 1..150) { if ((sb ps) -match ' up ') { break }; Start-Sleep -Milliseconds 200 }
+          if (-not ((sb ps) -match ' up ')) {
+            sb ps -a
+            Get-ChildItem C:\ProgramData\silobox\startup.log | Get-Content
+            Get-ScheduledTaskInfo silobox
+            Get-Process silobox -ErrorAction Ignore
+          }
           if ((sb exec on cmd /c 'echo again') -notmatch 'again') { throw 'startup now' }
           sb startup off --platform windows
           if ((sb startup --platform windows) -ne 'off') { throw 'startup off' }

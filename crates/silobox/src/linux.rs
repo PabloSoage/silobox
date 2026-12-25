@@ -261,6 +261,7 @@ impl Session<'_> {
                 ports.push((six, port.container));
             }
         }
+        let alone = self.take_volumes()?;
         let shared = settings.resources.folders.iter();
         let folders = shared.map(|folder| Folder {
             path: folder.host_path.clone().into(),
@@ -268,6 +269,7 @@ impl Session<'_> {
             read_only: folder.read_only,
             // The volumes of silobox start with what the image has there, as with Docker.
             fill: self.home.is_volume(Path::new(&folder.host_path)),
+            alone: alone && self.home.is_volume(Path::new(&folder.host_path)),
         });
         let folders = folders.collect();
         let address = settings.network.then(|| self.take_address()).transpose()?;
@@ -362,6 +364,36 @@ impl Session<'_> {
             code,
             stopped: stopped.load(Ordering::Relaxed) || self.stop_asked(),
         })
+    }
+
+    /// Tells whether nobody else is using the volumes of the container. Whoever had them alone
+    /// is told first.
+    fn take_volumes(&self) -> Result<bool, Failure> {
+        let (id, folders) = {
+            let record = self.record();
+            (record.id.clone(), record.settings.resources.folders.clone())
+        };
+        let is_ours = |path: &str| {
+            self.home.is_volume(Path::new(path)) && folders.iter().any(|f| f.host_path == path)
+        };
+        let is_there = |record: &Record| is_attended(&self.home.container(&record.id));
+        let others: Vec<_> = {
+            let _lock = self.home.lock()?;
+            let mut others = self.home.records()?;
+            others.retain(|r| {
+                let theirs = &r.settings.resources.folders;
+                r.id != id && theirs.iter().any(|f| is_ours(&f.host_path)) && is_there(r)
+            });
+            self.change(|state| state.alone = others.is_empty())?;
+            others
+        };
+        for other in others.iter().filter(|r| r.state.alone) {
+            // It may still be starting. If it ends, it leaves all in the disk.
+            while is_there(other) && !control::share_volumes(&other.id) {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Ok(others.is_empty())
     }
 
     /// Gives the container an address that no other one has. It is always the same one if it can

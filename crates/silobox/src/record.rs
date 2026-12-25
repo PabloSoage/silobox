@@ -115,6 +115,8 @@ pub struct State {
     pub quick: u32,
     /// What the health checks say, if there are any.
     pub health: Option<Health>,
+    /// Whether it began with its volumes for itself, and so has to be told when they are not.
+    pub alone: bool,
     /// Its address in the network.
     pub address: Option<String>,
     /// Why silobox could not run it.

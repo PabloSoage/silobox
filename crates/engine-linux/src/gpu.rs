@@ -539,6 +539,7 @@ pub fn folders() -> Result<Vec<Folder>, String> {
         target,
         read_only: true,
         fill: false,
+        alone: false,
     };
     let mut all = vec![folder(&libraries, LIBRARIES.into())];
     for path in &packages {

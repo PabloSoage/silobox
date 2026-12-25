@@ -32,6 +32,8 @@ enum Question {
     },
     /// What the container uses.
     Usage { answer: String },
+    /// To have its volumes in the disk, as another container is going to use them.
+    Share { answer: String },
     /// The packets that go through its network.
     Capture { answer: String },
 }
@@ -162,6 +164,11 @@ fn answer(from: File) -> Result<(), Failure> {
             let bytes = numbers.map(u64::to_le_bytes).concat();
             send(&mut write_to(&answer)?, END, &bytes)?;
         }
+        Question::Share { answer } => {
+            let mut to = write_to(&answer)?;
+            let done = silobox_engine_linux::share_volumes().is_ok();
+            send(&mut to, if done { END } else { FAILED }, &[])?;
+        }
         Question::Capture { answer } => {
             let mut to = write_to(&answer)?;
             // To say that it has started.
@@ -245,6 +252,20 @@ pub fn usage(id: &str) -> Result<Usage, Failure> {
         processor: Duration::from_nanos(next()),
         memory: next(),
     })
+}
+
+/// Tells a container that its volumes are not only for it from now on, and waits until what it has
+/// done is in them. Returns whether it has answered.
+pub fn share_volumes(id: &str) -> bool {
+    let answer = new_id();
+    let question = Question::Share {
+        answer: answer.clone(),
+    };
+    let Ok((_to, mut mailbox)) = ask(id, &question, &answer) else {
+        return false;
+    };
+    let answer = mailbox.accept().and_then(|mut from| receive(&mut from));
+    answer.is_ok_and(|(kind, _)| kind == END)
 }
 
 /// Something seen in the network: when, and the packet from the header of the network on.

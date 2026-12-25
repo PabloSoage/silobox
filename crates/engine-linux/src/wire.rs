@@ -39,6 +39,8 @@ pub enum Want {
     Look(String),
     /// Something new.
     Make(String, What, Owner),
+    /// A new file, to change it.
+    New(String, Owner),
     /// That something is not there. Tells whether it is a directory.
     Remove(String, bool),
     Rename(String, String),
@@ -90,6 +92,8 @@ pub enum Order {
     Hosts(String, Vec<(String, String)>),
     /// To tell how much memory its files take.
     Used,
+    /// That another container is going to use its volumes.
+    Share,
     /// To give the packets of its network.
     Capture,
 }

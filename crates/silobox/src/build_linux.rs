@@ -56,6 +56,7 @@ pub fn run(file: &Path) -> Result<ExitCode, Failure> {
         target,
         read_only,
         fill: false,
+        alone: false,
     });
     let program = Program {
         arguments: run.arguments,

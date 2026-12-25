@@ -7,6 +7,7 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use crate::Failure;
 use crate::home::{Home, Os};
@@ -17,25 +18,36 @@ use crate::record::{Record, Restart};
 const NAME: &str = "silobox";
 
 impl Home {
-    /// Starts the containers that have to be always running and are not.
+    /// Starts the containers that have to be always running and are not. What Windows needs for
+    /// them may still be starting too, so it is tried for a while. As nobody may be looking, what
+    /// fails is also written in `startup.log`.
     pub fn start_all(&self) -> Result<(), Failure> {
-        let mut failed = false;
-        for record in self.records()? {
-            if !self.is_wanted(&record) {
-                continue;
+        const TIMES: usize = 15;
+        let mut left = self.records()?;
+        left.retain(|record| self.is_wanted(record));
+        let mut errors = String::new();
+        for turn in 0..TIMES {
+            if turn > 0 {
+                std::thread::sleep(Duration::from_secs(2));
             }
-            match self.start(&record) {
-                Ok(()) => print_line(record.title()),
-                Err(error) => {
-                    eprintln!("silobox: {}: {error}", record.title());
-                    failed = true;
+            errors.clear();
+            left.retain(|record| match self.start(record) {
+                Ok(()) => {
+                    print_line(record.title());
+                    false
                 }
+                Err(error) => {
+                    errors += &format!("{}: {error}\n", record.title());
+                    true
+                }
+            });
+            std::fs::write(self.startup_log(), &errors)?;
+            if left.is_empty() {
+                return Ok(());
             }
         }
-        if failed {
-            return Err("not all of them have started".into());
-        }
-        Ok(())
+        eprint!("{errors}");
+        Err("not all of them have started".into())
     }
 
     fn is_wanted(&self, record: &Record) -> bool {

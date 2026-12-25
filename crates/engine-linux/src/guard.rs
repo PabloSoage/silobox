@@ -232,6 +232,11 @@ impl Guard {
                     let make = self.check(&path, true, true);
                     answer!(make.and_then(|()| disk::make(&path, &what, owner)))
                 }
+                Want::New(path, owner) => {
+                    let make = self.check(&path, true, true);
+                    let file = make.and_then(|()| disk::make_file(&path, owner));
+                    answer!(file.and_then(|file| self.give(&file)))
+                }
                 Want::Remove(path, is_directory) => {
                     let remove = self.check(&path, true, true);
                     answer!(remove.and_then(|()| disk::remove(&path, is_directory)))
@@ -522,6 +527,16 @@ pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
     }
 }
 
+/// Tells the container that another one is going to use its volumes. When this returns, all that
+/// it has done is in the disk, and what it does from then on is there at once.
+pub fn share_volumes() -> Result<(), String> {
+    let mut answers = order(Order::Share)?;
+    match wire::receive_all(&mut answers) {
+        Ok(Reply::Done) => Ok(()),
+        _ => Err("the container has ended".into()),
+    }
+}
+
 /// Gives each packet that comes to the container or goes from it to `to`, from the header of the
 /// network on and with its time, until it says that it is enough.
 pub fn capture(mut to: impl FnMut(Duration, &[u8]) -> bool) {
@@ -560,6 +575,8 @@ fn places(folders: &mut [Folder]) -> Result<Vec<Place>, String> {
         let path = disk::real(&folder.path)?;
         let path = path.trim_end_matches('\\').to_owned();
         folder.path = path.clone().into();
+        // With another name that is the same for Windows, it would be known too late.
+        folder.alone = folder.alone && disk::tells_case(&path);
         places.push(Place {
             is_file: std::fs::metadata(&folder.path).is_ok_and(|m| m.is_file()),
             read_only: folder.read_only,

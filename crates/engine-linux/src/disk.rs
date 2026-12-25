@@ -10,6 +10,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -26,12 +27,13 @@ use windows_sys::Wdk::Storage::FileSystem::{
 use windows_sys::Win32::Foundation::{HANDLE, RtlNtStatusToDosError, UNICODE_STRING};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FULL_DIR_INFO,
-    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY,
-    FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
-    FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_EA, FileBasicInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
+    FILE_CASE_SENSITIVE_INFO, FILE_FULL_DIR_INFO, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_READ_ATTRIBUTES, FILE_READ_EA,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_EA, FileBasicInfo,
+    FileCaseSensitiveInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
     ReadDirectoryChangesW, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_NT,
 };
@@ -79,6 +81,9 @@ pub struct Entry {
     pub owner: Owner,
     /// When it was last written, as Windows counts it.
     pub written: i64,
+    /// How many names it has, and what tells it from the other files of its disk.
+    pub names: u32,
+    pub index: u64,
 }
 
 /// The time of Linux, in seconds and nanoseconds, of one of Windows.
@@ -456,6 +461,8 @@ fn entry(directory: &str, name: &str, info: &FILE_FULL_DIR_INFO) -> Option<Entry
         group: 0,
         mode: if read_only { 0o555 } else { ANYONE },
     };
+    let mut written = info.LastWriteTime;
+    let (mut names, mut index) = (1, 0);
     let mut what = if is(FILE_ATTRIBUTE_DIRECTORY) {
         What::Directory
     } else {
@@ -475,12 +482,22 @@ fn entry(directory: &str, name: &str, info: &FILE_FULL_DIR_INFO) -> Option<Entry
         && let Ok(file) = open(&whole(), FILE_READ_EA, FILE_OPEN, 0, &[])
     {
         owner = owner_of(&file, read_only);
+        // If a file has several names, the directory only knows how it was when this one was used.
+        if let What::File(size) = &mut what
+            && let Ok(facts) = facts(&file)
+        {
+            *size = size_of_file(&facts);
+            written = written_of(&facts);
+            (names, index) = (facts.nNumberOfLinks, index_of(&facts));
+        }
     }
     Some(Entry {
         name: name_here(name),
         what,
         owner,
-        written: info.LastWriteTime,
+        written,
+        names,
+        index,
     })
 }
 
@@ -493,6 +510,10 @@ fn facts(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION, Errno> {
 
 fn size_of_file(facts: &BY_HANDLE_FILE_INFORMATION) -> u64 {
     u64::from(facts.nFileSizeHigh) << 32 | u64::from(facts.nFileSizeLow)
+}
+
+fn index_of(facts: &BY_HANDLE_FILE_INFORMATION) -> u64 {
+    u64::from(facts.nFileIndexHigh) << 32 | u64::from(facts.nFileIndexLow)
 }
 
 fn written_of(facts: &BY_HANDLE_FILE_INFORMATION) -> i64 {
@@ -578,6 +599,12 @@ pub fn look(path: &str) -> Result<Entry, Errno> {
         },
         owner: owner_of(&file, is(FILE_ATTRIBUTE_READONLY) && !is_directory),
         written: written_of(&facts),
+        names: if is_directory {
+            1
+        } else {
+            facts.nNumberOfLinks
+        },
+        index: index_of(&facts),
     })
 }
 
@@ -590,9 +617,10 @@ pub fn to_read(path: &str) -> Result<File, Errno> {
     open(path, FILE_GENERIC_READ, FILE_OPEN, options, &[])
 }
 
-/// Part of a file. What is past its end is not there.
-pub fn read(path: &str, start: u64, size: usize) -> Result<Vec<u8>, Errno> {
+/// Part of a file, and the size of all of it. What is past its end is not there.
+pub fn read(path: &str, start: u64, size: usize) -> Result<(Vec<u8>, u64), Errno> {
     let file = to_read(path)?;
+    let whole = file.metadata().map_err(|e| from_windows(&e))?.len();
     let mut buffer = vec![0; size];
     let mut done = 0;
     while done < size {
@@ -603,7 +631,7 @@ pub fn read(path: &str, start: u64, size: usize) -> Result<Vec<u8>, Errno> {
         }
     }
     buffer.truncate(done);
-    Ok(buffer)
+    Ok((buffer, whole))
 }
 
 /// Opens a file to read and run it.
@@ -677,6 +705,58 @@ pub fn make(path: &str, what: &What, owner: Owner) -> Result<(), Errno> {
         return Err(Errno::PERM);
     }
     Ok(())
+}
+
+/// Makes a file that is not there yet, and leaves it open to change it.
+pub fn make_file(path: &str, owner: Owner) -> Result<File, Errno> {
+    if wire::asks() {
+        return wire::ask_file(&Want::New(path.into(), owner));
+    }
+    let access = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_WRITE_EA;
+    let make = |list: &[u8]| open(path, access, FILE_CREATE, FILE_NON_DIRECTORY_FILE, list);
+    match make(&attributes(owner, FILE)) {
+        // As in `make`.
+        Err(Errno::IO | Errno::INVAL) => make(&[]),
+        other => other,
+    }
+}
+
+/// Makes an empty directory tell `a` from `A`, as in Linux, and so what is made in it. Returns
+/// whether it does.
+pub fn tells_case(path: &str) -> bool {
+    let ask = |access| open(path, access, FILE_OPEN, FILE_DIRECTORY_FILE, &[]);
+    let size = size_of::<FILE_CASE_SENSITIVE_INFO>() as u32;
+    let mut info = FILE_CASE_SENSITIVE_INFO::default();
+    if let Ok(directory) = ask(FILE_READ_ATTRIBUTES) {
+        let handle = directory.as_raw_handle();
+        // SAFETY: the structure is the one of its class.
+        let known = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileCaseSensitiveInfo,
+                (&raw mut info).cast(),
+                size,
+            )
+        };
+        if known != 0 && info.Flags & 1 != 0 {
+            return true;
+        }
+    }
+    info.Flags = 1;
+    // Fails if there is something in it, or if the disk does not know how.
+    ask(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE).is_ok_and(|directory| {
+        let handle = directory.as_raw_handle();
+        // SAFETY: as before.
+        let done = unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FileCaseSensitiveInfo,
+                (&raw const info).cast(),
+                size,
+            )
+        };
+        done != 0
+    })
 }
 
 /// What to change in a file.
@@ -762,6 +842,10 @@ pub fn remove(path: &str, is_directory: bool) -> Result<(), Errno> {
     if wire::asks() {
         return wire::ask(&Want::Remove(path.into(), is_directory));
     }
+    insist(|| remove_now(path, is_directory))
+}
+
+fn remove_now(path: &str, is_directory: bool) -> Result<(), Errno> {
     let kind = if is_directory {
         FILE_DIRECTORY_FILE
     } else {
@@ -779,11 +863,30 @@ pub fn remove(path: &str, is_directory: bool) -> Result<(), Errno> {
     set(&file, &ways)
 }
 
+/// Does something that Windows refuses while another program, as an antivirus, has a file open, or
+/// one that is inside. They have them for an instant, and Linux would not mind.
+fn insist(f: impl Fn() -> Result<(), Errno>) -> Result<(), Errno> {
+    let mut wait = Duration::from_micros(500);
+    loop {
+        match f() {
+            Err(Errno::ACCES | Errno::BUSY) if wait < Duration::from_millis(500) => {
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Gives something another name, in the place of what had it.
 pub fn rename(from: &str, to: &str) -> Result<(), Errno> {
     if wire::asks() {
         return wire::ask(&Want::Rename(from.into(), to.into()));
     }
+    insist(|| rename_now(from, to))
+}
+
+fn rename_now(from: &str, to: &str) -> Result<(), Errno> {
     let file = open(from, DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, &[])?;
     let (directory, name) = place(to)?;
     let how = FILE_RENAME_REPLACE_IF_EXISTS
@@ -1094,7 +1197,7 @@ mod tests {
         let file = to_change(&at("a:1")).unwrap();
         let left = change(&file, FILE, &changes).unwrap();
         assert_eq!(left, (4, ticks((1000, 500))));
-        assert_eq!(read(&at("a:1"), 0, 10).unwrap(), b"\0xy\0");
+        assert_eq!(read(&at("a:1"), 0, 10).unwrap(), (b"\0xy\0".to_vec(), 4));
         let mut all = list(&directory).unwrap();
         all.sort_by(|a, b| a.name.cmp(&b.name));
         let names: Vec<_> = all.iter().map(|e| (&*e.name, &e.what)).collect();

@@ -147,6 +147,14 @@ fn obey(mut orders: File) {
                     std::thread::spawn(move || capture(answers));
                 }
             }
+            Order::Share => {
+                std::thread::spawn(move || {
+                    folders::share();
+                    if let Some(mut answers) = answers {
+                        let _ = wire::send(&mut answers, &Reply::Done);
+                    }
+                });
+            }
             Order::Stop(signal) => host::stop(signal),
             Order::Signal(number, signal) => host::signal(number, signal),
             Order::Resize(number, size) => host::resize(number, size),

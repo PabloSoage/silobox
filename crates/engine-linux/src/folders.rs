@@ -112,6 +112,10 @@ pub struct Host {
     mount: u32,
     /// The directories where it is, with its name in each. None for the folder itself.
     at: Vec<(Id, String)>,
+    /// How many more names it has in the disk, in directories that nobody has looked at yet.
+    elsewhere: u32,
+    /// Whether it is not in the disk yet, as it is new. It has to be written.
+    missing: bool,
     /// For directories: whether their entries are here.
     known: bool,
     /// For files: what is here, and what of it the disk does not have.
@@ -144,6 +148,8 @@ struct Mount {
     read_only: bool,
     /// Where it is in the container.
     target: String,
+    /// Whether what is new can get to the disk a little later, as nobody else looks at it.
+    alone: bool,
 }
 
 /// Something to ask the disk.
@@ -166,6 +172,10 @@ pub enum Ask {
     /// To write all that a file has, and wait until the disk has it.
     Sync(Id),
     SyncAll,
+    /// To have in the disk something new.
+    Settle(Id),
+    /// The same with what is new in a directory.
+    SettleIn(Id),
 }
 
 impl Ask {
@@ -220,6 +230,9 @@ pub struct Folders {
     /// Which processes of Windows have the files that are in each place: the handle of the process,
     /// and the one that it has.
     given: Vec<(u64, usize, u64)>,
+    /// The files with several names: by their folder and what tells them apart in the disk, their
+    /// place and their number.
+    several: BTreeMap<(u32, u64), (Id, u64)>,
     /// The event of the thread that sends to write, if it has nothing to do.
     writer: Option<usize>,
     /// How many bytes of files are in memory, and how many there may be.
@@ -250,10 +263,10 @@ impl Folders {
         self.mounts.iter().map(|m| (&*m.target, !m.read_only))
     }
 
-    /// Whether somebody is about to say here that this path has changed.
+    /// Whether somebody is about to say here that this path has changed, or something above it.
     fn expects(&self, path: &str) -> bool {
         let mut waiting = self.asks.values().filter(|a| !a.refused);
-        waiting.any(|asked| asked.ask.changes().contains(&path))
+        waiting.any(|asked| asked.ask.changes().iter().any(|p| is_in(path, p)))
     }
 
     /// Whether this path is changing: the disk may have it, or something above it, with a name
@@ -261,6 +274,22 @@ impl Folders {
     fn moves(&self, path: &str) -> bool {
         let mut going = self.asks.values().filter(|a| a.started && !a.refused);
         going.any(|asked| asked.ask.changes().iter().any(|p| is_in(path, p)))
+    }
+
+    /// Whether somebody else is changing the names that this would change, or what is above or
+    /// under them.
+    fn crosses(&self, ask: &Ask) -> bool {
+        let own = ask.changes();
+        !own.is_empty()
+            && self
+                .asks
+                .values()
+                .filter(|a| a.started && !a.refused)
+                .any(|other| {
+                    let theirs = other.ask.changes();
+                    let cross = |a: &str| theirs.iter().any(|b| is_in(a, b) || is_in(b, a));
+                    own.iter().any(|a| cross(a))
+                })
     }
 
     /// Forgets what a process that has ended was waiting for. What it did in the disk has to be
@@ -313,6 +342,19 @@ impl Tree {
         }
         *self.asked.borrow_mut() = Some(ask);
         Err(Errno::HOST)
+    }
+
+    /// Whether the disk has already done something in this call. Then it only has to be said here,
+    /// and asking for anything else before would let others see it half done.
+    fn is_done(&self, ask: &Ask) -> bool {
+        let number = number_of(ask);
+        let mut known = self.answers.0.iter().flatten();
+        known.any(|a| a.0 == number && a.1.is_ok())
+    }
+
+    /// How many names something has in directories that nobody has looked at yet.
+    pub fn names_elsewhere(&self, id: Id) -> u32 {
+        self.node(id).host.as_ref().map_or(0, |h| h.elsewhere)
     }
 
     /// Where something is in the disk.
@@ -544,17 +586,43 @@ impl Tree {
             Kind::Link(to) => What::Link(to.clone()),
             _ => return Ok(None),
         };
-        self.ask(Ask::Make(
-            self.there_in(directory, name)?,
-            what,
-            owner(node),
-        ))?;
+        let missing = self.folders.mounts[above.mount as usize].alone;
+        if !missing {
+            self.settled(directory)?;
+            self.ask(Ask::Make(
+                self.there_in(directory, name)?,
+                what,
+                owner(node),
+            ))?;
+        }
         Ok(Some(Box::new(Host {
             mount: above.mount,
             at: vec![(directory, disk::name_there(name))],
             known: true,
+            missing,
             ..Host::default()
         })))
+    }
+
+    /// To be called after adding what [`Tree::make_there`] has not made.
+    pub fn made(&mut self, id: Id) {
+        if self.node(id).host.as_ref().is_some_and(|h| h.missing) {
+            self.restyled(id);
+        }
+    }
+
+    /// Whether something is not in the disk, nor on its way.
+    fn is_only_here(&self, id: Id) -> bool {
+        let host = self.node(id).host.as_ref();
+        host.is_some_and(|h| h.missing && !h.writing)
+    }
+
+    /// Makes sure that something new is in the disk.
+    fn settled(&self, id: Id) -> Result<(), Errno> {
+        if self.node(id).host.as_ref().is_some_and(|h| h.missing) {
+            self.ask(Ask::Settle(id))?;
+        }
+        Ok(())
     }
 
     /// Gives something another name in the disk too.
@@ -565,6 +633,8 @@ impl Tree {
             (None, None) => Ok(()),
             (Some(to), Some(from)) if to.mount == from.mount && !from.at.is_empty() => {
                 self.may_change(directory)?;
+                self.settled(id)?;
+                self.settled(directory)?;
                 self.ask(Ask::Name(self.there(id)?, self.there_in(directory, name)?))?;
                 let place = (directory, disk::name_there(name));
                 if let Some(host) = &mut self.node_mut(id).host {
@@ -604,14 +674,33 @@ impl Tree {
         }
     }
 
+    /// Before a file loses a name, makes sure that the disk has all of it if there are more names,
+    /// that are not known here.
+    fn written_for_others(&self, id: Id) -> Result<(), Errno> {
+        if let Some(host) = &self.node(id).host
+            && host.elsewhere > 0
+            && (host.queued || host.writing)
+        {
+            self.ask(Ask::Settle(id))?;
+        }
+        Ok(())
+    }
+
     /// Takes something away from the disk, before doing it here.
     pub fn remove_there(&self, directory: Id, name: &str, id: Id) -> Result<(), Errno> {
         self.may_change(directory)?;
-        self.ready_to_go(id)?;
+        if self.is_only_here(id) {
+            return Ok(());
+        }
         if self.node(id).host.is_some() {
             let is_directory = matches!(self.node(id).kind, Kind::Directory(..));
-            let path = self.there_in(directory, name)?;
-            match self.ask(Ask::Remove(path, is_directory)) {
+            let ask = Ask::Remove(self.there_in(directory, name)?, is_directory);
+            if !self.is_done(&ask) {
+                self.written_for_others(id)?;
+                self.settled(id)?;
+                self.ready_to_go(id)?;
+            }
+            match self.ask(ask) {
                 // Windows was quicker.
                 Err(Errno::NOENT) => {}
                 other => drop(other?),
@@ -631,13 +720,33 @@ impl Tree {
         if node.host.as_ref().is_some_and(|h| h.at.is_empty()) {
             return Err(Errno::BUSY);
         }
-        if let Some(&old) = self.entries(to.0)?.get(to.1) {
+        let old = self.entries(to.0)?.get(to.1).copied();
+        if self.is_only_here(id) && old.is_none_or(|old| self.is_only_here(old)) {
+            return Ok(());
+        }
+        if node.host.is_none() {
+            return Ok(());
+        }
+        let ask = Ask::Rename(self.there_in(from.0, from.1)?, self.there_in(to.0, to.1)?);
+        if self.is_done(&ask) {
+            return Ok(());
+        }
+        // The disk has one of them, so it has to see it: what was there is not lost until the new
+        // one is whole, and nobody finds it empty.
+        if let Some(host) = &node.host
+            && (host.missing || host.queued && matches!(node.kind, Kind::File(_)))
+        {
+            self.ask(Ask::Settle(id))?;
+        }
+        self.settled(to.0)?;
+        if let Some(old) = old {
+            if !self.is_only_here(old) || matches!(self.node(old).kind, Kind::Directory(..)) {
+                self.settled(old)?;
+            }
+            self.written_for_others(old)?;
             self.ready_to_go(old)?;
         }
-        if node.host.is_some() {
-            let (from, to) = (self.there_in(from.0, from.1)?, self.there_in(to.0, to.1)?);
-            self.ask(Ask::Rename(from, to))?;
-        }
+        self.ask(ask)?;
         Ok(())
     }
 
@@ -664,6 +773,9 @@ impl Tree {
     pub fn sync(&self, id: Id) -> Result<u64, Errno> {
         match &self.node(id).host {
             Some(_) if matches!(self.node(id).kind, Kind::File(_)) => self.ask(Ask::Sync(id)),
+            Some(host) if self.folders.mounts[host.mount as usize].alone => {
+                self.ask(Ask::SettleIn(id))
+            }
             _ => Ok(0),
         }
     }
@@ -678,6 +790,20 @@ impl Tree {
 
     /// Puts here something that has been found in the disk.
     fn found(&mut self, directory: Id, mount: u32, entry: &Entry) {
+        let key = (mount, entry.index);
+        if entry.names > 1
+            && let Some(&(id, number)) = self.folders.several.get(&key)
+            && self.node(id).number == number
+            && self.node(id).host.is_some()
+            && self.name(directory, &entry.name, id).is_ok()
+        {
+            // Another name of one that is here.
+            self.arrive(directory, &entry.name, id);
+            if let Some(host) = &mut self.node_mut(id).host {
+                host.elsewhere = host.elsewhere.saturating_sub(1);
+            }
+            return;
+        }
         let (kind, size) = match &entry.what {
             What::File(size) => (Kind::File(Data::away(*size)), *size),
             What::Directory => (self.directory(directory), 0),
@@ -691,11 +817,16 @@ impl Tree {
                 mount,
                 at: vec![(directory, disk::name_there(&entry.name))],
                 seen: (size, entry.written),
+                elsewhere: entry.names.saturating_sub(1),
                 ..Host::default()
             })),
             ..Node::new(kind, entry.owner.mode)
         };
-        self.put_found(directory, &entry.name, node);
+        let id = self.put_found(directory, &entry.name, node);
+        if entry.names > 1 {
+            let number = self.node(id).number;
+            self.folders.several.insert(key, (id, number));
+        }
     }
 
     /// The same, for something that somebody has just made in Windows.
@@ -719,6 +850,7 @@ impl Tree {
         if host.queued || host.writing || host.mapped {
             return;
         }
+        host.elsewhere = entry.names.saturating_sub(host.at.len() as u32);
         let size = match entry.what {
             What::File(size) => size,
             _ => 0,
@@ -754,7 +886,8 @@ impl Tree {
                 Data::Away(_) => continue,
                 _ => false,
             };
-            let used = shared || host.queued || host.writing || host.mapped || id == but;
+            let used =
+                shared || host.missing || host.queued || host.writing || host.mapped || id == but;
             if used {
                 left += data.size();
             } else {
@@ -811,7 +944,8 @@ fn can_be_there(node: &Node) -> bool {
         }
         _ => false,
     };
-    let changes = host.kept || host.queued || host.writing || host.mapped || host.resized;
+    let changes =
+        host.missing || host.kept || host.queued || host.writing || host.mapped || host.resized;
     is_free && !changes && data.size() >= LARGE
 }
 
@@ -1032,6 +1166,10 @@ impl Asking {
                 Err(event) => unsafe { WaitForSingleObject(shared::event(event), INFINITE) },
             };
         };
+        if answer == Err(Errno::HOST) {
+            // It has to be asked again.
+            return;
+        }
         let all = &mut self.answers.0;
         // One that is asked again takes the place of the old one.
         let old = all.iter().position(|a| a.is_some_and(|a| a.0 == number));
@@ -1053,14 +1191,35 @@ pub fn settle<T>(mut f: impl FnMut(&mut Kernel) -> Result<T, Errno>) -> Result<T
 
 /// Answers something that has been asked.
 fn serve(ticket: u64) {
-    let ask = kernel(|k| {
-        let asked = k.tree.folders.asks.get_mut(&ticket)?;
-        // From now on nobody begins to use those names.
-        asked.started = true;
-        Some(shared::privately(|| asked.ask.clone()))
-    });
-    let Some(ask) = ask else {
-        return;
+    let mut waited = false;
+    let ask = loop {
+        let ask = kernel(|k| {
+            let folders = &mut k.tree.folders;
+            let ask = &folders.asks.get(&ticket)?.ask;
+            if folders.crosses(ask) {
+                return Some(None);
+            }
+            let ask = shared::privately(|| ask.clone());
+            if let Some(asked) = folders.asks.get_mut(&ticket) {
+                if waited {
+                    // Its paths may be others now.
+                    asked.answer = Some(Err(Errno::HOST));
+                    shared::wake(asked.event);
+                    return None;
+                }
+                // From now on nobody begins to use those names.
+                asked.started = true;
+            }
+            Some(Some(ask))
+        });
+        match ask {
+            None => return,
+            Some(Some(ask)) => break ask,
+            Some(None) => {
+                waited = true;
+                wait_for_some();
+            }
+        }
     };
     let changes: Vec<String> = ask.changes().into_iter().map(str::to_owned).collect();
     let process = kernel(|k| {
@@ -1159,7 +1318,11 @@ fn look(ask: Ask, process: Option<u32>) -> Result<u64, Errno> {
             }
             while start < end {
                 let part = (end - start).min(LARGEST) as usize;
-                let mut bytes = with_path(id, |path| disk::read(path, start, part))?;
+                let (mut bytes, whole) = with_path(id, |path| disk::read(path, start, part))?;
+                if whole != size && is_other(id, size)? {
+                    // Whoever wants it asks again.
+                    return Ok(0);
+                }
                 // It may be shorter by now. Whoever watches it will tell.
                 bytes.resize(part, 0);
                 kernel(|k| k.tree.load(id, size, start, start + part as u64, &bytes))?;
@@ -1176,11 +1339,32 @@ fn look(ask: Ask, process: Option<u32>) -> Result<u64, Errno> {
             let number = kernel(|k| k.tree.node(id).number);
             write(id, number, true).map(|()| 0)
         }
+        Ask::Settle(id) => {
+            let number = kernel(|k| k.tree.node(id).number);
+            write_so(id, number, Hurry::Waits).map(|()| 0)
+        }
+        Ask::SettleIn(id) => {
+            let all = kernel(|k| {
+                let inside = k.tree.entries_as_they_are(id).into_iter().flatten();
+                let all = std::iter::once(id).chain(inside.map(|(_, &id)| id));
+                let new = |&id: &Id| k.tree.node(id).host.as_ref().is_some_and(|h| h.missing);
+                let all = all.filter(new).map(|id| (id, k.tree.node(id).number));
+                shared::privately(|| all.collect::<Vec<_>>())
+            });
+            for (id, number) in all {
+                write_so(id, number, Hurry::Waits)?;
+            }
+            Ok(0)
+        }
         Ask::SyncAll => {
             let all = kernel(|k| {
-                let folders = &k.tree.folders;
-                let all = folders.dirty.iter().chain(&folders.mapped);
-                shared::privately(|| all.copied().collect::<Vec<_>>())
+                let tree = &k.tree;
+                let left = |id: &Id| {
+                    let host = tree.node(*id).host.as_ref();
+                    host.is_some_and(|h| h.queued || h.writing || h.mapped || h.missing)
+                };
+                let all = (0..tree.count()).filter(left);
+                shared::privately(|| all.map(|id| (id, tree.node(id).number)).collect::<Vec<_>>())
             });
             for (id, number) in all {
                 write(id, number, true)?;
@@ -1188,6 +1372,19 @@ fn look(ask: Ask, process: Option<u32>) -> Result<u64, Errno> {
             Ok(0)
         }
     }
+}
+
+/// Looks at a file that does not have in the disk the size that it has here, as directories do not
+/// always know it. Returns whether it has another one here now.
+fn is_other(id: Id, size: u64) -> Result<bool, Errno> {
+    let entry = with_path(id, disk::look)?;
+    Ok(kernel(|k| {
+        k.tree.renew(id, &entry);
+        match &k.tree.node(id).kind {
+            Kind::File(data) => data.size() != size,
+            _ => true,
+        }
+    }))
 }
 
 /// Files by their path, and when each was last used.
@@ -1267,6 +1464,8 @@ fn let_go(path: &str) {
 /// What has to be written of a file.
 struct Plan {
     path: String,
+    /// What to make first, if it is new.
+    new: Option<(What, Owner)>,
     /// While the disk is being changed.
     using: Option<Use>,
     kind: u32,
@@ -1279,14 +1478,28 @@ struct Plan {
     written: Option<i64>,
 }
 
+/// How to write something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hurry {
+    /// Without waiting for others. It may be left for later.
+    None,
+    /// It is in the disk when this ends.
+    Waits,
+    /// And it is there even if the computer is turned off.
+    Lasts,
+}
+
 enum Next {
     Nothing,
+    /// The directory where it goes is not there.
+    First(Id, u64),
     /// Another thread is writing it.
     Later,
     Write(Plan),
 }
 
-fn plan(tree: &mut Tree, id: Id, number: u64, lasts: bool) -> Next {
+fn plan(tree: &mut Tree, id: Id, number: u64, hurry: Hurry) -> Next {
+    let lasts = hurry == Hurry::Lasts;
     if tree.node(id).number != number {
         return Next::Nothing;
     }
@@ -1295,7 +1508,7 @@ fn plan(tree: &mut Tree, id: Id, number: u64, lasts: bool) -> Next {
         Err(_) => return Next::Nothing,
     };
     if tree.folders.moves(&path) {
-        if lasts {
+        if hurry != Hurry::None {
             return Next::Later;
         }
         // This thread may be needed for something else.
@@ -1308,6 +1521,20 @@ fn plan(tree: &mut Tree, id: Id, number: u64, lasts: bool) -> Next {
         }
         return Next::Nothing;
     }
+    // The highest one that is not there.
+    let (mut first, mut above) = (None, id);
+    while let Some(host) = &tree.node(above).host
+        && let Some(&(directory, _)) = host.at.first()
+        && let Some(theirs) = &tree.node(directory).host
+    {
+        if theirs.missing {
+            first = Some(directory);
+        }
+        above = directory;
+    }
+    if let Some(first) = first {
+        return Next::First(first, tree.node(first).number);
+    }
     let node = tree.node_mut(id);
     let (own, changed) = (owner(node), node.changed);
     let Some(host) = &mut node.host else {
@@ -1319,6 +1546,7 @@ fn plan(tree: &mut Tree, id: Id, number: u64, lasts: bool) -> Next {
     host.queued = false;
     let mut plan = Plan {
         path,
+        new: None,
         using: None,
         kind: match node.kind {
             Kind::Directory(..) => disk::DIRECTORY,
@@ -1347,7 +1575,17 @@ fn plan(tree: &mut Tree, id: Id, number: u64, lasts: bool) -> Next {
             _ => {}
         }
     }
+    if host.missing {
+        plan.owner = None;
+        let what = match &node.kind {
+            Kind::Directory(..) => What::Directory,
+            Kind::Link(to) => What::Link(shared::privately(|| to.clone())),
+            _ => What::File(0),
+        };
+        plan.new = Some((what, own));
+    }
     let nothing = plan.size.is_none() && plan.parts.is_empty() && plan.owner.is_none();
+    let nothing = nothing && plan.new.is_none();
     if nothing && !lasts {
         return Next::Nothing;
     }
@@ -1357,6 +1595,9 @@ fn plan(tree: &mut Tree, id: Id, number: u64, lasts: bool) -> Next {
 }
 
 fn open_to_change(plan: &Plan, lasts: bool) -> Result<Arc<File>, Errno> {
+    if let Some((_, owner)) = plan.new {
+        return Ok(Arc::new(disk::make_file(&plan.path, owner)?));
+    }
     let known = open_files(|all| {
         let (file, used) = all.get_mut(&plan.path)?;
         *used = Instant::now();
@@ -1375,8 +1616,15 @@ fn open_to_change(plan: &Plan, lasts: bool) -> Result<Arc<File>, Errno> {
 
 /// Writes what the disk does not have of a file.
 fn write(id: Id, number: u64, lasts: bool) -> Result<(), Errno> {
+    let hurry = if lasts { Hurry::Lasts } else { Hurry::None };
+    write_so(id, number, hurry)
+}
+
+fn write_so(id: Id, number: u64, hurry: Hurry) -> Result<(), Errno> {
+    let lasts = hurry == Hurry::Lasts;
     let mut plan = loop {
-        match kernel(|k| plan(&mut k.tree, id, number, lasts)) {
+        match kernel(|k| plan(&mut k.tree, id, number, hurry)) {
+            Next::First(above, number) => write_so(above, number, Hurry::Waits)?,
             Next::Nothing => return Ok(()),
             Next::Later => wait_for_some(),
             Next::Write(plan) => break plan,
@@ -1398,7 +1646,11 @@ fn write(id: Id, number: u64, lasts: bool) -> Result<(), Errno> {
         // Windows does not make a file smaller while it is in memory.
         let_files_go(false);
     }
-    let result = if plan.kind != disk::FILE {
+    let result = if let Some((what, owner)) = &plan.new
+        && plan.kind != disk::FILE
+    {
+        disk::make(&plan.path, what, *owner).map(|()| (0, 0))
+    } else if plan.kind != disk::FILE {
         disk::change_other(&plan.path, plan.kind, plan.owner, plan.written)
     } else {
         open_to_change(&plan, lasts).and_then(|file| disk::change(&file, disk::FILE, &changes))
@@ -1441,6 +1693,7 @@ fn write(id: Id, number: u64, lasts: bool) -> Result<(), Errno> {
             }
         };
         host.seen = seen;
+        host.missing = false;
         Ok(())
     });
     USED.1.notify_all();
@@ -1555,7 +1808,7 @@ pub fn finish() {
     kernel(|k| {
         for id in 0..k.tree.count() {
             let host = k.tree.node(id).host.as_ref();
-            if host.is_some_and(|h| h.untimed) {
+            if host.is_some_and(|h| h.untimed || h.missing && !h.queued) {
                 k.tree.restyled(id);
             }
         }
@@ -1595,6 +1848,33 @@ pub fn finish() {
             }
         });
     }
+}
+
+/// From now on others can use the volumes: what is new goes to the disk at once.
+pub fn share() {
+    kernel(|k| {
+        for mount in &mut k.tree.folders.mounts {
+            mount.alone = false;
+        }
+    });
+    loop {
+        let all = kernel(|k| {
+            let tree = &k.tree;
+            let new = |id: &Id| tree.node(*id).host.as_ref().is_some_and(|h| h.missing);
+            let all = (0..tree.count())
+                .filter(new)
+                .map(|id| (id, tree.node(id).number));
+            shared::privately(|| all.collect::<Vec<_>>())
+        });
+        // What cannot be written has been told.
+        let failed = all
+            .iter()
+            .filter(|(id, n)| write_so(*id, *n, Hurry::Waits).is_err());
+        if failed.count() == all.len() {
+            break;
+        }
+    }
+    let _ = look(Ask::SyncAll, None);
 }
 
 /// Looks at what Windows has changed, at these paths from a folder. With nothing, at all.
@@ -1662,7 +1942,7 @@ fn place(tree: &Tree, mount: usize, path: &str) -> Option<(Id, String, Option<Id
         if parts.peek().is_none() {
             let only_here = next.is_some_and(|id| {
                 let host = tree.node(id).host.as_ref();
-                host.is_none_or(|h| h.at.is_empty())
+                host.is_none_or(|h| h.at.is_empty() || h.missing)
             });
             return (!only_here).then_some((at, part, next));
         }
@@ -1758,6 +2038,8 @@ pub struct Folder {
     pub read_only: bool,
     /// Whether it gets what the image has in its place, if there is nothing in it.
     pub fill: bool,
+    /// Whether nobody else uses it, and so what is new can get to the disk a little later.
+    pub alone: bool,
 }
 
 /// Copies to the disk what the image has in a directory.
@@ -1879,6 +2161,7 @@ pub fn mount(folders: &[Folder]) -> Result<(), String> {
                 path: path.clone(),
                 read_only: folder.read_only,
                 target: target.to_owned(),
+                alone: folder.alone,
             });
         });
         let name = is_file.then(|| path[watched.len() + 1..].to_owned());

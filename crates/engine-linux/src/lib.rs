@@ -63,7 +63,9 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, INFINITE, WaitForSingleObject};
 
 pub use folders::Folder;
-pub use guard::{Setup, Started, Streams, capture, exec, run, set_hosts, signal, stop, usage};
+pub use guard::{
+    Setup, Started, Streams, capture, exec, run, set_hosts, share_volumes, signal, stop, usage,
+};
 pub use image::{Image, Kind as ImageKind, Layer, Tag, unpack};
 pub use pack::pack;
 

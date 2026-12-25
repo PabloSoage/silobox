@@ -630,6 +630,7 @@ impl Tree {
         node.host = self.make_there(directory, name, &node)?;
         let id = self.put_node(node);
         self.name(directory, name, id)?;
+        self.made(id);
         self.tell_entry(directory, name, id, notify::CREATE);
         Ok(id)
     }

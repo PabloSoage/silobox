@@ -275,6 +275,11 @@ impl Home {
         self.root.join("containers").join(id)
     }
 
+    /// What has not started with Windows, and why.
+    pub fn startup_log(&self) -> PathBuf {
+        self.root.join("startup.log")
+    }
+
     /// Where the result of the build step with this key is noted, or would be.
     pub fn cached(&self, key: &Digest) -> PathBuf {
         self.root.join("cache").join(key.hex())
