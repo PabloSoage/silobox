@@ -37,7 +37,7 @@ use crate::kernel::Kernel;
 use crate::notify;
 use crate::processes::{self, me};
 use crate::shared::{self, kernel};
-use crate::tree::{Id, Kind, Node, Tree};
+use crate::tree::{Id, Kind, Node, ROOT, Tree};
 
 /// Threads that look at the disk.
 const THREADS: usize = 8;
@@ -2092,6 +2092,21 @@ pub fn mount(folders: &[Folder]) -> Result<(), String> {
     let mut folders: Vec<_> = folders.iter().collect();
     // The ones that are inside others have to come later.
     folders.sort_by_key(|f| f.target.split('/').filter(|p| !p.is_empty()).count());
+    // And they get what the image has there, which the others may hide.
+    let mut filled = BTreeMap::new();
+    for (i, folder) in folders.iter().enumerate().filter(|(_, f)| f.fill) {
+        let bad = |e: Errno| format!("{}: {e:?}", folder.target);
+        let path = disk::real(&folder.path)?;
+        let path = path.trim_end_matches('\\');
+        if disk::list(path).is_ok_and(|all| all.is_empty())
+            && let Ok(old) = settle(|k| k.tree.find(ROOT, &folder.target, true))
+        {
+            fill(old, path).map_err(bad)?;
+            let own = kernel(|k| owner(k.tree.node(old)));
+            disk::change_other(path, disk::DIRECTORY, Some(own), None).map_err(bad)?;
+            filled.insert(i, own);
+        }
+    }
     for (i, folder) in folders.iter().enumerate() {
         let bad = |e: Errno| format!("{}: {e:?}", folder.target);
         let path = disk::real(&folder.path)?;
@@ -2114,16 +2129,7 @@ pub fn mount(folders: &[Folder]) -> Result<(), String> {
             Ok((directory, old))
         })
         .map_err(bad)?;
-        let mut own = entry.owner;
-        if folder.fill
-            && !is_file
-            && let Some(old) = old
-            && disk::list(&path).is_ok_and(|all| all.is_empty())
-        {
-            fill(old, &path).map_err(bad)?;
-            own = kernel(|k| owner(k.tree.node(old)));
-            disk::change_other(&path, disk::DIRECTORY, Some(own), None).map_err(bad)?;
-        }
+        let own = filled.get(&i).copied().unwrap_or(entry.owner);
         let watched = if is_file {
             path.rsplit_once('\\').map_or("", |p| p.0).to_owned()
         } else {

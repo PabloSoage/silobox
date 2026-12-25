@@ -108,6 +108,11 @@ configs:
     $names = 'mkdir -p /v/a; for i in $(seq 3000); do echo $i > /v/a/.t$i; mv /v/a/.t$i /v/a/f$i; done; mv /v/a /v/b'
     Test 'names changed in a hurry' '^$' ((sb run --rm -v test-names:/v alpine sh -c $names) -join "`n")
     Test 'nothing is lost' '^4501500 3000$' (sb run --rm -v test-names:/v alpine sh -c 'cat /v/b/f* | awk "{s+=\$1} END {print s, NR}"')
+    # A volume in another folder gets what the image has there, although the folder hides it.
+    New-Item -ItemType Directory -Force "$folder\outer" | Out-Null
+    $inner = 'ls /etc/apk | grep -c repositories; ls /etc | wc -l'
+    Test 'a volume in a folder' '^1 1$' ((sb run --rm -v "$folder\outer:/etc" -v /etc/apk alpine sh -c $inner) -join ' ')
+
     # Names of the same file, and a volume that a second container begins to use.
     $two = 'cd /v; mkdir c; echo one > c/x; ln c/x b/y; ln c/x z; mv z c/w; echo two >> b/y; rm c/x; stat -c %h c/w'
     Test 'several names' '^2$' (sb run --rm -v test-names:/v alpine sh -c $two)
