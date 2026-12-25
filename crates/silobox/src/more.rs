@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use silobox_engine_linux::{Change, Image};
-use silobox_engine_windows::{self as files, Scratch, System};
+use silobox_engine_windows::{self as files, Resources, Scratch, System};
 use silobox_oci::Reference;
 
 use crate::build_linux::Temporary;
@@ -20,7 +20,51 @@ use crate::quote;
 use crate::record::Record;
 use crate::{Failure, describe, unzip};
 
+/// A container of a Windows image that had ended, started without its program so that others can
+/// be run in it. It ends again when dropped.
+pub struct Visit {
+    system: System,
+    _scratch: Scratch,
+    /// Last, so that nobody takes the rest for abandoned.
+    _lock: File,
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        // In order, so that all that was written reaches the disk.
+        if let Err(e) = self.system.shut_down(Duration::from_secs(120)) {
+            eprintln!("silobox: cleaning up: {e}");
+        }
+    }
+}
+
 impl Home {
+    /// Starts a container that does not run, with its folders but without its program or network.
+    pub fn visit(&self, record: &Record) -> Result<Visit, Failure> {
+        let (scratch, lock) = match self.ended(record)? {
+            Some(both) => both,
+            None => {
+                let path = self.container(&record.id);
+                let lock = lock_container(&path)?;
+                let mut scratch = Scratch::create(&path, &record.layers)?;
+                scratch.keep();
+                (scratch, lock)
+            }
+        };
+        let resources = Resources {
+            folders: record.settings.resources.folders.clone(),
+            ..Resources::default()
+        };
+        let name = &record.settings.host_name;
+        let system = System::create(&record.id, name, &scratch, None, &resources)?;
+        system.start()?;
+        Ok(Visit {
+            system,
+            _scratch: scratch,
+            _lock: lock,
+        })
+    }
+
     /// Fails for what can only be done with one kind of container.
     fn only_linux(&self, what: &str) -> Result<(), Failure> {
         match self.os {

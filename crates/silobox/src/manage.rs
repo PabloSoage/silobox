@@ -230,7 +230,13 @@ impl Home {
     /// Runs one more program in a container.
     pub fn exec(&self, exec: &Exec) -> Result<ExitCode, Failure> {
         let record = self.find(&exec.container)?;
-        if !self.is_running(&record) {
+        // It may also be up only for files to be copied.
+        let visited = || {
+            self.os == Os::Windows
+                && is_attended(&self.container(&record.id))
+                && System::open(&record.id).is_ok()
+        };
+        if !self.is_running(&record) && !visited() {
             return Err(format!("{} is not running", record.title()).into());
         }
         if self.os == Os::Linux {

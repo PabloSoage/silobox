@@ -87,8 +87,16 @@ jobs:
           sb commit --change 'ENV WHO=me' -m 'by hand' on kept:1
           $text = (sb run --rm --network none kept:1 cmd /c 'type C:\new\kept.txt& echo %WHO%& reg query HKLM\SOFTWARE\test /v one') -join ' '
           if ($text -notmatch 'kept.*me.*two') { throw "commit: $text" }
+          sb cp here.txt on:C:\new\late.txt
+          sb cp on:C:\new stopped
+          if ((Get-Content stopped\late.txt) -ne 'here' -or -not (Test-Path stopped\kept.txt)) { throw 'cp, stopped' }
+          sb create --name fresh nanoserver:ltsc2025 cmd /c 'type C:\early.txt'
+          sb cp here.txt fresh:C:\early.txt
+          $text = (sb start -a fresh) -join ' '
+          if ($text -notmatch 'here') { throw "cp before the first start: $text" }
+          sb rm fresh
           sb start on
-          if ((sb exec on cmd /c 'type C:\new\kept.txt') -notmatch 'kept') { throw 'after commit' }
+          if ((sb exec on cmd /c 'type C:\new\kept.txt C:\new\late.txt') -join ' ' -notmatch 'kept.*here') { throw 'after commit' }
           sb startup off --platform windows
           if ((sb startup --platform windows) -ne 'off') { throw 'startup off' }
           sb rm -f on

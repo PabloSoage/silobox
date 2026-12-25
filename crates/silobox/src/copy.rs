@@ -1,6 +1,7 @@
 //! `cp`: files from this computer to a container and back. If the container is running, its `tar`
 //! does its half, as only its programs see its volumes. If not, or if it has none, the files are
-//! looked for in its layers.
+//! looked for in its layers. One of a Windows image is started for this, without its program: what
+//! a link in it means can only be known inside.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -16,6 +17,7 @@ use crate::build_linux::Temporary;
 use crate::container::new_id;
 use crate::home::{Home, Os, lock_container};
 use crate::linux;
+use crate::more::Visit;
 use crate::record::Record;
 
 /// A path in a container.
@@ -26,6 +28,8 @@ struct Inside {
     path: String,
     /// Whether what follows can be done by the programs of the container.
     runs: bool,
+    /// Keeps it up, if it was not running.
+    _visit: Option<Visit>,
 }
 
 /// Splits `NAME:PATH`. A letter alone is a disk of this computer.
@@ -49,9 +53,11 @@ impl Inside {
     fn new(name: &str, path: &str) -> Result<Self, Failure> {
         let (home, record) = Home::having(name)?;
         let runs = home.is_running(&record);
-        if !runs && home.os() == Os::Windows {
-            return Err(format!("{name} is not running, and files are copied by it").into());
-        }
+        let visit = match home.os() {
+            Os::Windows if !runs => Some(home.visit(&record)?),
+            _ => None,
+        };
+        let runs = runs || visit.is_some();
         let path = match home.os() {
             // From the root, as Docker does.
             Os::Linux => format!("/{}", path.trim_start_matches('/')),
@@ -63,6 +69,7 @@ impl Inside {
             home,
             record,
             path,
+            _visit: visit,
         };
         // Some images have nothing but their program.
         inside.runs = runs && inside.has_tar()?;
