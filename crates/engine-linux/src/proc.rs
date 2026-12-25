@@ -13,7 +13,7 @@ use windows_sys::Win32::System::Threading::GetSystemTimes;
 
 use crate::calls::{clock_time, physical_memory};
 use crate::errno::Errno;
-use crate::files::{OPEN, What};
+use crate::files::What;
 use crate::kernel::{Kernel, Key, Process};
 use crate::net::Passed;
 use crate::pipe::key;
@@ -54,6 +54,8 @@ pub enum Topic {
     Name,
     Stat,
     MemoryStat,
+    /// `smaps`, and with `true` only the sums.
+    Pages(bool),
     Status,
     Maps,
     Limits,
@@ -122,6 +124,8 @@ const ABOUT: &[(&str, Topic, u32)] = &[
     ("statm", Topic::MemoryStat, 0o444),
     ("status", Topic::Status, 0o444),
     ("maps", Topic::Maps, 0o444),
+    ("smaps", Topic::Pages(false), 0o444),
+    ("smaps_rollup", Topic::Pages(true), 0o444),
     ("limits", Topic::Limits, 0o444),
     ("mounts", Topic::Mounts, 0o444),
     ("mountinfo", Topic::MountInfo, 0o444),
@@ -197,6 +201,17 @@ const FIXED: &[(&str, &str)] = &[
         "6f0c5b1e-5d0f-4b0e-9d3b-73696c6f626f\n",
     ),
     ("sys/kernel/random/entropy_avail", "256\n"),
+    ("sys/kernel/tainted", "0\n"),
+    ("sys/kernel/domainname", "(none)\n"),
+    ("sys/kernel/msgmax", "8192\n"),
+    ("sys/kernel/msgmnb", "16384\n"),
+    ("sys/kernel/msgmni", "32000\n"),
+    ("sys/kernel/sched_rr_timeslice_ms", "100\n"),
+    ("sys/kernel/keys/maxkeys", "200\n"),
+    ("sys/kernel/keys/maxbytes", "20000\n"),
+    ("sys/kernel/keys/root_maxkeys", "1000000\n"),
+    ("sys/kernel/keys/root_maxbytes", "25000000\n"),
+    ("sys/kernel/keys/gc_delay", "300\n"),
     ("sys/vm/overcommit_memory", "1\n"),
     ("sys/vm/overcommit_ratio", "50\n"),
     ("sys/vm/max_map_count", "1048576\n"),
@@ -207,6 +222,19 @@ const FIXED: &[(&str, &str)] = &[
     ("sys/fs/file-max", "1048576\n"),
     ("sys/fs/nr_open", "1048576\n"),
     ("sys/fs/pipe-max-size", "1048576\n"),
+    ("sys/fs/pipe-user-pages-soft", "16384\n"),
+    ("sys/fs/pipe-user-pages-hard", "0\n"),
+    ("sys/fs/lease-break-time", "45\n"),
+    ("sys/fs/leases-enable", "1\n"),
+    ("sys/fs/protected_symlinks", "0\n"),
+    ("sys/fs/protected_hardlinks", "0\n"),
+    ("sys/fs/aio-max-nr", "65536\n"),
+    ("sys/fs/aio-nr", "0\n"),
+    ("sys/fs/epoll/max_user_watches", "14626611\n"),
+    ("sys/fs/mqueue/msg_max", "10\n"),
+    ("sys/fs/mqueue/msgsize_max", "8192\n"),
+    ("sys/fs/mqueue/queues_max", "256\n"),
+    ("sys/fs/inotify/max_queued_events", "16384\n"),
     ("sys/fs/inotify/max_user_watches", "524288\n"),
     ("sys/fs/inotify/max_user_instances", "1024\n"),
     ("sys/net/core/somaxconn", "4096\n"),
@@ -476,6 +504,17 @@ impl Kernel {
                 let node = Node::new(Kind::File(text.as_bytes().to_vec().into()), 0o644);
                 let _ = self.tree.add_live(new, name, node);
             }
+            let spaces = self.tree.add_live(new, "ns", directory(Live::Thread));
+            for (i, name) in ["ipc", "uts", "pid", "user", "cgroup", "mnt", "net", "time"]
+                .iter()
+                .enumerate()
+            {
+                // They have the number that Linux gives to the first ones, or one near.
+                let target = format!("{name}:[{}]", 4_026_531_835 + i);
+                if let Ok(spaces) = spaces {
+                    let _ = self.tree.add_live(spaces, name, link(target, None));
+                }
+            }
             let net = link("../net".into(), None);
             let _ = self.tree.add_live(new, "net", net);
         }
@@ -538,7 +577,13 @@ impl Kernel {
             (false, true) => 'S',
             (false, false) => 'R',
         };
-        let (all, resident) = process.memory.size();
+        let all = process.memory.size().0;
+        // Asking Windows takes time.
+        let asks = matches!(
+            topic,
+            Topic::Stat | Topic::MemoryStat | Topic::Status | Topic::Pages(_)
+        );
+        let resident = if asks { process.resident() } else { 0 };
         let (terminal, front) = match self.tree.terminal_of(process.session) {
             Some(t) => (136 << 8 | t.borrow().number, i64::from(t.borrow().group())),
             None => (0, -1),
@@ -631,7 +676,10 @@ impl Kernel {
                     list(allowed),
                 )
             }
-            Topic::Maps => {
+            Topic::Maps | Topic::Pages(_) => {
+                let used = process.memory.size().1.max(1);
+                let each = matches!(topic, Topic::Maps | Topic::Pages(false));
+                let mut sums = [0; 2];
                 for (range, rights, note) in process.memory.regions() {
                     let may = |bit: u32, letter| if rights & bit != 0 { letter } else { '-' };
                     let file = process.memory.files_in(&range).next();
@@ -651,7 +699,8 @@ impl Kernel {
                         if note == "shared" { 's' } else { 'p' }
                     );
                     let place = file.and_then(|f| self.tree.place_of(f.1.id));
-                    if let Some((directory, name)) = place {
+                    if !each {
+                    } else if let Some((directory, name)) = place {
                         let above = self.tree.path(directory);
                         let above = above.trim_end_matches('/');
                         let _ = writeln!(out, "{line:<73}{above}/{name}");
@@ -660,6 +709,27 @@ impl Kernel {
                     } else {
                         let _ = writeln!(out, "{line}");
                     }
+                    if matches!(topic, Topic::Pages(_)) {
+                        // Windows does not tell how much of each is in memory: a part of the
+                        // whole.
+                        let size = range.end - range.start;
+                        let here = if rights == 0 { 0 } else { size };
+                        let part = u128::from(here) * u128::from(resident) / u128::from(used);
+                        let here = (part as u64) >> 12 << 2;
+                        if each {
+                            pages(&mut out, size >> 10, here, note == "shared");
+                        }
+                        sums[usize::from(note == "shared")] += here;
+                    }
+                }
+                if !each {
+                    let _ = writeln!(
+                        out,
+                        "{:08x}-{:08x} ---p 00000000 00:00 0 {:24}[rollup]",
+                        0, 0, ""
+                    );
+                    let [own, shared] = sums;
+                    part(&mut out, own, shared);
                 }
                 Ok(())
             }
@@ -668,24 +738,32 @@ impl Kernel {
                     out,
                     "Limit                     Soft Limit           Hard Limit           Units     "
                 );
-                for (name, limit, unit) in [
-                    ("Max cpu time", None, "seconds"),
-                    ("Max file size", None, "bytes"),
-                    ("Max data size", None, "bytes"),
-                    ("Max stack size", Some(8 << 20), "bytes"),
-                    ("Max core file size", Some(0), "bytes"),
-                    ("Max resident set", None, "bytes"),
-                    ("Max processes", None, "processes"),
-                    (
-                        "Max open files",
-                        Some(process.files.limits[OPEN][0] as usize),
-                        "files",
-                    ),
-                    ("Max locked memory", None, "bytes"),
-                    ("Max address space", None, "bytes"),
-                ] {
-                    let limit = limit.map_or("unlimited".to_owned(), |l| l.to_string());
-                    let _ = writeln!(out, "{name:<26}{limit:<21}{limit:<21}{unit:<10}");
+                for ((name, unit), limits) in [
+                    ("Max cpu time", "seconds"),
+                    ("Max file size", "bytes"),
+                    ("Max data size", "bytes"),
+                    ("Max stack size", "bytes"),
+                    ("Max core file size", "bytes"),
+                    ("Max resident set", "bytes"),
+                    ("Max processes", "processes"),
+                    ("Max open files", "files"),
+                    ("Max locked memory", "bytes"),
+                    ("Max address space", "bytes"),
+                    ("Max file locks", "locks"),
+                    ("Max pending signals", "signals"),
+                    ("Max msgqueue size", "bytes"),
+                    ("Max nice priority", ""),
+                    ("Max realtime priority", ""),
+                    ("Max realtime timeout", "us"),
+                ]
+                .iter()
+                .zip(process.files.limits)
+                {
+                    let [now, most] = limits.map(|l| match l {
+                        u64::MAX => "unlimited".to_owned(),
+                        l => l.to_string(),
+                    });
+                    let _ = writeln!(out, "{name:<26}{now:<21}{most:<21}{unit:<10}");
                 }
                 Ok(())
             }
@@ -890,6 +968,32 @@ impl Kernel {
         };
         out
     }
+}
+
+/// What `smaps` tells of one place, in units of 1024 bytes.
+fn pages(out: &mut String, size: u64, here: u64, is_shared: bool) {
+    let _ = writeln!(
+        out,
+        "Size:           {size:8} kB\nKernelPageSize:        4 kB\nMMUPageSize:           4 kB"
+    );
+    let (own, shared) = if is_shared { (0, here) } else { (here, 0) };
+    part(out, own, shared);
+    let _ = writeln!(out, "THPeligible:           0\nVmFlags: rd mr mw me");
+}
+
+/// How much is in memory: of its own, and shared with others.
+fn part(out: &mut String, own: u64, shared: u64) {
+    let all = own + shared;
+    let _ = writeln!(
+        out,
+        "Rss:            {all:8} kB\nPss:            {all:8} kB\nPss_Dirty:      {all:8} kB\n\
+         Shared_Clean:          0 kB\nShared_Dirty:   {shared:8} kB\n\
+         Private_Clean:         0 kB\nPrivate_Dirty:  {own:8} kB\n\
+         Referenced:     {all:8} kB\nAnonymous:      {own:8} kB\nKSM:                   0 kB\n\
+         LazyFree:              0 kB\nAnonHugePages:         0 kB\nShmemPmdMapped:        0 kB\n\
+         FilePmdMapped:         0 kB\nShared_Hugetlb:        0 kB\nPrivate_Hugetlb:       0 kB\n\
+         Swap:                  0 kB\nSwapPss:               0 kB\nLocked:                0 kB"
+    );
 }
 
 /// What seems to be mounted: kind, place and options.

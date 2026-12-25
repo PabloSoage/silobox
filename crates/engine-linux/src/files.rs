@@ -29,14 +29,31 @@ use crate::users::{READ, RUN, WRITE};
 pub const HERE: u64 = -100_i64 as u64;
 /// Most descriptors at once, as `ulimit -n` tells.
 pub const MOST: usize = 1 << 16;
+/// The most that the limit can be: `/proc/sys/fs/nr_open`.
+pub const MOST_OPEN: u64 = 1 << 20;
 /// The number of that limit.
 pub const OPEN: usize = 7;
+/// The largest file that a process can write.
+pub const LENGTH: usize = 1;
+/// How many processes a user can have.
+pub const PROCESSES: usize = 6;
+
+/// What a file with no name does not let anybody do any more: `F_SEAL_SEAL` and the others.
+pub const SEALS: u32 = 1;
+const SHRINKS: u32 = 2;
+const GROWS: u32 = 4;
+/// Also the one for what is written from then on.
+pub const WRITES: u32 = 8 | 16;
+
 /// The limits of the first process.
 const LIMITS: [[u64; 2]; 16] = {
     let mut all = [[u64::MAX; 2]; 16];
     // The size of the stack.
     all[3] = [8 << 20; 2];
     all[OPEN] = [MOST as u64; 2];
+    // Nobody goes before the others.
+    all[13] = [0; 2];
+    all[14] = [0; 2];
     all
 };
 /// The largest file, for a mistake of the program not to take all the memory.
@@ -62,6 +79,8 @@ pub const NO_WAIT: u32 = 0o4000;
 pub const DIRECTORY: u32 = 0o200_000;
 /// Only to have it: nothing is read or written.
 pub const ONLY_PATH: u32 = 0o10_000_000;
+/// Reading does not change when it was read.
+const NO_READ_TIME: u32 = 0o1_000_000;
 /// A file with no name, in the directory that the path says.
 pub const UNNAMED: u32 = 0o20_000_000;
 /// Fail if it is a link.
@@ -207,14 +226,28 @@ impl Files {
         entry.and_then(Option::as_ref).ok_or(Errno::BADF)
     }
 
-    /// Where a descriptor leads.
+    /// Where a descriptor leads, if it is good for more than having it.
     pub fn what(&self, number: u64) -> Result<What, Errno> {
+        if self.flags(number)? & ONLY_PATH != 0 {
+            return Err(Errno::BADF);
+        }
+        self.what_there(number)
+    }
+
+    /// The same, also for one opened with `O_PATH`.
+    pub fn what_there(&self, number: u64) -> Result<What, Errno> {
         Ok(self.descriptor(number)?.open.borrow().what.clone())
     }
 
     /// The node of a descriptor, which has to have one.
     pub fn node(&self, number: u64) -> Result<Id, Errno> {
-        match self.what(number)? {
+        self.what(number)?;
+        self.node_there(number)
+    }
+
+    /// The same, also for one opened with `O_PATH`.
+    pub fn node_there(&self, number: u64) -> Result<Id, Errno> {
+        match self.what_there(number)? {
             What::Node(id) => Ok(id),
             _ => Err(Errno::INVAL),
         }
@@ -229,6 +262,9 @@ impl Files {
     pub fn set_flags(&mut self, number: u64, flags: u32) -> Result<(), Errno> {
         const CAN: u32 = APPEND | NO_WAIT;
         let mut open = self.descriptor(number)?.open.borrow_mut();
+        if open.flags & ONLY_PATH != 0 {
+            return Err(Errno::BADF);
+        }
         open.flags = open.flags & !CAN | flags & CAN;
         Ok(())
     }
@@ -274,6 +310,12 @@ impl Files {
         if flags & CREATE != 0 && path.ends_with('/') {
             return Err(Errno::ISDIR);
         }
+        // What only is for having it takes no other flags.
+        let flags = if flags & ONLY_PATH != 0 {
+            flags & (ONLY_PATH | DIRECTORY | NO_FOLLOW | CLOSE_ON_EXEC)
+        } else {
+            flags
+        };
         let found = match tree.find(from, path, flags & NO_FOLLOW == 0) {
             Err(Errno::NOENT) if flags & CREATE != 0 => {
                 // The name may be a link to something that is not there yet.
@@ -310,6 +352,12 @@ impl Files {
                     _ => READ | WRITE,
                 };
                 tree.allow(id, rights)?;
+                if flags & CREATE != 0 && matches!(tree.node(id).kind, Kind::Directory(..)) {
+                    return Err(Errno::ISDIR);
+                }
+                if flags & NO_READ_TIME != 0 && flags & ONLY_PATH == 0 {
+                    tree.allow_owner(id)?;
+                }
                 id
             }
         };
@@ -607,6 +655,7 @@ impl Files {
 
     /// The open file of a descriptor.
     pub fn open_file(&self, number: u64) -> Result<Common<Open>, Errno> {
+        self.what(number)?;
         Ok(self.descriptor(number)?.open.clone())
     }
 
@@ -709,7 +758,8 @@ impl Files {
 
     /// Another descriptor for the same, the first free from `lowest`.
     pub fn copy(&mut self, number: u64, lowest: u64, close_on_exec: bool) -> Result<u64, Errno> {
-        if lowest >= MOST as u64 {
+        self.descriptor(number)?;
+        if lowest >= self.limits[OPEN][0].min(MOST as u64) {
             return Err(Errno::INVAL);
         }
         let open = self.descriptor(number)?.open.clone();
@@ -731,7 +781,7 @@ impl Files {
         close_on_exec: bool,
     ) -> Result<u64, Errno> {
         self.descriptor(number)?;
-        if to >= MOST as u64 {
+        if to >= self.limits[OPEN][0].min(MOST as u64) {
             return Err(Errno::BADF);
         }
         if number != to {
@@ -751,7 +801,7 @@ impl Files {
     ) -> Result<u64, Errno> {
         let open = self.descriptor(number)?.open.clone();
         let mut open = open.borrow_mut();
-        if open.flags & 3 == WRITE_ONLY {
+        if open.flags & 3 == WRITE_ONLY || open.flags & ONLY_PATH != 0 {
             return Err(Errno::BADF);
         }
         let id = match &open.what {
@@ -903,6 +953,16 @@ impl Files {
             .ok_or(Errno::FBIG)?;
         if !bytes.is_empty() {
             let old = contents.size();
+            if node.seals & WRITES != 0 || end > old && node.seals & GROWS != 0 {
+                return Err(Errno::PERM);
+            }
+            let most = self.limits[LENGTH][0];
+            let bytes = match most.checked_sub(start) {
+                _ if end <= most => bytes,
+                None | Some(0) => return Err(Errno::TOO_LONG),
+                Some(room) => &bytes[..room as usize],
+            };
+            let end = start + bytes.len() as u64;
             contents.write(start, bytes)?;
             node.changed = now();
             tree.wrote(id, start.min(old), end);
@@ -910,6 +970,10 @@ impl Files {
             if open.flags & LASTS != 0 {
                 self.must_last = Some(id);
             }
+            if at.is_none() {
+                open.offset = end;
+            }
+            return Ok(bytes.len() as u64);
         }
         if at.is_none() {
             open.offset = end;
@@ -922,6 +986,9 @@ impl Files {
         if self.flags(number)? & 3 == 0 {
             return Err(Errno::INVAL);
         }
+        if size > self.limits[LENGTH][0] {
+            return Err(Errno::TOO_LONG);
+        }
         resize(tree, self.node(number)?, size)
     }
 
@@ -929,10 +996,20 @@ impl Files {
     pub fn seek(&self, tree: &Tree, number: u64, by: i64, from: u64) -> Result<u64, Errno> {
         let mut open = self.descriptor(number)?.open.borrow_mut();
         let id = match open.what {
+            _ if open.flags & ONLY_PATH != 0 => return Err(Errno::BADF),
             What::Node(id) | What::Text(id, _) => id,
             _ => return Err(Errno::SPIPE),
         };
         let start = match (from, &tree.node(id).kind) {
+            // The next data, and the next hole: there is only the one at the end.
+            (3 | 4, Kind::File(contents)) => {
+                let (at, size) = (by.cast_unsigned(), contents.size());
+                if at >= size {
+                    return Err(Errno::NXIO);
+                }
+                open.offset = if from == 3 { at } else { size };
+                return Ok(open.offset);
+            }
             (0, _) => 0,
             (1, _) => open.offset,
             (2, Kind::File(contents)) => contents.size(),
@@ -993,6 +1070,13 @@ impl Files {
 pub fn resize(tree: &mut Tree, id: Id, size: u64) -> Result<(), Errno> {
     if size > LARGEST {
         return Err(Errno::FBIG);
+    }
+    let node = tree.node(id);
+    if let Kind::File(contents) = &node.kind {
+        let old = contents.size();
+        if size < old && node.seals & SHRINKS != 0 || size > old && node.seals & GROWS != 0 {
+            return Err(Errno::PERM);
+        }
     }
     match &tree.node(id).kind {
         Kind::File(_) => tree.cut(id, size),

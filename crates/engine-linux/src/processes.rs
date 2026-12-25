@@ -26,7 +26,7 @@ use crate::kernel::{End, Handle, Job, Kernel, Key, News, Process, SUPERVISOR, Th
 use crate::memory::{Access, Memory, Snapshot};
 use crate::pipe::common;
 use crate::shared::{self, SLOTS, kernel};
-use crate::signals::{CHILD, CONTINUE, Info, Next, PIPE, RAX, Signals, State};
+use crate::signals::{CHILD, CONTINUE, Info, Next, RAX, Signals, State};
 use crate::thread::{Block, Registers};
 use crate::timers::Timers;
 use crate::tree::{Kind, ROOT, Tree};
@@ -508,6 +508,14 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
         let handle = (flags & HANDLE != 0).then_some(a[2]);
         return Ok(lend(block, stack, pointer, handle));
     }
+    kernel(|k| {
+        let (user, most) = me(k, |p| (p.user.real.0, p.files.limits[files::PROCESSES][0]));
+        let same = k.processes.values().filter(|p| p.user.real.0 == user);
+        if user != 0 && same.count() as u64 >= most {
+            return Err(Errno::AGAIN);
+        }
+        Ok(())
+    })?;
     let slot = take_worker()?;
     let process = kernel(|k| k.slots[slot].process);
     let (parts, others) = kernel(|k| {
@@ -557,7 +565,7 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             memory: p.memory.clone(),
             files: p.files.fork(),
             signals: p.signals.fork(),
-            user: p.user.clone(),
+            user: p.user.child(),
             info: Rc::new(proc::Info {
                 started: proc::ticks(),
                 ..(*p.info).clone()
@@ -661,7 +669,7 @@ fn lend(block: &mut Block, stack: u64, pointer: Option<u64>, to: Option<u64>) ->
                 memory: p.memory.clone(),
                 files: p.files.fork(),
                 signals: p.signals.fork(),
-                user: p.user.clone(),
+                user: p.user.child(),
                 info: p.info.clone(),
                 parent,
                 group: p.group,
@@ -1082,6 +1090,7 @@ fn exec_in(
 /// Says who makes the current call, for the files to know.
 pub fn set_user(k: &mut Kernel) {
     let user = k.processes.get(&current()).map(|p| &p.user);
+    k.tree.group = Some(user.map_or(0, |u| u.effective.1));
     let user = user.filter(|u| u.effective.0 != 0);
     if user.is_some() || k.tree.user.is_some() {
         k.tree.user = user.cloned();
@@ -1090,8 +1099,52 @@ pub fn set_user(k: &mut Kernel) {
     k.tree.root = root.unwrap_or(ROOT);
 }
 
-/// `execve`.
-pub fn exec_call(block: &mut Block, a: [u64; 6]) -> Answer {
+/// The whole path of a program for `execveat`.
+fn whole(k: &mut Kernel, from: u64, path: String, flags: u64) -> Result<String, Errno> {
+    const NO_FOLLOW: u64 = 0x100;
+    const EMPTY: u64 = 0x1000;
+    if flags & !(NO_FOLLOW | EMPTY) != 0 {
+        return Err(Errno::INVAL);
+    }
+    set_user(k);
+    let path = if path.starts_with('/') || from as i32 == files::HERE as i32 && !path.is_empty() {
+        path
+    } else {
+        let id = me(k, |p| p.files.node_there(from)).map_err(|e| match e {
+            Errno::INVAL => Errno::ACCES,
+            other => other,
+        })?;
+        let node = k.tree.node(id);
+        if !path.is_empty() {
+            k.tree.entries(id)?;
+            format!("{}/{path}", k.tree.path(id))
+        } else if flags & EMPTY == 0 {
+            return Err(Errno::NOENT);
+        } else if node.names > node.held && k.tree.root == ROOT {
+            k.tree.path_of(id)
+        } else {
+            format!("/proc/self/fd/{}", from as u32)
+        }
+    };
+    if flags & NO_FOLLOW != 0 {
+        let from = me(k, |p| p.files.current);
+        let id = k.tree.find(from, &path, false)?;
+        if matches!(k.tree.node(id).kind, Kind::Link(_)) {
+            return Err(Errno::LOOP);
+        }
+    }
+    Ok(path)
+}
+
+/// `execve` and `execveat`.
+pub fn exec_call(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
+    let is_from = number == 322;
+    let (from, flags) = (a[0], a[4]);
+    let a = if is_from {
+        [a[1], a[2], a[3]]
+    } else {
+        [a[0], a[1], a[2]]
+    };
     let (path, arguments, environment) = kernel(|k| {
         me(k, |p| {
             let list = |mut at: u64| -> Result<Vec<String>, Errno> {
@@ -1106,9 +1159,23 @@ pub fn exec_call(block: &mut Block, a: [u64; 6]) -> Answer {
                 }
                 Ok(out)
             };
-            Ok::<_, Errno>((p.memory.text(a[0])?, list(a[1])?, list(a[2])?))
+            let mut arguments = list(a[1])?;
+            // There is always a first one.
+            if arguments.is_empty() {
+                arguments.push(String::new());
+            }
+            Ok::<_, Errno>((p.memory.text(a[0])?, arguments, list(a[2])?))
         })
     })?;
+    let path = if is_from {
+        settle(|k| {
+            let path = k.retry(|k| whole(k, from, path.clone(), flags));
+            k.tree.root = ROOT;
+            path
+        })?
+    } else {
+        path
+    };
     if is_guest() || MANY.load(Ordering::Relaxed) {
         return exec_elsewhere(block, &path, &arguments, &environment);
     }
@@ -1185,6 +1252,13 @@ fn exec_elsewhere(
 
 /// `wait4`.
 fn wait_child(which: i32, status: u64, options: u64, usage: u64) -> Answer {
+    // Also `__WNOTHREAD`, `__WALL` and `__WCLONE`.
+    if options as u32 & !0xe000_000b != 0 {
+        return Err(Errno::INVAL);
+    }
+    if which == i32::MIN {
+        return Err(Errno::SRCH);
+    }
     // It always wants to know about the end.
     wait_for(which, options | ENDED, usage, |p, number, state| {
         if status != 0 {
@@ -1204,8 +1278,12 @@ const ENDED: u64 = 4;
 
 /// `waitid`.
 fn wait_id([kind, which, to, options, usage, _]: [u64; 6]) -> Answer {
+    if options as u32 & !0xe100_000f != 0 || options & 0xe == 0 {
+        return Err(Errno::INVAL);
+    }
     let which = match kind {
         0 => -1,
+        1 | 2 if (which as i32) < 0 || kind == 1 && which as i32 == 0 => return Err(Errno::INVAL),
         1 => which as i32,
         2 if which == 0 => 0,
         2 => -(which as i32),
@@ -1453,6 +1531,13 @@ fn kill(which: i32, number: u64) -> Answer {
         if targets.is_empty() {
             return Err(Errno::SRCH);
         }
+        let targets: Vec<_> = targets
+            .into_iter()
+            .filter(|&t| may_signal(k, t, number as u32))
+            .collect();
+        if targets.is_empty() {
+            return Err(Errno::PERM);
+        }
         let info = sent(k, number as u32, 0);
         for target in targets {
             explain(k, target, info);
@@ -1460,6 +1545,16 @@ fn kill(which: i32, number: u64) -> Answer {
         }
         Ok(0)
     })
+}
+
+/// Whether this process may send a signal to another one.
+fn may_signal(k: &Kernel, target: u32, signal: u32) -> bool {
+    let (Some(mine), Some(other)) = (k.processes.get(&current()), k.processes.get(&target)) else {
+        return false;
+    };
+    target == current()
+        || mine.user.may_signal(&other.user)
+        || signal == CONTINUE && mine.session == other.session
 }
 
 /// What a signal tells when this process sends it.
@@ -1497,9 +1592,16 @@ fn queue(process: u32, thread: Option<u32>, number: u64, at: u64) -> Answer {
             address: get(16)?,
             value: get(24)?,
         };
+        // Nobody can say that it comes from the system, or from `kill`.
+        if (info.code >= 0 || info.code == -6) && process != current() {
+            return Err(Errno::PERM);
+        }
         let known = |p: &Process| thread.is_none_or(|t| p.threads.contains_key(&t));
         if !k.processes.get(&process).is_some_and(known) {
             return Err(Errno::SRCH);
+        }
+        if !may_signal(k, process, number as u32) {
+            return Err(Errno::PERM);
         }
         explain(k, process, info);
         signal(k, process, thread, number as u32);
@@ -1508,14 +1610,20 @@ fn queue(process: u32, thread: Option<u32>, number: u64, at: u64) -> Answer {
 }
 
 /// `tkill` and `tgkill`.
-fn kill_thread(which: u32, number: u64) -> Answer {
-    if number > 64 {
+fn kill_thread(whose: Option<u32>, which: u32, number: u64) -> Answer {
+    if number > 64 || which as i32 <= 0 || whose.is_some_and(|w| w as i32 <= 0) {
         return Err(Errno::INVAL);
     }
     kernel(|k| {
         let mut all = k.processes.iter();
         let found = all.find(|(_, p)| p.threads.contains_key(&which));
         let process = *found.ok_or(Errno::SRCH)?.0;
+        if whose.is_some_and(|w| w != process) {
+            return Err(Errno::SRCH);
+        }
+        if !may_signal(k, process, number as u32) {
+            return Err(Errno::PERM);
+        }
         // SI_TKILL
         let info = sent(k, number as u32, -6);
         explain(k, process, info);
@@ -1780,6 +1888,19 @@ fn processor_clock(k: &mut Kernel, clock: i32) -> Option<Result<Duration, Errno>
 /// Serves the calls of this file, or says that it is another one.
 pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
     let answer = match number {
+        // The ones about how to share the processor, for one that is not there. The number may be
+        // of a thread.
+        140 | 141 if a[0] == 0 && !has_thread(a[1]) => Err(Errno::SRCH),
+        251 | 252 if a[0] == 1 && !has_thread(a[1]) => Err(Errno::SRCH),
+        142..=145 | 148 | 203 | 204 | 314 | 315 if !has_thread(a[0]) => {
+            Err(if (a[0] as i32) < 0 && !matches!(number, 203 | 204) {
+                Errno::INVAL
+            } else {
+                Errno::SRCH
+            })
+        }
+        13 | 14 | 128 if a[3] != 8 => Err(Errno::INVAL),
+        130 if a[1] != 8 => Err(Errno::INVAL),
         203 => set_processors(a[0] as u32, a[1], a[2]),
         204 => processors_of(a[0] as u32, a[1], a[2]),
         13 => kernel(|k| me(k, |p| p.signals.action(&mut p.memory, a[0], a[1], a[2]))).map(|()| 0),
@@ -1863,7 +1984,7 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
                     1 => usage::of_thread(),
                     _ => return Err(Errno::INVAL),
                 };
-                let resident = p.memory.size().1;
+                let resident = p.resident();
                 p.memory.put(a[1], &spent.report(resident)).map(|()| 0)
             })
         }),
@@ -1896,6 +2017,15 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
             kernel(|k| open_process(k, a[0] as u32, a[1] as u32))
         }
         // pidfd_send_signal
+        424 if a[3] != 0 => Err(Errno::INVAL),
+        424 if a[2] != 0 => {
+            let told = crate::calls::number_at(a[2]).map(|n| n as u32);
+            match (told, kernel(|k| of_descriptor(k, a[0]))) {
+                (Ok(signal), Ok(_)) if u64::from(signal) != a[1] => Err(Errno::INVAL),
+                (Err(error), _) | (_, Err(error)) => Err(error),
+                (_, Ok(process)) => queue(process, None, a[1], a[2]),
+            }
+        }
         424 => {
             let process = kernel(|k| of_descriptor(k, a[0]));
             process.and_then(|p| kill(p.cast_signed(), a[1]))
@@ -1905,10 +2035,10 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
             Err(Errno::SRCH)
         }
         62 => kill(a[0] as i32, a[1]),
-        200 => kill_thread(a[0] as u32, a[1]),
+        200 => kill_thread(None, a[0] as u32, a[1]),
         129 => queue(a[0] as u32, None, a[1], a[2]),
         297 => queue(a[0] as u32, Some(a[1] as u32), a[2], a[3]),
-        234 => kill_thread(a[1] as u32, a[2]),
+        234 => kill_thread(Some(a[0] as u32), a[1] as u32, a[2]),
         111 => kernel(|k| me(k, |p| Ok(u64::from(p.group)))),
         // getpgid, getsid
         121 | 124 => kernel(|k| {
@@ -1923,9 +2053,29 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
         }),
         // setpgid
         109 => kernel(|k| {
-            let which = if a[0] == 0 { current() } else { a[0] as u32 };
+            let mine = current();
+            let session = me(k, |p| p.session);
+            let which = if a[0] == 0 { mine } else { a[0] as u32 };
+            let group = if a[1] == 0 { which } else { a[1] as u32 };
+            if (a[1] as i32) < 0 {
+                return Err(Errno::INVAL);
+            }
+            let process = k.processes.get(&which).ok_or(Errno::SRCH)?;
+            if which != mine && process.parent != mine {
+                return Err(Errno::SRCH);
+            }
+            if which != mine && process.session == session && !process.files.holds_parent {
+                return Err(Errno::ACCES);
+            }
+            let is_there = |p: &Process| p.group == group && p.session == session;
+            if process.session != session
+                || process.session == which
+                || group != which && !k.processes.values().any(is_there)
+            {
+                return Err(Errno::PERM);
+            }
             let process = k.processes.get_mut(&which).ok_or(Errno::SRCH)?;
-            process.group = if a[1] == 0 { which } else { a[1] as u32 };
+            process.group = group;
             Ok(0)
         }),
         // setsid
@@ -1943,13 +2093,20 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
     Some(answer)
 }
 
-/// What writing to a pipe without readers brings.
-pub fn broken_pipe() {
+/// Whether there is a process or a thread with this number. 0 is this one.
+fn has_thread(number: u64) -> bool {
+    let number = number as u32;
+    let has = |p: &Process| p.threads.contains_key(&number);
+    number == 0 || kernel(|k| k.processes.contains_key(&number) || k.processes.values().any(has))
+}
+
+/// Sends the signal that some mistakes of a call bring, as writing to a pipe without readers.
+pub fn own_mistake(signal: u32) {
     kernel(|k| {
         me(k, |p| {
             let (thread, signals, _) = split(p);
-            let blocked = !Signals::takes(&thread.mask, PIPE);
-            signals.raise(Some(&mut thread.mask), PIPE, blocked);
+            let blocked = !Signals::takes(&thread.mask, signal);
+            signals.raise(Some(&mut thread.mask), signal, blocked);
         });
     });
     LOOK.set(true);

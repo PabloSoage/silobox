@@ -37,6 +37,16 @@ pub struct User {
     pub is_closed: bool,
     /// How much it leaves the processor to others.
     pub nice: i32,
+    /// The same for the disk, as `ioprio_set` has it. 0 if it has not said.
+    pub disk: u32,
+    /// What it wants to be like: `personality`.
+    pub likes: u32,
+    /// How exact its clocks have to be, in nanoseconds. 0 if it has not said.
+    pub slack: u64,
+    /// The signal that it wants when its parent ends.
+    pub at_end: u32,
+    /// Whether it is the new parent of those below it that lose theirs.
+    pub adopts: bool,
 }
 
 /// CAP_SETGID and CAP_SETUID.
@@ -46,6 +56,21 @@ impl User {
     /// Whether it can be anyone.
     fn changes_who(&self) -> bool {
         self.effective.0 == 0 || self.able
+    }
+
+    /// What a child has.
+    pub fn child(&self) -> Self {
+        Self {
+            at_end: 0,
+            adopts: false,
+            ..self.clone()
+        }
+    }
+
+    /// Whether it may send a signal to one that runs as `other`.
+    pub fn may_signal(&self, other: &Self) -> bool {
+        let mine = [self.real.0, self.effective.0];
+        self.effective.0 == 0 || mine.contains(&other.real.0) || mine.contains(&other.saved.0)
     }
 
     /// Whether it may do something with a node.
@@ -195,7 +220,15 @@ impl Call<'_> {
             106 => self.set(false, [SAME, x, SAME]),
             // setreuid, setregid
             113 | 114 => {
-                let saved = if x != SAME || y != SAME { y } else { SAME };
+                let pick = |p: Pair| if number == 113 { p.0 } else { p.1 };
+                let (real, effective) = (pick(u.real), pick(u.effective));
+                // It can be the one that it was, but not go for good to the saved one.
+                if x != SAME && !u.changes_who() && x != real && x != effective {
+                    return Some(Err(Errno::PERM));
+                }
+                let changes = x != SAME || y != SAME && y != real;
+                let new = if y == SAME { effective } else { y };
+                let saved = if changes { new } else { SAME };
                 self.set(number == 113, [x, y, saved])
             }
             117 | 119 => self.set(number == 117, [x, y, z]),
@@ -209,6 +242,9 @@ impl Call<'_> {
             115 => {
                 let groups = u.groups.clone();
                 let count = groups.len();
+                if (a[0] as i32) < 0 {
+                    return Some(Err(Errno::INVAL));
+                }
                 if a[0] == 0 {
                     return Some(Ok(count as u64));
                 }
@@ -219,7 +255,7 @@ impl Call<'_> {
                 self.memory.put(a[1], &bytes).map(|()| count as u64)
             }
             116 if !u.changes_who() => Err(Errno::PERM),
-            116 if a[0] > 65_536 => Err(Errno::INVAL),
+            116 if a[0] as u32 > 65_536 => Err(Errno::INVAL),
             116 => self.memory.read(a[1], a[0] * 4).map(|bytes| {
                 let groups = bytes.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b));
                 self.user.groups = Rc::new(groups.collect());
@@ -230,34 +266,67 @@ impl Call<'_> {
             123 => Ok(u.effective.1.into()),
             // capget, capset
             125 => {
-                let version = 0x2008_0522_u32;
                 let can = u.changes_who();
+                let sets = match self.sets(a[0]) {
+                    // To ask which one there is.
+                    Err(Errno::INVAL) if a[1] == 0 => return Some(Ok(0)),
+                    Ok(sets) => sets,
+                    Err(error) => return Some(Err(error)),
+                };
+                if a[1] == 0 {
+                    return Some(Ok(0));
+                }
                 let all = if can { u32::MAX } else { 0 };
                 let high = if can { 0x1ff } else { 0 };
-                let sets = Structure::default().u32(all).u32(all).u32(0);
-                let sets = sets.u32(high).u32(high).u32(0);
-                self.memory
-                    .put(a[0], &version.to_le_bytes())
-                    .and_then(|()| {
-                        if a[1] == 0 {
-                            Ok(())
-                        } else {
-                            self.memory.put(a[1], &sets.0)
-                        }
-                    })
-                    .map(|()| 0)
+                let out = Structure::default().u32(all).u32(all).u32(0);
+                let out = out.u32(high).u32(high).u32(0);
+                self.memory.put(a[1], &out.0[..sets * 12]).map(|()| 0)
             }
             126 => {
+                let sets = match self.sets(a[0]) {
+                    Ok(sets) => sets,
+                    Err(error) => return Some(Err(error)),
+                };
+                let whose = self.memory.number(a[0]).map(|n| (n >> 32) as u32);
+                if whose.is_ok_and(|w| w != 0 && w != crate::processes::current()) {
+                    return Some(Err(Errno::PERM));
+                }
                 // The first word of the two sets: what it can do now. Programs that kept it take
                 // it away from them here.
-                let effective = self.memory.number(a[1]).map(|n| n as u32);
-                effective.map(|e| {
-                    self.user.able &= e & CHANGES_WHO == CHANGES_WHO;
-                    0
+                let words = self.memory.read(a[1], sets as u64 * 12).map(<[u8]>::to_vec);
+                words.and_then(|bytes| {
+                    let words = bytes.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b));
+                    let words: Vec<_> = words.collect();
+                    // It cannot use what it does not have.
+                    if words.chunks(3).any(|set| set[0] & !set[1] != 0) {
+                        return Err(Errno::PERM);
+                    }
+                    self.user.able &= words[0] & CHANGES_WHO == CHANGES_WHO;
+                    Ok(0)
                 })
             }
             _ => return None,
         })
+    }
+
+    /// How many parts the sets of `capget` and `capset` have, in the version that the program
+    /// uses. If it is not known, it is told which one is.
+    fn sets(&mut self, header: u64) -> Result<usize, Errno> {
+        const LAST: u32 = 0x2008_0522;
+        let start = self.memory.number(header)?;
+        let sets = match start as u32 {
+            0x1998_0330 => 1,
+            0x2007_1026 | LAST => 2,
+            _ => {
+                self.memory.put(header, &LAST.to_le_bytes())?;
+                return Err(Errno::INVAL);
+            }
+        };
+        if (start >> 32) as i32 >= 0 {
+            Ok(sets)
+        } else {
+            Err(Errno::INVAL)
+        }
     }
 
     /// Changes who the process is: the real one, the one it acts as and the saved one.

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::Threading::GetCurrentProcessorNumber;
 
 use crate::counters::Counters;
 use crate::data::{Data, Pages};
@@ -129,12 +130,17 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             return;
         }
         if answer == Err(Errno::PIPE) {
-            processes::broken_pipe();
+            processes::own_mistake(signals::PIPE);
+        }
+        // More than the limit for the size of files.
+        if answer == Err(Errno::TOO_LONG) {
+            processes::own_mistake(signals::TOO_LONG);
         }
         // After `execve` there is a new program, which finds nothing there.
         block.registers.rax = match answer {
             Ok(value) => value,
             Err(Errno::PIPE_QUIET) => i64::from(-Errno::PIPE.0).cast_unsigned(),
+            Err(Errno::TOO_LONG) => i64::from(-Errno::FBIG.0).cast_unsigned(),
             Err(error) => i64::from(-error.0).cast_unsigned(),
         };
         if processes::has_signals() {
@@ -177,7 +183,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             Ok(0)
         }
         56..=58 => processes::fork(block, number, a),
-        59 => processes::exec_call(block, a),
+        59 | 322 => processes::exec_call(block, number, a),
         131 => kernel(|k| {
             me(k, |p| {
                 let (thread, _, memory) = processes::split(p);
@@ -193,8 +199,8 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             Ok(0)
         }
         16 if a[1] >> 8 & 0xff == 0x47 && is_graphics(a[0]) => gpu::control(a[1], a[2]),
-        35 => sleep(0, 0, a[0]),
-        230 => sleep(a[0], a[1], a[2]),
+        35 => sleep(0, 0, a[0], a[1]),
+        230 => sleep(a[0], a[1], a[2], a[3]),
         _ => {
             if let Some(answer) = processes::serve(number, a) {
                 return answer;
@@ -295,6 +301,9 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                 // A signal has come, or there is nobody any more, when a part had already gone.
                 answer = Ok(written.get());
             }
+            if answer == Err(Errno::INTR) && number == 72 {
+                kernel(|k| k.locks.stop_waiting(processes::current()));
+            }
             if answer == Err(Errno::INTR) && matches!(number, 2 | 257) {
                 kernel(|k| {
                     me(k, |p| p.files.stop_opening());
@@ -349,6 +358,14 @@ fn write_all<'a>(
     Ok(written.take())
 }
 
+/// Fails if there is something else in `flags`.
+pub fn only(flags: u64, can: u32) -> Result<(), Errno> {
+    match flags as u32 & !can {
+        0 => Ok(()),
+        _ => Err(Errno::INVAL),
+    }
+}
+
 /// Whether a descriptor is of `/dev/dxg`.
 fn is_graphics(descriptor: u64) -> bool {
     kernel(|k| {
@@ -383,6 +400,11 @@ pub fn pair_at(address: u64) -> Result<(u64, u64), Errno> {
             Ok((p.memory.number(address)?, p.memory.number(address + 8)?))
         })
     })
+}
+
+/// A number of the program.
+pub fn number_at(address: u64) -> Result<u64, Errno> {
+    kernel(|k| me(k, |p| p.memory.number(address)))
 }
 
 /// The time in a structure of the program.
@@ -422,27 +444,39 @@ fn arch_prctl(block: &mut Block, a: [u64; 6]) -> Answer {
     }
 }
 
-fn sleep(clock: u64, flags: u64, address: u64) -> Answer {
+fn sleep(clock: u64, flags: u64, address: u64, left: u64) -> Answer {
+    // Not the one of this thread, which would never come.
+    if !matches!(clock, 0..=2 | 7..=9 | 11) {
+        return Err(Errno::INVAL);
+    }
     let mut time = time_at(address)?;
     if flags & 1 != 0 {
         let (seconds, nanoseconds) = clock_time(clock)?;
         time = time.saturating_sub(Duration::new(seconds.cast_unsigned(), nanoseconds));
     }
-    processes::sleep(time)
+    let start = Instant::now();
+    let answer = processes::sleep(time);
+    if answer == Err(Errno::INTR) && flags & 1 == 0 && left != 0 {
+        let rest = time.saturating_sub(start.elapsed());
+        let rest = (rest.as_secs().cast_signed(), rest.subsec_nanos());
+        let rest = Structure::default().time(rest).0;
+        kernel(|k| me(k, |p| p.memory.put(left, &rest)))?;
+    }
+    answer
 }
 
 /// What a clock says, in seconds and nanoseconds.
 pub fn clock_time(clock: u64) -> Result<(i64, u32), Errno> {
     match clock {
         // The time of day, also the coarse one and the one of the calendar.
-        0 | 5 | 11 => Ok(now()),
+        0 | 5 | 8 | 11 => Ok(now()),
         // The one of the processor that this thread has had.
         2 | 3 => {
             let spent = crate::usage::of_thread().all();
             Ok((spent.as_secs().cast_signed(), spent.subsec_nanos()))
         }
         // Time since the start, in all its kinds.
-        1 | 4 | 6 | 7 => {
+        1 | 4 | 6 | 7 | 9 => {
             let (mut count, mut second) = (0, 1);
             // SAFETY: writes on two numbers.
             unsafe {
@@ -644,11 +678,10 @@ impl Call<'_> {
         if descriptor as i32 == HERE as i32 || path.starts_with('/') {
             Ok(self.files.current)
         } else {
-            let id = self.files.node(descriptor).map_err(|e| match e {
+            self.files.node_there(descriptor).map_err(|e| match e {
                 Errno::INVAL => Errno::NOTDIR,
                 other => other,
-            })?;
-            Ok(id)
+            })
         }
     }
 
@@ -670,7 +703,7 @@ impl Call<'_> {
             if descriptor as i32 == HERE as i32 {
                 return Ok(self.files.current);
             }
-            return self.files.node(descriptor);
+            return self.files.node_there(descriptor);
         }
         const NO_FOLLOW: u64 = 0x100;
         self.find(descriptor, path, flags & NO_FOLLOW == 0)
@@ -681,7 +714,7 @@ impl Call<'_> {
             if descriptor as i32 == HERE as i32 {
                 return Ok(Facts::of(self.tree, self.files.current));
             }
-            return Ok(match self.files.what(descriptor)? {
+            return Ok(match self.files.what_there(descriptor)? {
                 What::Node(id) | What::Text(id, _) => Facts::of(self.tree, id),
                 What::Terminal(terminal) => Facts::of(self.tree, terminal::node(&terminal)),
                 What::Master(_) => Facts {
@@ -753,8 +786,9 @@ impl Call<'_> {
     }
 
     fn link(&mut self, old: (u64, u64), new: (u64, u64), flags: u64) -> Answer {
+        only(flags, 0x1400)?;
         let id = if self.is_itself(old.1, flags)? {
-            self.files.node(old.0)?
+            self.files.node_there(old.0)?
         } else {
             self.find(old.0, old.1, flags & 0x400 != 0)?
         };
@@ -784,6 +818,7 @@ impl Call<'_> {
             // Only if there is nothing.
             1 if self.tree.entries(to.0)?.contains_key(to.1) => return Err(Errno::EXIST),
             1 => {}
+            2 => return self.tree.exchange(from, to).map(|()| 0),
             _ => return Err(Errno::INVAL),
         }
         self.tree.rename(from, to)?;
@@ -791,9 +826,22 @@ impl Call<'_> {
     }
 
     fn read_link(&mut self, from: u64, path: u64, to: u64, size: u64) -> Answer {
-        let id = self.find(from, path, false)?;
-        let Kind::Link(target) = &self.tree.node(id).kind else {
+        if size as i32 <= 0 {
             return Err(Errno::INVAL);
+        }
+        // With no path it is about the link that has been opened.
+        let is_itself = from as i32 != HERE as i32 && self.is_itself(path, 0x1000)?;
+        let id = if is_itself {
+            self.files.node_there(from).map_err(|_| Errno::NOENT)?
+        } else {
+            self.find(from, path, false)?
+        };
+        let Kind::Link(target) = &self.tree.node(id).kind else {
+            return Err(if is_itself {
+                Errno::NOENT
+            } else {
+                Errno::INVAL
+            });
         };
         let target = crate::text::encode(target);
         let size = size.min(target.len() as u64);
@@ -822,6 +870,14 @@ impl Call<'_> {
                 *place = value as u32;
             }
         }
+        // It does not run as its owner any more.
+        if matches!(node.kind, Kind::File(_)) {
+            node.mode &= if node.mode & 0o10 != 0 {
+                !0o6000
+            } else {
+                !0o4000
+            };
+        }
         self.tree.restyled(id);
         self.tree.tell(id, notify::ATTRIBUTES);
         Ok(0)
@@ -836,6 +892,11 @@ impl Call<'_> {
     ) -> Answer {
         if count > 1024 {
             return Err(Errno::INVAL);
+        }
+        for i in 0..count {
+            if self.memory.number(list + i * 16 + 8)? > i64::MAX as u64 {
+                return Err(Errno::INVAL);
+            }
         }
         let mut done = 0;
         for i in 0..count {
@@ -875,7 +936,7 @@ impl Call<'_> {
             // FIONREAD
             0x541b => {
                 let size = match what {
-                    What::Reader(pipe) => pipe.borrow().next_size(),
+                    What::Reader(pipe) | What::Writer(pipe) => pipe.borrow().next_size(),
                     What::Socket(socket) => socket.borrow().next_size(),
                     What::Notifier(notifier) => notifier.borrow().size(),
                     other => return self.control_terminal(&other, 0x541b, a[2]),
@@ -942,13 +1003,19 @@ impl Call<'_> {
     /// Waits until the disk has what a file has.
     pub fn sync(&mut self, descriptor: u64) -> Answer {
         match self.files.what(descriptor)? {
-            What::Node(id) => self.tree.sync(id),
-            _ => Ok(0),
+            What::Node(id) if !matches!(self.tree.node(id).kind, Kind::Device(_)) => {
+                self.tree.sync(id)
+            }
+            What::Text(..) => Ok(0),
+            _ => Err(Errno::INVAL),
         }
     }
 
     /// Reads at `at`, or where it is.
     pub fn read(&mut self, descriptor: u64, to: u64, size: u64, at: Option<u64>) -> Answer {
+        if at.is_some_and(|at| at > i64::MAX as u64) {
+            return Err(Errno::INVAL);
+        }
         match self.files.what(descriptor)? {
             What::Socket(_) if at.is_none() => return self.read_socket(descriptor, to, size),
             What::Signals(wanted) => return self.read_signals(wanted, descriptor, to, size),
@@ -960,6 +1027,9 @@ impl Call<'_> {
 
     /// Writes at `at`, or where it is.
     pub fn write(&mut self, descriptor: u64, from: u64, size: u64, at: Option<u64>) -> Answer {
+        if at.is_some_and(|at| at > i64::MAX as u64) {
+            return Err(Errno::INVAL);
+        }
         match self.files.what(descriptor)? {
             What::Socket(_) if at.is_none() => return self.write_socket(descriptor, from, size),
             what => self.before_writing(&what)?,
@@ -1152,6 +1222,12 @@ impl Call<'_> {
                 let from = (&pages.clone(), offset);
                 return map_file(self.memory, self.codes, contents, (at, size, rights), from);
             }
+            if rights.0 & 2 != 0 && self.tree.node(id).seals & files::WRITES != 0 {
+                return Err(Errno::PERM);
+            }
+            let Kind::File(contents) = &mut self.tree.node_mut(id).kind else {
+                return Err(Errno::NODEV);
+            };
             let pages = contents.share(crate::memory::pages(end)?)?;
             return self.map_pages(at, size, rights, &pages, offset);
         }
@@ -1206,9 +1282,28 @@ impl Call<'_> {
             3 => self.files.flags(a[0]).map(u64::from),
             4 => self.files.set_flags(a[0], a[2] as u32).map(|()| 0),
             5..=7 | 36..=38 => self.lock_part(a[0], a[1], a[2]),
-            // F_SETOWN, F_GETOWN; F_SETPIPE_SZ, F_GETPIPE_SZ; F_ADD_SEALS, F_GET_SEALS
-            8 | 1033 => Ok(0),
-            9 | 1034 => Ok(0),
+            // F_SETOWN, F_GETOWN
+            8 | 9 => self.files.what(a[0]).map(|_| 0),
+            // F_ADD_SEALS, F_GET_SEALS
+            1033 | 1034 => {
+                let id = self.files.node(a[0])?;
+                let is_file = matches!(self.tree.node(id).kind, Kind::File(_));
+                // Only files made by `memfd_create`, which never have a name.
+                if !is_file || self.tree.node(id).names != self.tree.node(id).held {
+                    return Err(Errno::INVAL);
+                }
+                let old = self.tree.node(id).seals;
+                if a[1] == 1034 {
+                    return Ok(old.into());
+                }
+                only(a[2], 0x3f)?;
+                if old & files::SEALS != 0 || self.files.flags(a[0])? & 3 == 0 {
+                    return Err(Errno::PERM);
+                }
+                self.tree.node_mut(id).seals |= a[2] as u32;
+                Ok(0)
+            }
+            // F_SETPIPE_SZ, F_GETPIPE_SZ
             1031 | 1032 => {
                 let (What::Reader(pipe) | What::Writer(pipe)) = self.files.what(a[0])? else {
                     return Err(Errno::BADF);
@@ -1256,7 +1351,9 @@ impl Call<'_> {
             if now > most {
                 return Err(Errno::INVAL);
             }
-            if most > before[1] && self.user.effective.0 != 0 {
+            if most > before[1] && self.user.effective.0 != 0
+                || which == files::OPEN && most > files::MOST_OPEN
+            {
                 return Err(Errno::PERM);
             }
             self.files.limits[which] = [now, most];
@@ -1278,6 +1375,9 @@ impl Call<'_> {
     /// `sched_setparam` and `sched_setscheduler`. Going before the others is not for containers.
     fn schedule(&mut self, process: u64, way: u64, at: u64) -> Answer {
         self.scheduled(process)?;
+        if at == 0 {
+            return Err(Errno::INVAL);
+        }
         let bytes = self.memory.read(at, 4)?;
         let first = bytes.iter().any(|&b| b != 0);
         match way as u32 & !0x4000_0000 {
@@ -1323,44 +1423,66 @@ impl Call<'_> {
             6 => self
                 .facts(HERE, a[0], 0x100)
                 .and_then(|f| self.put(a[1], &f.stat())),
-            262 => self
-                .facts(a[0], a[1], a[3])
+            262 => only(a[3], 0x1900)
+                .and_then(|()| self.facts(a[0], a[1], a[3]))
                 .and_then(|f| self.put(a[2], &f.stat())),
-            332 => self
-                .facts(a[0], a[1], a[2])
+            332 if a[2] & 0x6000 == 0x6000 || a[3] & 1 << 31 != 0 => Err(Errno::INVAL),
+            332 => only(a[2], 0x7900)
+                .and_then(|()| self.facts(a[0], a[1], a[2]))
                 .and_then(|f| self.put(a[4], &f.statx())),
             7 | 271 => self.poll(a[0], a[1]),
             23 | 270 => self.select(a[0], [a[1], a[2], a[3]], true),
+            213 if a[0] as i32 <= 0 => Err(Errno::INVAL),
             213 | 291 => {
                 let flags = if number == 213 { 0 } else { a[0] as u32 };
+                only(flags.into(), CLOSE_ON_EXEC)?;
                 self.special(What::List(common(List::default())), flags)
             }
             233 => self.change_list(a[0], a[1], a[2], a[3]),
             232 | 281 | 441 => self.wait_list(a[0], a[1], a[2]),
             284 => self.counter(a[0], 0),
-            290 => self.counter(a[0], a[1] as u32),
-            283 => self.special(What::Timer(common(Timer::of(a[0]))), a[1] as u32),
+            290 => {
+                only(a[1], CLOSE_ON_EXEC | files::NO_WAIT | 1)?;
+                self.counter(a[0], a[1] as u32)
+            }
+            283 if !matches!(a[0], 0 | 1 | 7..=9) => Err(Errno::INVAL),
+            283 => only(a[1], CLOSE_ON_EXEC | files::NO_WAIT)
+                .and_then(|()| self.special(What::Timer(common(Timer::of(a[0]))), a[1] as u32)),
+            286 if a[1] > 3 => Err(Errno::INVAL),
             286 => self.set_timer(a[0], a[2], a[3], a[1] & 1 != 0),
             287 => self.get_timer(a[0], a[1]),
             282 | 289 => {
+                let flags = if number == 282 { 0 } else { a[3] as u32 };
+                only(flags.into(), CLOSE_ON_EXEC | files::NO_WAIT)?;
+                if a[2] != 8 {
+                    return Err(Errno::INVAL);
+                }
                 let wanted = self.memory.number(a[1])?;
                 if a[0] as i32 != -1 {
                     let open = self.files.open_file(a[0])?;
+                    if !matches!(open.borrow().what, What::Signals(_)) {
+                        return Err(Errno::INVAL);
+                    }
                     open.borrow_mut().what = What::Signals(wanted);
                     return Ok(a[0]);
                 }
-                let flags = if number == 282 { 0 } else { a[3] as u32 };
                 self.special(What::Signals(wanted), flags)
             }
             // inotify_init, inotify_add_watch, inotify_rm_watch
             253 => self.notifier(0),
-            294 => self.notifier(a[0] as u32),
+            294 => {
+                only(a[0], CLOSE_ON_EXEC | files::NO_WAIT)?;
+                self.notifier(a[0] as u32)
+            }
             254 => self.watch(a[0], a[1], a[2] as u32),
             255 => self.unwatch(a[0], a[1]),
             8 => self.files.seek(self.tree, a[0], a[1].cast_signed(), a[2]),
             9 => self.map(a),
             10 => {
                 a[0] = crate::memory::real(a[0]);
+                if !a[0].is_multiple_of(PAGE) {
+                    return Err(Errno::INVAL);
+                }
                 let end = a[0]
                     .checked_add(crate::memory::pages(a[1])?)
                     .ok_or(Errno::NOMEM)?;
@@ -1368,6 +1490,7 @@ impl Call<'_> {
                     .protect(a[0]..end, Rights(a[2] as u32 & 7), self.codes)
                     .map(|()| 0)
             }
+            11 if a[1] == 0 || !a[0].is_multiple_of(PAGE) => Err(Errno::INVAL),
             11 => {
                 a[0] = crate::memory::real(a[0]);
                 let end = a[0]
@@ -1389,13 +1512,7 @@ impl Call<'_> {
                 }
                 self.memory.resize(a[0], a[1], a[2], how)
             }
-            // madvise, when it says that the contents are not needed.
-            28 if a[2] == 4 => {
-                let end = a[0].checked_add(crate::memory::pages(a[1])?);
-                self.memory
-                    .renew(a[0]..end.ok_or(Errno::INVAL)?)
-                    .map(|()| 0)
-            }
+            28 => self.advise(a[0], a[1], a[2]),
             // prctl: the names of the threads, and little else that matters.
             157 => match a[0] {
                 15 => {
@@ -1417,16 +1534,40 @@ impl Call<'_> {
                 23 => Ok(1),
                 // PR_CAP_AMBIENT: none, and only PR_CAP_AMBIENT_CLEAR_ALL has no number.
                 47 if a[1] != 4 && a[2] > LAST_CAPABILITY => Err(Errno::INVAL),
-                1 | 24 | 36 | 41 | 47 => Ok(0),
+                24 | 41 | 47 => Ok(0),
+                // PR_SET_PDEATHSIG, PR_GET_PDEATHSIG
+                1 if a[1] > 64 => Err(Errno::INVAL),
+                1 => {
+                    self.user.at_end = a[1] as u32;
+                    Ok(0)
+                }
+                2 => self.put(a[1], &self.user.at_end.to_le_bytes()),
+                // PR_SET_CHILD_SUBREAPER, PR_GET_CHILD_SUBREAPER
+                36 => {
+                    self.user.adopts = a[1] != 0;
+                    Ok(0)
+                }
+                37 => self.put(a[1], &u32::from(self.user.adopts).to_le_bytes()),
+                // PR_SET_TIMERSLACK, PR_GET_TIMERSLACK: Windows has its own.
+                29 => {
+                    self.user.slack = a[1];
+                    Ok(0)
+                }
+                30 if self.user.slack == 0 => Ok(50_000),
+                30 => Ok(self.user.slack),
+                // PR_GET_TSC, PR_SET_TSC: always there.
+                25 => self.put(a[1], &1_u32.to_le_bytes()),
+                26 if a[1] == 1 => Ok(0),
+                // PR_GET_THP_DISABLE
+                42 => Ok(0),
                 // PR_SET_DUMPABLE
                 4 if a[1] < 2 => {
                     self.user.is_closed = a[1] == 0;
                     Ok(0)
                 }
-                // PR_GET_PDEATHSIG: none
-                2 => self.put(a[1], &[0; 4]),
                 // PR_GET_KEEPCAPS, PR_SET_KEEPCAPS, and as a bit of others
                 7 => Ok(self.user.keeps.into()),
+                8 if a[1] > 1 => Err(Errno::INVAL),
                 8 => {
                     self.user.keeps = a[1] != 0;
                     Ok(0)
@@ -1439,8 +1580,15 @@ impl Call<'_> {
                 3 => Ok(u64::from(!self.user.is_closed)),
                 _ => Err(Errno::INVAL),
             },
-            // mlock and its family
-            149..=152 | 325 => Ok(0),
+            // mlock, munlock, mlock2; mlockall; munlockall
+            325 if a[2] > 1 => Err(Errno::INVAL),
+            149 | 150 | 325 => {
+                let start = a[0] / PAGE * PAGE;
+                let end = a[0].checked_add(a[1]).ok_or(Errno::INVAL)?;
+                self.memory.is_all(&(start..end.next_multiple_of(PAGE)))
+            }
+            151 if a[0] == 0 || a[0] == 4 || a[0] > 7 => Err(Errno::INVAL),
+            151 | 152 => Ok(0),
             // sched_setparam, sched_setscheduler, sched_getparam, sched_getscheduler
             142 => self.schedule(a[0], 0, a[1]),
             144 => self.schedule(a[0], a[1], a[2]),
@@ -1464,9 +1612,11 @@ impl Call<'_> {
                 Ok(0)
             }
             309 => {
-                for address in [a[0], a[1]] {
+                // SAFETY: takes no arguments.
+                let here = unsafe { GetCurrentProcessorNumber() };
+                for (address, value) in [(a[0], here), (a[1], 0)] {
                     if address != 0 {
-                        self.put(address, &[0; 4])?;
+                        self.put(address, &value.to_le_bytes())?;
                     }
                 }
                 Ok(0)
@@ -1480,6 +1630,8 @@ impl Call<'_> {
             }
             22 | 293 => {
                 let flags = if number == 22 { 0 } else { a[1] as u32 };
+                // Also `O_DIRECT`, which nobody uses.
+                only(flags.into(), CLOSE_ON_EXEC | files::NO_WAIT | 0o40_000)?;
                 let (reader, writer) = self.files.pipe(self.tree, flags)?;
                 let ends = (reader | writer << 32).to_le_bytes();
                 self.put(a[0], &ends)
@@ -1497,11 +1649,22 @@ impl Call<'_> {
             21 | 269 | 439 => {
                 let (id, rights) = if number == 21 {
                     (self.find(HERE, a[0], true)?, a[1])
+                } else if number == 439 {
+                    only(a[3], 0x1300)?;
+                    (self.find_with(a[0], a[1], a[3])?, a[2])
                 } else {
                     (self.find(a[0], a[1], true)?, a[2])
                 };
-                let rights = rights as u32 & 7;
-                if !self.user.may(self.tree.node(id), rights) {
+                const AS_IT_ACTS: u64 = 0x200;
+                if rights > 7 {
+                    return Err(Errno::INVAL);
+                }
+                let rights = rights as u32;
+                let mut user = self.user.clone();
+                if number != 439 || a[3] & AS_IT_ACTS == 0 {
+                    user.effective = user.real;
+                }
+                if !user.may(self.tree.node(id), rights) {
                     return Err(Errno::ACCES);
                 }
                 Ok(0)
@@ -1509,12 +1672,11 @@ impl Call<'_> {
             73 => self.lock_whole(a[0], a[1]),
             // fsync, fdatasync
             74 | 75 => self.sync(a[0]),
-            // madvise, fadvise64
-            28 | 221 => Ok(0),
             32 => self.files.copy(a[0], 0, false),
             33 => self.files.copy_to(self.tree, a[0], a[1], false),
             292 if a[0] == a[1] => Err(Errno::INVAL),
             292 => {
+                only(a[2], CLOSE_ON_EXEC)?;
                 let close = a[2] as u32 & CLOSE_ON_EXEC != 0;
                 self.files.copy_to(self.tree, a[0], a[1], close)
             }
@@ -1522,6 +1684,8 @@ impl Call<'_> {
             273 => Ok(0),
             63 => self.names(a[0]),
             72 => self.control(a),
+            76 | 77 if a[1] > i64::MAX as u64 => Err(Errno::INVAL),
+            76 if a[1] > self.files.limits[files::LENGTH][0] => Err(Errno::TOO_LONG),
             76 => {
                 let id = self.find(HERE, a[0], true)?;
                 self.tree.allow(id, WRITE)?;
@@ -1550,12 +1714,13 @@ impl Call<'_> {
             80 | 81 => {
                 let id = match number {
                     80 => self.find(HERE, a[0], true)?,
-                    _ => self.files.node(a[0]).map_err(|e| match e {
+                    _ => self.files.node_there(a[0]).map_err(|e| match e {
                         Errno::INVAL => Errno::NOTDIR,
                         other => other,
                     })?,
                 };
                 self.tree.entries(id)?;
+                self.tree.allow(id, RUN)?;
                 self.files.current = id;
                 Ok(0)
             }
@@ -1566,7 +1731,7 @@ impl Call<'_> {
             258 => self.make(a[0], a[1], None, a[2]),
             84 => self.unlink(HERE, a[0], true),
             87 => self.unlink(HERE, a[0], false),
-            263 => self.unlink(a[0], a[1], a[2] & 0x200 != 0),
+            263 => only(a[2], 0x200).and_then(|()| self.unlink(a[0], a[1], a[2] & 0x200 != 0)),
             86 => self.link((HERE, a[0]), (HERE, a[1]), 0),
             265 => self.link((a[0], a[1]), (a[2], a[3]), a[4]),
             88 | 266 => {
@@ -1599,12 +1764,20 @@ impl Call<'_> {
                 let (id, mode) = match number {
                     90 => (self.find(HERE, a[0], true)?, a[1]),
                     91 => (self.files.node(a[0])?, a[1]),
+                    452 if a[3] & !0x1100 != 0 => return Err(Errno::INVAL),
                     452 => (self.find_with(a[0], a[1], a[3])?, a[2]),
                     _ => (self.find(a[0], a[1], true)?, a[2]),
                 };
                 self.tree.allow_owner(id)?;
                 self.tree.may_change(id)?;
-                self.tree.node_mut(id).mode = mode as u32 & 0o7777;
+                let mut mode = mode as u32 & 0o7777;
+                // Only for groups that it is in.
+                let group = self.tree.node(id).group;
+                let is_in = |u: &User| u.effective.1 == group || u.groups.contains(&group);
+                if self.tree.user.as_ref().is_some_and(|u| !is_in(u)) {
+                    mode &= !0o2000;
+                }
+                self.tree.node_mut(id).mode = mode;
                 self.tree.restyled(id);
                 self.tree.tell(id, notify::ATTRIBUTES);
                 Ok(0)
@@ -1619,6 +1792,7 @@ impl Call<'_> {
                 self.change_owner(id, a[1], a[2])
             }
             260 => {
+                only(a[4], 0x1100)?;
                 let id = self.find_with(a[0], a[1], a[4])?;
                 self.change_owner(id, a[2], a[3])
             }
@@ -1669,6 +1843,7 @@ impl Call<'_> {
             }
             // utimensat
             280 => {
+                only(a[3], 0x1100)?;
                 let id = if a[1] == 0 {
                     self.files.node(a[0])?
                 } else {
@@ -1677,6 +1852,7 @@ impl Call<'_> {
                 let times = self.times_to_set(a[2])?;
                 self.set_times_of(id, times)
             }
+            318 if a[2] > 7 || a[2] & 6 == 6 => Err(Errno::INVAL),
             318 => {
                 random(self.memory.write(a[0], a[1])?)?;
                 Ok(a[1])
@@ -1693,6 +1869,25 @@ impl Call<'_> {
                 found.unwrap_or(Err(Errno::NOSYS))
             }
         }
+    }
+
+    /// `madvise`.
+    fn advise(&mut self, start: u64, size: u64, what: u64) -> Answer {
+        const NOT_NEEDED: u64 = 4;
+        // The last one also takes away what cannot leave the memory. What is not here changes what
+        // the program finds later, and it has to know that it is not going to.
+        const KNOWN: [u64; 20] = [
+            0, 1, 2, 3, NOT_NEEDED, 8, 10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23, 24, 19,
+        ];
+        let end = start.checked_add(crate::memory::pages(size)?);
+        let range = start..end.ok_or(Errno::INVAL)?;
+        if !start.is_multiple_of(PAGE) || !KNOWN.contains(&what) {
+            return Err(Errno::INVAL);
+        }
+        if matches!(what, NOT_NEEDED | 24) {
+            self.memory.renew(range.clone())?;
+        }
+        self.memory.is_all(&range)
     }
 
     /// The two times at `address`. Nothing for the one to be left as it is.

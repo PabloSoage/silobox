@@ -3,7 +3,7 @@
 use windows_sys::Win32::System::Threading::FlushProcessWriteBuffers;
 
 use crate::Answer;
-use crate::calls::{Call, Structure, clock_time};
+use crate::calls::{Call, Structure, clock_time, only};
 use crate::errno::Errno;
 use crate::files::{self, CLOSE_ON_EXEC, READ_WRITE, What};
 use crate::memory::PAGE;
@@ -202,8 +202,22 @@ impl Call<'_> {
         const KEEP_SIZE: u64 = 1;
         const PUNCH: u64 = 2;
         const ZERO: u64 = 0x10;
-        let id = self.files.node(number)?;
-        let end = start.checked_add(size).ok_or(Errno::FBIG)?;
+        let id = self.files.node(number).map_err(|e| match e {
+            Errno::INVAL => Errno::SPIPE,
+            other => other,
+        })?;
+        if self.files.flags(number)? & 3 == 0 {
+            return Err(Errno::BADF);
+        }
+        if start > i64::MAX as u64 || size > i64::MAX as u64 || size == 0 {
+            return Err(Errno::INVAL);
+        }
+        if mode & !KEEP_SIZE & !PUNCH & !ZERO != 0 || mode & PUNCH != 0 && mode != PUNCH | KEEP_SIZE
+        {
+            return Err(Errno::OPNOTSUPP);
+        }
+        let end = start.checked_add(size).filter(|&e| e <= i64::MAX as u64);
+        let end = end.ok_or(Errno::FBIG)?;
         let Kind::File(contents) = &self.tree.node(id).kind else {
             return Err(Errno::NODEV);
         };
@@ -211,8 +225,6 @@ impl Call<'_> {
         if mode & (PUNCH | ZERO) != 0 && start < old {
             let zeros = vec![0; (end.min(old) - start) as usize];
             self.files.write(self.tree, number, &zeros, Some(start))?;
-        } else if mode & !KEEP_SIZE & !PUNCH & !ZERO != 0 {
-            return Err(Errno::OPNOTSUPP);
         }
         if mode & KEEP_SIZE == 0 && end > old {
             files::resize(self.tree, id, end)?;
@@ -255,6 +267,7 @@ impl Call<'_> {
     pub fn more(&mut self, number: u64, a: [u64; 6]) -> Option<Answer> {
         Some(match number {
             // close_range
+            436 if a[2] & !6 != 0 => Err(Errno::INVAL),
             436 => self
                 .files
                 .close_range(self.tree, a[0], a[1], a[2] & 4 != 0)
@@ -263,28 +276,74 @@ impl Call<'_> {
                 .find(files::HERE, a[0], true)
                 .and_then(|id| self.room(Some(id), a[1])),
             138 => {
-                let id = self.files.node(a[0]).ok();
-                self.files.what(a[0]).and_then(|_| self.room(id, a[1]))
+                let id = self.files.node_there(a[0]).ok();
+                self.files
+                    .what_there(a[0])
+                    .and_then(|_| self.room(id, a[1]))
             }
             // sync, syncfs, msync
-            26 if !a[0].is_multiple_of(PAGE) => Err(Errno::INVAL),
-            162 | 306 | 26 => self.tree.sync_all(),
-            // sync_file_range, readahead, personality, io_priority
-            277 | 187 | 135 | 251 | 252 => Ok(0),
+            26 if !a[0].is_multiple_of(PAGE) || a[2] > 7 || a[2] & 5 == 5 => Err(Errno::INVAL),
+            26 => {
+                let end = a[0].checked_add(a[1].next_multiple_of(PAGE));
+                let range = a[0]..end.unwrap_or(u64::MAX);
+                self.memory
+                    .is_all(&range)
+                    .and_then(|_| self.tree.sync_all())
+            }
+            306 => match self.files.what(a[0]) {
+                Ok(_) => self.tree.sync_all(),
+                Err(error) => Err(error),
+            },
+            162 => self.tree.sync_all(),
+            // sync_file_range, readahead, fadvise64: Windows reads and writes when it wants.
+            277 | 187 | 221 => self.files.what(a[0]).and_then(|what| {
+                let is_node = matches!(what, What::Node(_) | What::Text(..));
+                match number {
+                    187 if self.files.flags(a[0])? & 3 == 1 => Err(Errno::BADF),
+                    187 if !is_node => Err(Errno::INVAL),
+                    _ if !is_node => Err(Errno::SPIPE),
+                    277 if a[3] > 7 || (a[1] | a[2]) >> 63 != 0 => Err(Errno::INVAL),
+                    221 if a[3] > 5 => Err(Errno::INVAL),
+                    _ => Ok(0),
+                }
+            }),
+            // personality
+            135 => {
+                let old = self.user.likes;
+                if a[0] as u32 != u32::MAX {
+                    self.user.likes = a[0] as u32;
+                }
+                Ok(old.into())
+            }
+            // ioprio_set, ioprio_get
+            251 | 252 if !(1..=3).contains(&a[0]) => Err(Errno::INVAL),
+            251 => match (a[2] >> 13 & 7, a[2] & 0x1fff) {
+                (0, 1..) | (2, 8..) | (4.., _) => Err(Errno::INVAL),
+                (1, _) => Err(Errno::PERM),
+                _ => {
+                    self.user.disk = a[2] as u32;
+                    Ok(0)
+                }
+            },
+            // The one of a process that has not said: in the middle of the usual ones.
+            252 if self.user.disk == 0 => Ok(2 << 13 | 4),
+            252 => Ok(self.user.disk.into()),
             // mincore: all there
+            27 if !a[0].is_multiple_of(PAGE) => Err(Errno::INVAL),
             27 => {
                 let pages = a[1].div_ceil(PAGE);
-                if self.memory.allows(a[0], 1, false) {
-                    self.memory.put(a[2], &vec![1; pages as usize]).map(|()| 0)
-                } else {
-                    Err(Errno::NOMEM)
-                }
+                let end = a[0].checked_add(pages.saturating_mul(PAGE));
+                self.memory
+                    .is_all(&(a[0]..end.unwrap_or(u64::MAX)))
+                    .and_then(|_| self.memory.put(a[2], &vec![1; pages as usize]).map(|()| 0))
             }
             40 => self.send_file(a[0], a[1], a[2], a[3]),
             326 => self.copy_range(a),
             275 => self.splice(a),
             285 => self.allocate(a[0], a[1], a[2], a[3]),
             // preadv, pwritev, and the second ones
+            327 | 328 if a[5] & !0x7f != 0 => Err(Errno::OPNOTSUPP),
+            295 | 296 if a[3] > i64::MAX as u64 => Err(Errno::INVAL),
             295 | 296 | 327 | 328 => {
                 let mut at = (a[3] != u64::MAX).then_some(a[3]);
                 let reads = matches!(number, 295 | 327);
@@ -318,8 +377,17 @@ impl Call<'_> {
             }
             // memfd_create
             319 => {
+                let name = self.memory.long_text(a[0]);
+                if let Err(error) = only(a[1], 0x1f).and(name.map(drop)) {
+                    return Some(Err(error));
+                }
                 let close = if a[1] & 1 != 0 { CLOSE_ON_EXEC } else { 0 };
-                self.unnamed(READ_WRITE | close, 0o777)
+                let made = self.unnamed(READ_WRITE | close, 0o777);
+                // Without `MFD_ALLOW_SEALING`, nothing can be sealed.
+                if let Ok(id) = made.and_then(|number| self.files.node(number)) {
+                    self.tree.node_mut(id).seals = u32::from(a[1] & 2 == 0) * files::SEALS;
+                }
+                made
             }
             132 | 235 | 261 => self.set_times(number, a),
             // clock_getres
@@ -399,6 +467,7 @@ impl Call<'_> {
             // perf_event_open, and io_uring: programs do without
             298 => Err(Errno::ACCES),
             // rt_sigpending
+            127 if a[1] > 8 => Err(Errno::INVAL),
             127 => {
                 let pending = self.signals.pending(self.mask) & self.mask.blocked;
                 self.memory.put(a[0], &pending.to_le_bytes()).map(|()| 0)

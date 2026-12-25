@@ -118,6 +118,8 @@ pub struct Node {
     pub live: Option<Live>,
     /// Set if it is in a folder of Windows.
     pub host: Option<Box<Host>>,
+    /// What cannot be done with it any more, with the numbers of `F_ADD_SEALS`.
+    pub seals: u32,
 }
 
 impl Node {
@@ -136,6 +138,7 @@ impl Node {
             above: ROOT,
             live: None,
             host: None,
+            seals: 0,
         }
     }
 
@@ -174,6 +177,8 @@ pub struct Tree {
     last: u64,
     /// Who makes the current call, unless it may do everything.
     pub user: Option<User>,
+    /// The group of what it makes, if it may do everything. Without a call, as each thing says.
+    pub group: Option<u32>,
     /// Where paths start for it.
     pub root: Id,
     /// What has to be made before trying again, after `REFRESH`.
@@ -200,6 +205,7 @@ impl Default for Tree {
             free: Vec::new(),
             last: 1,
             user: None,
+            group: None,
             root: ROOT,
             wanted: Cell::new(None),
             fresh: Vec::new(),
@@ -567,9 +573,11 @@ impl Tree {
     }
 
     fn set_owner(&self, node: &mut Node, directory: Option<Id>) {
-        if let Some(user) = &self.user {
-            (node.user, node.group) = user.effective;
-        }
+        (node.user, node.group) = match (&self.user, self.group) {
+            (Some(user), _) => user.effective,
+            (None, Some(group)) => (0, group),
+            (None, None) => return,
+        };
         // The group of the directory goes to what is made in it, if it says so.
         if let Some(above) = directory.map(|d| self.node(d))
             && above.mode & 0o2000 != 0
@@ -813,6 +821,32 @@ impl Tree {
         }
         self.tell_move(from, to, id);
         Ok(())
+    }
+
+    /// Puts each of two names in the place of the other.
+    pub fn exchange(&mut self, one: (Id, &str), other: (Id, &str)) -> Result<(), Errno> {
+        /// It has to be for one of them for a moment.
+        const MEANWHILE: &str = ".silobox-exchange";
+        let (a, b) = (self.child(one.0, one.1)?, self.child(other.0, other.1)?);
+        if a == b {
+            return Ok(());
+        }
+        for (id, to) in [(a, other.0), (b, one.0)] {
+            self.need_entries(id)?;
+            let mut above = to;
+            while above != ROOT {
+                if above == id {
+                    return Err(Errno::INVAL);
+                }
+                above = self.parent(above);
+            }
+        }
+        self.rename(one, (one.0, MEANWHILE))?;
+        if let Err(error) = self.rename(other, one) {
+            self.rename((one.0, MEANWHILE), one)?;
+            return Err(error);
+        }
+        self.rename((one.0, MEANWHILE), other)
     }
 
     /// The path of a directory, as whoever makes the current call sees it.

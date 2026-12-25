@@ -835,6 +835,22 @@ impl Memory {
         piece.is_some_and(|p| address < p.1.0)
     }
 
+    /// Fails if the program does not have all of these addresses.
+    pub fn is_all(&self, range: &Range<u64>) -> Result<u64, Errno> {
+        let mut at = range.start;
+        for (start, region) in self.overlapping(range) {
+            if start > at {
+                break;
+            }
+            at = region.end;
+        }
+        if at >= range.end {
+            Ok(0)
+        } else {
+            Err(Errno::NOMEM)
+        }
+    }
+
     /// Takes these addresses, if they are not of the program yet and Windows has nothing there.
     /// If it is not possible, whoever asks for them will know when it uses them.
     pub fn reach(&mut self, range: &Range<u64>) {

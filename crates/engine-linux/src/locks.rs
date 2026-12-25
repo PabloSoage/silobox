@@ -28,9 +28,9 @@ struct Lock {
     exclusive: bool,
 }
 
-/// All of them.
+/// All of them, and which process waits for which other.
 #[derive(Debug, Default)]
-pub struct Locks(Vec<Lock>);
+pub struct Locks(Vec<Lock>, Vec<(u32, u32)>);
 
 impl Locks {
     fn conflict(
@@ -41,14 +41,15 @@ impl Locks {
         exclusive: bool,
     ) -> Option<&Lock> {
         let whole = |o: Owner| matches!(o, Owner::Whole(_));
-        self.0.iter().find(|l| {
+        let all = self.0.iter().filter(|l| {
             l.file == file
                 && l.owner != owner
                 && whole(l.owner) == whole(owner)
                 && l.range.0 <= range.1
                 && range.0 <= l.range.1
                 && (l.exclusive || exclusive)
-        })
+        });
+        all.min_by_key(|l| l.range.0)
     }
 
     fn set(&mut self, file: Id, owner: Owner, range: (u64, u64), exclusive: Option<bool>) {
@@ -66,7 +67,25 @@ impl Locks {
             }
             false
         });
-        rest.extend(exclusive.map(|e| (range.0, range.1, e)));
+        if let Some(exclusive) = exclusive {
+            // One with those of the same kind that touch it.
+            let mut range = range;
+            let mut join = |(start, end, kind): (u64, u64, bool)| {
+                let touches = kind == exclusive
+                    && start <= range.1.saturating_add(1)
+                    && range.0 <= end.saturating_add(1);
+                if touches {
+                    range = (range.0.min(start), range.1.max(end));
+                }
+                !touches
+            };
+            rest.retain(|&r| join(r));
+            self.0.retain(|l| {
+                let mine = l.file == file && l.owner == owner;
+                !mine || join((l.range.0, l.range.1, l.exclusive))
+            });
+            rest.push((range.0, range.1, exclusive));
+        }
         self.0
             .extend(rest.into_iter().map(|(a, b, exclusive)| Lock {
                 file,
@@ -78,10 +97,35 @@ impl Locks {
 
     /// Takes away the ones of an owner, on a file or on all. Tells whether there were some.
     pub fn clear(&mut self, owner: Owner, file: Option<Id>) -> bool {
+        if let Owner::Process(process) = owner {
+            self.stop_waiting(process);
+        }
         let before = self.0.len();
         self.0
             .retain(|l| l.owner != owner || file.is_some_and(|f| f != l.file));
         self.0.len() != before
+    }
+
+    /// Notes that a process does not wait for any.
+    pub fn stop_waiting(&mut self, process: u32) {
+        self.1.retain(|(who, _)| *who != process);
+    }
+
+    /// Notes that a process waits for a lock of another, unless that one waits for it too.
+    fn wait(&mut self, process: u32, other: u32) -> Result<(), Errno> {
+        self.stop_waiting(process);
+        let mut at = other;
+        for _ in 0..=self.1.len() {
+            if at == process {
+                return Err(Errno::DEADLK);
+            }
+            match self.1.iter().find(|(who, _)| *who == at) {
+                Some(&(_, next)) => at = next,
+                None => break,
+            }
+        }
+        self.1.push((process, other));
+        Ok(())
     }
 }
 
@@ -114,15 +158,19 @@ impl Call<'_> {
         exclusive: bool,
         waits: bool,
     ) -> Answer {
-        if self.locks.conflict(file, owner, range, exclusive).is_some() {
+        if let Some(lock) = self.locks.conflict(file, owner, range, exclusive) {
             if !waits {
                 return Err(Errno::AGAIN);
+            }
+            if let (Owner::Process(mine), Owner::Process(other)) = (owner, lock.owner) {
+                self.locks.wait(mine, other)?;
             }
             self.files.waits.keys.push(Key::Lock);
             return Err(Errno::WAIT);
         }
         self.locks.set(file, owner, range, Some(exclusive));
-        if matches!(owner, Owner::Process(_)) {
+        if let Owner::Process(mine) = owner {
+            self.locks.stop_waiting(mine);
             self.files.has_locks = true;
         }
         // A lock that is not exclusive any more may let others in.
@@ -161,6 +209,16 @@ impl Call<'_> {
             2 => None,
             _ => return Err(Errno::INVAL),
         };
+        let writes = self.files.flags(number)? & 3;
+        match exclusive {
+            _ if of_open && self.memory.number(at + 24)? as u32 != 0 => return Err(Errno::INVAL),
+            None if what == 5 => return Err(Errno::INVAL),
+            _ if matches!(what, 5 | 36) => {}
+            // As the file was opened.
+            Some(true) if writes == 0 => return Err(Errno::BADF),
+            Some(false) if writes == 1 => return Err(Errno::BADF),
+            _ => {}
+        }
         if matches!(what, 5 | 36) {
             let found = self
                 .locks

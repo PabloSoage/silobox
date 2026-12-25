@@ -10,6 +10,8 @@ use crate::memory::Memory;
 pub const CHILD: u32 = 17;
 /// The one for writing to a pipe that nobody reads.
 pub const PIPE: u32 = 13;
+/// The one for a file that is longer than what the process can write.
+pub const TOO_LONG: u32 = 25;
 /// The one that timers send.
 pub const ALARM: u32 = 14;
 /// The terminal has gone away.
@@ -31,6 +33,8 @@ pub const RESIZED: u32 = 28;
 /// The one that nobody can avoid.
 pub const KILL: u32 = 9;
 const STOP: u32 = 19;
+/// From this one on, all the times that a signal is sent count.
+const QUEUED: u32 = 32;
 /// The ones that stop a process: a bit for each.
 const STOPS: u64 = 0b1111 << (STOP - 1);
 
@@ -251,6 +255,8 @@ impl Mask {
             let size = memory.number(new + 16)?;
             self.stack = if memory.number(new + 8)? & DISABLED != 0 {
                 (0, 0)
+            } else if memory.number(new + 8)? as u32 & !(1 | 1 << 31) != 0 {
+                return Err(Errno::INVAL);
             } else if size < 2048 {
                 return Err(Errno::NOMEM);
             } else {
@@ -288,14 +294,18 @@ impl Signals {
 
     /// Notes why the next signal comes. To be called before it is sent.
     pub fn explain(&mut self, info: Info) {
-        self.causes.retain(|c| c.signal != info.signal);
+        const MOST: usize = 4096;
+        // Those from 32 on come as many times as they are sent.
+        if info.signal < QUEUED || self.causes.len() >= MOST {
+            self.causes.retain(|c| c.signal != info.signal);
+        }
         self.causes.push(info);
     }
 
     /// Why a signal came.
     pub fn cause(&mut self, signal: u32) -> Info {
         match self.causes.iter().position(|c| c.signal == signal) {
-            Some(place) => self.causes.swap_remove(place),
+            Some(place) => self.causes.remove(place),
             None => Info {
                 signal,
                 ..Info::default()
@@ -311,7 +321,19 @@ impl Signals {
                 Some(mask) => mask.pending |= bit(signal),
                 None => self.pending |= bit(signal),
             }
+        } else {
+            self.causes.retain(|c| c.signal != signal);
         }
+    }
+
+    /// Notes that a thread takes a signal, which may have been sent more times.
+    fn less(&mut self, mask: &mut Mask, signal: u32) {
+        let all = self.causes.iter().filter(|c| c.signal == signal);
+        if signal >= QUEUED && all.count() > 1 {
+            return;
+        }
+        self.pending &= !bit(signal);
+        mask.pending &= !bit(signal);
     }
 
     /// Whether a signal ends the process if a thread with this mask gets it.
@@ -365,9 +387,9 @@ impl Signals {
             } else {
                 ready.trailing_zeros() + 1
             };
-            self.pending &= !bit(signal);
-            mask.pending &= !bit(signal);
+            self.less(mask, signal);
             if self.is_ignored(signal) {
+                self.cause(signal);
                 continue;
             }
             return if self.stops_with(signal) {
@@ -411,8 +433,7 @@ impl Signals {
             return None;
         }
         let signal = ready.trailing_zeros() + 1;
-        self.pending &= !bit(signal);
-        mask.pending &= !bit(signal);
+        self.less(mask, signal);
         Some(signal)
     }
 
@@ -464,6 +485,7 @@ impl Signals {
     pub fn fork(&self) -> Self {
         Self {
             pending: 0,
+            causes: Vec::new(),
             ..self.clone()
         }
     }

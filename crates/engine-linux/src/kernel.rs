@@ -187,6 +187,14 @@ pub struct Process {
     pub handle: Option<Common<Handle>>,
 }
 
+impl Process {
+    /// How much of its memory is in the computer: that of the process of Windows, which also has
+    /// silobox, but no more than what it can use.
+    pub fn resident(&self) -> u64 {
+        self.usage.resident().min(self.memory.size().1)
+    }
+}
+
 /// A process of Windows.
 #[derive(Default)]
 pub struct Slot {
@@ -406,17 +414,30 @@ impl Kernel {
         }
         keys.extend(self.counters.end(number));
         keys.extend(self.unlock(released));
-        let mut orphans = Vec::new();
+        let (mut orphans, mut told) = (Vec::new(), Vec::new());
+        let mut heir = parent;
+        while heir != 1
+            && let Some(above) = self.processes.get(&heir)
+            && !(above.user.adopts && above.ended.is_none())
+        {
+            heir = above.parent;
+        }
+        if heir == number || !self.processes.contains_key(&heir) {
+            heir = 1;
+        }
         for (&child, process) in &mut self.processes {
             if process.parent == number {
-                process.parent = 1;
+                process.parent = heir;
+                if process.user.at_end != 0 {
+                    told.push((child, process.user.at_end));
+                }
                 if process.ended.is_some() {
                     orphans.push(child);
                 }
             }
         }
         if !orphans.is_empty() {
-            keys.push(Key::Child(1));
+            keys.push(Key::Child(heir));
         }
         let ignored = self
             .processes
@@ -438,6 +459,9 @@ impl Kernel {
         self.wake(&keys);
         for (group, signal) in signals {
             processes::signal_group(self, group, signal);
+        }
+        for (child, signal) in told {
+            processes::signal(self, child, None, signal);
         }
         if number == 1 {
             shared::wake(SUPERVISOR);

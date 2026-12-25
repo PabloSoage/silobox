@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetProcessTimes, GetThreadTimes,
     PROCESS_QUERY_INFORMATION,
@@ -84,6 +85,21 @@ impl Usage {
             .unwrap_or_else(|| of(self.windows).since(self.before))
     }
 
+    /// The memory that it has in the computer.
+    pub fn resident(&self) -> u64 {
+        let mut memory = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        let ask = |handle| {
+            let size = memory.cb;
+            // SAFETY: the structure has the size that it says, and Windows checks the handle.
+            unsafe { K32GetProcessMemoryInfo(handle, &mut memory, size) };
+        };
+        with(self.windows, ask);
+        memory.WorkingSetSize as u64
+    }
+
     /// Stops counting.
     pub fn finish(&mut self) {
         self.end = Some(self.spent());
@@ -134,21 +150,26 @@ pub fn of_this(thread: usize) -> Spent {
 }
 
 fn of(process: u32) -> Spent {
+    // SAFETY: the handle is of a process.
+    with(process, |handle| unsafe { ask(GetProcessTimes, handle) }).unwrap_or_default()
+}
+
+/// Does something with a process of Windows, if it is there.
+fn with<T>(process: u32, f: impl FnOnce(HANDLE) -> T) -> Option<T> {
     // SAFETY: the handle is closed here, if there is one.
     unsafe {
         if process == GetCurrentProcessId() {
-            return own();
+            return Some(f(GetCurrentProcess()));
         }
-        let handle = if process == 0 {
-            std::ptr::null_mut()
-        } else {
-            shared::open_process(process, PROCESS_QUERY_INFORMATION)
-        };
+        if process == 0 {
+            return None;
+        }
+        let handle = shared::open_process(process, PROCESS_QUERY_INFORMATION);
         if handle.is_null() {
-            return Spent::default();
+            return None;
         }
-        let spent = ask(GetProcessTimes, handle);
+        let out = f(handle);
         CloseHandle(handle);
-        spent
+        Some(out)
     }
 }

@@ -32,6 +32,7 @@ try {
     Test 'run' '^Linux 0$' (sb run --rm alpine sh -c 'echo $(uname) $(id -u)')
     sb run --rm alpine sh -c 'exit 7' | Out-Null
     Test 'exit code' '^7$' $LASTEXITCODE
+    Test 'owners in an image' '^0 42$' (sb run --rm alpine stat -c '%u %g' /etc/shadow)
     Test 'input' '^3$' ('a', 'b', 'c' | & $program run --rm -i alpine wc -l)
     Test 'memory' '^67108864$' (sb run --rm -m 64m alpine cat /sys/fs/cgroup/memory.max)
     Test 'no network' 'unreachable' (sb run --rm --network none alpine wget -T 2 http://1.1.1.1)

@@ -7,7 +7,7 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::Failure;
 use crate::home::{Home, Os};
@@ -78,8 +78,25 @@ pub fn turn_off(os: Os) -> Result<(), Failure> {
         return Ok(());
     }
     match os {
-        Os::Linux => Ok(std::fs::remove_file(shortcut()?)?),
+        Os::Linux => remove(&shortcut()?),
         Os::Windows => tasks(&["/delete", "/f", "/tn", NAME]),
+    }
+}
+
+/// Removes the shortcut. Windows has it open for a moment each time that it looks at it.
+fn remove(shortcut: &Path) -> Result<(), Failure> {
+    const IN_USE: i32 = 32;
+    let start = Instant::now();
+    loop {
+        match std::fs::remove_file(shortcut) {
+            Err(error)
+                if error.raw_os_error() == Some(IN_USE)
+                    && start.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            other => return Ok(other?),
+        }
     }
 }
 
