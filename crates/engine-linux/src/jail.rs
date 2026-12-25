@@ -386,15 +386,15 @@ impl Cell {
 impl Jail {
     /// Starts one with these arguments, which have to be simple words.
     pub fn start(&self, arguments: &[&str]) -> Result<Prisoner, String> {
-        /// Windows chooses where it puts its own, and one time in four it is where the libraries
-        /// of the cards want to be.
+        /// Windows chooses where it puts its own, and one time in eight it is where programs may
+        /// want something, or in four with graphics cards.
         const TRIES: u32 = 40;
         for _ in 0..TRIES {
             if let Some(prisoner) = self.try_start(arguments)? {
                 return Ok(prisoner);
             }
         }
-        Err("the addresses for the graphics cards are taken".into())
+        Err("the addresses that programs want are taken".into())
     }
 
     /// Returns nothing if Windows has put something where it cannot be.
@@ -447,8 +447,10 @@ impl Jail {
         }
         let prisoner = Prisoner(Owned(made.hProcess));
         let thread = Owned(made.hThread);
-        if self.graphics && !memory::reserve_for_cards(prisoner.0.0) {
+        if !memory::reserve_early(prisoner.0.0, self.graphics) {
             prisoner.kill();
+            // It counts for the job until then, which may only have one.
+            prisoner.wait();
             return Ok(None);
         }
         // SAFETY: both handles are valid, and the thread has not started.

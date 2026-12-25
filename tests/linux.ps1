@@ -297,8 +297,12 @@ print(seen > 25, good)
     $code = 'import mmap, os; m = mmap.mmap(-1, 200 << 30, 0x4022); m[150 << 30] = 7; r = os.fork(); m[20 << 30] = 5 if r == 0 else 6; s = r == 0 or os.waitpid(r, 0)[1]; print(m[150 << 30], m[20 << 30], m[0]) if r else os._exit(m[150 << 30] - 7)'
     Test 'memory for later' '^7 6 0$' (sb run --rm python:3.12-alpine python -c $code)
     # Addresses that were taken one after another, and then used as one: a child has them too.
-    $code = 'import ctypes as c, os; m = c.CDLL(None).mmap; m.restype = c.c_void_p; m.argtypes = [c.c_void_p, c.c_size_t] + [c.c_int] * 3 + [c.c_long]; at = [m(p, s, 3, 50, -1, 0) for p, s in ((1 << 32, 1 << 16), ((1 << 32) + (1 << 16), 1 << 16), (1 << 32, 1 << 17))]; c.memset(1 << 32, 7, 1 << 17); r = os.fork(); s = r == 0 or os.waitpid(r, 0)[1]; print(s, c.string_at((1 << 32) + 65535, 2)) if r else os._exit(c.string_at((1 << 32) + 65535, 2) != b"\x07\x07")'
+    $code = 'import ctypes as c, os; m = c.CDLL(None).mmap; m.restype = c.c_void_p; m.argtypes = [c.c_void_p, c.c_size_t] + [c.c_int] * 3 + [c.c_long]; at = [m(p, s, 3, 50, -1, 0) for p, s in ((1 << 38, 1 << 16), ((1 << 38) + (1 << 16), 1 << 16), (1 << 38, 1 << 17))]; c.memset(1 << 38, 7, 1 << 17); r = os.fork(); s = r == 0 or os.waitpid(r, 0)[1]; print(s, c.string_at((1 << 38) + 65535, 2)) if r else os._exit(c.string_at((1 << 38) + 65535, 2) != b"\x07\x07")'
     Test 'a child with joined addresses' '^0 b' (sb run --rm python:3.12-alpine python -c $code)
+    # Addresses that SQL Server wants: Windows would put something there in one process of eight.
+    $code = 'import ctypes as c; m = c.CDLL(None).mmap; m.restype = c.c_void_p; m.argtypes = [c.c_void_p, c.c_size_t] + [c.c_int] * 3 + [c.c_long]; print(m(1 << 32, 127 << 30, 3, 0x4032, -1, 0) == 1 << 32)'
+    $all = 1..12 | ForEach-Object { sb run --rm python:3.12-alpine python -c $code }
+    Test 'low addresses are always free' '^(True ?){12}$' ($all -join ' ')
     # What was cut and grew again is zeros in the disk too, and not what it had.
     sb run --rm -v test-cut:/v alpine sh -c 'yes | head -c 700 > /v/a; sync; truncate -s 411 /v/a; truncate -s 2000 /v/a' | Out-Null
     Test 'a file that was cut and grew' '^2000 411$' ((sb run --rm -v test-cut:/v alpine sh -c 'cat /v/a | wc -c; tr -d "\0" < /v/a | wc -c') -join ' ')

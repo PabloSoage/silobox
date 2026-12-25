@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::ops::Range;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, WriteProcessMemory};
@@ -70,7 +70,15 @@ const BETWEEN: Range<u64> = 0x8000_0000..0x0800_0000_0000;
 const ABOVE: Range<u64> = 0x7000_0000_0000..0x7fff_ffff_0000;
 /// Where the libraries of graphics cards want addresses that are the same for the card. Windows may
 /// have put something there, so only those containers have it.
-const CARDS: Range<u64> = 0x2_0000_0000..0x42_0000_0000;
+const CARDS: Range<u64> = 0x1_0000_0000..0x42_0000_0000;
+/// The part of it that the others have: SQL Server wants addresses there, and neither starts nor
+/// says why if it does not get them.
+const EARLY: Range<u64> = 0x1_0000_0000..0x21_0000_0000;
+
+/// What there is of the last two, by whether the container has graphics cards.
+fn early(cards: bool) -> Range<u64> {
+    if cards { CARDS } else { EARLY }
+}
 
 /// Where the addresses for programs end in Linux.
 const TOP: u64 = (1 << 47) - PAGE;
@@ -208,7 +216,7 @@ pub struct Memory {
     stack: Range<u64>,
     low: bool,
     cards: bool,
-    /// What it has of [`BETWEEN`] and [`ABOVE`], besides the ones for the cards.
+    /// What it has of [`BETWEEN`] and [`ABOVE`], besides [`early`].
     more: Vec<Range<u64>>,
     /// The program has libraries of Windows inside: it has asked for `gs`, which others do not
     /// use.
@@ -236,8 +244,19 @@ pub fn has_libraries(address: u64) -> bool {
 }
 
 fn windows(ok: bool) -> Result<(), Errno> {
+    static TOLD: Once = Once::new();
+    if ok {
+        return Ok(());
+    }
+    // `ERROR_COMMITMENT_LIMIT`: unlike Linux, Windows does not promise memory that it does not have.
+    // Many programs only say that they failed, or not even that.
+    if std::io::Error::last_os_error().raw_os_error() == Some(1455) {
+        TOLD.call_once(|| {
+            eprintln!("silobox: no memory left, in the computer or in what -m gives");
+        });
+    }
     // Windows only refuses for lack of memory: the ranges are ours.
-    if ok { Ok(()) } else { Err(Errno::NOMEM) }
+    Err(Errno::NOMEM)
 }
 
 /// Reserves the ranges in this process. Returns whether the low one is there.
@@ -280,10 +299,10 @@ fn add_touching(all: &mut Vec<Range<u64>>, mut new: Range<u64>) {
     all.push(new);
 }
 
-/// Reserves the addresses for graphics cards in a process that has not started. Returns whether
-/// they were free.
-pub fn reserve_for_cards(process: HANDLE) -> bool {
-    take(process, &CARDS)
+/// Reserves in a process that has not started the addresses where Windows would put its own later,
+/// with more of them for graphics cards. Returns whether they were free.
+pub fn reserve_early(process: HANDLE, cards: bool) -> bool {
+    take(process, &early(cards))
 }
 
 /// Something to do for a child to have the same memory.
@@ -792,9 +811,8 @@ impl Memory {
         if low {
             pieces.insert(LOW.start, (LOW.end, Kind::Hole));
         }
-        if cards {
-            pieces.insert(CARDS.start, (CARDS.end, Kind::Hole));
-        }
+        let early = early(cards);
+        pieces.insert(early.start, (early.end, Kind::Hole));
         Self {
             pieces,
             regions: BTreeMap::new(),
@@ -873,7 +891,7 @@ impl Memory {
             fill(own_process(), &HIGH)?;
         }
         let far = FAR.map(|range| (range, true));
-        let others = [(VIEWS, true), (LOW, self.low), (CARDS, self.cards)];
+        let others = [(VIEWS, true), (LOW, self.low), (early(self.cards), true)];
         for (range, there) in others.into_iter().chain(far) {
             if there {
                 self.make_hole(&range)?;
@@ -1337,7 +1355,7 @@ impl Memory {
             && (inside(&(HIGH.start..VIEWS.end))
                 || FAR.iter().any(inside)
                 || self.low && inside(&LOW)
-                || self.cards && inside(&CARDS)
+                || inside(&early(self.cards))
                 || !self.more.is_empty() && self.is_whole(range));
         if ok { Ok(()) } else { Err(Errno::NOMEM) }
     }
