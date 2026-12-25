@@ -4,7 +4,9 @@
 //! the [pipes](crate::pipe) of the sockets of the container.
 
 use std::collections::HashMap;
-use std::net::{SocketAddr, TcpListener};
+use std::io::ErrorKind;
+use std::mem::ManuallyDrop;
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::os::windows::io::{AsRawSocket, IntoRawSocket};
 use std::ptr::{null, null_mut};
 
@@ -16,7 +18,7 @@ use windows_sys::Win32::System::IO::{
 
 use crate::errno::Errno;
 use crate::kernel::Key;
-use crate::net::{HOST, Net, Outside, Work};
+use crate::net::{HOST, Net, Outside, Work, from_windows, to_windows};
 use crate::pipe::{Address, LARGE, key};
 use crate::shared::{self, kernel};
 
@@ -63,18 +65,18 @@ struct Connection {
     closed: bool,
 }
 
-/// An address as Windows has it. The one of this computer inside the container is only for it.
+/// An address as Windows has it.
 fn store(address: SocketAddr, six: bool) -> (SOCKADDR_STORAGE, i32) {
     let mut out = SOCKADDR_STORAGE::default();
     let place = &raw mut out;
     let ip = match address.ip().to_canonical() {
-        std::net::IpAddr::V4(HOST) => std::net::Ipv4Addr::LOCALHOST.into(),
-        other => other,
+        IpAddr::V4(ip) => to_windows(ip).into(),
+        six => six,
     };
     // SAFETY: the structure has room for both, which only have numbers.
     unsafe {
         match ip {
-            std::net::IpAddr::V4(ip) if !six => {
+            IpAddr::V4(ip) if !six => {
                 let a = &mut *place.cast::<SOCKADDR_IN>();
                 a.sin_family = AF_INET;
                 a.sin_port = address.port().to_be();
@@ -83,8 +85,8 @@ fn store(address: SocketAddr, six: bool) -> (SOCKADDR_STORAGE, i32) {
             }
             _ => {
                 let ip = match ip {
-                    std::net::IpAddr::V4(ip) => ip.to_ipv6_mapped(),
-                    std::net::IpAddr::V6(ip) => ip,
+                    IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+                    IpAddr::V6(ip) => ip,
                 };
                 let a = &mut *place.cast::<SOCKADDR_IN6>();
                 a.sin6_family = AF_INET6;
@@ -94,6 +96,16 @@ fn store(address: SocketAddr, six: bool) -> (SOCKADDR_STORAGE, i32) {
             }
         }
     }
+}
+
+/// An address of Windows as the container has to see it.
+fn seen(address: SocketAddr) -> SocketAddr {
+    let ip = match address.ip().to_canonical() {
+        IpAddr::V4(ip) => from_windows(ip).into(),
+        IpAddr::V6(ip) if ip.is_loopback() => HOST.into(),
+        six => six,
+    };
+    SocketAddr::new(ip, address.port())
 }
 
 fn load(address: &SOCKADDR_STORAGE) -> SocketAddr {
@@ -142,7 +154,15 @@ unsafe fn connect(c: &mut Connection, to: SocketAddr) -> Result<(), u32> {
             None,
         );
         let any = if c.six { "[::]:0" } else { "0.0.0.0:0" };
-        let any: SocketAddr = any.parse().map_err(|_| 0_u32)?;
+        let mut any: SocketAddr = any.parse().map_err(|_| 0_u32)?;
+        if let IpAddr::V4(ip) = to.ip().to_canonical()
+            && ip != HOST
+            && to_windows(ip) != ip
+            && let Some(own) = kernel(|k| k.net.address)
+        {
+            // For the other container to know who it is.
+            any.set_ip(own.into());
+        }
         let (from, from_size) = store(any, c.six);
         let (to, to_size) = store(to, c.six);
         let Some(function) = function.filter(|_| failed == 0) else {
@@ -168,6 +188,7 @@ unsafe fn connect(c: &mut Connection, to: SocketAddr) -> Result<(), u32> {
 pub fn run() {
     let port = shared::port();
     let mut all: HashMap<u32, Box<Connection>> = HashMap::new();
+    let mut listeners = HashMap::new();
     let mut data = WSADATA::default();
     // SAFETY: the structure is right.
     unsafe { WSAStartup(0x202, &mut data) };
@@ -187,6 +208,10 @@ pub fn run() {
                 )
             });
             for (id, work) in &work {
+                if let Work::Listen(port) = work {
+                    open(&mut listeners, *port);
+                    continue;
+                }
                 start(&mut all, *id, work, port);
             }
             for &id in &kicks {
@@ -202,11 +227,31 @@ pub fn run() {
     }
 }
 
+/// Opens a port for other containers, or closes it if nobody listens there any more.
+fn open(all: &mut HashMap<u16, SOCKET>, port: u16) {
+    let (listens, own) = kernel(|k| (k.net.listens(port), k.net.address));
+    let Some(own) = own else { return };
+    if listens && !all.contains_key(&port) {
+        let at = SocketAddr::from((to_windows(own), port));
+        match publish(at, port) {
+            Ok(socket) => {
+                all.insert(port, socket);
+                kernel(|k| k.net.open.push(port));
+            }
+            Err(e) => eprintln!("silobox: other containers cannot come to port {port}: {e}"),
+        }
+    } else if !listens && let Some(socket) = all.remove(&port) {
+        // SAFETY: the thread that has it ends with this, and does not close it.
+        unsafe { closesocket(socket) };
+        kernel(|k| k.net.open.retain(|&p| p != port));
+    }
+}
+
 fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HANDLE) {
     let (packets, six) = match work {
         Work::Connect(to) => (false, to.ip().to_canonical().is_ipv6()),
         Work::Packets(six, _) => (true, *six),
-        Work::Accepted(_) => (false, false),
+        Work::Accepted(_) | Work::Listen(_) => (false, false),
     };
     // SAFETY: takes no pointers but an empty one.
     let socket = unsafe {
@@ -259,7 +304,7 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
                     failed.then(|| WSAGetLastError() as u32)
                 })
             }
-            Work::Accepted(_) => None,
+            Work::Accepted(_) | Work::Listen(_) => None,
         }
     };
     if let Some(number) = failure {
@@ -327,12 +372,7 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
     c.receiving.going = false;
     if c.packets {
         if failure == 0 {
-            let mut from = load(&c.from);
-            if from.ip().to_canonical().is_loopback() {
-                // For the answer not to stay inside.
-                from.set_ip(HOST.into());
-            }
-            let from = Address::Net(from);
+            let from = Address::Net(seen(load(&c.from)));
             let bytes = &c.receiving.buffer[..size];
             with(id, |o| {
                 let from = o.seen_from(from.clone());
@@ -497,15 +537,24 @@ pub fn publish_packets(port: u16, to: u16) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Takes the connections to an address of this computer to a port of the container.
-pub fn publish(at: SocketAddr, port: u16) -> std::io::Result<()> {
-    let listener = TcpListener::bind(at)?;
+/// Takes the connections to an address of this computer to a port of the container, until the
+/// socket that it returns is closed.
+pub fn publish(at: SocketAddr, port: u16) -> std::io::Result<SOCKET> {
+    let listener = ManuallyDrop::new(TcpListener::bind(at)?);
+    let socket = listener.as_raw_socket() as SOCKET;
     std::thread::spawn(move || {
-        for connection in listener.incoming().flatten() {
+        for connection in listener.incoming() {
+            let connection = match connection {
+                Ok(connection) => connection,
+                // It is over, unless only that connection was.
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => continue,
+                Err(_) => return,
+            };
             let Ok(from) = connection.peer_addr() else {
                 continue;
             };
             let handle = connection.as_raw_socket() as usize;
+            let from = seen(from);
             let taken = kernel(|k| {
                 let key = k.net.accept(port, from, handle)?;
                 k.wake(&[key, Key::Bridge(0)]);
@@ -517,7 +566,7 @@ pub fn publish(at: SocketAddr, port: u16) -> std::io::Result<()> {
             }
         }
     });
-    Ok(())
+    Ok(socket)
 }
 
 /// Makes the bridge look.

@@ -35,7 +35,7 @@ const HANDED: &str = "silobox-build";
 const CONTEXT: &str = "silobox-context";
 
 /// What to build, as the user asks for it.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Build {
     /// Name of the image.
     pub name: String,
@@ -94,6 +94,34 @@ impl Home {
         if reference.version.contains(':') {
             return Err("an image cannot be given a digest as its name".into());
         }
+        Self::with_builder(build, |mut builder, last| {
+            catch_interrupts()?;
+            let home = builder.choose(last)?;
+            builder.home = home.clone();
+            if home.os == Os::Windows {
+                builder.globals.extend(platform(Os::Windows));
+            }
+            let _using = home.using()?;
+            home.sweep()?;
+            let made = builder.make(last)?;
+            let manifest = home.write_image(&made)?;
+            home.store()?.remember(&reference, &manifest)?;
+            // It will be wanted at once, and a layer that cannot be unpacked is better known now.
+            home.layers(&made.layers)?;
+            Ok(reference.to_string())
+        })
+    }
+
+    /// The home for the image that a build makes.
+    pub fn for_build(build: &Build) -> Result<Self, Failure> {
+        Self::with_builder(build, |builder, last| builder.choose(last))
+    }
+
+    /// Reads what a build needs, and calls `f` with it and the number of the last stage.
+    fn with_builder<T>(
+        build: &Build,
+        f: impl FnOnce(Builder, usize) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
         let context = std::path::absolute(&build.context)?;
         if !context.is_dir() {
             return Err(format!("{}: not a folder", context.display()).into());
@@ -127,20 +155,7 @@ impl Home {
                 .stage(target)
                 .ok_or_else(|| format!("no such stage: {target}"))?,
         };
-        catch_interrupts()?;
-        let home = builder.choose(last)?;
-        builder.home = home.clone();
-        if home.os == Os::Windows {
-            builder.globals.extend(platform(Os::Windows));
-        }
-        let _using = home.using()?;
-        home.sweep()?;
-        let made = builder.make(last)?;
-        let manifest = home.write_image(&made)?;
-        home.store()?.remember(&reference, &manifest)?;
-        // It will be wanted at once, and a layer that cannot be unpacked is better known now.
-        home.layers(&made.layers)?;
-        Ok(reference.to_string())
+        f(builder, last)
     }
 
     /// Stores the configuration of an image and returns its manifest.

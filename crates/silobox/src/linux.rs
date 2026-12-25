@@ -18,7 +18,7 @@ use silobox_oci::{Descriptor, Healthcheck, Image, RunConfig};
 use crate::Failure;
 use crate::container::{Request, Session};
 use crate::control::{self, Command};
-use crate::home::Home;
+use crate::home::{Home, is_attended};
 use crate::manage::GRACE;
 use crate::quote;
 use crate::record::{Health, Record, Status, now};
@@ -268,6 +268,7 @@ impl Session<'_> {
             fill: self.home.is_volume(Path::new(&folder.host_path)),
         });
         let folders = folders.collect();
+        let address = settings.network.then(|| self.take_address()).transpose()?;
         let program = Program {
             arguments: linux.arguments,
             environment: linux.environment,
@@ -276,6 +277,7 @@ impl Session<'_> {
             ports,
             packets,
             alone: !settings.network,
+            address,
             memory: settings.resources.memory_mb.map(|mb| mb << 20),
             processor: settings.resources.processor,
             terminal: terminal.then(terminal_size),
@@ -303,6 +305,9 @@ impl Session<'_> {
             let watcher = scope.spawn(move || {
                 self.watch(over, stopped, linux.stop_signal, terminal, &resizer);
             });
+            if settings.group.is_some() {
+                scope.spawn(|| self.follow_names(&settings.host_name, over));
+            }
             let health = settings.health.as_ref();
             let checker = health.map(|health| {
                 scope.spawn(|| {
@@ -347,11 +352,59 @@ impl Session<'_> {
             state.exit_code = Some(code.cast_unsigned());
             state.pid = None;
             state.health = None;
+            state.address = None;
         })?;
         Ok(Ended {
             code,
             stopped: stopped.load(Ordering::Relaxed) || self.stop_asked(),
         })
+    }
+
+    /// Gives the container an address that no other one has. It is always the same one if it can
+    /// be.
+    fn take_address(&self) -> Result<Ipv4Addr, Failure> {
+        /// This computer, and those that nobody has to find, have the first ones.
+        const FIRST: u8 = 3;
+        const COUNT: u8 = 252;
+        let _lock = self.home.lock()?;
+        let (id, name) = {
+            let record = self.record();
+            (record.id.clone(), record.title().to_owned())
+        };
+        let others = self.home.records()?.into_iter();
+        let others = others.filter(|r| r.id != id && is_attended(&self.home.container(&r.id)));
+        let taken: Vec<_> = others.filter_map(|r| r.state.address).collect();
+        let start = name
+            .bytes()
+            .fold(0_u32, |n, b| n.wrapping_mul(31) + u32::from(b));
+        let start = (start % u32::from(COUNT)) as u8;
+        let free = (0..COUNT)
+            .map(|n| (u16::from(start) + u16::from(n)) % u16::from(COUNT))
+            .map(|n| Ipv4Addr::new(172, 30, 0, FIRST + n as u8))
+            .find(|a| !taken.contains(&a.to_string()))
+            .ok_or("there are too many containers")?;
+        self.change(|state| state.address = Some(free.to_string()))?;
+        Ok(free)
+    }
+
+    /// Keeps the names of its group up to date in the container.
+    fn follow_names(&self, name: &str, over: &AtomicBool) {
+        // The records are files of this folder, and each change is another file.
+        let changed = || fs::metadata(self.path.parent()?).ok()?.modified().ok();
+        let mut last = None;
+        let mut known = Vec::new();
+        while !over.load(Ordering::Relaxed) {
+            let now = changed();
+            if now != last
+                && let Ok(hosts) = self.hosts()
+            {
+                last = now;
+                if hosts != known && silobox_engine_linux::set_hosts(name, &hosts).is_ok() {
+                    known = hosts;
+                }
+            }
+            thread::park_timeout(Duration::from_millis(100));
+        }
     }
 
     /// Ends the program when somebody asks, and tells it when the terminal changes.

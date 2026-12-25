@@ -39,7 +39,7 @@ mod thread;
 mod tree;
 mod users;
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -96,6 +96,8 @@ pub struct Program {
     pub packets: Vec<(u16, u16)>,
     /// Whether it cannot reach anything outside.
     pub alone: bool,
+    /// Its address, 172.30.0.N, if other containers can come to it.
+    pub address: Option<Ipv4Addr>,
     /// The most memory that its programs may have, in bytes.
     pub memory: Option<u64>,
     /// The most processor time that they may use, in hundredths of a percent of the whole computer.
@@ -118,22 +120,37 @@ pub(crate) fn add_host_files(
     for server in name_servers() {
         servers += &format!("nameserver {server}\n");
     }
-    let mut hosts = format!(
-        "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{}\t{name}\n",
-        net::OWN
-    );
-    hosts += &format!("{}\thost.docker.internal\n", net::HOST);
-    for (name, address) in more {
-        hosts += &format!("{address}\t{name}\n");
-    }
     for (file, contents) in [
         ("resolv.conf", servers),
-        ("hosts", hosts),
+        ("hosts", hosts(net::OWN, name, more)),
         ("hostname", format!("{name}\n")),
     ] {
         tree.put_file("etc", file, contents.as_bytes())?;
     }
     Ok(())
+}
+
+/// The text of `/etc/hosts`.
+fn hosts(own: Ipv4Addr, name: &str, more: &[(String, String)]) -> String {
+    let mut hosts = format!(
+        "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{own}\t{name}\n{}\t\
+         host.docker.internal\n",
+        net::HOST
+    );
+    for (name, address) in more {
+        hosts += &format!("{address}\t{name}\n");
+    }
+    hosts
+}
+
+/// Writes `/etc/hosts` again: the name of the container, and the ones that it has to know with
+/// their addresses.
+pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
+    LOW.get().ok_or("there is no container")?;
+    kernel(|k| {
+        let text = hosts(k.net.address.unwrap_or(net::OWN), name, more);
+        k.tree.put_file("etc", "hosts", text.as_bytes())
+    })
 }
 
 /// Says what the container may use where Linux says it, as many programs look there to know how
@@ -392,6 +409,7 @@ pub fn run(
         k.events = (SLOTS..EVENTS).collect();
         fill(&mut Setup(k))?;
         k.net.alone = program.alone;
+        k.net.address = program.address;
         add_limits(&mut k.tree, program).map_err(|e| format!("/sys cannot be made: {e:?}"))
     })?;
     folders::mount(&program.folders)?;
@@ -420,7 +438,13 @@ pub fn run(
     started(&first);
     loop {
         workers.look_after()?;
-        if let Some(end) = kernel(|k| k.asked.get(&1).copied().flatten()) {
+        let end = kernel(|k| {
+            if k.net.look_at_open() {
+                k.wake(&[Key::Bridge(0)]);
+            }
+            k.asked.get(&1).copied().flatten()
+        });
+        if let Some(end) = end {
             workers.end();
             first.finish();
             folders::finish();

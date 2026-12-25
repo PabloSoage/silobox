@@ -544,6 +544,7 @@ impl Kernel {
                 let groups: Vec<_> = user.groups.iter().map(u32::to_string).collect();
                 let mask = process.threads.get(&thread).map(|t| &t.mask);
                 let blocked = mask.map_or(0, |m| m.blocked);
+                let (own, shared) = process.signals.waiting(mask);
                 let (ignored, caught) = process.signals.sets();
                 let state_name = match state {
                     'Z' => "zombie",
@@ -566,7 +567,7 @@ impl Kernel {
                      Groups:\t{}\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmLck:\t       0 kB\n\
                      VmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nVmData:\t{:8} kB\nVmStk:\t    8192 kB\n\
                      VmSwap:\t       0 kB\nThreads:\t{}\nSigQ:\t0/4096\n\
-                     SigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n\
+                     SigPnd:\t{own:016x}\nShdPnd:\t{shared:016x}\n\
                      SigBlk:\t{blocked:016x}\nSigIgn:\t{ignored:016x}\nSigCgt:\t{caught:016x}\n\
                      CapInh:\t0000000000000000\nCapPrm:\t{capabilities}\nCapEff:\t{capabilities}\n\
                      CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\n\

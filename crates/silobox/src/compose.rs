@@ -19,14 +19,14 @@ use silobox_oci::{Digest, Healthcheck, Reference};
 
 use crate::Failure;
 use crate::arguments::{
-    Options, UsageError, add_variable, add_variables, parse_folder, parse_memory, parse_port,
-    parse_processors, parse_restart, parse_time,
+    Options, UsageError, add_variable, add_variables, parse_folder, parse_memory, parse_os,
+    parse_port, parse_processors, parse_restart, parse_time,
 };
 use crate::attach::raw;
 use crate::builder::Build;
 use crate::container::Request;
 use crate::dockerfile::expand;
-use crate::home::{Home, is_attended, is_name};
+use crate::home::{Home, Os, is_attended, is_name};
 use crate::log;
 use crate::manage::{Exec, GRACE, print_line};
 use crate::record::{Health, Record, Status};
@@ -44,6 +44,7 @@ enum Condition {
 struct Service {
     request: Request,
     build: Option<Build>,
+    os: Option<Os>,
     after: BTreeMap<String, Condition>,
 }
 
@@ -74,7 +75,7 @@ pub fn compose(arguments: &[String]) -> Result<ExitCode, Failure> {
 
     if command == "exec" {
         let mut exec = crate::arguments::parse_exec(rest)?;
-        let home = Home::windows()?;
+        let home = project.home()?;
         exec.container = project.container(&home, &exec.container)?.id;
         return home.exec(&exec as &Exec);
     }
@@ -100,7 +101,7 @@ pub fn compose(arguments: &[String]) -> Result<ExitCode, Failure> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let home = Home::windows()?;
+    let home = project.home()?;
     match command.as_str() {
         "build" => project.build(&home, &chosen, true)?,
         "up" => {
@@ -303,6 +304,34 @@ impl Project {
         Ok(waves)
     }
 
+    /// The home of its containers, which can only be of one kind: that of those that there are,
+    /// or that of its images.
+    fn home(&self) -> Result<Home, Failure> {
+        for home in Home::all()? {
+            if !self.containers(&home)?.is_empty() {
+                return Ok(home);
+            }
+        }
+        let mut first = None;
+        for service in self.services.values() {
+            let os = match (&service.build, service.os) {
+                (_, Some(os)) => Some(os),
+                (Some(build), None) => Some(Home::for_build(build)?.os),
+                (None, None) => None,
+            };
+            if os.is_some() {
+                first = os;
+                break;
+            }
+        }
+        let image = self.services.values().find(|s| s.build.is_none());
+        match (first, image) {
+            (Some(os), _) => Home::of(os),
+            (None, Some(service)) => Home::for_image(&service.request.image.parse()?, None),
+            (None, None) => Home::linux(),
+        }
+    }
+
     /// Records of the containers of the project.
     fn containers(&self, home: &Home) -> Result<Vec<Record>, Failure> {
         let mut records = home.records()?;
@@ -324,7 +353,9 @@ impl Project {
                 let reference: Reference = build.name.parse()?;
                 if all || home.store()?.image(&reference)?.is_none() {
                     eprintln!("building {name}");
-                    Home::build_image(build)?;
+                    let mut build = build.clone();
+                    build.os = Some(home.os);
+                    Home::build_image(&build)?;
                 }
             }
         }
@@ -893,13 +924,14 @@ fn read_service(
             }
         }
     }
+    let os = fields.text("platform")?.map(|p| parse_os(&p)).transpose()?;
     fields.finish(&[
         "labels",
         "expose",
         "stdin_open",
         "tty",
         "init",
-        "platform",
+        "links",
         "isolation",
         "networks",
         "pull_policy",
@@ -908,6 +940,7 @@ fn read_service(
     Ok(Service {
         request,
         build,
+        os,
         after,
     })
 }

@@ -56,16 +56,25 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
                 })
             });
             match old {
-                Ok((state, again)) => {
+                Ok((mut state, again)) => {
                     block.restore(&state);
+                    let call = again.then_some(state.words[signals::RAX]);
+                    let next = state.words[signals::RIP];
+                    // Others may have come during the handler, and the call would not see them.
+                    if processes::has_signals() {
+                        if again {
+                            let interrupted = i64::from(-Errno::INTR.0);
+                            state.words[signals::RAX] = interrupted.cast_unsigned();
+                        }
+                        if !processes::deal_with_signals(block, state, call) {
+                            return;
+                        }
+                    }
                     if again {
                         // The registers are the ones of the call.
                         block.go_back();
-                        block.registers.rcx = state.words[signals::RIP];
+                        block.registers.rcx = next;
                         continue;
-                    }
-                    if processes::has_signals() {
-                        processes::deal_with_signals(block, state, None);
                     }
                 }
                 Err(_) => processes::finish(block, End::Signal(11)),

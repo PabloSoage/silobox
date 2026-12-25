@@ -342,6 +342,11 @@ impl Signals {
         Next::Nothing
     }
 
+    /// The signals that are waiting: those of a thread, and those of the process.
+    pub fn waiting(&self, mask: Option<&Mask>) -> (u64, u64) {
+        (mask.map_or(0, |m| m.pending), self.pending)
+    }
+
     /// Which are ignored, and which have a handler: a bit for each.
     pub fn sets(&self) -> (u64, u64) {
         let mut out = (0, 0);

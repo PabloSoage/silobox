@@ -232,6 +232,8 @@ pub fn wait(
         }
         if until.is_some_and(|until| until <= Instant::now()) {
             kernel(|k| set_waits(k, Vec::new()));
+            // One may have come since it looked.
+            LOOK.set(true);
             return late;
         }
         pause([until, again].into_iter().flatten().min());
@@ -1157,8 +1159,10 @@ pub fn interrupt() -> bool {
             if !done {
                 // It may be about to sleep without having looked.
                 shared::wake(thread.event);
-                k.interrupts.push((number, thread_number));
             }
+            // Also if it was done, until the signal is seen: if Windows was telling the thread
+            // about an exception just then, it puts back the registers of before.
+            k.interrupts.push((number, thread_number));
         }
         !k.interrupts.is_empty()
     })

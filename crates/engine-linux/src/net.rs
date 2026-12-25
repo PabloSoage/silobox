@@ -34,6 +34,25 @@ pub const OWN: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 2);
 /// The address where a container finds this computer.
 pub const HOST: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 1);
 
+/// Where Windows has an address of the containers. All of 127.0.0.0/8 is of this computer, and
+/// nobody has to ask for it nor can come to it from another.
+pub fn to_windows(ip: Ipv4Addr) -> Ipv4Addr {
+    match ip.octets() {
+        _ if ip == HOST => Ipv4Addr::LOCALHOST,
+        [172, 30, 0, last] => Ipv4Addr::new(127, 30, 0, last),
+        _ => ip,
+    }
+}
+
+/// The opposite. What is of this computer, and of no container, comes from [`HOST`].
+pub fn from_windows(ip: Ipv4Addr) -> Ipv4Addr {
+    match ip.octets() {
+        [127, 30, 0, last] => Ipv4Addr::new(172, 30, 0, last),
+        [127, ..] => HOST,
+        _ => ip,
+    }
+}
+
 #[derive(Debug)]
 enum State {
     New,
@@ -84,6 +103,8 @@ pub enum Work {
     Packets(bool, Option<SocketAddr>),
     /// Go on with a connection that came from the outside.
     Accepted(usize),
+    /// Let other containers come to a port, as long as somebody listens there.
+    Listen(u16),
 }
 
 /// A connection with the outside, as the container sees it.
@@ -131,16 +152,44 @@ pub struct Net {
     pub published: Vec<(u16, SocketAddr)>,
     /// Whether there is nothing outside.
     pub alone: bool,
-}
-
-fn is_inside(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => ip.is_loopback() || ip == OWN || ip.is_unspecified(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unspecified(),
-    }
+    /// The address where other containers find this one, if they do.
+    pub address: Option<Ipv4Addr>,
+    /// Ports where they can come to, now.
+    pub open: Vec<u16>,
 }
 
 impl Net {
+    /// The address of the container.
+    fn own(&self) -> Ipv4Addr {
+        self.address.unwrap_or(OWN)
+    }
+
+    fn is_inside(&self, ip: IpAddr) -> bool {
+        match ip.to_canonical() {
+            IpAddr::V4(ip) => ip.is_loopback() || ip == self.own() || ip.is_unspecified(),
+            IpAddr::V6(ip) => ip.is_loopback() || ip.is_unspecified(),
+        }
+    }
+
+    /// Whether somebody listens at a port for others to come.
+    pub fn listens(&self, port: u16) -> bool {
+        self.find(true, (self.own(), port).into()).is_some()
+    }
+
+    /// Asks the bridge to look again at the ports where nobody listens any more.
+    pub fn look_at_open(&mut self) -> bool {
+        let gone: Vec<_> = self
+            .open
+            .iter()
+            .copied()
+            .filter(|&p| !self.listens(p))
+            .collect();
+        let any = !gone.is_empty();
+        self.work
+            .extend(gone.into_iter().map(|p| (0, Work::Listen(p))));
+        any
+    }
+
     fn find(&self, stream: bool, to: SocketAddr) -> Option<Common<Socket>> {
         let ip = to.ip().to_canonical();
         self.bound.iter().find_map(|(s, at, socket)| {
@@ -285,7 +334,7 @@ impl Net {
     /// A connection has come from the outside to a port. `handle` is the socket of Windows.
     /// Returns whom to wake.
     pub fn accept(&mut self, port: u16, from: SocketAddr, handle: usize) -> Option<Key> {
-        let to = SocketAddr::new(OWN.into(), port);
+        let to = SocketAddr::new(self.own().into(), port);
         let listener = self.find(true, to)?;
         let mut l = listener.borrow_mut();
         let six = l.family == INET6;
@@ -599,7 +648,7 @@ impl Call<'_> {
                 if family == UNIX || family == INET && to.is_ipv6() {
                     return Err(Errno::AFNOSUPPORT);
                 }
-                if !is_inside(to.ip()) {
+                if !self.net.is_inside(to.ip()) {
                     return Err(Errno::ADDRNOTAVAIL);
                 }
                 if to.port() == 0 {
@@ -667,8 +716,8 @@ impl Call<'_> {
         }
         let ip: IpAddr = match to {
             Address::Net(to) if to.ip().to_canonical().is_loopback() => to.ip(),
-            _ if family == INET6 => OWN.to_ipv6_mapped().into(),
-            _ => OWN.into(),
+            _ if family == INET6 => self.net.own().to_ipv6_mapped().into(),
+            _ => self.net.own().into(),
         };
         self.bind(socket, Address::Net((ip, 0).into())).map(drop)
     }
@@ -718,7 +767,7 @@ impl Call<'_> {
         }
         let listener = match &address {
             Address::Net(to) if socket.borrow().family != UNIX => {
-                if !is_inside(to.ip()) {
+                if !self.net.is_inside(to.ip()) {
                     if self.net.alone {
                         return Err(Errno::NETUNREACH);
                     }
@@ -950,7 +999,7 @@ impl Call<'_> {
                 *from = socket.borrow().local.clone();
                 self.named(path)?
             }
-            Address::Net(to) if !is_inside(to.ip()) => {
+            Address::Net(to) if !self.net.is_inside(to.ip()) => {
                 if self.net.alone {
                     return Err(Errno::NETUNREACH);
                 }
@@ -1267,6 +1316,13 @@ impl Call<'_> {
             }
             _ => return Err(Errno::INVAL),
         }
+        if let Address::Net(at) = &s.local
+            && !at.ip().to_canonical().is_loopback()
+            && self.net.address.is_some()
+        {
+            self.net.work.push((0, Work::Listen(at.port())));
+            self.files.wakes.push(Key::Bridge(0));
+        }
         Ok(0)
     }
 
@@ -1316,8 +1372,24 @@ mod tests {
 
     #[test]
     fn what_is_inside() {
-        assert!(is_inside("127.0.0.53".parse().unwrap()));
-        assert!(is_inside("::ffff:127.0.0.1".parse().unwrap()));
-        assert!(!is_inside("1.1.1.1".parse().unwrap()));
+        let net = Net {
+            address: Some([172, 30, 0, 9].into()),
+            ..Net::default()
+        };
+        assert!(net.is_inside("127.0.0.53".parse().unwrap()));
+        assert!(net.is_inside("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(net.is_inside("172.30.0.9".parse().unwrap()));
+        assert!(!net.is_inside("172.30.0.8".parse().unwrap()));
+        assert!(!net.is_inside("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn addresses_of_containers_are_of_this_computer() {
+        let [one, there] = [[172, 30, 0, 9], [127, 30, 0, 9]].map(Ipv4Addr::from);
+        assert_eq!((to_windows(one), from_windows(there)), (there, one));
+        assert_eq!(to_windows(HOST), Ipv4Addr::LOCALHOST);
+        assert_eq!(from_windows(Ipv4Addr::LOCALHOST), HOST);
+        let other = Ipv4Addr::new(10, 0, 0, 1);
+        assert_eq!((to_windows(other), from_windows(other)), (other, other));
     }
 }
