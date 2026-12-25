@@ -2014,6 +2014,22 @@ impl Call<'_> {
             }
             48 => self.socket(a[0]).and_then(|socket| {
                 let mut s = socket.borrow_mut();
+                if let State::Listening(queue, _) = &mut s.state {
+                    if a[1] != 1 {
+                        // Servers end so: who waits in `accept` is told that it is over.
+                        for waiting in std::mem::take(queue) {
+                            waiting.borrow_mut().close(&mut self.files.wakes);
+                        }
+                        s.state = State::New;
+                        s.changes += 1;
+                        drop(s);
+                        self.files.wakes.push(key(&socket));
+                        if self.net.look_at_open() {
+                            self.files.wakes.push(Key::Bridge(0));
+                        }
+                    }
+                    return Ok(0);
+                }
                 if s.kind != PACKETS && !matches!(s.state, State::Connected) {
                     return Err(Errno::NOTCONN);
                 }

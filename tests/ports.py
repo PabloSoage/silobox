@@ -38,3 +38,11 @@ print('options', [bool(new(T, P).getsockopt(1, o)) for o in (A, P)])
 six = S.socket(S.AF_INET6, T); six.setsockopt(41, 26, 1); four = new(T)
 four.bind(('', 5304)); six.bind(('::', 5304)); four.listen(); six.listen()
 c = S.create_connection(('127.0.0.1', 5304)); tell('each version', lambda: four.accept()[1] == c.getsockname())
+import threading, time
+for how in (S.SHUT_WR, S.SHUT_RD, S.SHUT_RDWR):
+    s = new(T, A); s.bind(('', 5305)); s.listen(); s.settimeout(None)
+    w = threading.Thread(target=lambda: tell('accept', lambda: s.accept()[1][0]), daemon=True); w.start(); time.sleep(0.2)
+    tell('shutdown', lambda: s.shutdown(how)); w.join(0.5); print('waits', w.is_alive())
+    if w.is_alive(): S.create_connection(('127.0.0.1', 5305)); w.join()
+    else: tell('again', lambda: (s.listen(), S.create_connection(('127.0.0.1', 5305)) and 'listens'))
+    s.close()

@@ -43,7 +43,7 @@ It runs two kinds of images, side by side:
   changes in them, also from Windows (`inotify`), so servers that reload on save do it.
 - **Graphics cards**: `--gpus all`, with the driver of the computer; the image needs none. CUDA has been tried
   with two NVIDIA cards. Linux images need glibc, such as `debian` or `python:slim`: `nvidia-smi` and PyTorch,
-  with `DataLoader` and several processes, and `ffmpeg` with NVENC and NVDEC, work in them, and
+  with `DataLoader` and several processes, `llama.cpp`, and `ffmpeg` with NVENC and NVDEC, work in them, and
   `--gpus device=1` chooses the card. Windows images share all the cards; it works in Server Core and not in Nano Server.
 - **`build`**: Dockerfiles with stages, cache, `.dockerignore`, `ARG`, `SHELL` and `HEALTHCHECK`. For
   Linux images also `RUN --mount`, here-documents, `ONBUILD`, `ADD` of addresses and archives (gzip,

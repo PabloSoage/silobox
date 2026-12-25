@@ -15,3 +15,14 @@ tcp shared 40 True
 tcp without EADDRINUSE
 options [False, True]
 each version True
+shutdown None
+waits True
+accept 127.0.0.1
+shutdown None
+accept EINVAL
+waits False
+again (None, 'listens')
+shutdown None
+accept EINVAL
+waits False
+again (None, 'listens')
