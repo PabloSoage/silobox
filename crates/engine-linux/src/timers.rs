@@ -10,6 +10,7 @@ use crate::kernel::{Kernel, Process, SUPERVISOR};
 use crate::processes::{me, signal};
 use crate::shared::{self, kernel};
 use crate::signals::{ALARM, Info};
+use crate::usage::Spent;
 
 /// A clock that sends a signal.
 #[derive(Debug, Default)]
@@ -64,11 +65,51 @@ impl Timer {
     }
 }
 
+/// A clock that follows the time of the processor that its process uses.
+#[derive(Debug, Default)]
+struct Counted {
+    /// What it will have used when the signal comes.
+    at: Option<Duration>,
+    every: Duration,
+}
+
+/// The signals of those two: with only the time of the program, and with that of the system too.
+const COUNTED: [u32; 2] = [26, 27];
+
+impl Counted {
+    /// What a process has used, as this clock counts it.
+    fn used(which: usize, spent: Spent) -> Duration {
+        if which == 0 { spent.user } else { spent.all() }
+    }
+
+    fn left(&self, used: Duration) -> (Duration, Duration) {
+        let left = self.at.map(|at| at.saturating_sub(used));
+        let left = left.map(|l| l.max(Duration::from_micros(1)));
+        (self.every, left.unwrap_or_default())
+    }
+
+    /// Whether its time has come. Gets it ready for the next one.
+    fn comes(&mut self, used: Duration) -> bool {
+        let Some(at) = self.at.filter(|&at| at <= used) else {
+            return false;
+        };
+        self.at = (!self.every.is_zero()).then(|| (at + self.every).max(used));
+        true
+    }
+
+    /// When it is worth looking again: before then, all its threads could not use so much.
+    fn next(&self, used: Duration, threads: usize) -> Option<Duration> {
+        let left = self.at?.saturating_sub(used) / threads.max(1) as u32;
+        Some(left.max(Duration::from_millis(1)))
+    }
+}
+
 /// All the ones of a process.
 #[derive(Debug, Default)]
 pub struct Timers {
     /// The one of `alarm` and `setitimer`.
     alarm: Timer,
+    counted: [Counted; 2],
     others: BTreeMap<u32, Timer>,
 }
 
@@ -89,6 +130,19 @@ pub fn look() -> Option<Instant> {
         for (&process, p) in &mut k.processes {
             if p.timers.alarm.comes(now) {
                 due.push((process, None, ALARM, None));
+            }
+            if p.ended.is_none() && p.timers.counted.iter().any(|c| c.at.is_some()) {
+                let (spent, threads) = (p.usage.spent(), p.threads.len());
+                for (i, clock) in p.timers.counted.iter_mut().enumerate() {
+                    let used = Counted::used(i, spent);
+                    if clock.comes(used) {
+                        due.push((process, None, COUNTED[i], None));
+                    }
+                    next = next
+                        .into_iter()
+                        .chain(clock.next(used, threads).map(|t| now + t))
+                        .min();
+                }
             }
             for (&number, timer) in &mut p.timers.others {
                 if timer.comes(now)
@@ -134,12 +188,26 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
             p.timers.alarm.set(first, Duration::ZERO);
             Ok(left.as_secs() + u64::from(left.subsec_nanos() > 0))
         }),
-        // getitimer, setitimer. Those of the time of the processor are not there.
+        // getitimer, setitimer
         36 if a[0] == 0 => mine(|p| tell(p, None, a[1], 1000)),
         38 if a[0] == 0 => mine(|p| {
             let (every, first) = times(p, a[1], 1000)?;
             tell(p, None, a[2], 1000)?;
             p.timers.alarm.set(first, every);
+            Ok(0)
+        }),
+        36 | 38 if a[0] <= 2 => mine(|p| {
+            let which = a[0] as usize - 1;
+            let used = Counted::used(which, p.usage.spent());
+            let left = p.timers.counted[which].left(used);
+            if number == 36 {
+                return write(p, left, a[1], 1000);
+            }
+            let (every, first) = times(p, a[1], 1000)?;
+            write(p, left, a[2], 1000)?;
+            let at = (!first.is_zero()).then(|| used + first);
+            p.timers.counted[which] = Counted { at, every };
+            shared::wake(SUPERVISOR);
             Ok(0)
         }),
         36 | 38 => Err(Errno::INVAL),
@@ -223,12 +291,18 @@ fn times(process: &Process, at: u64, unit: u64) -> Result<(Duration, Duration), 
 
 /// Writes the period and what is left of a clock, or of the alarm.
 fn tell(process: &mut Process, which: Option<u64>, to: u64, unit: u32) -> Answer {
-    let (every, left) = match which {
+    let left = match which {
         Some(number) => find(process, number)?.left(),
         None => process.timers.alarm.left(),
     };
+    write(process, left, to, unit)
+}
+
+/// Writes a period and what is left, if there is where.
+fn write(process: &mut Process, times: (Duration, Duration), to: u64, unit: u32) -> Answer {
     if to != 0 {
-        let words = [every, left].map(|t| [t.as_secs(), u64::from(t.subsec_nanos() / unit)]);
+        let words =
+            <[_; 2]>::from(times).map(|t| [t.as_secs(), u64::from(t.subsec_nanos() / unit)]);
         let bytes: Vec<u8> = words
             .as_flattened()
             .iter()

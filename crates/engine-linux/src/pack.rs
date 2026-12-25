@@ -59,10 +59,10 @@ pub enum Piece {
 impl Item {
     /// What an entry of a tar says. Nothing for what is of no use here.
     pub fn of(entry: &tar::Entry<'_, impl Read>) -> std::io::Result<Option<Self>> {
-        let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        let path = crate::text::decode(&entry.path_bytes());
         let target = entry
             .link_name_bytes()
-            .map(|l| String::from_utf8_lossy(&l).into_owned())
+            .map(|l| crate::text::decode(&l))
             .unwrap_or_default();
         let header = entry.header();
         let kind = header.entry_type();

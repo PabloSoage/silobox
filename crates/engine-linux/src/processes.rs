@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext,
+    CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext, ReadProcessMemory, WriteProcessMemory,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess,
@@ -365,6 +365,97 @@ pub fn sleep(time: Duration) -> Answer {
     wait(Some(Instant::now() + time), Ok(0), |_| Err(Errno::WAIT))
 }
 
+/// `process_vm_readv` and `process_vm_writev`: copies between the memory of this process and that
+/// of another one.
+fn copy_between(writes: bool, a: [u64; 6]) -> Answer {
+    if a[5] != 0 || a[2] > 1024 || a[4] > 1024 {
+        return Err(Errno::INVAL);
+    }
+    let number = a[0] as u32;
+    kernel(|k| {
+        let list = |k: &mut Kernel, at: u64, many: u64| {
+            me(k, |p| {
+                let one = |i| {
+                    let at = at + i * 16;
+                    Ok((p.memory.number(at)?, p.memory.number(at + 8)?))
+                };
+                (0..many).map(one).collect::<Result<Vec<_>, Errno>>()
+            })
+        };
+        let (here, there) = (list(k, a[1], a[2])?, list(k, a[3], a[4])?);
+        let user = me(k, |p| p.user.effective.0);
+        let other = k.processes.get(&number).filter(|p| p.ended.is_none());
+        let other = other.ok_or(Errno::SRCH)?;
+        if user != 0 && user != other.user.real.0 {
+            return Err(Errno::PERM);
+        }
+        let slot = other.slot;
+        let process = if number == current() {
+            // SAFETY: always right.
+            unsafe { GetCurrentProcess() }
+        } else {
+            open(slot, k.slots[slot].process)?
+        };
+        let (mut done, mut fails) = (0, false);
+        let mut there = there.into_iter();
+        let (mut at, mut left) = (0, 0);
+        'all: for (mut to, mut wanted) in here {
+            while wanted > 0 {
+                if left == 0 {
+                    match there.next() {
+                        Some(next) => (at, left) = next,
+                        None => break 'all,
+                    }
+                    continue;
+                }
+                // Never over the end of a page, to know how far it can go.
+                let page = 4096 - at % 4096;
+                let size = wanted.min(left).min(page);
+                // Only what the program has there: nothing of ours.
+                let other = k.processes.get(&number);
+                if !other.is_some_and(|p| p.memory.allows(at, size, writes)) {
+                    fails = true;
+                    break 'all;
+                }
+                let mut bytes = vec![0; size as usize];
+                let copied = me(k, |p| {
+                    if writes {
+                        bytes = p.memory.read(to, size)?.to_vec();
+                    }
+                    let mut moved = 0;
+                    // SAFETY: the bytes are ours, and the others are of the program.
+                    let good = unsafe {
+                        if writes {
+                            let from = bytes.as_ptr().cast();
+                            WriteProcessMemory(process, at as _, from, bytes.len(), &mut moved)
+                        } else {
+                            let to = bytes.as_mut_ptr().cast();
+                            ReadProcessMemory(process, at as _, to, bytes.len(), &mut moved)
+                        }
+                    };
+                    if good == 0 {
+                        return Err(Errno::FAULT);
+                    }
+                    if !writes {
+                        p.memory.put(to, &bytes)?;
+                    }
+                    Ok(())
+                });
+                if copied.is_err() {
+                    fails = true;
+                    break 'all;
+                }
+                done += size;
+                (to, wanted, at, left) = (to + size, wanted - size, at + size, left - size);
+            }
+        }
+        if done == 0 && fails {
+            return Err(Errno::FAULT);
+        }
+        Ok(done)
+    })
+}
+
 /// Access to the process of Windows of another slot.
 fn open(slot: usize, process: u32) -> Result<HANDLE, Errno> {
     static KNOWN: Mutex<Option<HashMap<usize, (u32, usize)>>> = Mutex::new(None);
@@ -638,8 +729,17 @@ fn tell_handle(k: &mut Kernel, child: u32, to: u64) -> Result<(), Errno> {
 
 /// The process that a descriptor is of.
 fn of_descriptor(k: &mut Kernel, number: u64) -> Result<u32, Errno> {
-    let files::What::Process(handle) = me(k, |p| p.files.what(number))? else {
-        return Err(Errno::BADF);
+    let handle = match me(k, |p| p.files.what(number))? {
+        files::What::Process(handle) => handle,
+        // Its directory in `/proc` is also good.
+        files::What::Node(id) => {
+            let Some(proc::Live::Process(process)) = k.tree.node(id).live else {
+                return Err(Errno::BADF);
+            };
+            let is_there = k.processes.contains_key(&process);
+            return is_there.then_some(process).ok_or(Errno::SRCH);
+        }
+        _ => return Err(Errno::BADF),
     };
     let handle = handle.borrow();
     // Another may have its number by now.
@@ -1706,6 +1806,10 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
             let (seconds, nanoseconds) = crate::calls::clock_time(clock)?;
             Ok(Duration::new(seconds.cast_unsigned(), nanoseconds))
         }),
+        // process_vm_readv, process_vm_writev
+        310 | 311 => copy_between(number == 311, a),
+        // pause
+        34 => wait(None, Ok(0), |_| Err(Errno::WAIT)),
         // rt_sigsuspend
         130 => {
             let old = kernel(|k| {
@@ -1783,6 +1887,10 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
         424 => {
             let process = kernel(|k| of_descriptor(k, a[0]));
             process.and_then(|p| kill(p.cast_signed(), a[1]))
+        }
+        // prlimit, of one that is not there
+        302 if a[0] != 0 && !kernel(|k| k.processes.contains_key(&(a[0] as u32))) => {
+            Err(Errno::SRCH)
         }
         62 => kill(a[0] as i32, a[1]),
         200 => kill_thread(a[0] as u32, a[1]),

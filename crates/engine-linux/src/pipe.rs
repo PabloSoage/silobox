@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 
 use crate::errno::Errno;
@@ -11,6 +11,8 @@ use crate::kernel::Key;
 
 /// With this much in it, whoever writes waits.
 pub const SIZE: usize = 64 << 10;
+/// The most that a program can ask for.
+const LARGEST: usize = 1 << 20;
 /// The same for connections, which on Linux have more room.
 pub const LARGE: usize = 256 << 10;
 
@@ -41,13 +43,26 @@ pub enum Address {
     Link([u8; 20]),
 }
 
+/// What goes with a packet, for those who ask.
+#[derive(Debug, Clone, Default)]
+pub struct Extra {
+    /// Where it was sent to.
+    pub to: Option<IpAddr>,
+    /// How many computers it could go through, if known.
+    pub hops: Option<u8>,
+    /// How urgent it is.
+    pub class: u8,
+    /// The process that sent it, its user and its group.
+    pub sender: [u32; 3],
+}
+
 /// Bytes that go in one way. Or packets, that are not to be joined.
 #[derive(Debug)]
 pub struct Pipe {
     data: VecDeque<u8>,
     limit: usize,
     /// Size and sender of each packet, if it is of packets.
-    packets: Option<VecDeque<(usize, Address)>>,
+    packets: Option<VecDeque<(usize, Address, Extra)>>,
     /// Descriptors that go with the data, and before which byte.
     rights: VecDeque<(u64, Vec<Descriptor>)>,
     /// All that has come out.
@@ -64,6 +79,10 @@ pub struct Pipe {
     pub bridges: [Option<u32>; 2],
     /// The supervisor writes in it.
     pub host_writes: bool,
+    /// Who wrote in it has gone without reading what the other had sent.
+    pub reset: bool,
+    /// Its name in the tree, when it was opened with it.
+    pub node: Option<usize>,
 }
 
 /// What has come out of a pipe.
@@ -75,6 +94,8 @@ pub struct Taken {
     pub whole: usize,
     /// Who sent the packet.
     pub from: Address,
+    /// What came with the packet.
+    pub extra: Extra,
     /// Descriptors that came with it.
     pub rights: Vec<Descriptor>,
     /// Whether somebody may be waiting for room.
@@ -105,6 +126,8 @@ impl Pipe {
             opened: [0; 2],
             bridges: [None; 2],
             host_writes: false,
+            reset: false,
+            node: None,
         }
     }
 
@@ -159,10 +182,11 @@ impl Pipe {
         };
         let mut available = self.data.len();
         if let Some(packets) = &mut self.packets
-            && let Some((size, from)) = packets.front_mut()
+            && let Some((size, from, extra)) = packets.front_mut()
         {
             available = *size;
             out.whole = available;
+            out.extra = extra.clone();
             out.from = if peek {
                 from.clone()
             } else {
@@ -199,12 +223,55 @@ impl Pipe {
         Ok(out)
     }
 
-    /// Puts data. All of it, even if it is more than the limit: a part would surprise programs.
+    /// How much of what a program wants to write goes in now. As on Linux, few bytes go together.
+    pub fn room(&self, size: usize) -> usize {
+        const TOGETHER: usize = 4096;
+        if self.packets.is_some() || size <= TOGETHER {
+            return size;
+        }
+        let left = self.limit.saturating_sub(self.data.len());
+        size.min(left.max(TOGETHER))
+    }
+
+    /// The size of a pipe.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Changes it. Pages, and as many as a power of two.
+    pub fn set_limit(&mut self, size: u64) -> Result<usize, Errno> {
+        if size > 1 << 31 {
+            return Err(Errno::INVAL);
+        }
+        let new = (size as usize).max(4096).next_power_of_two();
+        if new > LARGEST {
+            return Err(Errno::PERM);
+        }
+        if self.data.len() > new {
+            return Err(Errno::BUSY);
+        }
+        self.limit = new;
+        self.changes += 1;
+        Ok(new)
+    }
+
+    /// Puts data, even if it is more than the limit.
     pub fn give(
         &mut self,
         bytes: &[u8],
         from: Address,
         rights: Vec<Descriptor>,
+    ) -> Result<(), Errno> {
+        self.give_with(bytes, from, rights, Extra::default())
+    }
+
+    /// The same, with more about the packet.
+    pub fn give_with(
+        &mut self,
+        bytes: &[u8],
+        from: Address,
+        rights: Vec<Descriptor>,
+        extra: Extra,
     ) -> Result<(), Errno> {
         if self.readers == 0 {
             return Err(Errno::PIPE);
@@ -218,7 +285,7 @@ impl Pipe {
         }
         self.data.extend(bytes);
         if let Some(packets) = &mut self.packets {
-            packets.push_back((bytes.len(), from));
+            packets.push_back((bytes.len(), from, extra));
         }
         self.changes += 1;
         Ok(())

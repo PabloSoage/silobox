@@ -307,9 +307,9 @@ impl Kernel {
             let ready = threads
                 .iter()
                 .filter(|(_, t)| Signals::takes(&t.mask, signal));
-            // Better one that waits.
+            // The first one, as on Linux: it may be waiting for this. If not, better one that waits.
             ready
-                .max_by_key(|(_, t)| !t.waits.is_empty())
+                .max_by_key(|&(&n, t)| (n == number, !t.waits.is_empty()))
                 .map(|(&n, _)| n)
         });
         let blocked = match thread {

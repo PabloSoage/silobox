@@ -16,10 +16,10 @@ use crate::errno::Errno;
 use crate::files::{Descriptor, NO_WAIT, What};
 use crate::kernel::Key;
 use crate::packets::{Flow, LINK, Numbers, Tap};
-use crate::pipe::{Address, Common, LARGE, Pipe, common, key};
+use crate::pipe::{Address, Common, Extra, LARGE, Pipe, common, key};
 use crate::poll::{CLOSED, ERROR, IN, OUT, READ_CLOSED, Ready, Waits};
 use crate::shared;
-use crate::tree::{Id, Kind, Node};
+use crate::tree::{Kind, Node};
 
 const UNIX: u16 = 1;
 /// The fourth version of the protocol of the network, and the sixth.
@@ -106,13 +106,19 @@ pub struct Socket {
     pub echo: Option<Echo>,
     /// `SO_REUSEADDR` and `SO_REUSEPORT`.
     shares: [bool; 2],
+    /// Options that only have to be remembered: level, number and value.
+    options: Vec<(u32, u32, u32)>,
+    /// Whether the system chose its address: the port, and the rest.
+    chosen: [bool; 2],
+    /// Whether it knows that nobody gets what it sends.
+    knows: bool,
 }
 
 /// What a name of a local socket is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Name {
-    /// Something in the tree.
-    Node(Id),
+    /// Something in the tree, by the number that nothing else will have.
+    Node(u64),
     /// Only a name.
     Text(Vec<u8>),
 }
@@ -272,6 +278,9 @@ impl Net {
                 if stream && !matches!(s.state, State::Listening(..)) {
                     return None;
                 }
+                if ip.is_ipv4() && at.is_ipv6() && s.is_only_six() {
+                    return None;
+                }
                 match (&s.remote, from) {
                     (Address::Net(remote), Some(from)) if !stream => {
                         if !is_same(*remote, from) {
@@ -385,7 +394,7 @@ impl Net {
         let stream = socket.is_stream();
         self.bound.iter().any(|b| {
             let same = b.1.ip() == to.ip() || b.1.ip().is_unspecified() || to.ip().is_unspecified();
-            if b.0 != stream || b.1.port() != to.port() || !same || b.1.is_ipv6() != to.is_ipv6() {
+            if b.0 != stream || b.1.port() != to.port() || !same {
                 return false;
             }
             let Some(other) = b.2.upgrade() else {
@@ -395,6 +404,17 @@ impl Net {
             let Ok(other) = other.try_borrow() else {
                 return false;
             };
+            if b.1.is_ipv6() != to.is_ipv6() {
+                // One of the sixth version may be for both.
+                let (six, at) = if to.is_ipv6() {
+                    (socket, to)
+                } else {
+                    (&*other, b.1)
+                };
+                if !at.ip().is_unspecified() || six.is_only_six() {
+                    return false;
+                }
+            }
             let both = |i: usize| socket.shares[i] && other.shares[i];
             let is_listening = matches!(other.state, State::Listening(..));
             if listens {
@@ -733,12 +753,51 @@ impl Socket {
             tap: None,
             echo: None,
             shares: [false; 2],
+            options: Vec::new(),
+            chosen: [false; 2],
+            knows: false,
         }
     }
 
     /// Where what comes is left.
     pub fn input(&self) -> Option<Common<Pipe>> {
         self.input.clone()
+    }
+
+    /// Whether it cannot know that nobody gets what it sends.
+    fn is_unaware(&self) -> bool {
+        self.family != UNIX && !self.knows
+    }
+
+    /// An option that a program has set.
+    fn option(&self, level: u64, number: u64) -> Option<u32> {
+        let same = |o: &&(u32, u32, u32)| (o.0, o.1) == (level as u32, number as u32);
+        self.options.iter().find(same).map(|o| o.2)
+    }
+
+    /// Sets it.
+    fn remember(&mut self, level: u64, number: u64, value: u32) {
+        let (level, number) = (level as u32, number as u32);
+        self.options.retain(|o| (o.0, o.1) != (level, number));
+        self.options.push((level, number, value));
+    }
+
+    /// Whether it wants something to be told with each packet.
+    fn wants(&self, level: u64, number: u64) -> bool {
+        self.option(level, number).is_some_and(|v| v != 0)
+    }
+
+    /// Whether it wants nothing from the fourth version: `IPV6_V6ONLY`.
+    fn is_only_six(&self) -> bool {
+        self.wants(41, 26)
+    }
+
+    /// Whether the other end went without reading all. Only the first time.
+    fn take_reset(&mut self) -> bool {
+        let input = self.input.as_ref();
+        let reset = input.is_some_and(|i| std::mem::take(&mut i.borrow_mut().reset));
+        self.knows |= reset;
+        reset
     }
 
     fn is_stream(&self) -> bool {
@@ -819,6 +878,9 @@ impl Socket {
             waits.keys.push(key(input));
             let p = input.borrow();
             out.changes += p.changes;
+            if p.reset {
+                out.events |= ERROR | IN | OUT | CLOSED;
+            }
             if p.can_read() || self.read_shut {
                 out.events |= IN;
             }
@@ -835,7 +897,9 @@ impl Socket {
                 if p.can_write() || self.write_shut {
                     out.events |= OUT;
                 }
-                if (p.readers == 0 || self.write_shut) && self.kind != PACKETS {
+                // In a network, that nobody reads is known only after sending something.
+                let gone = p.readers == 0 && (self.family == UNIX || self.knows);
+                if (gone || self.write_shut) && self.kind != PACKETS {
                     closed += 1;
                 }
             }
@@ -921,6 +985,12 @@ impl Socket {
             for socket in queue {
                 socket.borrow_mut().close(wakes);
             }
+        }
+        if self.kind != PACKETS
+            && let (Some(input), Some(output)) = (&self.input, &self.output)
+            && (input.borrow().size() > 0 && !self.read_shut || self.option(1, 13) == Some(1))
+        {
+            output.borrow_mut().reset = true;
         }
         self.shut(true, true, wakes);
         self.input
@@ -1079,6 +1149,12 @@ impl Call<'_> {
             });
             return Ok(socket);
         }
+        // TCP and UDP. Programs that prefer another one then use these.
+        if matches!(family, INET | INET6)
+            && !matches!((base, protocol), (_, 0) | (1, 6) | (2, 17 | 136) | (3.., _))
+        {
+            return Err(Errno::PROTONOSUPPORT);
+        }
         let good = match (family, base) {
             (UNIX, 1 | 2 | 5) | (INET | INET6, 1 | 2) | (NETLINK, _) => true,
             (UNIX | INET | INET6, _) => return Err(Errno::SOCKTNOSUPPORT),
@@ -1100,9 +1176,9 @@ impl Call<'_> {
         if path.first() == Some(&0) {
             return Ok(Name::Text(path.to_vec()));
         }
-        let path = String::from_utf8_lossy(path);
+        let path = crate::text::decode(path);
         let id = self.tree.find(self.files.current, &path, true)?;
-        Ok(Name::Node(id))
+        Ok(Name::Node(self.tree.node(id).number))
     }
 
     /// `bind` of a socket that sees packets: which ones.
@@ -1177,13 +1253,14 @@ impl Call<'_> {
                     }
                     name
                 } else {
-                    let text = String::from_utf8_lossy(&path).into_owned();
+                    let text = crate::text::decode(&path);
                     let (directory, name) = self.tree.place(self.files.current, &text)?;
                     if self.tree.entries(directory)?.contains_key(name) {
                         return Err(Errno::ADDRINUSE);
                     }
                     let node = Node::new(Kind::Socket, 0o777 & !self.files.mask);
-                    Name::Node(self.tree.add(directory, name, node)?)
+                    let id = self.tree.add(directory, name, node)?;
+                    Name::Node(self.tree.node(id).number)
                 };
                 self.net.names.push((name, Rc::downgrade(socket)));
                 Address::Unix(path)
@@ -1220,7 +1297,48 @@ impl Call<'_> {
             _ if family == INET6 => self.net.own().to_ipv6_mapped().into(),
             _ => self.net.own().into(),
         };
-        self.bind(socket, Address::Net((ip, 0).into())).map(drop)
+        self.bind(socket, Address::Net((ip, 0).into()))?;
+        socket.borrow_mut().chosen[0] = true;
+        Ok(())
+    }
+
+    /// Says from which address a socket sends, once it is known where.
+    fn choose(&self, socket: &Common<Socket>, to: SocketAddr) {
+        let mut s = socket.borrow_mut();
+        let six = s.family == INET6;
+        let is_chosen = s.chosen.contains(&true);
+        if let Address::Net(local) = &mut s.local
+            && (is_chosen || local.ip().to_canonical().is_unspecified())
+        {
+            let ip = to.ip().to_canonical();
+            let ip = if ip.is_loopback() {
+                ip
+            } else {
+                self.net.own().into()
+            };
+            *local = widen((ip, local.port()).into(), six);
+            s.chosen[1] = true;
+        }
+    }
+
+    /// `connect` to no address: packets may come from anybody again.
+    fn disconnect(&mut self, socket: &Common<Socket>) {
+        let mut s = socket.borrow_mut();
+        s.remote = Address::None;
+        match (s.chosen, &mut s.local) {
+            ([true, _], local) => {
+                *local = Address::None;
+                let gone = Rc::as_ptr(socket);
+                self.net.bound.retain(|b| b.2.as_ptr() != gone);
+            }
+            ([_, true], Address::Net(local)) => local.set_ip(if local.is_ipv6() {
+                Ipv6Addr::UNSPECIFIED.into()
+            } else {
+                Ipv4Addr::UNSPECIFIED.into()
+            }),
+            _ => {}
+        }
+        s.chosen = [false; 2];
     }
 
     /// The socket that has a local address.
@@ -1256,7 +1374,14 @@ impl Call<'_> {
             }
         }
         if socket.borrow().kind == PACKETS {
+            if address == Address::None && socket.borrow().family != UNIX {
+                self.disconnect(&socket);
+                return Ok(0);
+            }
             self.bind_any(&socket, &address)?;
+            if let Address::Net(to) = address {
+                self.choose(&socket, to);
+            }
             let mut s = socket.borrow_mut();
             if let Address::Unix(path) = &address {
                 drop(s);
@@ -1306,6 +1431,15 @@ impl Call<'_> {
                         flow.answers(true, false, &mut self.files.wakes);
                     }
                 }
+                if found.is_none() && !waits {
+                    // As in any network, it is known later.
+                    self.bind_any(&socket, &address)?;
+                    let mut s = socket.borrow_mut();
+                    s.error = Some(Errno::CONNREFUSED);
+                    s.told = false;
+                    s.changes += 1;
+                    return Err(Errno::INPROGRESS);
+                }
                 found.ok_or(Errno::CONNREFUSED)?
             }
             Address::Unix(path) => self.named(path)?,
@@ -1350,6 +1484,10 @@ impl Call<'_> {
         l.changes += 1;
         drop(l);
         self.files.wakes.push(key(&listener));
+        if s.family != UNIX && !waits {
+            s.told = false;
+            return Err(Errno::INPROGRESS);
+        }
         Ok(0)
     }
 
@@ -1405,6 +1543,117 @@ impl Call<'_> {
             parts,
             control: (get(32)?, get(40)?),
         })
+    }
+
+    /// What goes with a packet: how a program wants it to go, and from which address.
+    fn extra(
+        &self,
+        socket: &Socket,
+        control: (u64, u64),
+        to: Option<SocketAddr>,
+    ) -> Result<(Extra, Option<IpAddr>), Errno> {
+        let mut out = Extra::default();
+        if socket.kind != PACKETS {
+            return Ok((out, None));
+        }
+        let (user, group) = self.user.effective;
+        out.sender = [crate::processes::current(), user, group];
+        out.to = to.map(|t| t.ip());
+        let (hops, class) = match socket.family {
+            INET => (socket.option(0, 2), socket.option(0, 1)),
+            _ => (socket.option(41, 16), socket.option(41, 67)),
+        };
+        out.hops = Some(hops.and_then(|h| h.try_into().ok()).unwrap_or(64));
+        out.class = class.unwrap_or(0) as u8;
+        let mut source = None;
+        let (mut at, end) = (control.0, control.0 + control.1);
+        while control.0 != 0 && at + 16 <= end {
+            let (size, kind) = (self.memory.number(at)?, self.memory.number(at + 8)?);
+            if size < 16 || at + size > end {
+                return Err(Errno::INVAL);
+            }
+            let data = self.memory.read(at + 16, size - 16)?;
+            let number = data.first_chunk().map(|b| i32::from_le_bytes(*b));
+            match (kind as u32, kind >> 32, number) {
+                (0, 2, Some(n)) | (41, 52, Some(n)) if n >= 0 => out.hops = Some(n as u8),
+                (0, 1, Some(n)) | (41, 67, Some(n)) if n >= 0 => out.class = n as u8,
+                // IP_PKTINFO and IPV6_PKTINFO: the interface, and the address.
+                (0, 8, _) if data.len() >= 12 => {
+                    let ip = Ipv4Addr::new(data[4], data[5], data[6], data[7]);
+                    source = Some(IpAddr::from(ip)).filter(|ip| !ip.is_unspecified());
+                }
+                (41, 50, _) => {
+                    let ip = data.first_chunk::<16>().map(|b| Ipv6Addr::from(*b).into());
+                    source = ip.filter(|ip: &IpAddr| !ip.is_unspecified());
+                }
+                _ => {}
+            }
+            at += size.next_multiple_of(8);
+        }
+        Ok((out, source))
+    }
+
+    /// What a socket has asked to be told with each packet: level, number and contents.
+    fn told_with(&self, socket: &Socket, extra: &Extra) -> Vec<(u32, u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        let (seconds, rest) = crate::tree::now();
+        for (number, unit) in [(29, 1000), (35, 1)] {
+            if socket.wants(1, number) {
+                let time = Structure::default().time((seconds, rest / unit));
+                out.push((1, number as u32, time.0));
+            }
+        }
+        if socket.family == UNIX {
+            if socket.wants(1, 16) {
+                let sender = if socket.kind == PACKETS {
+                    extra.sender
+                } else {
+                    [socket.process, 0, 0]
+                };
+                out.push((1, 2, sender.iter().flat_map(|n| n.to_le_bytes()).collect()));
+            }
+            return out;
+        }
+        if socket.kind != PACKETS {
+            return out;
+        }
+        let to = extra.to.map(|ip| ip.to_canonical());
+        let to = to.filter(|ip| !ip.is_unspecified());
+        let to = to.unwrap_or(self.net.own().into());
+        let interface: u32 = if to.is_loopback() { 1 } else { 2 };
+        let hops = u32::from(extra.hops.unwrap_or(64)).to_le_bytes().to_vec();
+        if let (INET, IpAddr::V4(ip)) = (socket.family, to) {
+            if socket.wants(0, 8) {
+                let ip = u32::from_le_bytes(ip.octets());
+                let all = Structure::default().u32(interface).u32(ip).u32(ip);
+                out.push((0, 8, all.0));
+            }
+            if socket.wants(0, 12) {
+                out.push((0, 2, hops));
+            }
+            if socket.wants(0, 13) {
+                out.push((0, 1, vec![extra.class]));
+            }
+        } else if socket.family == INET6 {
+            if socket.wants(41, 49) {
+                let ip = match to {
+                    IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+                    IpAddr::V6(ip) => ip,
+                };
+                out.push((
+                    41,
+                    50,
+                    Structure::default().bytes(&ip.octets()).u32(interface).0,
+                ));
+            }
+            if socket.wants(41, 51) {
+                out.push((41, 52, hops));
+            }
+            if socket.wants(41, 66) {
+                out.push((41, 67, u32::from(extra.class).to_le_bytes().into()));
+            }
+        }
+        out
     }
 
     /// The descriptors that go with a message.
@@ -1492,15 +1741,24 @@ impl Call<'_> {
             if let Address::Net(to) = &to {
                 target = Some(*to);
             }
-            self.packet_target(&socket, &to, &mut from)?
+            if let Some(error) = socket.borrow_mut().error.take() {
+                return Err(error);
+            }
+            match self.packet_target(&socket, &to, &mut from) {
+                Err(Errno::CONNREFUSED) if socket.borrow().family != UNIX => None,
+                other => Some(other?),
+            }
         } else {
             let mut s = socket.borrow_mut();
             if let Some(error) = s.error.take() {
                 return Err(error);
             }
+            if s.take_reset() {
+                return Err(Errno::CONNRESET);
+            }
             match (&s.output, &s.state) {
                 (Some(_), _) if s.write_shut => return self.no_pipe(flags),
-                (Some(output), State::Connected) => output.clone(),
+                (Some(output), State::Connected) => Some(output.clone()),
                 (_, State::Connecting) => {
                     drop(s);
                     return self.not_now(number, flags, &[key(&socket)]);
@@ -1516,8 +1774,31 @@ impl Call<'_> {
         if kind != STREAM && bytes.len() > 0xffff && socket.borrow().family != UNIX {
             return Err(Errno::MSGSIZE);
         }
+        let extra = self.extra(&socket.borrow(), message.control, target)?;
+        if let (Some(source), Address::Net(from)) = (extra.1, &mut from)
+            && target.is_some_and(|t| self.net.is_inside(t.ip()))
+        {
+            *from = widen((source, from.port()).into(), from.is_ipv6());
+        }
+        let gone = |o: &Common<Pipe>| kind == PACKETS && o.borrow().readers == 0;
+        let output = output.filter(|o| !gone(o) || socket.borrow().family == UNIX);
+        let Some(output) = output else {
+            // Who sends always to the same one gets to know it with the next call.
+            let mut s = socket.borrow_mut();
+            if s.remote != Address::None {
+                s.error = Some(Errno::CONNREFUSED);
+                s.changes += 1;
+                self.files.wakes.extend(s.input.as_ref().map(key));
+            }
+            return Ok(bytes.len() as u64);
+        };
+        // What did not fit the times before.
+        let (whole, before) = (bytes.len() as u64, self.written.take());
+        let bytes = &bytes[before as usize..];
+        let bytes = &bytes[..output.borrow().room(bytes.len())];
         let size = bytes.len() as u64;
-        let given = output.borrow_mut().give(bytes, from, rights);
+        let rights = if before == 0 { rights } else { Vec::new() };
+        let given = output.borrow_mut().give_with(bytes, from, rights, extra.0);
         match given {
             Ok(()) => {
                 if shared::taps().any() {
@@ -1535,10 +1816,31 @@ impl Call<'_> {
                 }
                 self.files.wakes.push(key(&output));
                 self.files.wakes.extend(output.borrow().bridge_keys());
-                Ok(size)
+                let sent = before + size;
+                if sent == whole {
+                    return Ok(whole);
+                }
+                match self.not_now(number, flags, &[key(&output)]) {
+                    Err(Errno::WAIT) => {
+                        self.written.set(sent);
+                        Err(Errno::WAIT)
+                    }
+                    _ => Ok(sent),
+                }
             }
-            Err(Errno::WAIT) => self.not_now(number, flags, &[key(&output)]),
+            Err(Errno::WAIT) => {
+                self.written.set(before);
+                self.not_now(number, flags, &[key(&output)])
+            }
             Err(Errno::PIPE) if kind == PACKETS => Err(Errno::CONNREFUSED),
+            // In a network this is when it is known, and the program the next time.
+            Err(Errno::PIPE) if whole == 0 && socket.borrow().is_unaware() => Ok(0),
+            Err(Errno::PIPE) if before == 0 && socket.borrow().is_unaware() => {
+                socket.borrow_mut().knows = true;
+                self.files.wakes.push(key(&output));
+                Ok(whole)
+            }
+            Err(Errno::PIPE) if before > 0 => Ok(before),
             Err(Errno::PIPE) => self.no_pipe(flags),
             Err(error) => Err(error),
         }
@@ -1642,7 +1944,7 @@ impl Call<'_> {
         number: u64,
         parts: &[(u64, u64)],
         flags: u64,
-    ) -> Result<(u64, Address, Vec<Descriptor>, u32), Errno> {
+    ) -> Result<(u64, Address, Vec<Descriptor>, u32, Extra), Errno> {
         let socket = self.socket(number)?;
         let mut s = socket.borrow_mut();
         self.files.waits.limit = s.limits[0];
@@ -1661,7 +1963,7 @@ impl Call<'_> {
             }
         };
         if s.read_shut {
-            return Ok((0, Address::None, Vec::new(), 0));
+            return Ok((0, Address::None, Vec::new(), 0, Extra::default()));
         }
         let peek = flags & PEEK != 0;
         let total: u64 = parts.iter().map(|p| p.1).sum();
@@ -1681,6 +1983,10 @@ impl Call<'_> {
             && let Some(error) = s.error.take()
         {
             return Err(error);
+        }
+        if pipe.size() == 0 && std::mem::take(&mut pipe.reset) {
+            s.knows = true;
+            return Err(Errno::CONNRESET);
         }
         let mut temporary = Vec::new();
         let taken = match parts {
@@ -1719,7 +2025,7 @@ impl Call<'_> {
                 size = taken.whole as u64;
             }
         }
-        Ok((size, taken.from, taken.rights, out))
+        Ok((size, taken.from, taken.rights, out, taken.extra))
     }
 
     fn send_message(&mut self, number: u64, at: u64, flags: u64) -> Answer {
@@ -1729,7 +2035,7 @@ impl Call<'_> {
 
     fn receive_message(&mut self, number: u64, at: u64, flags: u64) -> Answer {
         let message = self.message(at)?;
-        let (size, from, rights, mut out) = self.receive(number, &message.parts, flags)?;
+        let (size, from, rights, mut out, extra) = self.receive(number, &message.parts, flags)?;
         let family = self.socket(number)?.borrow().family;
         if message.name.0 != 0 {
             let bytes = if from == Address::None && family != NETLINK {
@@ -1773,6 +2079,32 @@ impl Call<'_> {
             let head = Structure::default().u64(20).u32(0).u32(2);
             let head = head.u32(echo.last.into()).zeros(24);
             self.memory.put(message.control.0, &head.0)?;
+        } else if echo.is_none() {
+            let socket = self.socket(number)?;
+            let told = self.told_with(&socket.borrow(), &extra);
+            let room = if message.control.0 == 0 {
+                0
+            } else {
+                message.control.1
+            };
+            control = control.next_multiple_of(8).min(room);
+            for (level, kind, bytes) in told {
+                let left = room - control;
+                if left < 16 {
+                    // MSG_CTRUNC
+                    out |= 8;
+                    break;
+                }
+                let size = (left - 16).min(bytes.len() as u64);
+                if size < bytes.len() as u64 {
+                    out |= 8;
+                }
+                let head = Structure::default().u64(16 + size).u32(level).u32(kind);
+                let at = message.control.0 + control;
+                let all = head.bytes(&bytes[..size as usize]).0;
+                self.memory.put(at, &all)?;
+                control += (16 + size).next_multiple_of(8).min(left);
+            }
         }
         self.memory.put(at + 40, &control.to_le_bytes())?;
         self.memory.put(at + 48, &out.to_le_bytes())?;
@@ -1807,6 +2139,21 @@ impl Call<'_> {
             }
             return Ok(0);
         }
+        // SO_LINGER: whether, and how long. Here, one more or nothing.
+        if (a[1], a[2]) == (1, 13) {
+            if a[4] < 8 {
+                return Err(Errno::INVAL);
+            }
+            let value = self.memory.number(a[3])?;
+            let time = (value >> 32) as u32;
+            let value = if value as u32 == 0 {
+                0
+            } else {
+                time.saturating_add(1)
+            };
+            socket.borrow_mut().remember(1, 13, value);
+            return Ok(0);
+        }
         if a[1] == 1 && matches!(a[2], 2 | 15) {
             let value = self.memory.read(a[3], 4)?;
             let value = value.iter().any(|&b| b != 0);
@@ -1824,6 +2171,16 @@ impl Call<'_> {
             let limit = Duration::from_secs(seconds.min(1 << 32)) + Duration::from_micros(rest);
             let which = usize::from(matches!(a[2], 21 | 67));
             socket.borrow_mut().limits[which] = Some(limit).filter(|l| !l.is_zero());
+        } else if (1..=4).contains(&a[4]) {
+            let bytes = self.memory.read(a[3], a[4])?;
+            let mut value = [0; 4];
+            value[..bytes.len()].copy_from_slice(bytes);
+            let mut value = u32::from_le_bytes(value);
+            if a[1] == 1 && matches!(a[2], 7 | 8) {
+                // Linux counts also what it needs for itself.
+                value = value.clamp(2304, 212_992) * 2;
+            }
+            socket.borrow_mut().remember(a[1], a[2], value);
         }
         Ok(0)
     }
@@ -1907,8 +2264,8 @@ impl Call<'_> {
             (SOCKET, 3) => s.kind,
             (SOCKET, 2) => s.shares[0].into(),
             (SOCKET, 15) => s.shares[1].into(),
+            (SOCKET, 4) if s.take_reset() => Errno::CONNRESET.0 as u32,
             (SOCKET, 4) => s.error.take().map_or(0, |e| e.0 as u32),
-            (SOCKET, 7 | 8) => 212_992,
             (SOCKET, 30) => u32::from(matches!(s.state, State::Listening(..))),
             (SOCKET, 38) => s.protocol,
             (SOCKET, 39) => u32::from(s.family),
@@ -1922,6 +2279,15 @@ impl Call<'_> {
                 self.memory.put(a[4], &16_u32.to_le_bytes())?;
                 return Ok(0);
             }
+            (SOCKET, 13) => {
+                let value = s.option(1, 13).unwrap_or(0);
+                let out = Structure::default().u32((value != 0).into());
+                let out = out.u32(value.saturating_sub(1));
+                drop(s);
+                self.memory.put(a[3], &out.0)?;
+                self.memory.put(a[4], &8_u32.to_le_bytes())?;
+                return Ok(0);
+            }
             (SOCKET, 17) => {
                 let out = Structure::default().u32(s.process).u32(0).u32(0);
                 drop(s);
@@ -1933,7 +2299,17 @@ impl Call<'_> {
             (6, 2) => 1460,
             // TCP_INFO and TCP_CONGESTION
             (6, 11 | 13) => return Err(Errno::NOPROTOOPT),
-            _ => 0,
+            (level, number) => s.option(level, number).unwrap_or(match (level, number) {
+                (SOCKET, 7 | 8) => 212_992,
+                // The hops of the packets, and those for many
+                (0, 2) | (41, 16) => 64,
+                (0, 33 | 34) | (41, 18 | 19) => 1,
+                // TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT
+                (6, 4) => 7200,
+                (6, 5) => 75,
+                (6, 6) => 9,
+                _ => 0,
+            }),
         };
         drop(s);
         let room = self.memory.number(a[4]).map(|n| n as u32).unwrap_or(4);
@@ -1954,6 +2330,16 @@ impl Call<'_> {
         let message = Message {
             name: (0, 0),
             parts: vec![(from, size)],
+            control: (0, 0),
+        };
+        self.send(number, &message, 0, None)
+    }
+
+    /// The same from several places.
+    pub fn write_parts(&mut self, number: u64, parts: Vec<(u64, u64)>) -> Answer {
+        let message = Message {
+            name: (0, 0),
+            parts,
             control: (0, 0),
         };
         self.send(number, &message, 0, None)
@@ -1995,7 +2381,9 @@ impl Call<'_> {
                 for i in 0..a[2].min(1024) {
                     let at = a[1] + i * 64;
                     let one = if number == 307 {
-                        self.send_message(a[0], at, a[3])
+                        // After the first one, without waiting.
+                        let flags = if done == 0 { 0 } else { DO_NOT_WAIT };
+                        self.send_message(a[0], at, a[3] | flags)
                     } else {
                         self.receive_message(a[0], at, a[3])
                     };
@@ -2049,8 +2437,9 @@ impl Call<'_> {
                     drop(s);
                     return self.put_address(&out.0, a[1], a[2]).map(|()| 0);
                 }
-                if number == 52 && s.remote == Address::None && !matches!(s.state, State::Connected)
-                {
+                let gone = s.knows || s.input.as_ref().is_some_and(|i| i.borrow().reset);
+                let there = s.remote != Address::None || matches!(s.state, State::Connected);
+                if number == 52 && (!there || gone && s.family != UNIX) {
                     return Err(Errno::NOTCONN);
                 }
                 let address = if number == 51 { &s.local } else { &s.remote };
@@ -2065,7 +2454,7 @@ impl Call<'_> {
     }
 
     fn receive_from(&mut self, a: [u64; 6]) -> Answer {
-        let (size, from, rights, _) = self.receive(a[0], &[(a[1], a[2])], a[3])?;
+        let (size, from, rights, ..) = self.receive(a[0], &[(a[1], a[2])], a[3])?;
         for descriptor in rights {
             self.files.drop_descriptor(self.tree, descriptor);
         }

@@ -63,10 +63,20 @@ pub struct Counter {
 pub struct Timer {
     next: Option<Instant>,
     every: Duration,
+    /// The clock of Linux that it follows.
+    clock: u64,
     changes: u64,
 }
 
 impl Timer {
+    /// One that follows a clock of Linux.
+    pub fn of(clock: u64) -> Self {
+        Self {
+            clock,
+            ..Self::default()
+        }
+    }
+
     fn passed(&self) -> u64 {
         let Some(next) = self.next else { return 0 };
         let Some(late) = Instant::now().checked_duration_since(next) else {
@@ -371,8 +381,8 @@ impl Call<'_> {
         self.special(What::Counter(common(counter)), flags)
     }
 
-    /// `timerfd_settime`. `now` is what its clock says, if the time is not from now.
-    pub fn set_timer(&mut self, timer: u64, new: u64, old: u64, now: Option<Duration>) -> Answer {
+    /// `timerfd_settime`. `absolute` tells whether the time is one of its clock, and not from now.
+    pub fn set_timer(&mut self, timer: u64, new: u64, old: u64, absolute: bool) -> Answer {
         let What::Timer(timer) = self.files.what(timer)? else {
             return Err(Errno::INVAL);
         };
@@ -388,6 +398,12 @@ impl Call<'_> {
             self.tell_timer(&timer.borrow(), old)?;
         }
         let mut t = timer.borrow_mut();
+        let now = if absolute {
+            let (seconds, rest) = crate::calls::clock_time(t.clock)?;
+            Some(Duration::new(seconds.cast_unsigned(), rest))
+        } else {
+            None
+        };
         t.every = every;
         t.changes += t.passed() + 1;
         t.next = (!first.is_zero())

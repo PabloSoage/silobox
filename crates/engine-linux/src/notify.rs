@@ -125,7 +125,7 @@ impl Notifier {
                 .u32(event.mask)
                 .u32(event.cookie)
                 .u32(event.name_size() as u32)
-                .bytes(event.name.as_bytes())
+                .bytes(&crate::text::encode(&event.name))
                 .zeros(event.size());
             buffer[at..end].copy_from_slice(&bytes.0);
             at = end;

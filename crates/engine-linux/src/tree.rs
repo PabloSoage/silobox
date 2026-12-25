@@ -104,6 +104,8 @@ pub struct Node {
     pub group: u32,
     /// When it last changed, in seconds and nanoseconds.
     pub changed: (i64, u32),
+    /// When it was last read, if a program has said so. Otherwise, nobody looks at that.
+    pub read: Option<(i64, u32)>,
     /// What tells it from any other that there is, was or will be.
     pub number: u64,
     /// How many names it has, and how many open files.
@@ -127,6 +129,7 @@ impl Node {
             user: 0,
             group: 0,
             changed: now(),
+            read: None,
             number: 0,
             names: 0,
             held: 0,
@@ -212,6 +215,14 @@ impl Default for Tree {
 
 fn parts(path: &str) -> impl DoubleEndedIterator<Item = &str> {
     path.split('/').filter(|p| !p.is_empty() && *p != ".")
+}
+
+/// Whether a name can be as long as it is.
+fn check_name(name: &str) -> Result<(), Errno> {
+    if name.len() > 255 && crate::text::encode(name).len() > 255 {
+        return Err(Errno::NAMETOOLONG);
+    }
+    Ok(())
 }
 
 impl Tree {
@@ -601,7 +612,8 @@ impl Tree {
             });
         }
         self.allow(directory, RUN)?;
-        entries.get(name).copied().ok_or(Errno::NOENT)
+        let found = entries.get(name).copied();
+        found.ok_or_else(|| check_name(name).err().unwrap_or(Errno::NOENT))
     }
 
     /// Looks for a path, from `from` if it is relative. `follow` tells whether a link at its end
@@ -663,6 +675,7 @@ impl Tree {
         }
         let directory = self.find(from, above, true)?;
         self.entries(directory)?;
+        check_name(name)?;
         Ok((directory, name))
     }
 

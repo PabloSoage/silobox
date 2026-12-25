@@ -731,20 +731,27 @@ impl Call<'_> {
             // TCXONC
             0x540a => {
                 match to {
-                    0 => terminal.borrow_mut().stopped = true,
-                    1 => terminal.borrow_mut().stopped = false,
-                    _ => {}
+                    // What the other end writes never stops.
+                    0 | 1 if is_master => {}
+                    0 | 1 => terminal.borrow_mut().stopped = to == 0,
+                    2 | 3 => {}
+                    _ => return Err(Errno::INVAL),
                 }
                 self.files.wakes.push(key(terminal));
                 Ok(0)
             }
             // TCFLSH
             0x540b => {
+                if to > 2 {
+                    return Err(Errno::INVAL);
+                }
                 let mut t = terminal.borrow_mut();
-                if to != 1 {
+                // What one end reads is what the other one has written.
+                let (input, output) = (u64::from(is_master), u64::from(!is_master));
+                if to != output {
                     t.forget_input();
                 }
-                if to != 0 {
+                if to != input {
                     t.output.clear();
                 }
                 self.files.wakes.push(key(terminal));

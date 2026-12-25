@@ -1,0 +1,28 @@
+pause ([1], True)
+pause with others ([1], True)
+time of the processor [1]
+fifo True
+pipes 2
+part of a pipe (65536, 8192)
+size of a pipe (65536, 8192, 8192)
+splice (9, b'')
+times (1000000001, 2000000002)
+last 19
+files EMFILE
+a strange name True
+a name None
+a long name ENAMETOOLONG
+a long path ENAMETOOLONG
+a new directory with open EISDIR
+flush [b'ab', b'cd', b'AB']
+memory ([50, b'child', 50, 'EFAULT', 'EFAULT'], 1, b'parent')
+names of sockets [True, True, True, True, True]
+nobody (1, 1)
+first 1
+nobody, connected ECONNREFUSED
+linger ECONNRESET
+first 0 1
+closed EPIPE
+not yet ('EINPROGRESS', True, 0)
+told [(0, 1, b'\x08'), (0, 2, b'\t\x00\x00\x00'), (0, 8, b'\x01\x00\x00\x00\x7f\x00\x00\x01')]
+sctp EPROTONOSUPPORT

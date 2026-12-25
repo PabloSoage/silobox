@@ -308,6 +308,10 @@ print(seen > 25, good)
     $good = (Get-Content "$PSScriptRoot\ports.txt") -join "`n"
     Test 'shared ports' '^True$' ($text -eq $good)
     if ($text -ne $good) { $text }
+    $text = (sb run --rm -v "$PSScriptRoot\calls.py:/calls.py:ro" python:3.12-alpine python -W ignore /calls.py) -join "`n"
+    $good = (Get-Content "$PSScriptRoot\calls.txt") -join "`n"
+    Test 'small things as on Linux' '^True$' ($text -eq $good)
+    if ($text -ne $good) { $text }
     # What was cut and grew again is zeros in the disk too, and not what it had.
     sb run --rm -v test-cut:/v alpine sh -c 'yes | head -c 700 > /v/a; sync; truncate -s 411 /v/a; truncate -s 2000 /v/a' | Out-Null
     Test 'a file that was cut and grew' '^2000 411$' ((sb run --rm -v test-cut:/v alpine sh -c 'cat /v/a | wc -c; tr -d "\0" < /v/a | wc -c') -join ' ')

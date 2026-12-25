@@ -1,11 +1,13 @@
 //! The files of an image, looked at and added to without running anything in it.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Take, Write};
 use std::path::{Path, PathBuf};
 
 use crate::changes::{Below, below, direct};
 use crate::pack::{self, Item, Piece, Writer};
+use crate::text::encode;
 use crate::users::account;
 
 /// The places of the files in all the layers are one after another: this is the size of each.
@@ -356,7 +358,7 @@ impl Layer {
         let mut archive = tar::Archive::new(tar);
         for entry in archive.entries().map_err(bad)? {
             let mut entry = entry.map_err(bad)?;
-            let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+            let path = crate::text::decode(&entry.path_bytes());
             let Some(item) = Item::of(&entry).map_err(bad)? else {
                 continue;
             };
@@ -387,6 +389,34 @@ impl Layer {
     }
 }
 
+/// Adds something to a tar with its name, which may be any bytes.
+fn append(
+    tar: &mut tar::Builder<impl Write>,
+    header: &mut tar::Header,
+    path: &str,
+    contents: impl Read,
+) -> std::io::Result<()> {
+    let bytes = encode(path);
+    if let Cow::Borrowed(_) = bytes {
+        return tar.append_data(header, path, contents);
+    }
+    append_long(tar, b'L', &bytes)?;
+    header.set_path("name")?;
+    header.set_cksum();
+    tar.append(header, contents)
+}
+
+/// The name of the next thing, or what it leads to, as GNU tar writes the long ones.
+fn append_long(tar: &mut tar::Builder<impl Write>, kind: u8, bytes: &[u8]) -> std::io::Result<()> {
+    let mut header = tar::Header::new_gnu();
+    header.set_path("././@LongLink")?;
+    header.set_entry_type(tar::EntryType::new(kind));
+    header.set_mode(0o644);
+    header.set_size(bytes.len() as u64 + 1);
+    header.set_cksum();
+    tar.append(&header, bytes.chain(&[0][..]))
+}
+
 /// Writes something in a tar. `contents` gives those of a file, by where they are and their size.
 fn write_item<R: Read>(
     tar: &mut tar::Builder<impl Write>,
@@ -409,7 +439,7 @@ fn write_item<R: Read>(
         Piece::File(at, size) => {
             header.set_entry_type(tar::EntryType::Regular);
             header.set_size(*size);
-            tar.append_data(&mut header, &item.path, contents(*at, *size)?)?;
+            append(tar, &mut header, &item.path, contents(*at, *size)?)?;
         }
         Piece::Link(of) | Piece::Name(of) => {
             header.set_entry_type(if matches!(item.what, Piece::Link(_)) {
@@ -417,31 +447,36 @@ fn write_item<R: Read>(
             } else {
                 tar::EntryType::Link
             });
-            tar.append_link(&mut header, &item.path, of)?;
+            let of = encode(of);
+            match std::str::from_utf8(&of) {
+                Ok(of) if header.set_link_name(of).is_ok() => {}
+                _ => append_long(tar, b'K', &of)?,
+            }
+            append(tar, &mut header, &item.path, &[][..])?;
         }
         Piece::Gone => {
             header.set_entry_type(tar::EntryType::Regular);
-            tar.append_data(&mut header, format!("{start}.wh.{name}"), &[][..])?;
+            append(tar, &mut header, &format!("{start}.wh.{name}"), &[][..])?;
         }
         Piece::Empty => {
             header.set_entry_type(tar::EntryType::Regular);
             let mark = format!("{}/.wh..wh..opq", item.path);
-            tar.append_data(&mut header, mark, &[][..])?;
+            append(tar, &mut header, &mark, &[][..])?;
         }
         Piece::Directory => {
             header.set_entry_type(tar::EntryType::Directory);
-            tar.append_data(&mut header, format!("{}/", item.path), &[][..])?;
+            append(tar, &mut header, &format!("{}/", item.path), &[][..])?;
         }
         Piece::Fifo => {
             header.set_entry_type(tar::EntryType::Fifo);
-            tar.append_data(&mut header, &item.path, &[][..])?;
+            append(tar, &mut header, &item.path, &[][..])?;
         }
         Piece::Device(device) => {
             let (major, minor) = device.numbers();
             header.set_entry_type(tar::EntryType::Char);
             header.set_device_major(major)?;
             header.set_device_minor(minor)?;
-            tar.append_data(&mut header, &item.path, &[][..])?;
+            append(tar, &mut header, &item.path, &[][..])?;
         }
     }
     Ok(())
@@ -497,6 +532,13 @@ mod tests {
         layer.file(&long, TAG, 3, &mut &b"abc"[..]).unwrap();
         assert!(layer.file("/usr", TAG, 0, &mut &b""[..]).is_err());
         assert!(layer.directory("/etc/passwd/x", TAG).is_err());
+        // Names that are not text, and one that leads far.
+        let raw = crate::text::decode(b"/etc/a\xffb");
+        layer.file(&raw, TAG, 1, &mut &b"r"[..]).unwrap();
+        let ends = [crate::text::decode(b"to\xfe"), "y/".repeat(80)];
+        for (name, to) in ["/l0", "/l1"].iter().zip(&ends) {
+            layer.link(name, TAG, to.clone()).unwrap();
+        }
         layer.finish().unwrap();
 
         // Through a tar and back, it is the same.
@@ -508,6 +550,10 @@ mod tests {
             let real = long.replace("/bin", "usr/bin");
             assert_eq!(image.find(&long).as_ref(), Some(&real));
             assert_eq!(image.at(&real), Some((Kind::File(3), TAG)));
+            assert_eq!(image.at(&raw[1..]), Some((Kind::File(1), TAG)));
+            for (name, to) in ["l0", "l1"].iter().zip(&ends) {
+                assert_eq!(image.at(name), Some((Kind::Link(to.clone()), TAG)));
+            }
             let mut text = String::new();
             image
                 .read(&long)

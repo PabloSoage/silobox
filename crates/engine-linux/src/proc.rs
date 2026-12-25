@@ -13,8 +13,8 @@ use windows_sys::Win32::System::Threading::GetSystemTimes;
 
 use crate::calls::{clock_time, physical_memory};
 use crate::errno::Errno;
-use crate::files::{MOST, What};
-use crate::kernel::{Kernel, Process};
+use crate::files::{OPEN, What};
+use crate::kernel::{Kernel, Key, Process};
 use crate::net::Passed;
 use crate::pipe::key;
 use crate::processes;
@@ -416,7 +416,8 @@ impl Kernel {
             }
             Live::System(subject) => {
                 let text = self.system(subject);
-                self.tree.set_text(id, text.into_bytes());
+                self.tree
+                    .set_text(id, crate::text::encode(&text).into_owned());
             }
             Live::Thread | Live::To(_) | Live::Open(_) => {}
         }
@@ -675,7 +676,11 @@ impl Kernel {
                     ("Max core file size", Some(0), "bytes"),
                     ("Max resident set", None, "bytes"),
                     ("Max processes", None, "processes"),
-                    ("Max open files", Some(MOST), "files"),
+                    (
+                        "Max open files",
+                        Some(process.files.limits[OPEN][0] as usize),
+                        "files",
+                    ),
                     ("Max locked memory", None, "bytes"),
                     ("Max address space", None, "bytes"),
                 ] {
@@ -724,7 +729,7 @@ impl Kernel {
                 writeln!(out, "pos:\t{offset}\nflags:\t0{flags:o}\nmnt_id:\t100")
             }
         };
-        out.into_bytes()
+        crate::text::encode(&out).into_owned()
     }
 
     fn system(&self, subject: Subject) -> String {
@@ -902,11 +907,15 @@ const MOUNTS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-fn name_of(what: &What) -> String {
-    let number = |k| match k {
-        crate::kernel::Key::Pipe(address) => address >> 4 & 0xffff_ffff,
+/// The number of a pipe or of a socket, which no other has at the same time.
+pub fn number(of: Key) -> usize {
+    match of {
+        Key::Pipe(address) => address >> 4 & 0xffff_ffff,
         _ => 0,
-    };
+    }
+}
+
+fn name_of(what: &What) -> String {
     match what {
         What::Reader(pipe) | What::Writer(pipe) => format!("pipe:[{}]", number(key(pipe))),
         What::Socket(socket) => format!("socket:[{}]", number(key(socket))),

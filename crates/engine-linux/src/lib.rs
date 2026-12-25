@@ -52,6 +52,7 @@ mod rewrite;
 mod shared;
 mod signals;
 mod terminal;
+mod text;
 mod thread;
 mod timers;
 mod tree;

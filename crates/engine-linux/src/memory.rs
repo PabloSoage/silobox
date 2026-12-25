@@ -1824,7 +1824,10 @@ impl Memory {
             };
             if let Some(end) = part.iter().position(|&b| b == 0) {
                 out.extend(&part[..end]);
-                return Some(Ok(String::from_utf8_lossy(&out).into_owned()));
+                if out.len() >= most {
+                    return None;
+                }
+                return Some(Ok(crate::text::decode(&out)));
             }
             out.extend(part);
             at += part.len() as u64;

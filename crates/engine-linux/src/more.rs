@@ -7,6 +7,7 @@ use crate::calls::{Call, Structure, clock_time};
 use crate::errno::Errno;
 use crate::files::{self, CLOSE_ON_EXEC, READ_WRITE, What};
 use crate::memory::PAGE;
+use crate::pipe::{Common, Pipe, key};
 use crate::tree::{Id, Kind, Node, now};
 
 impl Call<'_> {
@@ -40,6 +41,9 @@ impl Call<'_> {
             0 => None,
             at => Some(self.memory.number(at)?),
         };
+        if place.is_some_and(|at| at > i64::MAX as u64) {
+            return Err(Errno::INVAL);
+        }
         if let Ok(id) = self.files.node(to) {
             self.tree.ready_to_write(id)?;
         }
@@ -48,7 +52,8 @@ impl Call<'_> {
         let size = self.files.read(self.tree, from, &mut buffer, place)?;
         let bytes = &buffer[..size as usize];
         let sent = if matches!(self.files.what(to)?, What::Socket(_)) {
-            self.send_bytes(to, bytes)
+            let sent = self.send_bytes(to, bytes);
+            self.part_of(sent)
         } else {
             self.files.write(self.tree, to, bytes, None)
         };
@@ -67,6 +72,110 @@ impl Call<'_> {
             None => self.files.go_to(from, start + sent)?,
         }
         Ok(sent)
+    }
+
+    /// For calls that can go on by themselves with what has not been written: only the part that
+    /// has.
+    fn part_of(&mut self, sent: Answer) -> Answer {
+        match (sent, self.written.take()) {
+            (Err(Errno::WAIT), part) if part > 0 => {
+                self.files.waits.keys.clear();
+                Ok(part)
+            }
+            (sent, _) => sent,
+        }
+    }
+
+    /// Moves bytes from or to a pipe. Not from a socket: programs then copy by themselves.
+    fn splice(&mut self, a: [u64; 6]) -> Answer {
+        const DO_NOT_WAIT: u64 = 2;
+        let (from, to) = (self.files.what(a[0])?, self.files.what(a[2])?);
+        let waits = |p: &Self, number: u64| {
+            let flags = p.files.flags(number)?;
+            Ok::<_, Errno>(a[5] & DO_NOT_WAIT == 0 && flags & files::NO_WAIT == 0)
+        };
+        let later = |p: &mut Self, number: u64, pipe: &Common<Pipe>| {
+            if !waits(p, number)? {
+                return Err(Errno::AGAIN);
+            }
+            p.files.waits.keys.push(key(pipe));
+            Err(Errno::WAIT)
+        };
+        let place = |p: &Self, at: u64, is_node: bool| match at {
+            0 => Ok(None),
+            _ if !is_node => Err(Errno::SPIPE),
+            at => p.memory.number(at).map(Some),
+        };
+        let mut offsets = [
+            place(self, a[1], matches!(from, What::Node(_)))?,
+            place(self, a[3], matches!(to, What::Node(_)))?,
+        ];
+        let mut size = (a[4] as usize).min(256 << 10);
+        if size == 0 {
+            return Ok(0);
+        }
+        match (&from, &to) {
+            (_, What::Writer(pipe)) => {
+                let p = pipe.borrow();
+                if p.readers == 0 {
+                    return Err(Errno::PIPE);
+                }
+                if !p.can_write() {
+                    drop(p);
+                    return later(self, a[2], pipe);
+                }
+                size = p.room(size);
+            }
+            (What::Reader(_), What::Node(id)) => self.tree.ready_to_write(*id)?,
+            (What::Reader(_), What::Socket(_)) => {}
+            _ => return Err(Errno::INVAL),
+        }
+        let mut buffer = vec![0; size];
+        let start = match &from {
+            What::Reader(pipe) => {
+                let taken = pipe.borrow_mut().take(&mut buffer, true);
+                match taken {
+                    Ok(taken) => buffer.truncate(taken.size),
+                    Err(Errno::WAIT) => return later(self, a[0], pipe),
+                    Err(error) => return Err(error),
+                }
+                0
+            }
+            What::Node(_) => {
+                let start = self.files.place(self.tree, a[0], 1)?;
+                let size = self.files.read(self.tree, a[0], &mut buffer, offsets[0])?;
+                buffer.truncate(size as usize);
+                start
+            }
+            _ => return Err(Errno::INVAL),
+        };
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let sent = if matches!(to, What::Socket(_)) {
+            let sent = self.send_bytes(a[2], &buffer);
+            self.part_of(sent)
+        } else {
+            self.files.write(self.tree, a[2], &buffer, offsets[1])
+        };
+        // What has not gone is still there.
+        let gone = *sent.as_ref().unwrap_or(&0);
+        if let What::Reader(pipe) = &from {
+            let taken = pipe
+                .borrow_mut()
+                .take(&mut buffer[..gone as usize], false)?;
+            if taken.was_full {
+                self.files.wakes.push(key(pipe));
+            }
+        } else if offsets[0].is_none() {
+            self.files.go_to(a[0], start + gone)?;
+        }
+        for (offset, at) in offsets.iter_mut().zip([a[1], a[3]]) {
+            if let Some(offset) = offset {
+                self.memory.put(at, &(*offset + gone).to_le_bytes())?;
+            }
+        }
+        sent
     }
 
     fn copy_range(&mut self, a: [u64; 6]) -> Answer {
@@ -125,19 +234,21 @@ impl Call<'_> {
             261 => (self.find(a[0], a[1], true)?, a[2]),
             _ => (self.find(files::HERE, a[0], true)?, a[1]),
         };
-        let time = match (number, at) {
-            (_, 0) => now(),
-            (132, at) => (self.memory.number(at + 8)?.cast_signed(), 0),
+        let times = match (number, at) {
+            (_, 0) => [now(); 2],
+            (132, at) => [
+                (self.memory.number(at)?.cast_signed(), 0),
+                (self.memory.number(at + 8)?.cast_signed(), 0),
+            ],
             (_, at) => {
-                let micro = self.memory.number(at + 24)? as u32;
-                (self.memory.number(at + 16)?.cast_signed(), micro * 1000)
+                let time = |at| match self.memory.number(at + 8)? {
+                    micro if micro >= 1_000_000 => Err(Errno::INVAL),
+                    micro => Ok((self.memory.number(at)?.cast_signed(), micro as u32 * 1000)),
+                };
+                [time(at)?, time(at + 16)?]
             }
         };
-        self.tree.may_change(id)?;
-        self.tree.node_mut(id).changed = time;
-        self.tree.restyled(id);
-        self.tree.tell(id, crate::notify::ATTRIBUTES);
-        Ok(0)
+        self.set_times_of(id, times.map(Some))
     }
 
     /// The system calls of this file. `None` if it is another one.
@@ -156,6 +267,7 @@ impl Call<'_> {
                 self.files.what(a[0]).and_then(|_| self.room(id, a[1]))
             }
             // sync, syncfs, msync
+            26 if !a[0].is_multiple_of(PAGE) => Err(Errno::INVAL),
             162 | 306 | 26 => self.tree.sync_all(),
             // sync_file_range, readahead, personality, io_priority
             277 | 187 | 135 | 251 | 252 => Ok(0),
@@ -170,6 +282,7 @@ impl Call<'_> {
             }
             40 => self.send_file(a[0], a[1], a[2], a[3]),
             326 => self.copy_range(a),
+            275 => self.splice(a),
             285 => self.allocate(a[0], a[1], a[2], a[3]),
             // preadv, pwritev, and the second ones
             295 | 296 | 327 | 328 => {
@@ -191,9 +304,18 @@ impl Call<'_> {
                 })
             }
             // Extended attributes: there are none.
-            188..=190 | 197..=199 => Err(Errno::OPNOTSUPP),
-            191..=193 => Err(Errno::NODATA),
-            194..=196 => Ok(0),
+            188..=199 => {
+                let found = match number {
+                    190 | 193 | 196 | 199 => self.files.what(a[0]).map(drop),
+                    189 | 192 | 195 | 198 => self.find(files::HERE, a[0], false).map(drop),
+                    _ => self.find(files::HERE, a[0], true).map(drop),
+                };
+                found.and(match number {
+                    191..=193 => Err(Errno::NODATA),
+                    194..=196 => Ok(0),
+                    _ => Err(Errno::OPNOTSUPP),
+                })
+            }
             // memfd_create
             319 => {
                 let close = if a[1] & 1 != 0 { CLOSE_ON_EXEC } else { 0 };
@@ -209,7 +331,7 @@ impl Call<'_> {
                 self.memory.put(a[1], &time.0).map(|()| 0)
             }),
             // setrlimit
-            160 => Ok(0),
+            160 => self.limits(a[0], a[1], 0),
             // membarrier: what it can do, being registered, and doing it
             324 => match a[0] {
                 0 => Ok(1 | 2 | 8 | 16 | 32 | 64),

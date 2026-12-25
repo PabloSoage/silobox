@@ -29,6 +29,16 @@ use crate::users::{READ, RUN, WRITE};
 pub const HERE: u64 = -100_i64 as u64;
 /// Most descriptors at once, as `ulimit -n` tells.
 pub const MOST: usize = 1 << 16;
+/// The number of that limit.
+pub const OPEN: usize = 7;
+/// The limits of the first process.
+const LIMITS: [[u64; 2]; 16] = {
+    let mut all = [[u64::MAX; 2]; 16];
+    // The size of the stack.
+    all[3] = [8 << 20; 2];
+    all[OPEN] = [MOST as u64; 2];
+    all
+};
 /// The largest file, for a mistake of the program not to take all the memory.
 const LARGEST: u64 = 1 << 34;
 
@@ -117,6 +127,8 @@ pub struct Descriptor {
 #[derive(Debug)]
 pub struct Files {
     table: Vec<Option<Descriptor>>,
+    /// What it can use at most, now and if it asks, in the order of Linux.
+    pub limits: [[u64; 2]; 16],
     /// The current directory.
     pub current: Id,
     /// Where paths start for it: `chroot`.
@@ -171,6 +183,7 @@ impl Files {
     pub fn new() -> Self {
         Self {
             table: Vec::new(),
+            limits: LIMITS,
             current: ROOT,
             root: ROOT,
             mask: 0o022,
@@ -237,7 +250,7 @@ impl Files {
     fn put(&mut self, lowest: usize, descriptor: Descriptor) -> Result<u64, Errno> {
         let free = (lowest..self.table.len()).find(|&n| self.table[n].is_none());
         let number = free.unwrap_or(self.table.len().max(lowest));
-        if number >= MOST {
+        if number >= MOST || number as u64 >= self.limits[OPEN][0] {
             return Err(Errno::MFILE);
         }
         if number >= self.table.len() {
@@ -258,6 +271,9 @@ impl Files {
     ) -> Result<u64, Errno> {
         let writes = flags & 3 != 0;
         let mut made = false;
+        if flags & CREATE != 0 && path.ends_with('/') {
+            return Err(Errno::ISDIR);
+        }
         let found = match tree.find(from, path, flags & NO_FOLLOW == 0) {
             Err(Errno::NOENT) if flags & CREATE != 0 => {
                 // The name may be a link to something that is not there yet.
@@ -300,6 +316,13 @@ impl Files {
         let node = tree.node(found);
         match (&node.live, &node.kind) {
             _ if flags & ONLY_PATH != 0 => {}
+            (live, kind)
+                if flags & DIRECTORY != 0
+                    && !matches!(live, Some(Live::Open(_)))
+                    && !matches!(kind, Kind::Directory(..)) =>
+            {
+                return Err(Errno::NOTDIR);
+            }
             // A link of `/proc` to something that is not in the tree: the same, opened again.
             (Some(Live::Open(what)), _) => {
                 let what = what.clone();
@@ -317,6 +340,7 @@ impl Files {
             }
             (_, Kind::Fifo(pipe)) => {
                 let pipe = pipe.clone();
+                pipe.borrow_mut().node = Some(found);
                 return self.open_fifo(&pipe, flags);
             }
             _ => {}
@@ -624,6 +648,7 @@ impl Files {
     /// What a child has.
     pub fn fork(&self) -> Self {
         Self {
+            limits: self.limits,
             table: self.table.clone(),
             current: self.current,
             root: self.root,
@@ -838,11 +863,13 @@ impl Files {
             }
             What::Reader(_) => return Err(Errno::BADF),
             What::Writer(pipe) => {
-                let given = pipe.borrow_mut().give(bytes, Address::None, Vec::new());
+                let size = pipe.borrow().room(bytes.len());
+                let part = &bytes[..size];
+                let given = pipe.borrow_mut().give(part, Address::None, Vec::new());
                 let answer = match given {
                     Ok(()) => {
                         self.wakes.push(key(pipe));
-                        Ok(bytes.len() as u64)
+                        Ok(size as u64)
                     }
                     Err(error) => {
                         self.waits.keys.push(key(pipe));
@@ -940,6 +967,7 @@ impl Files {
         }
         let mut out = Vec::new();
         while let Some((name, node, kind)) = open.listing.get(open.offset as usize) {
+            let name = crate::text::encode(name);
             let length = (19 + name.len() + 1).next_multiple_of(8);
             if out.len() + length > size {
                 if out.is_empty() {
@@ -952,7 +980,7 @@ impl Files {
             out.extend((open.offset + 1).to_le_bytes());
             out.extend((length as u16).to_le_bytes());
             out.push(*kind);
-            out.extend(name.as_bytes());
+            out.extend(&name[..]);
             out.resize(end, 0);
             open.offset += 1;
         }

@@ -35,6 +35,8 @@ pub struct User {
     pub keeps: bool,
     /// Whether it has asked for others not to see its memory.
     pub is_closed: bool,
+    /// How much it leaves the processor to others.
+    pub nice: i32,
 }
 
 /// CAP_SETGID and CAP_SETUID.

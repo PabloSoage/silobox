@@ -1,5 +1,6 @@
 //! The system calls.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use crate::kernel::{End, Kernel, Key};
 use crate::locks::Locks;
 use crate::memory::{Memory, PAGE, Rights};
 use crate::net::Net;
-use crate::pipe::{Pipe, common};
+use crate::pipe::{Common, Pipe, common};
 use crate::poll::{List, Timer};
 use crate::processes::{self, me};
 use crate::queues::Queues;
@@ -235,7 +236,8 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                 _ => 0,
             };
             let suspended = processes::suspend_signals(mask)?;
-            let last = std::cell::Cell::new(None);
+            let last = Cell::new(None);
+            let written = Cell::new(0);
             let call = |k: &mut Kernel, keep: bool| {
                 let Some(process) = k.processes.get_mut(&processes::current()) else {
                     return Err(Errno::SRCH);
@@ -260,6 +262,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                     user: &mut process.user,
                     name: &mut thread.name,
                     usage: &process.usage,
+                    written: &written,
                 };
                 let answer = if keep {
                     call.serve(number, a)
@@ -288,6 +291,10 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                 // Too late: the lists have to say that nothing is ready.
                 answer = kernel(|k| call(k, false));
             }
+            if answer.is_err() && written.get() > 0 {
+                // A signal has come, or there is nobody any more, when a part had already gone.
+                answer = Ok(written.get());
+            }
             if answer == Err(Errno::INTR) && matches!(number, 2 | 257) {
                 kernel(|k| {
                     me(k, |p| p.files.stop_opening());
@@ -303,6 +310,43 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             answer
         }
     }
+}
+
+/// Writes in a pipe some buffers, waiting for room as many times as needed if it can wait. What has
+/// gone is in `written` until then.
+fn write_all<'a>(
+    files: &mut Files,
+    tree: &mut Tree,
+    written: &Cell<u64>,
+    descriptor: u64,
+    pipe: &Common<Pipe>,
+    buffers: impl Iterator<Item = &'a [u8]>,
+) -> Answer {
+    let waits = files.flags(descriptor)? & files::NO_WAIT == 0;
+    let mut start = 0;
+    for bytes in buffers {
+        let end = start + bytes.len() as u64;
+        while written.get() < end || start == end && start == 0 {
+            let rest = &bytes[(written.get() - start) as usize..];
+            let part = match files.write(tree, descriptor, rest, None) {
+                Err(Errno::AGAIN) if written.get() > 0 => return Ok(written.take()),
+                other => other?,
+            };
+            written.set(written.get() + part);
+            if (part as usize) < rest.len() {
+                if !waits {
+                    return Ok(written.take());
+                }
+                files.waits.keys.push(crate::pipe::key(pipe));
+                return Err(Errno::WAIT);
+            }
+            if rest.is_empty() {
+                break;
+            }
+        }
+        start = end;
+    }
+    Ok(written.take())
 }
 
 /// Whether a descriptor is of `/dev/dxg`.
@@ -470,6 +514,7 @@ struct Facts {
     group: u32,
     device: (u32, u32),
     size: u64,
+    read: (i64, u32),
     changed: (i64, u32),
 }
 
@@ -490,10 +535,11 @@ impl Facts {
             size: match &node.kind {
                 Kind::File(_) if node.live.is_some() => 0,
                 Kind::File(contents) => contents.size(),
-                Kind::Link(target) => target.len() as u64,
+                Kind::Link(target) => crate::text::encode(target).len() as u64,
                 Kind::Directory(..) => PAGE,
                 Kind::Device(_) | Kind::Socket | Kind::Fifo(_) => 0,
             },
+            read: node.read.unwrap_or(node.changed),
             changed: node.changed,
         }
     }
@@ -509,6 +555,7 @@ impl Facts {
             group: 0,
             device: (0, 0),
             size: 0,
+            read: now(),
             changed: now(),
         }
     }
@@ -526,7 +573,7 @@ impl Facts {
             .u64(self.size)
             .u64(PAGE)
             .u64(self.size.div_ceil(512))
-            .time(self.changed)
+            .time(self.read)
             .time(self.changed)
             .time(self.changed)
             .zeros(144)
@@ -547,8 +594,8 @@ impl Facts {
             .u64(self.size)
             .u64(self.size.div_ceil(512))
             .u64(0);
-        for _ in 0..4 {
-            out = out.time(self.changed);
+        for time in [self.read, self.changed, self.changed, self.changed] {
+            out = out.time(time);
         }
         out.u32(self.device.0)
             .u32(self.device.1)
@@ -586,6 +633,8 @@ pub struct Call<'a> {
     pub user: &'a mut User,
     /// The name of this thread.
     name: &'a mut Option<String>,
+    /// How much of what it has to write has gone, while it waits for room for the rest.
+    pub written: &'a Cell<u64>,
     usage: &'a Usage,
 }
 
@@ -640,10 +689,24 @@ impl Call<'_> {
                     device: Device::Multiplexer.numbers(),
                     ..Facts::standard()
                 },
-                What::Socket(_) => Facts {
+                What::Socket(socket) => Facts {
                     mode: 0o140_777,
+                    number: crate::proc::number(crate::pipe::key(&socket)) as u64,
                     ..Facts::standard()
                 },
+                What::Reader(pipe) | What::Writer(pipe) => {
+                    let is_it = |id: &Id| match &self.tree.node(*id).kind {
+                        Kind::Fifo(there) => Rc::ptr_eq(there, &pipe),
+                        _ => false,
+                    };
+                    match pipe.borrow().node.filter(is_it) {
+                        Some(id) => Facts::of(self.tree, id),
+                        None => Facts {
+                            number: crate::proc::number(crate::pipe::key(&pipe)) as u64,
+                            ..Facts::standard()
+                        },
+                    }
+                }
                 _ => Facts::standard(),
             });
         }
@@ -732,8 +795,9 @@ impl Call<'_> {
         let Kind::Link(target) = &self.tree.node(id).kind else {
             return Err(Errno::INVAL);
         };
+        let target = crate::text::encode(target);
         let size = size.min(target.len() as u64);
-        self.memory.put(to, &target.as_bytes()[..size as usize])?;
+        self.memory.put(to, &target[..size as usize])?;
         Ok(size)
     }
 
@@ -901,7 +965,40 @@ impl Call<'_> {
             what => self.before_writing(&what)?,
         }
         let bytes = self.memory.read(from, size)?;
+        if let What::Writer(pipe) = self.files.what(descriptor)?
+            && at.is_none()
+        {
+            let all = [bytes].into_iter();
+            return write_all(self.files, self.tree, self.written, descriptor, &pipe, all);
+        }
         self.files.write(self.tree, descriptor, bytes, at)
+    }
+
+    /// `writev`. For what is not a file all goes at once, as it may be one packet.
+    fn write_vector(&mut self, descriptor: u64, list: u64, count: u64) -> Answer {
+        let what = self.files.what(descriptor)?;
+        if !matches!(what, What::Writer(_) | What::Socket(_)) {
+            return self.vector(list, count, |p, at, size| {
+                p.write(descriptor, at, size, None)
+            });
+        }
+        if count > 1024 {
+            return Err(Errno::INVAL);
+        }
+        let mut parts = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let at = list + i * 16;
+            parts.push((self.memory.number(at)?, self.memory.number(at + 8)?));
+        }
+        let What::Writer(pipe) = what else {
+            return self.write_parts(descriptor, parts);
+        };
+        let all = parts
+            .into_iter()
+            .map(|(at, size)| self.memory.read(at, size))
+            .collect::<Result<Vec<_>, _>>()?;
+        let all = all.into_iter();
+        write_all(self.files, self.tree, self.written, descriptor, &pipe, all)
     }
 
     fn map(&mut self, mut a: [u64; 6]) -> Answer {
@@ -1112,8 +1209,16 @@ impl Call<'_> {
             // F_SETOWN, F_GETOWN; F_SETPIPE_SZ, F_GETPIPE_SZ; F_ADD_SEALS, F_GET_SEALS
             8 | 1033 => Ok(0),
             9 | 1034 => Ok(0),
-            1031 => Ok(a[2]),
-            1032 => Ok(crate::pipe::SIZE as u64),
+            1031 | 1032 => {
+                let (What::Reader(pipe) | What::Writer(pipe)) = self.files.what(a[0])? else {
+                    return Err(Errno::BADF);
+                };
+                if a[1] == 1032 {
+                    return Ok(pipe.borrow().limit() as u64);
+                }
+                self.files.wakes.push(crate::pipe::key(&pipe));
+                pipe.borrow_mut().set_limit(a[2]).map(|size| size as u64)
+            }
             _ => Err(Errno::INVAL),
         }
     }
@@ -1142,17 +1247,57 @@ impl Call<'_> {
         self.put(address, &out)
     }
 
-    fn limits(&mut self, which: u64, address: u64) -> Answer {
-        if address == 0 {
-            return Ok(0);
+    /// Changes a limit, and tells how it was. Only that of descriptors makes a difference.
+    pub fn limits(&mut self, which: u64, new: u64, old: u64) -> Answer {
+        let which = which as u32 as usize;
+        let before = *self.files.limits.get(which).ok_or(Errno::INVAL)?;
+        if new != 0 {
+            let [now, most] = [self.memory.number(new)?, self.memory.number(new + 8)?];
+            if now > most {
+                return Err(Errno::INVAL);
+            }
+            if most > before[1] && self.user.effective.0 != 0 {
+                return Err(Errno::PERM);
+            }
+            self.files.limits[which] = [now, most];
         }
-        let limit = match which {
-            // Size of the stack and descriptors.
-            3 => 8 << 20,
-            7 => files::MOST as u64,
-            _ => u64::MAX,
-        };
-        self.put(address, &Structure::default().u64(limit).u64(limit).0)
+        if old != 0 {
+            self.put(old, &Structure::default().u64(before[0]).u64(before[1]).0)?;
+        }
+        Ok(0)
+    }
+
+    /// Whom a call about how to share the processor is for: only this process can be asked here.
+    fn scheduled(&self, process: u64) -> Result<(), Errno> {
+        if (process as i32) < 0 {
+            return Err(Errno::INVAL);
+        }
+        Ok(())
+    }
+
+    /// `sched_setparam` and `sched_setscheduler`. Going before the others is not for containers.
+    fn schedule(&mut self, process: u64, way: u64, at: u64) -> Answer {
+        self.scheduled(process)?;
+        let bytes = self.memory.read(at, 4)?;
+        let first = bytes.iter().any(|&b| b != 0);
+        match way as u32 & !0x4000_0000 {
+            0 | 3 | 5 if first => Err(Errno::INVAL),
+            0 | 3 | 5 => Ok(0),
+            1 | 2 if first => Err(Errno::PERM),
+            _ => Err(Errno::INVAL),
+        }
+    }
+
+    /// `utimensat` and its family: how to set the two times of a file, `None` for leaving it.
+    pub fn set_times_of(&mut self, id: Id, times: [Option<(i64, u32)>; 2]) -> Answer {
+        self.tree.may_change(id)?;
+        let node = self.tree.node_mut(id);
+        let [read, changed] = times;
+        node.read = Some(read.or(node.read).unwrap_or(node.changed));
+        node.changed = changed.unwrap_or(node.changed);
+        self.tree.restyled(id);
+        self.tree.tell(id, notify::ATTRIBUTES);
+        Ok(0)
     }
 
     #[allow(clippy::too_many_lines, reason = "a line or two for each call")]
@@ -1164,9 +1309,9 @@ impl Call<'_> {
             257 => self.open(a[0], a[1], a[2], a[3]),
             // creat: to write, from nothing.
             85 => self.open(HERE, a[0], 0o1101, a[1]),
-            // splice, tee and vmsplice. This is what Linux says of files that cannot do it, and
+            // tee and vmsplice. This is what Linux says of files that cannot do it, and
             // then programs copy by themselves.
-            275 | 276 | 278 => Err(Errno::INVAL),
+            276 | 278 => Err(Errno::INVAL),
             3 => self.files.close(self.tree, a[0]).map(|()| 0),
             // stat, fstat, lstat, newfstatat
             4 => self
@@ -1194,17 +1339,8 @@ impl Call<'_> {
             232 | 281 | 441 => self.wait_list(a[0], a[1], a[2]),
             284 => self.counter(a[0], 0),
             290 => self.counter(a[0], a[1] as u32),
-            283 => self.special(What::Timer(common(Timer::default())), a[1] as u32),
-            286 => {
-                // The clocks of a timer count from the same as the ones of the system.
-                let now = if a[1] & 1 != 0 {
-                    let (seconds, nanoseconds) = clock_time(1)?;
-                    Some(Duration::new(seconds.cast_unsigned(), nanoseconds))
-                } else {
-                    None
-                };
-                self.set_timer(a[0], a[2], a[3], now)
-            }
+            283 => self.special(What::Timer(common(Timer::of(a[0]))), a[1] as u32),
+            286 => self.set_timer(a[0], a[2], a[3], a[1] & 1 != 0),
             287 => self.get_timer(a[0], a[1]),
             282 | 289 => {
                 let wanted = self.memory.number(a[1])?;
@@ -1303,13 +1439,30 @@ impl Call<'_> {
                 3 => Ok(u64::from(!self.user.is_closed)),
                 _ => Err(Errno::INVAL),
             },
-            // sched_setparam, sched_setscheduler, mlock and its family,
-            // setpriority
-            142 | 144 | 149..=152 | 141 | 325 => Ok(0),
-            // sched_getparam, sched_getscheduler, getpriority, sched_get_priority_max, _min
-            143 => self.put(a[1], &[0; 4]),
-            145..=147 => Ok(0),
-            140 => Ok(20),
+            // mlock and its family
+            149..=152 | 325 => Ok(0),
+            // sched_setparam, sched_setscheduler, sched_getparam, sched_getscheduler
+            142 => self.schedule(a[0], 0, a[1]),
+            144 => self.schedule(a[0], a[1], a[2]),
+            143 => self.scheduled(a[0]).and_then(|()| self.put(a[1], &[0; 4])),
+            145 => self.scheduled(a[0]).map(|()| 0),
+            // sched_get_priority_max, sched_get_priority_min
+            146 | 147 => match a[0] {
+                1 | 2 => Ok(if number == 146 { 99 } else { 1 }),
+                0 | 3 | 5 | 6 => Ok(0),
+                _ => Err(Errno::INVAL),
+            },
+            // getpriority, setpriority: Windows shares the processor in its own way.
+            140 | 141 if a[0] > 2 => Err(Errno::INVAL),
+            140 => Ok((20 - self.user.nice).cast_unsigned().into()),
+            141 => {
+                let new = (a[2] as i32).clamp(-20, 19);
+                if new < self.user.nice {
+                    return Err(Errno::ACCES);
+                }
+                self.user.nice = new;
+                Ok(0)
+            }
             309 => {
                 for address in [a[0], a[1]] {
                     if address != 0 {
@@ -1339,7 +1492,7 @@ impl Call<'_> {
                 self.ready_for(a[0], a[1], a[2], None)?;
                 self.vector(a[1], a[2], |p, at, size| p.read(a[0], at, size, None))
             }
-            20 => self.vector(a[1], a[2], |p, at, size| p.write(a[0], at, size, None)),
+            20 => self.write_vector(a[0], a[1], a[2]),
             // access, faccessat, faccessat2
             21 | 269 | 439 => {
                 let (id, rights) = if number == 21 {
@@ -1377,10 +1530,11 @@ impl Call<'_> {
             77 => self.files.resize(self.tree, a[0], a[1]).map(|()| 0),
             79 => {
                 let path = self.tree.path(self.files.current) + "\0";
+                let path = crate::text::encode(&path);
                 if path.len() as u64 > a[1] {
                     return Err(Errno::RANGE);
                 }
-                self.put(a[0], path.as_bytes())?;
+                self.put(a[0], &path)?;
                 Ok(path.len() as u64)
             }
             // chroot
@@ -1396,7 +1550,10 @@ impl Call<'_> {
             80 | 81 => {
                 let id = match number {
                     80 => self.find(HERE, a[0], true)?,
-                    _ => self.files.node(a[0]).map_err(|_| Errno::NOTDIR)?,
+                    _ => self.files.node(a[0]).map_err(|e| match e {
+                        Errno::INVAL => Errno::NOTDIR,
+                        other => other,
+                    })?,
                 };
                 self.tree.entries(id)?;
                 self.files.current = id;
@@ -1491,8 +1648,8 @@ impl Call<'_> {
                 self.put(a[1], &Structure::default().time(time).0)
             }
             228 => self.put(a[1], &Structure::default().time(clock_time(a[0])?).0),
-            97 => self.limits(a[0], a[1]),
-            302 => self.limits(a[1], a[3]),
+            97 => self.limits(a[0], 0, a[1]),
+            302 => self.limits(a[1], a[2], a[3]),
             217 => {
                 let out = self.files.list(self.tree, a[0], a[2] as usize)?;
                 self.put(a[1], &out)?;
@@ -1517,11 +1674,8 @@ impl Call<'_> {
                 } else {
                     self.find_with(a[0], a[1], a[3])?
                 };
-                self.tree.may_change(id)?;
-                self.tree.node_mut(id).changed = self.time_to_set(a[2])?.unwrap_or_else(now);
-                self.tree.restyled(id);
-                self.tree.tell(id, notify::ATTRIBUTES);
-                Ok(0)
+                let times = self.times_to_set(a[2])?;
+                self.set_times_of(id, times)
             }
             318 => {
                 random(self.memory.write(a[0], a[1])?)?;
@@ -1541,13 +1695,19 @@ impl Call<'_> {
         }
     }
 
-    /// The second time of the two at `address`: when the file changed. `None` for now.
-    fn time_to_set(&self, address: u64) -> Result<Option<(i64, u32)>, Errno> {
+    /// The two times at `address`. Nothing for the one to be left as it is.
+    fn times_to_set(&self, address: u64) -> Result<[Option<(i64, u32)>; 2], Errno> {
+        const NOW: u64 = (1 << 30) - 1;
+        const LEAVE: u64 = (1 << 30) - 2;
         if address == 0 {
-            return Ok(None);
+            return Ok([Some(now()); 2]);
         }
-        let seconds = self.memory.number(address + 16)?.cast_signed();
-        let nanoseconds = self.memory.number(address + 24)?;
-        Ok((nanoseconds < 1_000_000_000).then_some((seconds, nanoseconds as u32)))
+        let time = |at| match self.memory.number(at + 8)? {
+            NOW => Ok(Some(now())),
+            LEAVE => Ok(None),
+            rest if rest >= 1_000_000_000 => Err(Errno::INVAL),
+            rest => Ok(Some((self.memory.number(at)?.cast_signed(), rest as u32))),
+        };
+        Ok([time(address)?, time(address + 16)?])
     }
 }
