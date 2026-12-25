@@ -102,6 +102,8 @@ pub enum Order {
     Share,
     /// To give the packets of its network.
     Capture,
+    /// To stop all its programs where they are, or to let them go on.
+    Pause(bool),
 }
 
 /// An order, and the pipe for its answers. Zero for none.

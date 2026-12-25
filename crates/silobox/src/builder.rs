@@ -51,6 +51,8 @@ pub struct Build {
     pub no_cache: bool,
     /// No network for `RUN`.
     pub offline: bool,
+    /// Only print the name of the image.
+    pub quiet: bool,
     /// The kind of image, if it matters.
     pub os: Option<Os>,
     /// Files that a `RUN` may ask for, by their names.
@@ -86,6 +88,25 @@ impl Stand {
             layers: image.manifest.layers.clone(),
             key: digest.clone(),
         })
+    }
+
+    /// One of Linux with nothing.
+    pub fn empty() -> Self {
+        Self {
+            document: json!({
+                "architecture": "amd64",
+                "os": "linux",
+                "rootfs": {"type": "layers", "diff_ids": []},
+            }),
+            config: RunConfig::default(),
+            layers: Vec::new(),
+            key: Digest::of(b"scratch"),
+        }
+    }
+
+    /// Says who made it.
+    pub fn sign(&mut self, author: &str) {
+        self.document["author"] = json!(author);
     }
 
     /// Adds what a step has done to the configuration.
@@ -141,6 +162,7 @@ impl Home {
             let made = builder.make(last)?;
             let manifest = home.write_image(&made)?;
             home.store()?.remember(&reference, &manifest)?;
+            home.tell("image", "build", &reference.to_string(), []);
             // It will be wanted at once, and a layer that cannot be unpacked is better known now.
             home.layers(&made.layers)?;
             Ok(reference.to_string())
@@ -191,6 +213,37 @@ impl Home {
                 .ok_or_else(|| format!("no such stage: {target}"))?,
         };
         f(builder, last)
+    }
+
+    /// Changes how the programs of an image are run, as these lines of a Dockerfile say.
+    pub fn configure(&self, made: &mut Stand, lines: &[&str]) -> Result<(), Failure> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let build = Build::default();
+        let mut builder = Builder {
+            home: self.clone(),
+            build: &build,
+            context: PathBuf::new(),
+            ignored: Ignored::default(),
+            escape: '\\',
+            stages: Vec::new(),
+            globals: BTreeMap::new(),
+            done: HashMap::new(),
+        };
+        for step in &parse(&lines.join("\n"))? {
+            if matches!(
+                step.instruction,
+                Instruction::From { .. }
+                    | Instruction::Arg(_)
+                    | Instruction::Run { .. }
+                    | Instruction::Copy(_)
+            ) {
+                return Err(format!("--change cannot do this: {}", step.text).into());
+            }
+            builder.step(0, made, &mut BTreeMap::new(), step)?;
+        }
+        Ok(())
     }
 
     /// Stores the configuration of an image and returns its manifest.
@@ -318,16 +371,7 @@ impl<'a> Builder<'a> {
     pub fn start(&mut self, name: &str, before: usize) -> Result<Stand, Failure> {
         match self.stage(name).filter(|&n| n < before) {
             Some(stage) => self.make(stage),
-            None if name == "scratch" && self.home.os == Os::Linux => Ok(Stand {
-                document: json!({
-                    "architecture": "amd64",
-                    "os": "linux",
-                    "rootfs": {"type": "layers", "diff_ids": []},
-                }),
-                config: RunConfig::default(),
-                layers: Vec::new(),
-                key: Digest::of(b"scratch"),
-            }),
+            None if name == "scratch" && self.home.os == Os::Linux => Ok(Stand::empty()),
             None => {
                 let reference: Reference = name.parse()?;
                 Stand::of(&self.home, &self.home.image(&reference)?)

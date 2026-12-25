@@ -319,6 +319,9 @@ impl Session<'_> {
             let checker = health.map(|health| {
                 scope.spawn(|| {
                     self.check_health(health, over, |timeout| {
+                        while control::is_paused() && !over.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(50));
+                        }
                         check(&record, health, timeout, over)
                     });
                 })
@@ -338,6 +341,7 @@ impl Session<'_> {
                             state.finished = None;
                             state.exit_code = None;
                             state.health = health.map(|_| Health::Starting);
+                            state.paused = false;
                         })
                     })
                     .err();
@@ -350,6 +354,7 @@ impl Session<'_> {
             }
             code
         })?;
+        control::ended(code);
         if let Some(failure) = failure {
             return Err(failure);
         }
@@ -359,6 +364,7 @@ impl Session<'_> {
             state.exit_code = Some(code.cast_unsigned());
             state.pid = None;
             state.health = None;
+            state.paused = false;
             state.address = None;
         })?;
         Ok(Ended {
@@ -460,7 +466,14 @@ impl Session<'_> {
         let mut limit = None;
         while !over.load(Ordering::Relaxed) {
             thread::park_timeout(Duration::from_millis(50));
+            if control::is_paused() != self.record().state.paused {
+                // Tried again in a moment.
+                let _ = self.change(|state| state.paused = control::is_paused());
+            }
             if limit.is_none() && self.stop_asked() {
+                if control::is_paused() {
+                    let _ = control::pause_here(false);
+                }
                 stopped.store(true, Ordering::Relaxed);
                 let asked = fs::read_to_string(self.path.with_extension("stop"));
                 let seconds = match asked {

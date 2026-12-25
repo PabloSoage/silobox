@@ -28,11 +28,14 @@ impl Log {
         })
     }
 
+    /// Where it is.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Adds a piece.
     pub fn write(&self, errors: bool, bytes: &[u8]) -> io::Result<()> {
-        let time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
+        let time = milliseconds();
         let mark = if errors { 'e' } else { 'o' };
         let mut piece = format!("{mark} {time} {}\n", bytes.len()).into_bytes();
         piece.extend_from_slice(bytes);
@@ -48,7 +51,14 @@ impl Log {
     }
 }
 
-fn append(path: &Path) -> io::Result<File> {
+/// Milliseconds since 1970.
+pub fn milliseconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+pub fn append(path: &Path) -> io::Result<File> {
     File::options().append(true).create(true).open(path)
 }
 

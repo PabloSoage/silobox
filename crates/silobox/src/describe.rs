@@ -34,6 +34,14 @@ fn state_of(home: &Home, record: &Record) -> Status {
     }
 }
 
+/// The same in a word, as Docker does.
+pub fn state_name(home: &Home, record: &Record) -> &'static str {
+    match state_of(home, record) {
+        Status::Running if record.state.paused => "paused",
+        status => status.name(),
+    }
+}
+
 /// Everything about a container.
 pub fn container(home: &Home, record: &Record) -> Value {
     let (settings, state) = (&record.settings, &record.state);
@@ -107,10 +115,10 @@ pub fn container(home: &Home, record: &Record) -> Value {
         "Platform": home.os().name(),
         "RestartCount": state.restarts,
         "State": {
-            "Status": now_is.name(),
+            "Status": state_name(home, record),
             "Running": now_is == Status::Running,
             "Restarting": now_is == Status::Restarting,
-            "Paused": false,
+            "Paused": now_is == Status::Running && state.paused,
             "Pid": state.pid.filter(|_| now_is == Status::Running).unwrap_or(0),
             "ExitCode": state.exit_code.unwrap_or(0),
             "Error": state.error.as_deref().unwrap_or_default(),
@@ -172,7 +180,7 @@ pub fn row(home: &Home, record: &Record) -> Value {
         "CreatedAt": utc(record.created * 1000),
         "RunningFor": format!("{} ago", span(now().saturating_sub(record.created))),
         "Status": status(record, attended, now()),
-        "State": state_of(home, record).name(),
+        "State": state_name(home, record),
         "Ports": ports.join(", "),
         "Mounts": mounts.join(","),
         "Labels": labels.join(","),
@@ -194,6 +202,57 @@ pub fn image_row(os: Os, stored: &Stored) -> Value {
         "CreatedSince": format!("{} ago", span(now().saturating_sub(since))),
         "Size": size(manifest.layers.iter().map(|l| l.size).sum()),
     })
+}
+
+/// Everything about a volume.
+pub fn volume(home: &Home, name: &str) -> Result<Value, Failure> {
+    let path = home.existing_volume(name)?;
+    let made = path.metadata()?.created()?;
+    let made = made.duration_since(std::time::UNIX_EPOCH);
+    Ok(json!({
+        "Name": name,
+        "Driver": "local",
+        "Mountpoint": path,
+        "CreatedAt": utc(made.map_or(0, |d| d.as_millis() as u64)),
+        "Labels": {},
+        "Options": {},
+        "Scope": "local",
+    }))
+}
+
+/// Everything about a network, which is there while some container has it.
+pub fn network(homes: &[Home], name: &str) -> Result<Value, Failure> {
+    let mut containers = json!({});
+    let mut is_there = matches!(name, "nat" | "none");
+    for home in homes {
+        for record in home.records()? {
+            let group = record.settings.group.as_deref().unwrap_or_default();
+            let of = match group.strip_prefix(NETWORK) {
+                Some(of) => of,
+                None if record.settings.network => "nat",
+                None => "none",
+            };
+            if of != name {
+                continue;
+            }
+            is_there = true;
+            if state_of(home, &record) == Status::Running {
+                containers[&record.id] = json!({
+                    "Name": record.title(),
+                    "IPv4Address": record.state.address,
+                });
+            }
+        }
+    }
+    if !is_there {
+        return Err(format!("no such network: {name}").into());
+    }
+    Ok(json!({
+        "Name": name,
+        "Driver": if name == "none" { "null" } else { "nat" },
+        "Scope": "local",
+        "Containers": containers,
+    }))
 }
 
 /// Everything about an image.

@@ -337,6 +337,28 @@ print(seen > 25, good)
     if ($failed) { $log }
     sb rmi silobox-test | Out-Null
 
+    # Stopped where it is, and seen from outside.
+    $loop = 'while :; do echo a; sleep 0.05; done'
+    sb run -d --name test-pause alpine sh -c $loop | Out-Null
+    sb pause test-pause | Out-Null
+    Test 'pause' '^paused$' (sb inspect -f '{{.State.Status}}' test-pause)
+    $before = (sb logs test-pause).Count
+    Start-Sleep -Milliseconds 500
+    Test 'pause stops it' "^$before$" (sb logs test-pause).Count
+    Test 'exec in a paused one' 'unpause it first' (sb exec test-pause true)
+    sb unpause test-pause | Out-Null
+    Test 'unpause' 'True' (Wait-For 'True' { (sb logs test-pause).Count -gt $before })
+    sb rm -f test-pause | Out-Null
+    sb run -d -i --name test-attach alpine sh -c 'read x; echo got $x; exit 7' | Out-Null
+    Test 'attach' '^got it\s*$' ('it' | & $program attach test-attach)
+    Test 'exit code of attach' '^7$' $LASTEXITCODE
+    Test 'start and see' '^got again\s*$' ('again' | & $program start -ai test-attach)
+    sb commit --change 'CMD ["echo", "changed"]' test-attach test-changed | Out-Null
+    Test 'commit with changes' '^changed$' (sb run --rm test-changed)
+    $events = sb events --since 1m --until 0s --filter container=test-attach --format '{{.Action}}'
+    Test 'events' '^create start die start die commit$' "$events"
+    sb rm test-attach | Out-Null
+    sb rmi test-changed | Out-Null
     Set-Content "$folder\compose.yaml" @(
         'name: silobox-test'
         'services:'

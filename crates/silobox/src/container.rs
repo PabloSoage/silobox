@@ -396,7 +396,9 @@ impl Home {
         {
             return Err(format!("there is already a container called {name}").into());
         }
-        record.save(&self.container(&record.id))
+        record.save(&self.container(&record.id))?;
+        self.tell_of(record, "create", None);
+        Ok(())
     }
 
     /// Addresses of the containers of `group` that are running, with each of their names.
@@ -465,8 +467,11 @@ impl<'a> Session<'a> {
     /// Changes the state and writes it down.
     pub fn change(&self, f: impl FnOnce(&mut State)) -> Result<(), Failure> {
         let mut record = self.record();
+        let before = record.state.clone();
         f(&mut record.state);
-        record.save(&self.path)
+        record.save(&self.path)?;
+        self.home.tell_change(&record, &before);
+        Ok(())
     }
 
     /// Whether somebody wants it to end. This is looked at all the time, so if what somebody
@@ -478,6 +483,7 @@ impl<'a> Session<'a> {
             record.name = Some(name);
             // If it could not be written down, whoever asks sees that the file is still there.
             if record.save(&self.path).is_ok() {
+                self.home.tell_of(&record, "rename", None);
                 let _ = fs::remove_file(&asked);
             }
         }

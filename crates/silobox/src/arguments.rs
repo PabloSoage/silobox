@@ -13,6 +13,7 @@ use silobox_oci::Healthcheck;
 use crate::builder::Build;
 use crate::container::{NETWORK, Request};
 use crate::home::{Os, is_name};
+use crate::log::milliseconds;
 use crate::manage::Exec;
 use crate::record::Restart;
 
@@ -125,7 +126,7 @@ pub fn parse_seconds(text: &str) -> Result<u64, UsageError> {
 /// The options of the simpler commands, which may also come after the names.
 pub struct Options {
     flags: HashSet<String>,
-    values: HashMap<String, String>,
+    values: HashMap<String, Vec<String>>,
     names: Vec<String>,
 }
 
@@ -149,7 +150,7 @@ impl Options {
                 }
                 Some(option) if values.contains(&option.as_str()) => {
                     let value = reader.value()?.into();
-                    options.values.insert(option, value);
+                    options.values.entry(option).or_default().push(value);
                 }
                 Some(_) => return Err(reader.unknown()),
                 None => match reader.rest.split_first() {
@@ -170,7 +171,12 @@ impl Options {
 
     /// The value of an option, if it was given.
     pub fn value(&self, option: &str) -> Option<&str> {
-        self.values.get(option).map(String::as_str)
+        self.all(option).last().map(String::as_str)
+    }
+
+    /// All the values of an option that can be given several times.
+    pub fn all(&self, option: &str) -> &[String] {
+        self.values.get(option).map_or(&[], Vec::as_slice)
     }
 
     /// The plain words, if there are as many as they should.
@@ -399,6 +405,7 @@ pub fn parse_build(arguments: &[String]) -> Result<Build, UsageError> {
             }
             "--target" => build.target = Some(reader.value()?.to_lowercase()),
             "--no-cache" => build.no_cache = true,
+            "-q" | "--quiet" => build.quiet = true,
             "--network" => {
                 build.offline = match reader.value()? {
                     "nat" => false,
@@ -618,6 +625,63 @@ pub fn parse_restart(text: &str) -> Result<Restart, UsageError> {
     })
 }
 
+/// Reads a moment into milliseconds since 1970. It can be how long ago, such as `10m`; seconds
+/// since 1970; or a date such as `2026-12-25T10:30:00`, in universal time if it does not say.
+pub fn parse_moment(text: &str) -> Result<u64, UsageError> {
+    let wrong = || {
+        UsageError(format!(
+            "not a time such as 10m or 2026-12-25T10:30:00: {text}"
+        ))
+    };
+    if let Ok(time) = parse_time(text)
+        && !text.is_empty()
+    {
+        return Ok(milliseconds().saturating_sub(time / 1_000_000));
+    }
+    if let Ok(seconds) = text.parse::<f64>()
+        && seconds >= 0.0
+    {
+        return Ok((seconds * 1000.0) as u64);
+    }
+    let (date, time) = text.split_once(['T', ' ']).unwrap_or((text, ""));
+    let numbers = |text: &str, mark: char| -> Result<Vec<f64>, UsageError> {
+        let all = text.split(mark).map(|n| n.parse().map_err(|_| wrong()));
+        all.collect()
+    };
+    let [year, month, day] = numbers(date, '-')?[..] else {
+        return Err(wrong());
+    };
+    // Up to here universal time, and after it how far from it that is.
+    let end = time.find(['Z', '+', '-']).unwrap_or(time.len());
+    let (time, zone) = time.split_at(end);
+    let seconds = |text: &str| -> Result<f64, UsageError> {
+        let parts = numbers(text, ':')?;
+        if !(2..=3).contains(&parts.len()) {
+            return Err(wrong());
+        }
+        let last = parts.get(2).unwrap_or(&0.0);
+        Ok(parts[0] * 3600.0 + parts[1] * 60.0 + last)
+    };
+    let mut total = if time.is_empty() { 0.0 } else { seconds(time)? };
+    total -= match zone.split_at_checked(1) {
+        Some(("+", zone)) => seconds(zone)?,
+        Some(("-", zone)) => -seconds(zone)?,
+        _ => 0.0,
+    };
+    if !(1..=12).contains(&(month as u32)) || !(1..=31).contains(&(day as u32)) || year < 1970.0 {
+        return Err(wrong());
+    }
+    // Years that start in March, so that the leap day is the last.
+    let (year, month) = if month > 2.0 {
+        (year as u64, month as u64 - 3)
+    } else {
+        (year as u64 - 1, month as u64 + 9)
+    };
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day as u64;
+    let days = days as f64 - 719_469.0;
+    Ok(((days * 86_400.0 + total) * 1000.0).max(0.0) as u64)
+}
+
 /// Reads a time such as `1m30s` into nanoseconds.
 pub fn parse_time(text: &str) -> Result<u64, UsageError> {
     let wrong = || UsageError(format!("not a time such as 30s: {text}"));
@@ -677,6 +741,25 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split(' ').map(Into::into).collect()
+    }
+
+    #[test]
+    fn moments_are_read() {
+        for (text, milliseconds) in [
+            ("2000-02-29", 951_782_400_000),
+            ("2026-12-31T23:59:59Z", 1_798_761_599_000),
+            ("2026-12-31T23:59:59.5", 1_798_761_599_500),
+            ("2027-01-01T01:59:59+02:00", 1_798_761_599_000),
+            ("1970-01-01", 0),
+            ("12", 12_000),
+        ] {
+            assert_eq!(parse_moment(text).unwrap(), milliseconds, "{text}");
+        }
+        let ago = crate::log::milliseconds() - parse_moment("1m").unwrap();
+        assert!((59_000..61_000).contains(&ago));
+        for text in ["", "yesterday", "2026-13-01", "2026-12-25T10"] {
+            assert!(parse_moment(text).is_err(), "{text}");
+        }
     }
 
     #[test]

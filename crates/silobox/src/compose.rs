@@ -84,7 +84,7 @@ pub fn compose(arguments: &[String]) -> Result<ExitCode, Failure> {
         "up" => (&["-d", "--detach", "--build"], &[]),
         "down" => (&["-v", "--volumes"], &["-t"]),
         "logs" => (&["-f", "--follow"], &[]),
-        "ps" | "build" | "start" | "config" => (&[], &[]),
+        "ps" | "build" | "start" | "config" | "pause" | "unpause" => (&[], &[]),
         "stop" | "restart" => (&[], &["-t"]),
         other => return Err(UsageError(format!("unknown command: compose {other}")).into()),
     };
@@ -142,6 +142,11 @@ pub fn compose(arguments: &[String]) -> Result<ExitCode, Failure> {
             project.up(&home, &chosen)?;
         }
         "start" => project.up(&home, &chosen)?,
+        "pause" | "unpause" => {
+            for name in &chosen {
+                home.pause(&project.container(&home, name)?, command == "pause")?;
+            }
+        }
         "logs" => {
             catch_interrupts()?;
             let follow = options.has("-f") || options.has("--follow");

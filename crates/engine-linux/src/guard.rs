@@ -580,6 +580,21 @@ pub fn share_volumes() -> Result<(), String> {
     }
 }
 
+/// Stops all the programs of the container where they are, or lets them go on.
+pub fn pause(paused: bool) -> Result<(), String> {
+    let mut answers = order(Order::Pause(paused))?;
+    match wire::receive_all(&mut answers) {
+        Ok(Reply::Done) => Ok(()),
+        _ => Err("the container has ended".into()),
+    }
+}
+
+/// Changes the size of the terminal of a program that was started from outside: its columns and
+/// its rows.
+pub fn resize(number: u32, size: (u16, u16)) {
+    tell(Order::Resize(number, size));
+}
+
 /// The programs that run in the container.
 pub fn processes() -> Result<Vec<ProcessInfo>, String> {
     let mut answers = order(Order::Processes)?;

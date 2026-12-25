@@ -12,6 +12,7 @@ mod control;
 mod copy;
 mod describe;
 mod dockerfile;
+mod events;
 mod gzip;
 mod home;
 mod linux;
@@ -22,6 +23,7 @@ mod pcap;
 mod ports;
 mod quote;
 mod record;
+mod resources;
 mod startup;
 mod template;
 mod unzip;
@@ -32,11 +34,10 @@ use silobox_host::{Credentials, Host, Verdict, ask, checks};
 use silobox_oci::Registry;
 
 use crate::arguments::{
-    Options, UsageError, parse_build, parse_exec, parse_os, parse_run, parse_seconds, parse_time,
+    Options, UsageError, parse_build, parse_exec, parse_moment, parse_os, parse_run, parse_seconds,
 };
 use crate::home::{Home, Os, lock_container};
-use crate::manage::{print_line, size};
-use crate::template::Template;
+use crate::manage::{Attach, print_line, size};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -54,10 +55,15 @@ Containers:
            --format '{{.Names}}: {{.Status}}', only that, or json
   logs     Print what a container has written; -f, go on; -t, with times;
            --tail N, only the last lines; --since 10m, only the last minutes
+  attach   See what a container writes, and write to it if it was made with -i;
+           --no-stdin, only see. Ctrl+P Ctrl+Q leaves it if it has a terminal
   exec     Run one more command in a container
   stop     End containers; -t SECONDS, how long to wait before forcing (10)
   kill     End containers at once; -s SIGNAL, send that one instead (Linux)
-  start    Start containers that have ended
+  start    Start containers that have ended; -a, and see what one writes; -i, and
+           write to it
+  pause    Stop containers where they are, without ending them (Linux)
+  unpause  Let them go on
   restart  Stop and start containers
   startup  on, off: whether the containers with --restart always start with
            Windows; now, start them; with nothing, tell. Those of Linux images
@@ -73,7 +79,8 @@ Containers:
   top      List the programs that run in a container (Linux)
   diff     List the files that a container has changed (Linux)
   export   Write all the files of a container as a tar; -o FILE (Linux)
-  commit   Make an image from a container: commit NAME IMAGE; -m TEXT (Linux)
+  commit   Make an image from a container: commit NAME IMAGE; -m TEXT; -a AUTHOR;
+           --change 'USER www', as in a Dockerfile (Linux)
   stats    Print the processor and memory that containers use, once
   port     Tell where the ports of a container are published: port NAME [PORT]
   capture  Save the packets of a container for Wireshark: capture -w FILE NAME;
@@ -86,21 +93,28 @@ Images and volumes:
   tag      Give an image one more name: tag IMAGE NAME
   save     Write images to a file: save -o FILE IMAGE...
   load     Bring the images in a file written by save, or by Docker 25 or later
+  import   Make an image from a tar with all its files, such as those of export:
+           import FILE IMAGE; -m and --change, as in commit (Linux)
   login    Sign in to a registry: login [-u USER] [REGISTRY]; it asks for the
            password, or reads it from its input
   logout   Forget the password of a registry
   images   List images; -q, only names; --format '{{.Repository}}', only that
   history  Print how an image was made; --no-trunc, with whole lines
   rmi      Delete images; their files go with the next prune
-  volume   ls, create NAME, or rm NAME...
-  network  ls, create NAME, or rm NAME...: those of --network NAME
+  volume   ls, create [NAME], inspect NAME..., rm NAME..., or prune: those without
+           a name that no container has; with -a, also those with one
+  network  ls, create NAME, inspect NAME..., or rm NAME...: those of --network NAME
   prune    Delete the files that no image or container uses, and the network if
-           there are no containers; --containers, first those that have ended
+           there are no containers. First, with --containers, those that have
+           ended; with --volumes, the same as volume prune; with -a, the images
+           that no container has
 
 Several containers at once, from a compose.yaml:
   compose  up, down, ps, logs, exec, build, stop, start, restart
 
 Other:
+  events   Tell what happens to containers, images and volumes; --since, --until,
+           --filter event=start, --format
   info     Print how many images, containers and volumes there are, and where
   doctor   Check whether this Windows can run containers; changes nothing
   version  Print the version
@@ -175,6 +189,7 @@ Usage: silobox build -t NAME [OPTIONS] FOLDER
 
   -t NAME                 Name of the image
   -f FILE                 The Dockerfile, if it is not FOLDER\\Dockerfile
+  -q                      Print only the name of the image, unless it fails
   --build-arg NAME=VALUE  Set a variable declared with ARG; may be repeated
   --target STAGE          Build only up to this stage
   --no-cache              Do again even what was done before
@@ -199,7 +214,7 @@ Usage: silobox compose [-f FILE] [-p PROJECT] COMMAND
   exec [OPTIONS] SERVICE COMMAND...   Run one more command
   build [SERVICE...]                  Build the images
   stop, restart [-t SECONDS] [SERVICE...]
-  start [SERVICE...]
+  start, pause, unpause [SERVICE...]
   config [SERVICE...]                 Print how silobox understands the file
 
 Services find each other by name. What the file asks for and silobox cannot do is
@@ -242,6 +257,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 ("image", "rm") => "rmi",
                 ("image", "prune") => "prune",
                 ("system", "info" | "df") => "info",
+                ("system", "events") => "events",
                 ("container", "prune") => {
                     Options::parse(rest, &["-f", "--force"], &[])?.names(0..=0)?;
                     for home in Home::all()? {
@@ -255,6 +271,8 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 ("container", "run" | "exec" | "logs" | "stop" | "restart" | "start" | "wait")
                 | ("container", "rm" | "inspect" | "port" | "stats" | "kill" | "rename" | "cp")
                 | ("container", "create" | "top" | "diff" | "export" | "commit")
+                | ("container", "attach" | "pause" | "unpause")
+                | ("image", "import")
                 | ("image", "pull" | "push" | "tag" | "save" | "load" | "build")
                 | ("image", "inspect" | "history") => what,
                 _ => return Err(UsageError(format!("unknown command: {command} {what}")).into()),
@@ -303,7 +321,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                         label.is_some_and(|l| !text.contains('=') || l == value)
                     }
                     Some(("name", text)) => record.name.as_ref().is_some_and(|n| n.contains(text)),
-                    Some((_, text)) => status.name() == text,
+                    Some((_, text)) => status == text,
                     None => true,
                 },
             )?;
@@ -315,13 +333,10 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 let bad = |_| UsageError(format!("not a number of lines: {text}"));
                 text.parse::<usize>().map_err(bad)
             });
-            let since = options.value("--since").map(parse_time).transpose()?;
-            let since = since.map(std::time::Duration::from_nanos);
+            let since = options.value("--since").map(parse_moment).transpose()?;
             let part = log::Part {
                 last: last.transpose()?,
-                since: since.map_or(0, |time| {
-                    (record::now() * 1000).saturating_sub(time.as_millis() as u64)
-                }),
+                since: since.unwrap_or(0),
             };
             let names = options.names(1..=1)?;
             let (home, record) = Home::having(&names[0])?;
@@ -341,11 +356,41 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             })?;
         }
         "start" => {
-            let options = Options::parse(rest, &[], &[])?;
+            let flags = ["-a", "--attach", "-i", "--interactive"];
+            let options = Options::parse(rest, &flags, &[])?;
+            let input = options.has("-i") || options.has("--interactive");
+            if input || options.has("-a") || options.has("--attach") {
+                let (home, record) = Home::having(&options.names(1..=1)?[0])?;
+                let since = log::milliseconds();
+                home.start(&record)?;
+                let how = Attach {
+                    since: Some(since),
+                    input,
+                    signals: true,
+                };
+                return home.attach(&home.find(&record.id)?, &how);
+            }
             let names = options.names(1..=usize::MAX)?;
             each(names, |name| {
                 let (home, record) = Home::having(name)?;
                 home.start(&record)
+            })?;
+        }
+        "attach" => {
+            let options = Options::parse(rest, &["--no-stdin"], &["--sig-proxy"])?;
+            let (home, record) = Home::having(&options.names(1..=1)?[0])?;
+            let how = Attach {
+                since: None,
+                input: !options.has("--no-stdin"),
+                signals: options.value("--sig-proxy") != Some("false"),
+            };
+            return home.attach(&record, &how);
+        }
+        "pause" | "unpause" => {
+            let options = Options::parse(rest, &[], &[])?;
+            each(options.names(1..=usize::MAX)?, |name| {
+                let (home, record) = Home::having(name)?;
+                home.pause(&record, command == "pause")
             })?;
         }
         "startup" => {
@@ -399,32 +444,17 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 Ok(())
             })?;
         }
-        "inspect" => {
-            let options = Options::parse(rest, &[], &["-f", "--format"])?;
-            let format = options.value("-f").or(options.value("--format"));
-            let template = format.filter(|&f| f != "json").map(Template::parse);
-            let template = template.transpose()?;
-            let mut all = Vec::new();
-            for name in options.names(1..=usize::MAX)? {
-                let value = match Home::having(name) {
-                    Ok((home, record)) => describe::container(&home, &record),
-                    // Containers go first, as in Docker.
-                    Err(error) => match name.parse().map(|r| Home::having_image(&r)) {
-                        Ok(Ok(home)) => describe::image(&home, name)?,
-                        _ => return Err(error),
-                    },
-                };
-                match &template {
-                    Some(template) => print_line(&template.write(&value)?),
-                    None => all.push(value),
-                }
-            }
-            if format.is_some() && template.is_none() {
-                print_line(&serde_json::to_string(&all)?);
-            } else if template.is_none() {
-                print_line(&serde_json::to_string_pretty(&all)?);
-            }
-        }
+        "inspect" => resources::inspect(rest, |name| match Home::having(name) {
+            Ok((home, record)) => Ok(describe::container(&home, &record)),
+            // Containers go first, as in Docker.
+            Err(error) => match name.parse().map(|r| Home::having_image(&r)) {
+                Ok(Ok(home)) => describe::image(&home, name),
+                _ => match resources::volume_or_network(name)? {
+                    Some(value) => Ok(value),
+                    None => Err(error),
+                },
+            },
+        })?,
         "top" | "diff" => {
             let options = Options::parse(rest, &[], &[])?;
             let (home, record) = Home::having(&options.names(1..=1)?[0])?;
@@ -440,11 +470,28 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             home.export(&record, options.value("-o"))?;
         }
         "commit" => {
-            let options = Options::parse(rest, &[], &["-m"])?;
+            let named = ["-m", "--message", "-a", "--author", "-c", "--change"];
+            let options = Options::parse(rest, &[], &named)?;
             let names = options.names(2..=2)?;
             let (home, record) = Home::having(&names[0])?;
-            let note = options.value("-m").unwrap_or("silobox commit");
-            print_line(&home.commit(&record, &names[1], note)?);
+            let note = options.value("-m").or(options.value("--message"));
+            let note = note.unwrap_or("silobox commit");
+            let author = options.value("-a").or(options.value("--author"));
+            let changes = changes_of(&options);
+            print_line(&home.commit(&record, &names[1], note, author, &changes)?);
+        }
+        "import" => {
+            let named = ["-m", "--message", "-c", "--change"];
+            let options = Options::parse(rest, &[], &named)?;
+            let names = options.names(2..=2)?;
+            let note = options.value("-m").or(options.value("--message"));
+            let note = note.unwrap_or("silobox import");
+            print_line(&Home::import(
+                &names[0],
+                &names[1],
+                note,
+                &changes_of(&options),
+            )?);
         }
         "history" => {
             let options = Options::parse(rest, &["--no-trunc"], &[])?;
@@ -543,7 +590,11 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         }
         "build" => {
             let build = parse_build(rest)?;
-            let name = Home::build_image(&build)?;
+            let name = if build.quiet {
+                build_quietly(rest)?
+            } else {
+                Home::build_image(&build)?
+            };
             print_line(&name);
         }
         "compose" => return compose::compose(rest),
@@ -559,75 +610,43 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 Home::having_image(&name.parse()?)?.remove_image(name)
             })?;
         }
-        "volume" => {
-            let options = Options::parse(rest, &[], &[])?;
-            match options.names(1..=usize::MAX)? {
-                [list] if list == "ls" => {
-                    for home in Home::all()? {
-                        for name in home.volumes()? {
-                            print_line(&name);
-                        }
-                    }
-                }
-                [create, name] if create == "create" => {
-                    Home::linux()?.volume(name)?;
-                    print_line(name);
-                }
-                [remove, names @ ..] if remove == "rm" && !names.is_empty() => {
-                    let homes = Home::all()?;
-                    let has = |home: &&Home, name: &str| {
-                        home.volumes()
-                            .is_ok_and(|all| all.iter().any(|v| v == name))
-                    };
-                    each(names, |name| {
-                        let home = homes.iter().find(|h| has(h, name));
-                        home.unwrap_or(&homes[0]).remove_volume(name)
-                    })?;
-                }
-                _ => {
-                    return Err(
-                        UsageError("volume needs ls, or create or rm and names".into()).into(),
-                    );
-                }
+        "volume" => resources::volume(rest)?,
+        "network" => resources::network(rest)?,
+        "events" => {
+            let named = ["--since", "--until", "--filter", "--format"];
+            let options = Options::parse(rest, &[], &named)?;
+            options.names(0..=0)?;
+            let moment = |name| options.value(name).map(parse_moment).transpose();
+            let mut wanted = events::Wanted {
+                since: moment("--since")?,
+                until: moment("--until")?,
+                format: options.value("--format"),
+                ..events::Wanted::default()
+            };
+            for filter in options.all("--filter") {
+                wanted.filter(filter)?;
             }
-        }
-        "network" => {
-            let options = Options::parse(rest, &[], &["-d", "--driver"])?;
-            let mut used = std::collections::BTreeSet::new();
-            for home in Home::all()? {
-                for record in home.records()? {
-                    let group = record.settings.group.unwrap_or_default();
-                    used.extend(group.strip_prefix(container::NETWORK).map(String::from));
-                }
-            }
-            match options.names(1..=usize::MAX)? {
-                [list] if list == "ls" => {
-                    for name in ["nat", "none"].map(String::from).iter().chain(&used) {
-                        print_line(name);
-                    }
-                }
-                // There is nothing to make: it is there while a container has its name.
-                [create, name] if create == "create" && home::is_name(name) => print_line(name),
-                [remove, names @ ..] if remove == "rm" && !names.is_empty() => {
-                    each(names, |name| match used.contains(name) {
-                        true => Err(format!("{name} is of some container").into()),
-                        false => Ok(()),
-                    })?;
-                }
-                _ => {
-                    let why = "network needs ls, or create or rm and names";
-                    return Err(UsageError(why.into()).into());
-                }
-            }
+            events::show(&Home::all()?, wanted)?;
         }
         "prune" => {
             // It never asks.
-            let options = Options::parse(rest, &["--containers", "-f", "--force"], &[])?;
+            let flags = ["--containers", "--volumes", "-a", "--all", "-f", "--force"];
+            let options = Options::parse(rest, &flags, &[])?;
             options.names(0..=0)?;
             let mut freed = 0;
             for home in Home::all()? {
                 if options.has("--containers") {
                     home.remove_ended()?;
+                }
+                if options.has("--volumes") {
+                    home.prune_volumes(false)?
+                        .iter()
+                        .for_each(|n| print_line(n));
+                }
+                if options.has("-a") || options.has("--all") {
+                    home.remove_unused_images()?
+                        .iter()
+                        .for_each(|n| print_line(n));
                 }
                 freed += home.prune()?;
             }
@@ -705,6 +724,30 @@ fn each(names: &[String], f: impl Fn(&str) -> Result<(), Failure>) -> Result<(),
         }
     }
     failed.map_or(Ok(()), Err)
+}
+
+/// The lines of a Dockerfile given with `--change`.
+fn changes_of(options: &Options) -> Vec<&str> {
+    let all = options.all("-c").iter().chain(options.all("--change"));
+    all.map(String::as_str).collect()
+}
+
+/// Builds an image without a word, unless it fails: then it tells all. It takes another process,
+/// as what the steps run writes straight to the output.
+fn build_quietly(rest: &[String]) -> Result<String, Failure> {
+    let rest = rest
+        .iter()
+        .filter(|word| *word != "-q" && *word != "--quiet");
+    let mut child = std::process::Command::new(std::env::current_exe()?);
+    let done = child.arg("build").args(rest).output()?;
+    if !done.status.success() {
+        use std::io::Write as _;
+        std::io::stderr().write_all(&done.stdout)?;
+        std::io::stderr().write_all(&done.stderr)?;
+        return Err("the image could not be built".into());
+    }
+    let text = String::from_utf8_lossy(&done.stdout);
+    Ok(text.lines().last().unwrap_or_default().to_owned())
 }
 
 /// Deletes a container once its silobox lets go of it.

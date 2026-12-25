@@ -7,7 +7,7 @@
 
 use std::fs::File;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -83,6 +83,7 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
     std::thread::spawn(bridge::run);
     let mut workers = Workers {
         children: (0..SLOTS).map(|_| None).collect(),
+        paused: false,
     };
     workers.look_after()?;
     while kernel(|k| k.idle.is_empty()) {
@@ -96,6 +97,7 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
     let _ = wire::send(answers, &Reply::Started(first.number));
     loop {
         workers.look_after()?;
+        workers.look_at_pause();
         let end = kernel(|k| {
             if k.net.look_at_open() {
                 k.wake(&[Key::Bridge(0)]);
@@ -116,7 +118,7 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         if let Some(next) = timers::look() {
             until = until.min(next);
         }
-        if processes::interrupt() {
+        if !workers.paused && processes::interrupt() {
             until = until.min(Instant::now() + Duration::from_millis(1));
         }
         for slot in kernel(|k| std::mem::take(&mut k.to_watch)) {
@@ -137,6 +139,9 @@ fn streams([input, output, errors]: [usize; 3]) -> Streams {
         errors: wire::take(errors),
     }
 }
+
+/// Whether the programs are to be stopped, and who waits for it to be done.
+static PAUSE: Mutex<Option<(bool, Option<File>)>> = Mutex::new(None);
 
 /// Does what the guard says, for as long as it is there.
 fn obey(mut orders: File) {
@@ -165,6 +170,9 @@ fn obey(mut orders: File) {
                         let _ = wire::send(&mut answers, &Reply::Done);
                     }
                 });
+            }
+            Order::Pause(paused) => {
+                *PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = Some((paused, answers));
             }
             Order::Stop(signal) => host::stop(signal),
             Order::Signal(number, signal) => host::signal(number, signal),
@@ -274,6 +282,8 @@ fn add_limits(tree: &mut Tree, program: &Program) -> Result<(), Errno> {
 /// The processes of Windows of a container.
 struct Workers {
     children: Vec<Option<Prisoner>>,
+    /// They are stopped where they were.
+    paused: bool,
 }
 
 impl Workers {
@@ -326,6 +336,26 @@ impl Workers {
 }
 
 impl Workers {
+    /// Stops the programs where they are, or lets them go on, if somebody has asked for it.
+    fn look_at_pause(&mut self) {
+        let asked = PAUSE.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some((paused, answers)) = asked else {
+            return;
+        };
+        if paused != self.paused {
+            // With the lock, none of them is in the middle of a change, or has it itself.
+            kernel(|_| {
+                for child in self.children.iter().flatten() {
+                    child.pause(paused);
+                }
+            });
+            self.paused = paused;
+        }
+        if let Some(mut answers) = answers {
+            let _ = wire::send(&mut answers, &Reply::Done);
+        }
+    }
+
     /// Ends all the processes, and closes what they had open.
     fn end(&mut self) {
         kernel(|k| {

@@ -168,15 +168,15 @@ impl Home {
             .into(),
             max_build: (self.os == Os::Windows).then(Host::build_number),
         };
-        Ok(
-            registry().pull(reference, &platform, &self.store()?, |layer| {
-                eprintln!(
-                    "silobox: downloading {} ({} MB)",
-                    &layer.digest.hex()[..12],
-                    layer.size / 1_000_000
-                );
-            })?,
-        )
+        let image = registry().pull(reference, &platform, &self.store()?, |layer| {
+            eprintln!(
+                "silobox: downloading {} ({} MB)",
+                &layer.digest.hex()[..12],
+                layer.size / 1_000_000
+            );
+        })?;
+        self.tell("image", "pull", &reference.to_string(), []);
+        Ok(image)
     }
 
     /// The image `reference`, downloaded if it is not here.
@@ -303,9 +303,13 @@ impl Home {
     /// The directory of the volume `name`, made if it is not there.
     pub fn volume(&self, name: &str) -> Result<PathBuf, Failure> {
         let path = self.volume_path(name)?;
+        let is_new = !path.is_dir();
         match self.os {
             Os::Linux => fs::create_dir_all(&path)?,
             Os::Windows => create_volume_dir(&path)?,
+        }
+        if is_new {
+            self.tell("volume", "create", name, []);
         }
         Ok(path)
     }
@@ -315,8 +319,7 @@ impl Home {
         let folders = record.settings.resources.folders.iter();
         folders.map(|f| Path::new(&f.host_path)).filter(|path| {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let id = name.split('-').next().unwrap_or_default();
-            self.is_volume(path) && id.len() == 32 && number(id).is_ok()
+            self.is_volume(path) && Self::is_unnamed(&name)
         })
     }
 
@@ -345,17 +348,53 @@ impl Home {
     /// Deletes a volume that no container has.
     pub fn remove_volume(&self, name: &str) -> Result<(), Failure> {
         let _lock = self.lock()?;
-        let path = self.volume_path(name)?;
-        if !path.is_dir() {
-            return Err(format!("no such volume: {name}").into());
-        }
+        let path = self.existing_volume(name)?;
         for record in self.records()? {
             let folders = &record.settings.resources.folders;
             if !record.is_leaving() && folders.iter().any(|f| Path::new(&f.host_path) == path) {
                 return Err(format!("{name} is used by {}", record.title()).into());
             }
         }
-        insist(|| Ok(fs::remove_dir_all(&path)?))
+        insist(|| Ok(fs::remove_dir_all(&path)?))?;
+        self.tell("volume", "destroy", name, []);
+        Ok(())
+    }
+
+    /// Where a volume that there is, is.
+    pub fn existing_volume(&self, name: &str) -> Result<PathBuf, Failure> {
+        let path = self.volume_path(name)?;
+        match path.is_dir() {
+            true => Ok(path),
+            false => Err(format!("no such volume: {name}").into()),
+        }
+    }
+
+    /// Whether nobody gave a name to a volume with this one.
+    pub fn is_unnamed(name: &str) -> bool {
+        let id = name.split('-').next().unwrap_or_default();
+        id.len() == 32 && number(id).is_ok()
+    }
+
+    /// Held while no other silobox may be making a container or an image.
+    pub fn alone(&self) -> Result<File, Failure> {
+        let using = File::create(self.root.join("using"))?;
+        if using.try_lock().is_err() {
+            return Err("another silobox is using images; try later".into());
+        }
+        Ok(using)
+    }
+
+    /// Deletes the volumes that no container has: those without a name, or `all`. Returns them.
+    pub fn prune_volumes(&self, all: bool) -> Result<Vec<String>, Failure> {
+        let _alone = self.alone()?;
+        let mut deleted = Vec::new();
+        for name in self.volumes()? {
+            // It fails for those that are used.
+            if (all || Self::is_unnamed(&name)) && self.remove_volume(&name).is_ok() {
+                deleted.push(name);
+            }
+        }
+        Ok(deleted)
     }
 
     /// The records of all containers, oldest first. A damaged one is only reported.
@@ -411,6 +450,9 @@ impl Home {
                 _ => {}
             }
         }
+        if let Some(record) = &record {
+            self.tell_of(record, "destroy", None);
+        }
         if let Some(record) = record.filter(|r| !r.keep) {
             self.discard_volumes(&record)?;
         }
@@ -465,10 +507,7 @@ impl Home {
     /// Deletes layers and blobs that no image or container uses, and the network if there are
     /// no containers. Returns the bytes of the blobs, all that is quick to count.
     pub fn prune(&self) -> Result<u64, Failure> {
-        let using = File::create(self.root.join("using"))?;
-        if using.try_lock().is_err() {
-            return Err("another silobox is using images; try later".into());
-        }
+        let _alone = self.alone()?;
         self.sweep()?;
         let _lock = self.lock()?;
         let store = self.store()?;

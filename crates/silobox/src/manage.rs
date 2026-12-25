@@ -1,7 +1,7 @@
 //! The commands about containers and images that already exist.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
@@ -44,6 +44,16 @@ pub struct Exec {
     pub environment: BTreeMap<String, String>,
 }
 
+/// How to attach to a container.
+pub struct Attach {
+    /// To see also what it has written since then, in milliseconds since 1970.
+    pub since: Option<u64>,
+    /// To write to it.
+    pub input: bool,
+    /// Ctrl+C is for it.
+    pub signals: bool,
+}
+
 impl Home {
     /// Whether the container is running. A record alone may be from a silobox that was killed.
     pub fn is_running(&self, record: &Record) -> bool {
@@ -81,7 +91,7 @@ impl Home {
         all: bool,
         quiet: bool,
         format: Option<&str>,
-        wanted: impl Fn(&Record, Status) -> bool,
+        wanted: impl Fn(&Record, &str) -> bool,
     ) -> Result<(), Failure> {
         let mut rows =
             vec![["CONTAINER", "IMAGE", "COMMAND", "STATUS", "PORTS", "NAME"].map(String::from)];
@@ -93,12 +103,7 @@ impl Home {
         records.sort_by_key(|(_, r)| r.created);
         for (home, record) in records {
             let attended = is_attended(&home.container(&record.id));
-            let now_is = match record.state.status {
-                // Its silobox was killed.
-                Status::Running | Status::Restarting if !attended => Status::Exited,
-                status => status,
-            };
-            if !wanted(&record, now_is) {
+            if !wanted(&record, describe::state_name(home, &record)) {
                 continue;
             }
             // One that is being deleted is as good as gone.
@@ -157,6 +162,69 @@ impl Home {
             &mut raw(true)?,
             follow,
         )?)
+    }
+
+    /// Stops the programs of a container where they are, or lets them go on.
+    pub fn pause(&self, record: &Record, paused: bool) -> Result<(), Failure> {
+        if self.os == Os::Windows {
+            return Err("containers of Windows images cannot be paused".into());
+        }
+        if !self.is_running(record) {
+            return Err(format!("{} is not running", record.title()).into());
+        }
+        if record.state.paused == paused {
+            let not = if paused { "already" } else { "not" };
+            return Err(format!("{} is {not} paused", record.title()).into());
+        }
+        control::pause(&record.id, paused)?;
+        // Whoever looks after it writes it down in a moment.
+        for _ in 0..100 {
+            if self.find(&record.id)?.state.paused == paused {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    /// Sees what a container writes and writes to it, until it ends. Returns its exit code.
+    pub fn attach(&self, record: &Record, how: &Attach) -> Result<ExitCode, Failure> {
+        let path = self.container(&record.id);
+        catch_interrupts()?;
+        let left = |code: Option<i32>| match code {
+            Some(code) => ExitCode::from(code as u8),
+            None => {
+                eprintln!("silobox: {} goes on", record.title());
+                ExitCode::SUCCESS
+            }
+        };
+        if self.os == Os::Linux && self.is_running(record) {
+            if record.state.paused {
+                return Err(format!("{} is paused; unpause it first", record.title()).into());
+            }
+            let input = how.input && record.process.create_std_in_pipe;
+            let keys = input && record.process.emulate_console && std::io::stdin().is_terminal();
+            let code = control::attach(&record.id, how.since.is_some(), input, keys, how.signals);
+            // It may have ended just now, and then all that it wrote is in its log.
+            if code.is_ok() || how.since.is_none() {
+                return code.map(left);
+            }
+        } else if how.since.is_none() && !self.is_running(record) {
+            return Err(format!("{} is not running", record.title()).into());
+        }
+        let part = log::Part {
+            last: how.since.is_none().then_some(0),
+            since: how.since.unwrap_or(0),
+        };
+        let follow = || !interrupted() && is_attended(&path);
+        let log = path.with_extension("log");
+        log::print(&log, part, false, &mut raw(false)?, &mut raw(true)?, follow)?;
+        if is_attended(&path) {
+            return Ok(left(None));
+        }
+        let now = Record::load(&path)?;
+        let code = now.and_then(|r| r.state.exit_code).unwrap_or(0);
+        Ok(ExitCode::from(code as u8))
     }
 
     /// Runs one more program in a container.
@@ -235,6 +303,7 @@ impl Home {
         // Taking the storage and the network away has its own time.
         for _ in 0..(seconds + 60) * 20 {
             if !is_attended(&path) {
+                self.tell_of(record, "stop", None);
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(50));
@@ -252,7 +321,11 @@ impl Home {
         }
         match self.os {
             _ if number == KILL => self.stop(record, Some(0)),
-            Os::Linux => control::signal(&record.id, number),
+            Os::Linux => {
+                control::signal(&record.id, number)?;
+                self.tell_of(record, "kill", Some(("signal", number.to_string())));
+                Ok(())
+            }
             Os::Windows => Err("there are no signals in Windows, other than KILL".into()),
         }
     }
@@ -275,7 +348,9 @@ impl Home {
                 let _ = std::fs::remove_file(&request);
                 let mut record = Record::load(&path)?.ok_or("no such container")?;
                 record.name = Some(name.into());
-                return record.save(&path);
+                record.save(&path)?;
+                self.tell_of(&record, "rename", None);
+                return Ok(());
             }
             if !request.exists() {
                 if self.find(&record.id)?.name.is_some_and(|now| now == name) {
@@ -419,7 +494,9 @@ impl Home {
         let manifest = store
             .manifest(&reference)?
             .ok_or_else(|| format!("no such image: {reference}"))?;
-        Ok(store.remember(&new, &manifest)?)
+        store.remember(&new, &manifest)?;
+        self.tell("image", "tag", &new.to_string(), []);
+        Ok(())
     }
 
     /// Sends an image to the registry in its name.
@@ -446,7 +523,22 @@ impl Home {
         if !self.store()?.forget(&reference)? {
             return Err(format!("no such image: {reference}").into());
         }
+        self.tell("image", "untag", &reference.to_string(), []);
         Ok(())
+    }
+
+    /// Forgets the images that no container has, and returns their names.
+    pub fn remove_unused_images(&self) -> Result<Vec<String>, Failure> {
+        let _alone = self.alone()?;
+        let records = self.records()?;
+        let mut names = Vec::new();
+        for stored in self.store()?.images()? {
+            if !records.iter().any(|r| r.image == stored.name) {
+                self.remove_image(&stored.name)?;
+                names.push(stored.name);
+            }
+        }
+        Ok(names)
     }
 
     /// Deletes the containers that have ended.
@@ -469,7 +561,8 @@ pub fn status(record: &Record, attended: bool, now: u64) -> String {
             let health = state
                 .health
                 .map_or(String::new(), |h| format!(" ({})", h.name()));
-            format!("up {}{health}", since(state.started))
+            let paused = if state.paused { " (paused)" } else { "" };
+            format!("up {}{health}{paused}", since(state.started))
         }
         Status::Created if attended => "starting".into(),
         Status::Restarting if attended => "restarting".into(),
@@ -486,7 +579,7 @@ pub fn status(record: &Record, attended: bool, now: u64) -> String {
 }
 
 /// Writes a line for each of these, as `--format` says.
-fn print_all(format: &str, values: &[Value]) -> Result<(), Failure> {
+pub fn print_all(format: &str, values: &[Value]) -> Result<(), Failure> {
     if format == "json" {
         values.iter().for_each(|v| print_line(&v.to_string()));
         return Ok(());

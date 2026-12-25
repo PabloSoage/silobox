@@ -60,6 +60,8 @@ const IS_INTEGRITY: u32 = 0x20;
 /// Nothing can be lower.
 const UNTRUSTED: &str = "S-1-16-0";
 
+windows_link::link!("ntdll.dll" "system" fn NtSuspendProcess(process: HANDLE) -> i32);
+windows_link::link!("ntdll.dll" "system" fn NtResumeProcess(process: HANDLE) -> i32);
 windows_link::link!("ntdll.dll" "system" fn NtCreateLowBoxToken(
     token: *mut HANDLE,
     from: HANDLE,
@@ -644,6 +646,18 @@ impl Prisoner {
 
     pub fn handle(&self) -> HANDLE {
         self.0.0
+    }
+
+    /// Stops it where it is, or lets it go on.
+    pub fn pause(&self, paused: bool) {
+        // SAFETY: the handle is open. It may have ended, and then nothing happens.
+        unsafe {
+            if paused {
+                NtSuspendProcess(self.handle());
+            } else {
+                NtResumeProcess(self.handle());
+            }
+        }
     }
 
     /// Its exit code, if it has ended.

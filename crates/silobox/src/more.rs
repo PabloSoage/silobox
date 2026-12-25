@@ -16,7 +16,7 @@ use crate::linux;
 use crate::manage::{print_line, shorten, size, table};
 use crate::quote;
 use crate::record::Record;
-use crate::{Failure, describe};
+use crate::{Failure, describe, unzip};
 
 impl Home {
     /// Fails for what can only be done with one kind of container.
@@ -97,8 +97,16 @@ impl Home {
         Ok(image.write_tar(BufWriter::with_capacity(1 << 20, out))?)
     }
 
-    /// Makes an image with the files of a container. Returns its full name.
-    pub fn commit(&self, record: &Record, name: &str, note: &str) -> Result<String, Failure> {
+    /// Makes an image with the files of a container, and with these `changes` as a Dockerfile
+    /// writes them. Returns its full name.
+    pub fn commit(
+        &self,
+        record: &Record,
+        name: &str,
+        note: &str,
+        author: Option<&str>,
+        changes: &[&str],
+    ) -> Result<String, Failure> {
         self.only_linux("commit")?;
         let reference: Reference = name.parse()?;
         if reference.version.contains(':') {
@@ -120,8 +128,39 @@ impl Home {
             let layer = self.keep(&copy)?;
             made.note(note, Some(layer));
         }
+        self.configure(&mut made, changes)?;
+        if let Some(author) = author {
+            made.sign(author);
+        }
         let manifest = self.write_image(&made)?;
         self.store()?.remember(&reference, &manifest)?;
+        self.tell_of(record, "commit", Some(("comment", note.to_owned())));
+        Ok(reference.to_string())
+    }
+
+    /// Makes an image from a tar with all its files, which may be compressed. Returns its full
+    /// name.
+    pub fn import(from: &str, name: &str, note: &str, changes: &[&str]) -> Result<String, Failure> {
+        let home = Self::linux()?;
+        let reference: Reference = name.parse()?;
+        if reference.version.contains(':') {
+            return Err("an image cannot be given a digest as its name".into());
+        }
+        let _using = home.using()?;
+        let folder = Temporary::new(&home)?;
+        let pack = folder.0.join("layer");
+        let source: Box<dyn io::Read + Send> = match from {
+            "-" => Box::new(io::stdin()),
+            path => Box::new(File::open(path).map_err(|e| format!("{path}: {e}"))?),
+        };
+        let source = io::BufReader::with_capacity(1 << 20, source);
+        silobox_engine_linux::pack(unzip::open(source)?, &pack)?;
+        let mut made = Stand::empty();
+        made.note(note, Some(home.keep(&pack)?));
+        home.configure(&mut made, changes)?;
+        let manifest = home.write_image(&made)?;
+        home.store()?.remember(&reference, &manifest)?;
+        home.tell("image", "import", &reference.to_string(), []);
         Ok(reference.to_string())
     }
 }

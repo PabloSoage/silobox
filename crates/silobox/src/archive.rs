@@ -130,6 +130,7 @@ impl Home {
                 .whole_manifest(&digest, 0)?
                 .ok_or_else(|| format!("{reference}: part of it is not in the file"))?;
             store.remember(&reference, &manifest)?;
+            self.tell("image", "load", &reference.to_string(), []);
             names.push(reference.to_string());
         }
         if names.is_empty() {

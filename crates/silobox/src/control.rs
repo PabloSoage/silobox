@@ -6,8 +6,10 @@
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -19,6 +21,7 @@ use silobox_host::{Mailbox, write_to};
 use crate::Failure;
 use crate::attach::{Output, raw};
 use crate::container::new_id;
+use crate::log;
 
 /// What can be asked.
 #[derive(Debug, Serialize, Deserialize)]
@@ -45,6 +48,10 @@ enum Question {
     },
     /// To send a signal to its program.
     Signal { answer: String, signal: u32 },
+    /// To stop its programs where they are, or to let them go on.
+    Pause { answer: String, paused: bool },
+    /// What its program writes from now on, or `whole`, since it started. And to write to it.
+    Attach { answer: String, whole: bool },
 }
 
 /// A program to run.
@@ -84,7 +91,9 @@ const OUTPUT: u8 = b'o';
 const ERRORS: u8 = b'e';
 const SIZE: u8 = b's';
 const SIGNAL: u8 = b'k';
-/// How it ended. After it there is nothing else.
+/// Whoever is attached wants to leave.
+const LEAVE: u8 = b'l';
+/// How it ended. After it there is nothing else. If it does not tell, the container goes on.
 const END: u8 = b'x';
 /// It could not be done, and why.
 const FAILED: u8 = b'f';
@@ -147,6 +156,117 @@ impl Read for Received {
     }
 }
 
+/// Whether the programs of the container that this process looks after are stopped.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the programs of the container that this process looks after are stopped.
+pub fn is_paused() -> bool {
+    PAUSED.load(Ordering::Relaxed)
+}
+
+/// Stops them, or lets them go on.
+pub fn pause_here(paused: bool) -> Result<(), String> {
+    silobox_engine_linux::pause(paused)?;
+    PAUSED.store(paused, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Who sees what the program of this container writes, besides where it goes.
+static ATTACHED: Mutex<Vec<Sender>> = Mutex::new(Vec::new());
+/// How many they are.
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Its log, and when this process started to write in it.
+static LOG: OnceLock<(PathBuf, u64)> = OnceLock::new();
+/// Where they write to it.
+static INPUT_OF_ALL: OnceLock<mpsc::SyncSender<Vec<u8>>> = OnceLock::new();
+/// How it ended.
+static ENDED: OnceLock<i32> = OnceLock::new();
+
+fn attached() -> MutexGuard<'static, Vec<Sender>> {
+    ATTACHED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where the program of the container writes, and those who are attached see it.
+struct Shown {
+    to: Box<dyn Write + Send>,
+    kind: u8,
+    /// It is the log, from which those who come later start.
+    is_log: bool,
+}
+
+impl Write for Shown {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if !self.is_log {
+            // Whoever has it may take one of them and not the other, so without the lock.
+            self.to.write_all(bytes)?;
+            if COUNT.load(Ordering::Relaxed) == 0 {
+                return Ok(bytes.len());
+            }
+        }
+        let mut all = attached();
+        if self.is_log {
+            self.to.write_all(bytes)?;
+        }
+        all.retain(|to| to.send(self.kind, bytes).is_ok());
+        COUNT.store(all.len(), Ordering::Relaxed);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.to.flush()
+    }
+}
+
+/// Tells those who are attached that the program has ended.
+pub fn ended(code: i32) {
+    let mut all = attached();
+    let _ = ENDED.set(code);
+    for to in all.drain(..) {
+        let _ = to.send(END, &code.to_le_bytes());
+    }
+}
+
+/// Lets somebody see what the program of the container writes, and write to it.
+fn attach_here(to: Sender, whole: bool, mut from: impl Read) -> Result<(), Failure> {
+    {
+        let mut all = attached();
+        // To say that it is there.
+        to.send(OUTPUT, &[])?;
+        if whole && let Some((path, since)) = LOG.get() {
+            let part = log::Part {
+                last: None,
+                since: *since,
+            };
+            let mut pieces = [OUTPUT, ERRORS].map(|kind| Pieces(to.clone(), kind));
+            let [output, errors] = &mut pieces;
+            log::print(path, part, false, output, errors, || false)?;
+        }
+        if let Some(code) = ENDED.get() {
+            return Ok(to.send(END, &code.to_le_bytes())?);
+        }
+        all.push(to.clone());
+        COUNT.store(all.len(), Ordering::Relaxed);
+    }
+    while let Ok((kind, bytes)) = receive(&mut from) {
+        match (kind, &bytes[..]) {
+            // The program goes on, and others may write to it later.
+            (INPUT, []) => {}
+            (INPUT, _) => {
+                if let Some(input) = INPUT_OF_ALL.get() {
+                    let _ = input.send(bytes);
+                }
+            }
+            (SIZE, &[a, b, c, d]) => {
+                let size = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
+                silobox_engine_linux::resize(1, size);
+            }
+            (SIGNAL, &[signal]) => silobox_engine_linux::signal(1, signal.into()),
+            (LEAVE, _) => return Ok(to.send(END, &[])?),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Answers whoever asks about the container `id`, until this process ends.
 pub fn listen(id: &str) -> io::Result<()> {
     let mut mailbox = Mailbox::new(id)?;
@@ -182,6 +302,17 @@ fn answer(from: File) -> Result<(), Failure> {
             silobox_engine_linux::signal(1, signal);
             send(&mut write_to(&answer)?, END, &[])?;
         }
+        Question::Pause { answer, paused } => {
+            let mut to = write_to(&answer)?;
+            match pause_here(paused) {
+                Ok(()) => send(&mut to, END, &[])?,
+                Err(error) => send(&mut to, FAILED, error.as_bytes())?,
+            }
+        }
+        Question::Attach { answer, whole } => {
+            let to = Sender(Arc::new(Mutex::new(write_to(&answer)?)));
+            attach_here(to, whole, from)?;
+        }
         Question::Processes { answer } => {
             let all = silobox_engine_linux::processes().unwrap_or_default();
             send(&mut write_to(&answer)?, END, &serde_json::to_vec(&all)?)?;
@@ -204,6 +335,10 @@ fn answer(from: File) -> Result<(), Failure> {
         }
         Question::Exec { answer, program } => {
             let to = Sender(Arc::new(Mutex::new(write_to(&answer)?)));
+            if is_paused() {
+                to.send(FAILED, b"the container is paused; unpause it first")?;
+                return Ok(());
+            }
             let (input, received) = mpsc::sync_channel(4);
             let streams = Streams {
                 input: program
@@ -304,6 +439,20 @@ pub fn signal(id: &str, signal: u32) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Stops all the programs of a container where they are, or lets them go on.
+pub fn pause(id: &str, paused: bool) -> Result<(), Failure> {
+    let answer = new_id();
+    let question = Question::Pause {
+        answer: answer.clone(),
+        paused,
+    };
+    let (_to, mut mailbox) = ask(id, &question, &answer)?;
+    match receive(&mut mailbox.accept()?)? {
+        (END, _) => Ok(()),
+        (_, why) => Err(String::from_utf8_lossy(&why).into_owned().into()),
+    }
+}
+
 /// The programs that run in a container.
 pub fn processes(id: &str) -> Result<Vec<ProcessInfo>, Failure> {
     let answer = new_id();
@@ -370,7 +519,69 @@ pub fn exec(id: &str, program: Command) -> Result<i32, Failure> {
         answer: answer.clone(),
         program,
     };
-    let (to, mut mailbox) = ask(id, &question, &answer)?;
+    let ends = ask(id, &question, &answer)?;
+    let code = converse(ends, keys, interactive, Manner::Owner)?;
+    Ok(code.unwrap_or_default())
+}
+
+/// Sees what the program of a container writes, `whole` if from its start, and with `input`
+/// writes to it, as a terminal if `keys`. With `signals`, Ctrl+C goes to it. Returns its code, or
+/// nothing if it goes on by itself.
+pub fn attach(
+    id: &str,
+    whole: bool,
+    input: bool,
+    keys: bool,
+    signals: bool,
+) -> Result<Option<i32>, Failure> {
+    let _terminal = keys.then(Terminal::take).transpose()?;
+    let answer = new_id();
+    let question = Question::Attach {
+        answer: answer.clone(),
+        whole,
+    };
+    let ends = ask(id, &question, &answer)?;
+    converse(ends, keys, input, Manner::Guest(signals))
+}
+
+/// What whoever talks with a program is to it.
+#[derive(Clone, Copy, PartialEq)]
+enum Manner {
+    /// It is only for them, and ends with them.
+    Owner,
+    /// It goes on when they leave. Tells whether Ctrl+C is for it.
+    Guest(bool),
+}
+
+/// Takes Ctrl+P and Ctrl+Q out of what is typed. Tells whether they came, one after the other.
+/// `held` tells whether there is a Ctrl+P that has not been given yet.
+fn leaves(typed: &mut Vec<u8>, held: &mut bool) -> bool {
+    const CONTROL_P: u8 = 0x10;
+    const CONTROL_Q: u8 = 0x11;
+    for byte in std::mem::take(typed) {
+        if std::mem::take(held) {
+            if byte == CONTROL_Q {
+                return true;
+            }
+            typed.push(CONTROL_P);
+        }
+        if byte == CONTROL_P {
+            *held = true;
+        } else {
+            typed.push(byte);
+        }
+    }
+    false
+}
+
+/// Carries the input and output of this process to and from a program. Returns its code, or
+/// nothing if they have left it.
+fn converse(
+    (to, mut mailbox): (File, Mailbox),
+    keys: bool,
+    interactive: bool,
+    manner: Manner,
+) -> Result<Option<i32>, Failure> {
     let mut from = BufReader::with_capacity(256 << 10, mailbox.accept()?);
     let to = Sender(Arc::new(Mutex::new(to)));
     if interactive {
@@ -382,8 +593,15 @@ pub fn exec(id: &str, program: Command) -> Result<i32, Failure> {
                 Box::new(io::stdin())
             };
             let mut buffer = vec![0; 16 << 10];
+            let mut held = false;
             while let Ok(size @ 1..) = input.read(&mut buffer) {
-                if to.send(INPUT, &buffer[..size]).is_err() {
+                let mut typed = buffer[..size].to_vec();
+                if keys && manner != Manner::Owner && leaves(&mut typed, &mut held) {
+                    let _ = to.send(LEAVE, &[]);
+                    return;
+                }
+                // Nothing at all would say that there is no more.
+                if !typed.is_empty() && to.send(INPUT, &typed).is_err() {
                     return;
                 }
             }
@@ -391,25 +609,26 @@ pub fn exec(id: &str, program: Command) -> Result<i32, Failure> {
         });
     }
     thread::spawn(move || {
-        let mut size = Terminal::size();
+        // The program was given that of its own terminal, and not that of a guest.
+        let mut size = Terminal::size().filter(|_| manner == Manner::Owner);
         let mut asked = 0;
         loop {
-            thread::sleep(Duration::from_millis(100));
             if interrupted() {
                 asked += 1;
-                // First it is asked, and if it goes on for two seconds, it is ended.
-                let signal = match asked {
-                    1 => 2,
-                    20 => 9,
-                    _ => continue,
+                // First it is asked, and if it goes on for two seconds, it is ended, or left.
+                let _ = match (asked, manner) {
+                    (1, Manner::Owner | Manner::Guest(true)) => to.send(SIGNAL, &[2]),
+                    (20, Manner::Owner) => to.send(SIGNAL, &[9]),
+                    (1 | 20, Manner::Guest(_)) => to.send(LEAVE, &[]),
+                    _ => Ok(()),
                 };
-                let _ = to.send(SIGNAL, &[signal]);
             } else if keys && Terminal::size() != size {
                 size = Terminal::size();
                 if let Some([rows, columns]) = size {
                     let _ = to.send(SIZE, &[columns, rows].map(u16::to_le_bytes).concat());
                 }
             }
+            thread::sleep(Duration::from_millis(100));
         }
     });
     let (mut output, mut errors) = (raw(false)?, raw(true)?);
@@ -420,8 +639,7 @@ pub fn exec(id: &str, program: Command) -> Result<i32, Failure> {
             ERRORS => errors.write_all(&bytes)?,
             FAILED => return Err(String::from_utf8_lossy(&bytes).into_owned().into()),
             _ => {
-                let code = bytes.first_chunk().map_or(0, |b| i32::from_le_bytes(*b));
-                return Ok(code);
+                return Ok(bytes.first_chunk().map(|b| i32::from_le_bytes(*b)));
             }
         }
     }
@@ -429,31 +647,49 @@ pub fn exec(id: &str, program: Command) -> Result<i32, Failure> {
 
 /// Where the output of the program of a container goes, and where its input comes from.
 pub fn streams(output: &Output, interactive: bool, keys: bool) -> Result<Streams, Failure> {
-    /// What nobody writes in, but somebody could.
-    struct Quiet;
-    impl Read for Quiet {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            loop {
-                thread::park();
-            }
-        }
+    if let Output::Log(log) = output {
+        let _ = LOG.set((log.path().to_owned(), log::milliseconds()));
     }
     let input: Option<Box<dyn Read + Send>> = match (interactive, keys) {
-        (true, _) if matches!(output, Output::Log(_)) => Some(Box::new(Quiet)),
+        // Those who attach to it write in it.
+        (true, _) if matches!(output, Output::Log(_)) => {
+            let (sender, received) = mpsc::sync_channel(4);
+            let _ = INPUT_OF_ALL.set(sender);
+            Some(Box::new(Received(received, Vec::new())))
+        }
         (false, _) => None,
         (true, true) => Some(Box::new(Keys::default())),
         (true, false) => Some(Box::new(io::stdin())),
     };
+    let shown = |errors: bool| -> io::Result<_> {
+        Ok(Box::new(Shown {
+            to: output.writer(errors)?,
+            kind: if errors { ERRORS } else { OUTPUT },
+            is_log: matches!(output, Output::Log(_)),
+        }))
+    };
     Ok(Streams {
         input,
-        output: output.writer(false)?,
-        errors: output.writer(true)?,
+        output: shown(false)?,
+        errors: shown(true)?,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_keys_leave() {
+        let mut held = false;
+        let mut typed = b"a\x10b\x10".to_vec();
+        assert!(!leaves(&mut typed, &mut held));
+        assert_eq!(typed, b"a\x10b");
+        typed = b"\x10".to_vec();
+        assert!(!leaves(&mut typed, &mut held));
+        assert_eq!(typed, b"\x10");
+        assert!(leaves(&mut b"\x11".to_vec(), &mut held));
+    }
 
     #[test]
     fn pieces_arrive_as_they_were_sent() {
