@@ -44,8 +44,9 @@ It runs two kinds of images, side by side:
 - **`build`**: Dockerfiles with stages, cache, `.dockerignore`, `ARG`, `SHELL` and `HEALTHCHECK`. For
   Linux images also `RUN --mount`, here-documents, `ONBUILD`, `ADD` of addresses and archives (gzip,
   bzip2, xz and zstd), and `FROM scratch`.
-- **`compose`**: services that find each other by name, dependencies with conditions, volumes and
-  builds. What a file asks for and silobox cannot do is refused, or reported and left out.
+- **`compose`**: services that find each other by name, dependencies with conditions, volumes,
+  secrets, configs and builds. Tried with projects of
+  [awesome-compose](https://github.com/docker/awesome-compose), such as WordPress, Gitea, Django, and Rust with React. What a file asks for and silobox cannot do is refused, or reported and left out.
 
 Not there yet: choosing one graphics card for Windows images.
 
