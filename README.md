@@ -29,21 +29,21 @@ It runs two kinds of images, side by side:
 - **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `ps`,
   `logs`, `exec`, `stop`, `start`, `restart`, `wait`, `rm`, `inspect`, `stats`; restart policies,
   health checks, memory and CPU limits.
-- **Network**: published ports, TCP and UDP, also ranges and any free one (`-P`, `port`), or no network at all. In
-  Linux containers `ping` works too.
+- **Network**: published ports, TCP and UDP, also ranges and any free one (`-P`, `port`), or no network at all.
+  In Linux containers `ping` works too.
 - **Packets**: `capture` saves the ones of a container, or the IPv4 ones of the computer, in a file for Wireshark,
   with no driver to install. In Linux containers `tcpdump` and `tshark` work too. As what their programs send goes
   through no wire, their packets are made from it: the data, its order and its time are real, but retransmissions,
   windows and the like are not there to be seen, and neither are the packets of the rest of the computer.
-- **Files**: shared folders and volumes, also read-only.
+- **Files**: shared folders and volumes, also read-only. Programs in Linux containers are told at once of what
+  changes in them, also from Windows (`inotify`), so servers that reload on save do it.
 - **Graphics cards**: `--gpus all`, with the driver of the computer; the image needs none. CUDA has been tried
   with two NVIDIA cards. Linux images need glibc, such as `debian` or `python:slim`: `nvidia-smi` and PyTorch,
   with `DataLoader` and several processes, work in them, and `--gpus device=1` chooses the card. Windows images share
   all the cards; it works in Server Core and not in Nano Server.
 - **`build`**: Dockerfiles with stages, cache, `.dockerignore`, `ARG`, `SHELL` and `HEALTHCHECK`. For
   Linux images also `RUN --mount`, here-documents, `ONBUILD`, `ADD` of addresses and archives (gzip,
-  bzip2, xz and zstd), and
-  `FROM scratch`.
+  bzip2, xz and zstd), and `FROM scratch`.
 - **`compose`**: services that find each other by name, dependencies with conditions, volumes and
   builds. What a file asks for and silobox cannot do is refused, or reported and left out.
 

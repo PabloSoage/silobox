@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::data::Data;
 use crate::errno::Errno;
 use crate::folders::{Answers, Ask, Folders, Host};
+use crate::notify::{self, Watches};
 use crate::pack::{Item, Piece};
 use crate::pipe::{Common, Pipe, common};
 use crate::proc::Live;
@@ -181,6 +182,8 @@ pub struct Tree {
     pub asked: RefCell<Option<Ask>>,
     /// What has been answered to the current call.
     pub answers: Answers,
+    /// Who watches what.
+    pub watches: Watches,
 }
 
 impl Default for Tree {
@@ -198,6 +201,7 @@ impl Default for Tree {
             folders: Folders::default(),
             asked: RefCell::new(None),
             answers: Answers::default(),
+            watches: Watches::default(),
             terminals: Vec::new(),
             pts: None,
         }
@@ -645,6 +649,7 @@ impl Tree {
         node.host = self.make_there(directory, name, &node)?;
         let id = self.put_node(node);
         self.name(directory, name, id)?;
+        self.tell_entry(directory, name, id, notify::CREATE);
         Ok(id)
     }
 
@@ -669,6 +674,10 @@ impl Tree {
         if node.names == node.held {
             node.host = None;
         }
+        if node.names == 0 {
+            self.watches.gone(id);
+        }
+        let node = &mut self.nodes[id];
         if node.names == 0 && !stays {
             node.kind = Kind::File(Data::default());
             node.live = None;
@@ -709,7 +718,11 @@ impl Tree {
         self.remove_there(directory, name, id)?;
         self.entries_mut(directory)?.remove(name);
         self.leave(directory, name, id);
+        if !directory_wanted {
+            self.tell_names(id);
+        }
         self.forget(id);
+        self.tell_entry(directory, name, id, notify::DELETE);
         Ok(())
     }
 
@@ -755,6 +768,7 @@ impl Tree {
         if let Kind::Directory(_, parent) = &mut self.nodes[id].kind {
             *parent = to.0;
         }
+        self.tell_move(from, to, id);
         Ok(())
     }
 

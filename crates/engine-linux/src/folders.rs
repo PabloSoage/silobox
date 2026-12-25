@@ -35,6 +35,7 @@ use crate::data::{Data, Pages, SMALL, STORE};
 use crate::disk::{self, Changes, Entry, Owner, What};
 use crate::errno::Errno;
 use crate::kernel::Kernel;
+use crate::notify;
 use crate::processes::{self, me};
 use crate::shared::{self, kernel};
 use crate::tree::{Id, Kind, Node, Tree};
@@ -507,6 +508,7 @@ impl Tree {
             host.loaded.add(old, size);
             host.resized = true;
         });
+        self.tell(id, notify::MODIFY);
         Ok(())
     }
 
@@ -682,6 +684,18 @@ impl Tree {
         self.put_found(directory, &entry.name, node);
     }
 
+    /// The same, for something that somebody has just made in Windows.
+    fn found_now(&mut self, directory: Id, mount: u32, entry: &Entry) {
+        self.found(directory, mount, entry);
+        let made = self.entries_as_they_are(directory);
+        if let Some(&id) = made.and_then(|e| e.get(&entry.name)) {
+            self.tell_entry(directory, &entry.name, id, notify::CREATE);
+            if matches!(entry.what, What::File(_)) {
+                self.tell(id, notify::CLOSE_WRITE);
+            }
+        }
+    }
+
     /// Makes something be as it is in the disk, unless what is here is newer.
     fn renew(&mut self, id: Id, entry: &Entry) {
         let node = self.node_mut(id);
@@ -706,6 +720,9 @@ impl Tree {
             *data = Data::away(size);
             host.loaded = Ranges::default();
             host.kept = false;
+            // Who did it in Windows has already closed it, or will write more.
+            self.tell(id, notify::MODIFY);
+            self.tell(id, notify::CLOSE_WRITE);
         }
     }
 
@@ -1519,15 +1536,20 @@ fn noticed(mount: usize, paths: &[String]) {
                 return;
             };
             match (id, now) {
-                (None, Ok(entry)) => tree.found(directory, mount as u32, &entry),
-                (Some(id), Err(Errno::NOENT)) => tree.lost(directory, &name, id),
+                (None, Ok(entry)) => tree.found_now(directory, mount as u32, &entry),
+                (Some(id), Err(Errno::NOENT)) => {
+                    tree.tell_entry(directory, &name, id, notify::DELETE);
+                    tree.lost(directory, &name, id);
+                }
                 (Some(id), Ok(entry)) if same_kind(tree.node(id), &entry) => tree.renew(id, &entry),
                 (Some(id), Ok(entry)) => {
+                    tree.tell_entry(directory, &name, id, notify::DELETE);
                     tree.lost(directory, &name, id);
-                    tree.found(directory, mount as u32, &entry);
+                    tree.found_now(directory, mount as u32, &entry);
                 }
                 _ => {}
             }
+            k.wake(&[]);
         });
     }
 }
@@ -1808,6 +1830,7 @@ fn look_at_file(mount: usize, path: &str) {
         kernel(|k| {
             let root = k.tree.folders.mounts[mount].root;
             k.tree.renew(root, &entry);
+            k.wake(&[]);
         });
     }
 }

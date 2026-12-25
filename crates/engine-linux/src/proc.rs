@@ -812,7 +812,7 @@ fn name_of(what: &What) -> String {
         What::Timer(_) => "anon_inode:[timerfd]".into(),
         What::Signals(_) => "anon_inode:[signalfd]".into(),
         What::List(_) => "anon_inode:[eventpoll]".into(),
-        What::Never => "anon_inode:inotify".into(),
+        What::Notifier(_) => "anon_inode:inotify".into(),
         What::Node(_) | What::Text(..) => String::new(),
     }
 }

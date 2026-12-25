@@ -103,7 +103,10 @@ pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
             events: IN | OUT,
             changes: 0,
         },
-        What::Never => Ready::default(),
+        What::Notifier(notifier) => {
+            waits.keys.push(key(notifier));
+            notifier.borrow().ready()
+        }
         What::Terminal(terminal) => {
             waits.keys.push(key(terminal));
             terminal.borrow().ready()
@@ -428,8 +431,15 @@ fn look(item: &mut Item, waits: &mut Waits, out: &mut Structure) -> bool {
     true
 }
 
-/// Reads from a counter or a timer.
+/// Reads from a counter, a timer or `inotify`.
 pub fn read(what: &What, buffer: &mut [u8], waits: &mut Waits, wakes: &mut Vec<Key>) -> Answer {
+    if let What::Notifier(notifier) = what {
+        let answer = notifier.borrow_mut().read(buffer);
+        if answer == Err(Errno::WAIT) {
+            waits.keys.push(key(notifier));
+        }
+        return answer;
+    }
     if buffer.len() < 8 {
         return Err(Errno::INVAL);
     }

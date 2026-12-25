@@ -65,6 +65,15 @@ try {
     sb run --rm -v "$folder\shared:/data" alpine sh -c 'echo kept > /data/file' | Out-Null
     Test 'folder' '^kept$' (Get-Content "$folder\shared\file")
 
+    sb run -d --name test-watch -v "$folder\shared:/data" alpine inotifyd - /data | Out-Null
+    Start-Sleep 1
+    Set-Content "$folder\shared\new" 'x'
+    Test 'changes from Windows are told' 'n\s+/data\s+new' (Wait-For 'new' { sb logs test-watch })
+    sb rm -f test-watch | Out-Null
+    sb run -d --name test-ports -P -p 81 alpine sleep 100 | Out-Null
+    Test 'free ports' '^0\.0\.0\.0:\d+$' (sb port test-ports 81)
+    sb rm -f test-ports | Out-Null
+
     Set-Content "$folder\app.go" 'package main; import "fmt"; func main() { fmt.Println("built") }'
     Set-Content "$folder\Dockerfile" @(
         'FROM golang:1-alpine AS build'

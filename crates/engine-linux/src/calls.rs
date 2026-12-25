@@ -27,7 +27,7 @@ use crate::thread::Block;
 use crate::tree::{Device, Id, Kind, Node, Tree, now};
 use crate::usage::Usage;
 use crate::users::{RUN, User, WRITE};
-use crate::{Answer, gpu, signals};
+use crate::{Answer, gpu, notify, signals};
 
 /// The last thing that Linux may let a program do without being root.
 const LAST_CAPABILITY: u64 = 40;
@@ -627,6 +627,8 @@ impl Call<'_> {
         self.tree.allow(directory, WRITE | RUN)?;
         self.tree.name_there(directory, name, id)?;
         self.tree.name(directory, name, id)?;
+        self.tree.tell_names(id);
+        self.tree.tell_entry(directory, name, id, notify::CREATE);
         Ok(0)
     }
 
@@ -677,6 +679,7 @@ impl Call<'_> {
             }
         }
         self.tree.restyled(id);
+        self.tree.tell(id, notify::ATTRIBUTES);
         Ok(0)
     }
 
@@ -730,6 +733,7 @@ impl Call<'_> {
                 let size = match what {
                     What::Reader(pipe) => pipe.borrow().next_size(),
                     What::Socket(socket) => socket.borrow().next_size(),
+                    What::Notifier(notifier) => notifier.borrow().size(),
                     other => return self.control_terminal(&other, 0x541b, a[2]),
                 };
                 self.put(a[2], &(size as u32).to_le_bytes())
@@ -1085,10 +1089,10 @@ impl Call<'_> {
                 self.special(What::Signals(wanted), flags)
             }
             // inotify_init, inotify_add_watch, inotify_rm_watch
-            253 => self.special(What::Never, 0),
-            294 => self.special(What::Never, a[0] as u32),
-            254 => Ok(1),
-            255 => Ok(0),
+            253 => self.notifier(0),
+            294 => self.notifier(a[0] as u32),
+            254 => self.watch(a[0], a[1], a[2] as u32),
+            255 => self.unwatch(a[0], a[1]),
             8 => self.files.seek(self.tree, a[0], a[1].cast_signed(), a[2]),
             9 => self.map(a),
             10 => {
@@ -1298,6 +1302,7 @@ impl Call<'_> {
                 self.tree.may_change(id)?;
                 self.tree.node_mut(id).mode = mode as u32 & 0o7777;
                 self.tree.restyled(id);
+                self.tree.tell(id, notify::ATTRIBUTES);
                 Ok(0)
             }
             // chown, fchown, lchown, fchownat
@@ -1356,6 +1361,7 @@ impl Call<'_> {
                 self.tree.may_change(id)?;
                 self.tree.node_mut(id).changed = self.time_to_set(a[2])?.unwrap_or_else(now);
                 self.tree.restyled(id);
+                self.tree.tell(id, notify::ATTRIBUTES);
                 Ok(0)
             }
             318 => {

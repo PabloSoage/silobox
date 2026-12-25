@@ -14,6 +14,7 @@ use crate::errno::Errno;
 use crate::kernel::Key;
 use crate::locks::Owner;
 use crate::net::Socket;
+use crate::notify::{self, Notifier};
 use crate::pipe::{Address, Common, Pipe, SIZE, common, key};
 use crate::poll::{self, Counter, List, Timer, Waits};
 use crate::proc::{Live, Text};
@@ -82,8 +83,8 @@ pub enum What {
     Signals(u64),
     /// `epoll`.
     List(Common<List>),
-    /// Something that never has anything to tell: `inotify`, for now.
-    Never,
+    /// `inotify`.
+    Notifier(Common<Notifier>),
 }
 
 /// An open file. Copies of a descriptor share it, and with it the position.
@@ -248,6 +249,7 @@ impl Files {
         mode: u32,
     ) -> Result<u64, Errno> {
         let writes = flags & 3 != 0;
+        let mut made = false;
         let found = match tree.find(from, path, flags & NO_FOLLOW == 0) {
             Err(Errno::NOENT) if flags & CREATE != 0 => {
                 // The name may be a link to something that is not there yet.
@@ -262,6 +264,7 @@ impl Files {
                 let (directory, name) = tree.place(from, &path)?;
                 let node =
                     crate::tree::Node::new(Kind::File(Data::default()), mode & 0o7777 & !self.mask);
+                made = true;
                 tree.add(directory, name, node)?
             }
             Ok(_) if flags & CREATE != 0 && flags & EXCLUSIVE != 0 => return Err(Errno::EXIST),
@@ -312,7 +315,7 @@ impl Files {
         }
         if writes && flags & ONLY_PATH == 0 && matches!(tree.node(found).kind, Kind::File(_)) {
             tree.may_change(found)?;
-            if flags & TRUNCATE != 0 {
+            if flags & TRUNCATE != 0 && !made {
                 tree.cut(found, 0)?;
             }
             tree.keep(found);
@@ -341,6 +344,9 @@ impl Files {
             },
         )?;
         tree.hold(found);
+        if flags & ONLY_PATH == 0 {
+            tree.tell(found, notify::OPEN);
+        }
         Ok(number)
     }
 
@@ -523,7 +529,19 @@ impl Files {
                 self.released.push((Owner::Whole(address), None));
             }
             match open.what {
-                What::Node(id) | What::Text(id, _) => tree.release(id),
+                What::Node(id) => {
+                    match open.flags {
+                        flags if flags & ONLY_PATH != 0 => {}
+                        flags if flags & 3 != 0 => tree.tell(id, notify::CLOSE_WRITE),
+                        _ => tree.tell(id, notify::CLOSE_OTHER),
+                    }
+                    tree.release(id);
+                }
+                What::Text(id, _) => tree.release(id),
+                What::Notifier(notifier) => {
+                    drop(notifier);
+                    tree.watches.clean();
+                }
                 What::Reader(pipe) => {
                     let mut p = pipe.borrow_mut();
                     p.readers -= 1;
@@ -765,6 +783,9 @@ impl Files {
                 if at.is_none() {
                     open.offset += size as u64;
                 }
+                if size > 0 {
+                    tree.tell(id, notify::ACCESS);
+                }
                 Ok(size as u64)
             }
             Kind::Directory(..) => Err(Errno::ISDIR),
@@ -849,6 +870,7 @@ impl Files {
             contents.write(start, bytes)?;
             node.changed = now();
             tree.wrote(id, start.min(old), end);
+            tree.tell(id, notify::MODIFY);
             if open.flags & LASTS != 0 {
                 self.must_last = Some(id);
             }
@@ -925,6 +947,7 @@ impl Files {
             out.resize(end, 0);
             open.offset += 1;
         }
+        tree.tell(id, notify::ACCESS);
         Ok(out)
     }
 }

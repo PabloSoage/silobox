@@ -222,7 +222,7 @@ pub fn wait(
                 limit = thread.limit.take();
                 (std::mem::take(&mut p.files.wakes), signals)
             });
-            if !wakes.is_empty() {
+            if !wakes.is_empty() || k.tree.watches.any_wakes() {
                 k.wake(&wakes);
             }
             LOOK.set(signals);

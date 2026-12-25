@@ -134,6 +134,7 @@ impl Call<'_> {
         self.tree.may_change(id)?;
         self.tree.node_mut(id).changed = time;
         self.tree.restyled(id);
+        self.tree.tell(id, crate::notify::ATTRIBUTES);
         Ok(0)
     }
 

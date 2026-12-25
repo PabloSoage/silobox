@@ -30,6 +30,7 @@ mod locks;
 mod memory;
 mod more;
 mod net;
+mod notify;
 mod pack;
 mod packets;
 mod pipe;

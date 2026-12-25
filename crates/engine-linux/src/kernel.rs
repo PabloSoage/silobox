@@ -222,6 +222,10 @@ pub struct Kernel {
 impl Kernel {
     /// Wakes the processes that wait for any of these.
     pub fn wake(&mut self, keys: &[Key]) {
+        let told = self.tree.watches.take_wakes();
+        if !told.is_empty() {
+            return self.wake(&[keys, &told].concat());
+        }
         for key in keys {
             if let Key::Bridge(id) = key {
                 bridge::kick(&mut self.net, *id);
