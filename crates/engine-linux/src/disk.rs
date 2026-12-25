@@ -819,28 +819,39 @@ pub fn to_change(path: &str) -> Result<File, Errno> {
     open(path, access, FILE_OPEN, FILE_NON_DIRECTORY_FILE, &[])
 }
 
-/// Changes a directory: whose it is, and its time. Returns its size and its time as they are left.
-pub fn change_directory(
+/// The kinds of things in the disk, as Linux says them in their modes.
+pub const DIRECTORY: u32 = 0o040_000;
+pub const FILE: u32 = 0o100_000;
+pub const SYMBOLIC_LINK: u32 = 0o120_000;
+
+/// Changes a directory or a link: whose it is, and its time. Returns its size and its time as they
+/// are left.
+pub fn change_other(
     path: &str,
+    kind: u32,
     owner: Option<Owner>,
     written: Option<i64>,
 ) -> Result<(u64, i64), Errno> {
     if wire::asks() {
-        return wire::ask(&Want::ChangeDirectory(path.into(), owner, written));
+        return wire::ask(&Want::ChangeOther(path.into(), kind, owner, written));
     }
     // FILE_WRITE_ATTRIBUTES
     let access = FILE_GENERIC_READ | FILE_WRITE_EA | 0x100;
-    let directory = open(path, access, FILE_OPEN, FILE_DIRECTORY_FILE, &[])?;
+    let how = match kind {
+        SYMBOLIC_LINK => FILE_OPEN_REPARSE_POINT,
+        _ => FILE_DIRECTORY_FILE,
+    };
+    let other = open(path, access, FILE_OPEN, how, &[])?;
     let changes = Changes {
         owner,
         written,
         ..Changes::default()
     };
-    change(&directory, true, &changes)
+    change(&other, kind, &changes)
 }
 
-/// Changes a file or a directory. Returns its size and its time as they are left.
-pub fn change(file: &File, is_directory: bool, changes: &Changes) -> Result<(u64, i64), Errno> {
+/// Changes something of this kind. Returns its size and its time as they are left.
+pub fn change(file: &File, kind: u32, changes: &Changes) -> Result<(u64, i64), Errno> {
     let bad = |e: Error| from_windows(&e);
     if let Some(size) = changes.size {
         file.set_len(size).map_err(bad)?;
@@ -854,8 +865,7 @@ pub fn change(file: &File, is_directory: bool, changes: &Changes) -> Result<(u64
         }
     }
     if let Some(owner) = changes.owner {
-        let bits = if is_directory { 0o040_000 } else { 0o100_000 };
-        let list = attributes(owner, bits);
+        let list = attributes(owner, kind);
         let mut status = IO_STATUS_BLOCK::default();
         // SAFETY: the list says its size. If the disk cannot have it, there is nothing to do.
         unsafe {
@@ -882,7 +892,7 @@ pub fn change(file: &File, is_directory: bool, changes: &Changes) -> Result<(u64
             );
         }
     }
-    if changes.lasts && !is_directory {
+    if changes.lasts && kind == FILE {
         let mut status = IO_STATUS_BLOCK::default();
         // Only the contents, and what is needed to find them.
         let how = FLUSH_FLAGS_FILE_DATA_SYNC_ONLY;
@@ -1082,7 +1092,7 @@ mod tests {
             lasts: true,
         };
         let file = to_change(&at("a:1")).unwrap();
-        let left = change(&file, false, &changes).unwrap();
+        let left = change(&file, FILE, &changes).unwrap();
         assert_eq!(left, (4, ticks((1000, 500))));
         assert_eq!(read(&at("a:1"), 0, 10).unwrap(), b"\0xy\0");
         let mut all = list(&directory).unwrap();

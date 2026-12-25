@@ -188,6 +188,8 @@ struct Asked {
     answer: Option<Result<u64, Errno>>,
     /// Whether the disk has refused, as there was already something.
     refused: bool,
+    /// Whether the disk may have done it already.
+    started: bool,
 }
 
 /// What a thread has to do.
@@ -254,6 +256,13 @@ impl Folders {
         waiting.any(|asked| asked.ask.changes().contains(&path))
     }
 
+    /// Whether this path is changing: the disk may have it, or something above it, with a name
+    /// that is not here yet.
+    fn moves(&self, path: &str) -> bool {
+        let mut going = self.asks.values().filter(|a| a.started && !a.refused);
+        going.any(|asked| asked.ask.changes().iter().any(|p| is_in(path, p)))
+    }
+
     /// Forgets what a process that has ended was waiting for. What it did in the disk has to be
     /// seen by the others.
     pub fn end(&mut self, process: u32) {
@@ -276,6 +285,12 @@ impl Folders {
             Some((i, rest.strip_prefix('\\')?))
         })
     }
+}
+
+/// Whether a path is this one, or is under it.
+fn is_in(path: &str, above: &str) -> bool {
+    let rest = path.strip_prefix(above);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
 }
 
 fn owner(node: &Node) -> Owner {
@@ -984,6 +999,7 @@ impl Asking {
             event,
             answer: None,
             refused: false,
+            started: false,
         };
         folders.asks.insert(ticket, asked);
         if !is_first {
@@ -1038,8 +1054,10 @@ pub fn settle<T>(mut f: impl FnMut(&mut Kernel) -> Result<T, Errno>) -> Result<T
 /// Answers something that has been asked.
 fn serve(ticket: u64) {
     let ask = kernel(|k| {
-        let asked = k.tree.folders.asks.get(&ticket);
-        shared::privately(|| asked.map(|a| a.ask.clone()))
+        let asked = k.tree.folders.asks.get_mut(&ticket)?;
+        // From now on nobody begins to use those names.
+        asked.started = true;
+        Some(shared::privately(|| asked.ask.clone()))
     });
     let Some(ask) = ask else {
         return;
@@ -1102,11 +1120,12 @@ fn see(path: &str) {
 /// Does what `ask` says. `process` is the one of Windows that wants it.
 fn look(ask: Ask, process: Option<u32>) -> Result<u64, Errno> {
     for path in ask.changes() {
+        wait_for_users(path);
         let_go(path);
     }
     match ask {
-        Ask::List(id, path) => {
-            let all = disk::list(&path)?;
+        Ask::List(id, _) => {
+            let all = with_path(id, disk::list)?;
             kernel(|k| {
                 let tree = &mut k.tree;
                 let Some(host) = &mut tree.node_mut(id).host else {
@@ -1124,9 +1143,9 @@ fn look(ask: Ask, process: Option<u32>) -> Result<u64, Errno> {
                 Ok(0)
             })
         }
-        Ask::Map(id, path, size) => put_there(id, &path, size),
+        Ask::Map(id, _, size) => with_path(id, |path| put_there(id, path, size)),
         Ask::Give(place) => give(place, process),
-        Ask::Load(id, path, (mut start, end), size) => {
+        Ask::Load(id, _, (mut start, end), size) => {
             // With the pages in the hand, for them not to go away.
             let there = kernel(|k| k.tree.there_now(id).cloned());
             if let Some(pages) = there {
@@ -1140,7 +1159,7 @@ fn look(ask: Ask, process: Option<u32>) -> Result<u64, Errno> {
             }
             while start < end {
                 let part = (end - start).min(LARGEST) as usize;
-                let mut bytes = disk::read(&path, start, part)?;
+                let mut bytes = with_path(id, |path| disk::read(path, start, part))?;
                 // It may be shorter by now. Whoever watches it will tell.
                 bytes.resize(part, 0);
                 kernel(|k| k.tree.load(id, size, start, start + part as u64, &bytes))?;
@@ -1176,8 +1195,62 @@ type OpenFiles = HashMap<String, (Arc<File>, Instant)>;
 
 /// Files that programs want in the disk often. They stay open for a while.
 static OPEN: Mutex<Option<OpenFiles>> = Mutex::new(None);
-/// To wait for others to have written something.
-static WRITTEN: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// The paths of the disk that are being used, which cannot get another name meanwhile, and a way
+/// to wait for them.
+static USED: (Mutex<Vec<String>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+
+/// A path that is being used.
+struct Use(String);
+
+impl Use {
+    /// To be called with the lock of the kernel, after seeing that the path does not move.
+    fn new(path: &str) -> Self {
+        shared::privately(|| {
+            let mut all = USED.0.lock().unwrap_or_else(PoisonError::into_inner);
+            all.push(path.to_owned());
+            Self(path.to_owned())
+        })
+    }
+}
+
+impl Drop for Use {
+    fn drop(&mut self) {
+        let mut all = USED.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = all.iter().position(|p| *p == self.0) {
+            all.swap_remove(i);
+        }
+        USED.1.notify_all();
+    }
+}
+
+/// Waits a moment, or until somebody ends using a path.
+fn wait_for_some() {
+    let turn = USED.0.lock().unwrap_or_else(PoisonError::into_inner);
+    drop(USED.1.wait_timeout(turn, Duration::from_millis(1)));
+}
+
+/// Waits until nobody uses a path, nor what is under it.
+fn wait_for_users(path: &str) {
+    let mut all = USED.0.lock().unwrap_or_else(PoisonError::into_inner);
+    while all.iter().any(|p| is_in(p, path)) {
+        all = USED.1.wait(all).unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// Does something with the path where a file is now, which stays the same meanwhile.
+fn with_path<T>(id: Id, f: impl FnOnce(&str) -> Result<T, Errno>) -> Result<T, Errno> {
+    loop {
+        let path = kernel(|k| {
+            let path = k.tree.there(id)?;
+            let moves = k.tree.folders.moves(&path);
+            Ok::<_, Errno>((!moves).then(|| Use::new(&path)))
+        })?;
+        match path {
+            Some(path) => return f(&path.0),
+            None => wait_for_some(),
+        }
+    }
+}
 
 fn open_files<T>(f: impl FnOnce(&mut OpenFiles) -> T) -> T {
     let mut all = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1187,17 +1260,16 @@ fn open_files<T>(f: impl FnOnce(&mut OpenFiles) -> T) -> T {
 /// Closes what is kept open at a path and under it, before it changes.
 fn let_go(path: &str) {
     open_files(|all| {
-        all.retain(|p, _| {
-            p.strip_prefix(path)
-                .is_none_or(|rest| !rest.is_empty() && !rest.starts_with('\\'))
-        });
+        all.retain(|p, _| !is_in(p, path));
     });
 }
 
 /// What has to be written of a file.
 struct Plan {
     path: String,
-    is_directory: bool,
+    /// While the disk is being changed.
+    using: Option<Use>,
+    kind: u32,
     size: Option<u64>,
     /// A copy of a small one, or the pages of a large one.
     copy: Vec<u8>,
@@ -1222,6 +1294,20 @@ fn plan(tree: &mut Tree, id: Id, number: u64, lasts: bool) -> Next {
         Ok(path) => shared::privately(|| path.clone()),
         Err(_) => return Next::Nothing,
     };
+    if tree.folders.moves(&path) {
+        if lasts {
+            return Next::Later;
+        }
+        // This thread may be needed for something else.
+        if let Some(host) = &mut tree.node_mut(id).host {
+            host.queued = true;
+        }
+        tree.folders.dirty.push((id, number));
+        if let Some(event) = tree.folders.writer.take() {
+            shared::wake(event);
+        }
+        return Next::Nothing;
+    }
     let node = tree.node_mut(id);
     let (own, changed) = (owner(node), node.changed);
     let Some(host) = &mut node.host else {
@@ -1233,7 +1319,12 @@ fn plan(tree: &mut Tree, id: Id, number: u64, lasts: bool) -> Next {
     host.queued = false;
     let mut plan = Plan {
         path,
-        is_directory: matches!(node.kind, Kind::Directory(..)),
+        using: None,
+        kind: match node.kind {
+            Kind::Directory(..) => disk::DIRECTORY,
+            Kind::Link(_) => disk::SYMBOLIC_LINK,
+            _ => disk::FILE,
+        },
         size: None,
         copy: Vec::new(),
         pages: None,
@@ -1261,6 +1352,7 @@ fn plan(tree: &mut Tree, id: Id, number: u64, lasts: bool) -> Next {
         return Next::Nothing;
     }
     host.writing = true;
+    plan.using = Some(Use::new(&plan.path));
     Next::Write(plan)
 }
 
@@ -1283,14 +1375,10 @@ fn open_to_change(plan: &Plan, lasts: bool) -> Result<Arc<File>, Errno> {
 
 /// Writes what the disk does not have of a file.
 fn write(id: Id, number: u64, lasts: bool) -> Result<(), Errno> {
-    let plan = loop {
+    let mut plan = loop {
         match kernel(|k| plan(&mut k.tree, id, number, lasts)) {
             Next::Nothing => return Ok(()),
-            Next::Later => {
-                // The time is for the case that it ended just before this.
-                let turn = WRITTEN.0.lock().unwrap_or_else(PoisonError::into_inner);
-                drop(WRITTEN.1.wait_timeout(turn, Duration::from_millis(1)));
-            }
+            Next::Later => wait_for_some(),
             Next::Write(plan) => break plan,
         }
     };
@@ -1310,12 +1398,13 @@ fn write(id: Id, number: u64, lasts: bool) -> Result<(), Errno> {
         // Windows does not make a file smaller while it is in memory.
         let_files_go(false);
     }
-    let result = if plan.is_directory {
-        disk::change_directory(&plan.path, plan.owner, plan.written)
+    let result = if plan.kind != disk::FILE {
+        disk::change_other(&plan.path, plan.kind, plan.owner, plan.written)
     } else {
-        open_to_change(&plan, lasts).and_then(|file| disk::change(&file, false, &changes))
+        open_to_change(&plan, lasts).and_then(|file| disk::change(&file, disk::FILE, &changes))
     };
     drop(changes);
+    plan.using = None;
     let (pages, path) = (plan.pages, plan.path);
     let result = kernel(|k| {
         drop(pages);
@@ -1354,7 +1443,7 @@ fn write(id: Id, number: u64, lasts: bool) -> Result<(), Errno> {
         host.seen = seen;
         Ok(())
     });
-    WRITTEN.1.notify_all();
+    USED.1.notify_all();
     if let Err(error) = result {
         eprintln!("silobox: {}: cannot be written: {error:?}", &path[4..]);
     }
@@ -1709,7 +1798,7 @@ fn fill(id: Id, path: &str) -> Result<(), Errno> {
                     written: Some(written),
                     ..Changes::default()
                 };
-                disk::change(&disk::to_change(&path)?, false, &changes)?;
+                disk::change(&disk::to_change(&path)?, disk::FILE, &changes)?;
             }
         }
     }
@@ -1751,7 +1840,7 @@ pub fn mount(folders: &[Folder]) -> Result<(), String> {
         {
             fill(old, &path).map_err(bad)?;
             own = kernel(|k| owner(k.tree.node(old)));
-            disk::change_directory(&path, Some(own), None).map_err(bad)?;
+            disk::change_other(&path, disk::DIRECTORY, Some(own), None).map_err(bad)?;
         }
         let watched = if is_file {
             path.rsplit_once('\\').map_or("", |p| p.0).to_owned()

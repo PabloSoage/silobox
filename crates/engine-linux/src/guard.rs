@@ -250,9 +250,9 @@ impl Guard {
                 Want::Map(path) => answer!(self.open(&path, false, disk::to_run)),
                 // Only files: with a directory it could be made to lead somewhere else.
                 Want::Change(path) => answer!(self.open(&path, true, disk::to_change)),
-                Want::ChangeDirectory(path, owner, written) => {
+                Want::ChangeOther(path, kind, owner, written) => {
                     let change = self.check(&path, true, false);
-                    answer!(change.and_then(|()| disk::change_directory(&path, owner, written)))
+                    answer!(change.and_then(|()| disk::change_other(&path, kind, owner, written)))
                 }
                 Want::Watch(path) => return self.watch(&path, &mut to),
                 Want::Echo(whom, hops, what) => answer!(echo(whom, hops, &what)),

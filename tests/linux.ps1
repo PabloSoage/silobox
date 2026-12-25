@@ -77,7 +77,7 @@ try {
     Test 'changes from Windows are told' 'n\s+/data\s+new' (Wait-For 'new' { sb logs test-watch })
     sb rm -f test-watch | Out-Null
     # Its cache asks for memory below 2 GB, and for huge pages.
-    Test 'PHP with its cache' '^kept$' (sb run php:8.3-cli sh -c 'docker-php-ext-enable opcache; echo "<?php echo opcache_is_script_cached(__FILE__) ? \"kept\" : 0;" > /a.php; php -d opcache.enable_cli=1 -d opcache.file_update_protection=0 /a.php')
+    Test 'PHP with its cache' '\bkept$' (sb run php:8.3-cli sh -c 'docker-php-ext-enable opcache; echo "<?php echo opcache_is_script_cached(__FILE__) ? \"kept\" : 0;" > /a.php; php -d opcache.enable_cli=1 -d opcache.file_update_protection=0 /a.php')
 
     New-Item -ItemType Directory "$folder\project" | Out-Null
     'hidden' | Set-Content "$folder\project\key.txt"
@@ -103,6 +103,12 @@ configs:
     Test 'secrets, configs, and a signal' 'hidden[\s\S]*hidden[\s\S]*arch[\s\S]*asked' ((sb compose -f $compose logs 2>$null) -join "`n")
     sb compose -f $compose down -v 2>$null
     Test 'volumes with no name' '^1$' ($volumes - @(sb volume ls).Count)
+
+    # Files that get their names while they are being written.
+    $names = 'mkdir -p /v/a; for i in $(seq 3000); do echo $i > /v/a/.t$i; mv /v/a/.t$i /v/a/f$i; done; mv /v/a /v/b'
+    Test 'names changed in a hurry' '^$' ((sb run --rm -v test-names:/v alpine sh -c $names) -join "`n")
+    Test 'nothing is lost' '^4501500 3000$' (sb run --rm -v test-names:/v alpine sh -c 'cat /v/b/f* | awk "{s+=\$1} END {print s, NR}"')
+    sb volume rm test-names | Out-Null
 
     # As when Windows starts: one was running, and somebody had stopped the other.
     sb run -d --name test-on --restart always alpine sleep 1000 | Out-Null

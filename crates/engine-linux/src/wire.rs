@@ -51,7 +51,7 @@ pub enum Want {
     /// A file, to change it.
     Change(String),
     /// To change a directory: whose it is and its time.
-    ChangeDirectory(String, Option<Owner>, Option<i64>),
+    ChangeOther(String, u32, Option<Owner>, Option<i64>),
     /// To be told what changes under a directory. The line is only for that from then on.
     Watch(String),
     /// An echo of the network: to whom, for how many hops, and what to say.
