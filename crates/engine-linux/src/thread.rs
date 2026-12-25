@@ -691,7 +691,12 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
         return EXCEPTION_CONTINUE_SEARCH;
     };
     let code = record.ExceptionCode;
-    let stopped = code == EXCEPTION_BREAKPOINT && context.Rip == stop as *const () as u64;
+    // The supervisor may also stop a thread when it already had an exception, of which Windows was
+    // about to tell. Then it comes with the registers changed. For a breakpoint it takes one from
+    // the address, as the processor leaves the one that follows.
+    let stop = stop as *const () as u64;
+    let is_break = code == EXCEPTION_BREAKPOINT;
+    let stopped = context.Rip == stop || is_break && context.Rip == stop - 1;
     if code == EXCEPTION_BREAKPOINT
         && let Some(detour) = rewrite::trap(context.Rip)
     {
@@ -720,6 +725,11 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     };
     let info = if stopped {
         [state.words[RIP], state.words[RSP]] = block.stopped;
+        let at = record.ExceptionAddress as u64;
+        if at != stop {
+            // It is done again when the program goes on, and so is its exception.
+            state.words[RIP] = at;
+        }
         None
     } else {
         let (signal, kind) = match code {
