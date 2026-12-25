@@ -18,6 +18,7 @@ use std::io::Error;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, IntoRawHandle};
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
@@ -389,27 +390,48 @@ impl Jail {
         /// Windows chooses where it puts its own, and one time in eight it is where programs may
         /// want something, or in four with graphics cards.
         const TRIES: u32 = 40;
+        /// How long the last one may still count for the job, which may only have one.
+        const LEAVING: Duration = Duration::from_secs(5);
+        let mut left = None;
         for _ in 0..TRIES {
-            if let Some(prisoner) = self.try_start(arguments)? {
+            let made = loop {
+                match self.try_start(arguments) {
+                    // `ERROR_NOT_ENOUGH_QUOTA`
+                    Err((_, 1816)) if left.is_some_and(|l: Instant| l.elapsed() < LEAVING) => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    other => break other,
+                }
+            };
+            if let Some(prisoner) = made.map_err(|e| e.0)? {
                 return Ok(prisoner);
             }
+            left = Some(Instant::now());
         }
         Err("the addresses that programs want are taken".into())
     }
 
-    /// Returns nothing if Windows has put something where it cannot be.
-    fn try_start(&self, arguments: &[&str]) -> Result<Option<Prisoner>, String> {
+    /// Returns nothing if Windows has put something where it cannot be. With an error goes the
+    /// number that Windows gives to it, or 0.
+    fn try_start(&self, arguments: &[&str]) -> Result<Option<Prisoner>, (String, i32)> {
         let mut line = wide(format!("silobox {}", arguments.join(" ")));
         let (jobs, no_children) = ([self.job], [1_u32]);
-        let mut attributes = Attributes::new(3)?;
+        let failed = |error| (error, 0);
+        let mut attributes = Attributes::new(3).map_err(failed)?;
         // SAFETY: all of them outlive the list.
         unsafe {
-            attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &self.handles)?;
-            attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+            attributes
+                .set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &self.handles)
+                .map_err(failed)?;
+            attributes
+                .set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)
+                .map_err(failed)?;
             if !self.supervises {
                 // It cannot start others. With this Windows does not let the supervisor open the
                 // ones of the programs, so its job is what says it.
-                attributes.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &no_children)?;
+                attributes
+                    .set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &no_children)
+                    .map_err(failed)?;
             }
         }
         let mut startup = STARTUPINFOEXW::default();
@@ -443,13 +465,13 @@ impl Jail {
             )
         };
         if started == 0 {
-            return Err(failure("a process cannot be started"));
+            let number = Error::last_os_error().raw_os_error();
+            return Err((failure("a process cannot be started"), number.unwrap_or(0)));
         }
         let prisoner = Prisoner(Owned(made.hProcess));
         let thread = Owned(made.hThread);
         if !memory::reserve_early(prisoner.0.0, self.graphics) {
             prisoner.kill();
-            // It counts for the job until then, which may only have one.
             prisoner.wait();
             return Ok(None);
         }
@@ -460,7 +482,7 @@ impl Jail {
         if !ready {
             let error = failure("a process cannot be prepared");
             prisoner.kill();
-            return Err(error);
+            return Err((error, 0));
         }
         // SAFETY: as above.
         unsafe { ResumeThread(thread.0) };
