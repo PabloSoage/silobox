@@ -267,6 +267,19 @@ fn take(process: HANDLE, range: &Range<u64>) -> bool {
     .is_null()
 }
 
+/// Adds a range to others, as one with those that touch it: what is put there may be over several,
+/// and a child has to be able to have it too.
+fn add_touching(all: &mut Vec<Range<u64>>, mut new: Range<u64>) {
+    all.retain(|old| {
+        let touches = old.end == new.start || old.start == new.end;
+        if touches {
+            new = old.start.min(new.start)..old.end.max(new.end);
+        }
+        !touches
+    });
+    all.push(new);
+}
+
 /// Reserves the addresses for graphics cards in a process that has not started. Returns whether
 /// they were free.
 pub fn reserve_for_cards(process: HANDLE) -> bool {
@@ -824,7 +837,7 @@ impl Memory {
         for gap in gaps {
             if !gap.is_empty() && take(own_process(), &gap) {
                 self.pieces.insert(gap.start, (gap.end, Kind::Hole));
-                self.more.push(gap);
+                add_touching(&mut self.more, gap);
             }
         }
     }
