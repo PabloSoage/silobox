@@ -209,6 +209,11 @@ impl Codes {
         format!("{VERSION}-{block}-{pointer}-{scratch}")
     }
 
+    /// Whether a mark is of another silobox, which made code in another way.
+    pub fn is_other(mark: &str) -> bool {
+        mark.split('-').next() != Some(VERSION.to_string().as_str())
+    }
+
     /// Takes the code that other containers have left for the layer that starts at `start`.
     pub fn load(&mut self, start: u64, path: &Path) -> Option<()> {
         let (items, all) = crate::pack::open(path).ok()?;

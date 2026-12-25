@@ -275,7 +275,12 @@ impl Snapshot {
                     commit(range, Rights::WRITE)?;
                 }
                 Part::Piece(..) => part.copy(me)?,
-                _ => {}
+                Part::View { changed, own, .. } => {
+                    for range in changed {
+                        set_rights(range, Rights::WRITE, *own)?;
+                    }
+                }
+                Part::Private { .. } => {}
             }
             for range in part.contents() {
                 // SAFETY: the snapshot has them, one after another, and there is memory for them.
@@ -360,6 +365,7 @@ impl Part {
                     if rights.0 & 1 == 0 {
                         set_rights(part, Rights(1), *own)?;
                     }
+                    set_rights_in(process, part, Rights::WRITE, *own)?;
                     write_to(process, part.start, bytes_at(part))?;
                     if rights.0 & 1 == 0 {
                         set_rights(part, *rights, *own)?;
@@ -503,11 +509,11 @@ impl View {
         }
     }
 
-    /// Puts it in a hole. All rights are given, and the first change to a page of its own makes a
-    /// copy.
+    /// Puts it in a hole. If its changes are its own, it can only be read and run at first: Windows
+    /// wants memory for all that could be changed. Otherwise all rights are given.
     fn map(&self, process: HANDLE, range: &Range<u64>) -> Result<(), Errno> {
         let rights = if self.own {
-            PAGE_EXECUTE_WRITECOPY
+            PAGE_EXECUTE_READ
         } else {
             PAGE_EXECUTE_READWRITE
         };
@@ -825,12 +831,14 @@ impl Memory {
                     // Windows only takes away all of it, so the sides have to be put again.
                     let mut saved = Vec::new();
                     for side in sides.iter().filter(|s| !s.is_empty()) {
+                        let mut written = Vec::new();
                         for changed in view.changes(side) {
-                            let rights = self.rights_at(changed.start);
-                            if rights == Rights::NONE {
-                                set_rights(&changed, Rights(1), view.own)?;
-                            }
-                            saved.push((changed.start, bytes_at(&changed).to_vec()));
+                            add_written(&changed, &mut written);
+                        }
+                        for part in written {
+                            set_rights(&part, Rights(1), view.own)?;
+                            let bytes = bytes_at(&part).to_vec();
+                            saved.push((part, bytes));
                         }
                     }
                     leave(me, &piece)?;
@@ -840,8 +848,9 @@ impl Memory {
                     for side in sides.iter().filter(|s| !s.is_empty()) {
                         view.part(piece.start, side).map(me, side)?;
                     }
-                    for (at, bytes) in saved {
-                        write_to(me, at, &bytes)?;
+                    for (part, bytes) in saved {
+                        set_rights(&part, Rights::WRITE, view.own)?;
+                        write_to(me, part.start, &bytes)?;
                     }
                     for side in sides.iter().filter(|s| !s.is_empty()) {
                         for (at, region) in self.overlapping(side) {
@@ -880,6 +889,9 @@ impl Memory {
             Some(stamp) if rights.executes() => (pages.offset() + offset, size as usize, stamp),
             _ => {
                 let start = self.map_view(at, size, pages, offset, true)?;
+                if rights == Rights::NONE {
+                    self.set_rights(&(start..start + size), rights)?;
+                }
                 self.protect(start..start + size, rights, codes)?;
                 return Ok(start);
             }
@@ -913,6 +925,7 @@ impl Memory {
         self.map_view(Some(start), size, pages, offset, true)?;
         let range = start..start + size;
         self.check(&range)?;
+        self.set_rights(&range, Rights(7))?;
         // SAFETY: just put there, and all rights are given.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, size as usize) };
         let mut detours = (start, Vec::new());
@@ -966,12 +979,6 @@ impl Memory {
             (region.rights, region.kind) = (rights, kind);
         }
         Ok(())
-    }
-
-    fn rights_at(&self, address: u64) -> Rights {
-        self.overlapping(&(address..address + 1))
-            .next()
-            .map_or(Rights::NONE, |r| r.1.rights)
     }
 
     /// Takes back what a program had in `range`, and leaves it ready to be used again.
@@ -1075,8 +1082,8 @@ impl Memory {
             start,
             Region {
                 end: range.end,
-                // As `View::map` leaves it.
-                rights: Rights(7),
+                // As `View::map` leaves it. If they are its own, whoever calls this has to say.
+                rights: if own { Rights::NONE } else { Rights(7) },
                 kind,
             },
         );
@@ -1178,7 +1185,7 @@ impl Memory {
         self.unmap(range.clone())?;
         self.fill_holes(&range)?;
         if rights != Rights::NONE {
-            self.commit(&range, rights)?;
+            self.commit(&range, rights, true)?;
         }
         self.regions.insert(
             start,
@@ -1214,7 +1221,7 @@ impl Memory {
             for (piece, _) in self.pieces_in(&part) {
                 decommit(&(piece.start.max(part.start)..piece.end.min(part.end)))?;
             }
-            self.commit(&part, region.rights)?;
+            self.commit(&part, region.rights, true)?;
         }
         Ok(())
     }
@@ -1393,10 +1400,11 @@ impl Memory {
             if region.rights == rights {
                 continue;
             }
-            // Memory never used until now may have no pages behind it.
-            self.commit(&part, Rights::WRITE)?;
             let is_new = !region.rights.executes() || region.kind == Contents::File;
-            if rights.executes() && is_new && region.kind != Contents::Shared {
+            let is_code = rights.executes() && is_new && region.kind != Contents::Shared;
+            // Memory never used until now may have no pages behind it.
+            self.commit(&part, Rights::WRITE, is_code)?;
+            if is_code {
                 self.make_runnable(&part, part.start - range.start, codes)?;
             }
             self.set_rights(&part, rights)?;
@@ -1413,13 +1421,15 @@ impl Memory {
         Ok(())
     }
 
-    /// Makes sure that there is memory in `range`, all of which is of the program.
-    fn commit(&mut self, range: &Range<u64>, rights: Rights) -> Result<(), Errno> {
+    /// Makes sure that there is memory in `range`, all of which is of the program. Files are
+    /// always there, and with `files` they get the rights too.
+    fn commit(&mut self, range: &Range<u64>, rights: Rights, files: bool) -> Result<(), Errno> {
         for (piece, kind) in self.pieces_in(range) {
             let part = piece.start.max(range.start)..piece.end.min(range.end);
             match kind {
                 Kind::Private => commit(&part, rights)?,
-                Kind::View(view) => set_rights(&part, rights, view.own)?,
+                Kind::View(view) if files => set_rights(&part, rights, view.own)?,
+                Kind::View(_) => {}
                 Kind::Hole => return Err(Errno::NOMEM),
             }
         }

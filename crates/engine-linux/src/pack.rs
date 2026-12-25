@@ -327,7 +327,7 @@ fn layers() -> MutexGuard<'static, Vec<(PathBuf, Range<u64>)>> {
 }
 
 /// The files with code for a layer that this Windows and this silobox can use, and the start of
-/// the name of a new one.
+/// the name of a new one. Takes away those of other versions of silobox.
 fn codes_of(layer: &Path) -> (Vec<PathBuf>, String) {
     let name = layer.file_name().unwrap_or_default().to_string_lossy();
     let start = format!("{name}.code-{}-", Codes::mark());
@@ -336,6 +336,13 @@ fn codes_of(layer: &Path) -> (Vec<PathBuf>, String) {
         .into_iter()
         .flatten()
         .flatten()
+        .inspect(|e| {
+            let found = e.file_name().to_string_lossy().into_owned();
+            let mark = found.strip_prefix(&format!("{name}.code-"));
+            if mark.is_some_and(Codes::is_other) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        })
         .filter(|e| e.file_name().to_string_lossy().starts_with(&start))
         .map(|e| e.path())
         .filter(|p| p.extension().is_none_or(|e| e != "new"))
