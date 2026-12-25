@@ -4,38 +4,52 @@ Containers on Windows without a virtual machine: no Hyper-V, no WSL, no backgrou
 One program with a command line that will feel familiar to a Docker user.
 
 ```powershell
+silobox run --rm alpine echo hello
+silobox run -d --name web -p 8080:80 nginx
 silobox run --rm nanoserver:ltsc2025 cmd /c echo hello
-silobox run -d --name web -p 8080:80 mcr.microsoft.com/windows/servercore/iis:windowsservercore-ltsc2025
 silobox build -t my-app .
 silobox compose up -d
 ```
 
-> **Early work.** Only Windows images run today; Linux images are the next engine. silobox has been
-> tried on one Windows 11 PC and on Windows Server 2025, also with Hyper-V, the virtual machine
-> platform and WSL all turned off ([how](.github/workflows/without-hyper-v.yml)).
+> **Early work.** silobox has been tried on one Windows 11 PC and on Windows Server 2025. Windows
+> images also with Hyper-V, the virtual machine platform and WSL all turned off
+> ([how](.github/workflows/without-hyper-v.yml)).
 
 ## What works
+
+It runs two kinds of images, side by side:
+
+- **Linux images** (x86-64), without being an administrator or turning anything on. Tried with Alpine,
+  Debian, nginx, PostgreSQL, MariaDB, Redis, Java, Python, Node.js and Go
+  ([test](tests/linux.ps1)).
+- **Windows images**, for which Windows asks for an administrator and its `Containers` feature.
 
 - **Images**: `pull`, `push`, `tag`, `images`, `rmi`, with downloads that resume; `login` for private
   registries, with the password kept by Windows; `save` and `load` for files that Docker reads too.
 - **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `ps`,
   `logs`, `exec`, `stop`, `start`, `restart`, `wait`, `rm`, `inspect`, `stats`; restart policies,
   health checks, memory and CPU limits.
-- **Network**: NAT with published ports, or none at all. `capture` saves the IPv4 packets of a
-  container, or of the computer, in a file for Wireshark, with no driver to install.
+- **Network**: published ports, TCP and UDP, or no network at all. `capture` saves the IPv4 packets
+  of a Windows container, or of the computer, in a file for Wireshark, with no driver to install.
 - **Files**: shared folders and volumes, also read-only.
-- **Graphics cards**: `--gpus all`. CUDA has been tried in Server Core with two NVIDIA cards, using
+- **Graphics cards**: `--gpus all`, for Windows images. CUDA has been tried in Server Core with two NVIDIA cards, using
   the driver of the computer; the image needs none. It does not work in Nano Server.
-- **`build`**: Dockerfiles with stages, cache, `.dockerignore`, `ARG`, `SHELL` and `HEALTHCHECK`.
+- **`build`**: Dockerfiles with stages, cache, `.dockerignore`, `ARG`, `SHELL` and `HEALTHCHECK`. For
+  Linux images also `RUN --mount`, here-documents, `ONBUILD`, `ADD` of addresses and `.tar.gz`, and
+  `FROM scratch`.
 - **`compose`**: services that find each other by name, dependencies with conditions, volumes and
   builds. What a file asks for and silobox cannot do is refused, or reported and left out.
 
-Not there yet: choosing one graphics card, and starting containers with Windows.
+Not there yet: graphics cards and `capture` for Linux images, UDP between Linux containers, choosing
+one graphics card, and starting containers with Windows.
 
 ## Install
 
-You need 64-bit Windows 11 or Windows Server, and administrator rights: Windows only lets
-administrators create containers.
+You need 64-bit Windows 11 or Windows Server. Get `silobox.exe` from the
+[releases](https://github.com/PabloSoage/silobox/releases), or build it with Rust 1.89 or later:
+`cargo build --release`. That is all for Linux images.
+
+For Windows images, which only administrators can run:
 
 1. Turn on the `Containers` feature, from an administrator terminal. Windows may ask to restart.
 
@@ -43,9 +57,7 @@ administrators create containers.
    dism.exe /Online /Enable-Feature /FeatureName:Containers /All
    ```
 
-2. Get `silobox.exe` from the [releases](https://github.com/PabloSoage/silobox/releases), or build it
-   with Rust 1.89 or later: `cargo build --release`.
-3. Check that all is well. This changes nothing, and returns 0 when nothing is missing:
+2. Check that all is well. This changes nothing, and returns 0 when nothing is missing:
 
    ```powershell
    silobox doctor
@@ -58,19 +70,25 @@ options. Some things differ from Docker:
 
 - **There is no service.** Each container in the background is looked after by a small hidden
   `silobox` process. After Windows restarts, containers stay stopped until `silobox start`.
-- **The image must match your Windows.** They share the kernel, so silobox picks the variant for your
+- **Linux or Windows.** If an image exists for both, silobox takes the Linux one, unless told
+  `--platform windows`.
+- **What a Linux container changes in its files** is saved when it ends. If its `silobox` process is
+  killed, those changes are lost; volumes and folders are not.
+- **Windows images must match your Windows.** They share the kernel, so silobox picks the variant for your
   version, and an image for a newer Windows does not run.
 - **Shared folders and users.** Images such as Nano Server run as `ContainerUser`, who cannot open
   folders that belong only to you. Use `-u ContainerAdministrator`, or allow it on the folder.
   Volumes have no such problem.
 - **In `-v`, a bare name is a volume** and a folder needs a path: `-v data:C:\data`,
   `-v .\code:C:\src:ro`.
-- **Published ports** open on every address of the computer.
+- **Published ports** open on every address of the computer. For Linux images, `-p 127.0.0.1:8080:80`
+  opens one only there.
 - **`--cpus` is approximate** below one processor: Windows may give less than what is asked.
-- **`COPY` does not follow links**, and `ADD` neither downloads nor unpacks.
+- **In Windows images, `COPY` does not follow links**, and `ADD` neither downloads nor unpacks.
 
-Everything is kept in `%ProgramData%\silobox`. `silobox prune` frees what no image needs. The network
-is called `silobox` and lasts until Windows restarts. With `SILOBOX_TIMINGS` set, silobox prints how
+Linux images and containers are kept in `%LOCALAPPDATA%\silobox`, and Windows ones in
+`%ProgramData%\silobox`. `silobox prune` frees what no image needs. The network
+of Windows containers is called `silobox` and lasts until Windows restarts. With `SILOBOX_TIMINGS` set, silobox prints how
 many milliseconds each step takes.
 
 ## Speed
@@ -85,6 +103,12 @@ running `cmd /c exit 0` and getting the prompt back takes 0.6 s without network 
 Containers share the kernel with Windows, so they are not a boundary as strong as a virtual machine.
 Do not run hostile code in them.
 
+The programs of a Linux container run in processes that Windows does not let open any file, registry
+key, network connection or program of the computer: they have a restricted token of an application
+container, the lowest integrity and no privileges. All they can use is what silobox does for them. But
+they share memory with the `silobox` process that serves them, which runs as you. A program written to
+attack silobox could try to go through it.
+
 ## How it works
 
 One front end (images, layers, command line) over engines:
@@ -92,7 +116,7 @@ One front end (images, layers, command line) over engines:
 | Engine | Runs | How | State |
 |---|---|---|---|
 | `windows` | Windows images | process isolation in the Windows kernel, through the Host Compute Service, as Docker does | works |
-| `linux` | Linux x86-64 images | the program's code runs directly on the CPU in a Windows process; its system calls are served by silobox | next |
+| `linux` | Linux x86-64 images | the program's code runs directly on the CPU in a Windows process; its system calls are served by silobox | works |
 
 The aims, in order: speed, measured against Docker on native Ubuntu on the same machine; access to
 hardware; and compatibility with OCI images and the Docker command line.

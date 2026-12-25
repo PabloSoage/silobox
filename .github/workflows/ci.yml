@@ -1,5 +1,5 @@
-# Format, lints and tests on every push to main and every pull request. No container runs
-# here: tests that need HCS will say that they were skipped.
+# Format, lints and tests on every push to main and every pull request, and real Linux
+# images. Tests that need HCS will say that they were skipped.
 name: CI
 
 on:
@@ -32,3 +32,8 @@ jobs:
           echo "SILOBOX_ALPINE=$(cygpath -w "$PWD/$file")" >> "$GITHUB_ENV"
       - name: Tests
         run: cargo test --workspace --locked
+      - name: Linux images
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          tests\linux.ps1

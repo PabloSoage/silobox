@@ -1,0 +1,87 @@
+# Runs real Linux images, which it downloads. It needs no administrator, and leaves nothing but
+# the images: tests\linux.ps1 [path of silobox.exe]
+param([string]$Silobox = "$PSScriptRoot\..\target\release\silobox.exe")
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+$program = (Resolve-Path $Silobox).Path
+$folder = Join-Path ([IO.Path]::GetTempPath()) "silobox-test-$PID"
+New-Item -ItemType Directory $folder | Out-Null
+$failed = 0
+function Test($name, $expected, $answer) {
+    $good = "$answer" -match $expected
+    if (!$good) { $script:failed++ }
+    "$($good ? 'ok   ' : 'FAIL ') $name$($good ? '' : ": $answer")"
+}
+function Wait-For($expected, $ask) {
+    foreach ($i in 1..100) {
+        $answer = "$(& $ask)"
+        if ($answer -match $expected) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    $answer
+}
+function sb { & $program @args 2>&1 }
+
+try {
+    foreach ($image in 'alpine', 'nginx:alpine', 'golang:1-alpine', 'postgres:17-alpine') {
+        sb pull $image | Out-Null
+        Test "pull $image" '^0$' $LASTEXITCODE
+    }
+    Test 'run' '^Linux 0$' (sb run --rm alpine sh -c 'echo $(uname) $(id -u)')
+    sb run --rm alpine sh -c 'exit 7' | Out-Null
+    Test 'exit code' '^7$' $LASTEXITCODE
+    Test 'input' '^3$' ('a', 'b', 'c' | & $program run --rm -i alpine wc -l)
+    Test 'memory' '^67108864$' (sb run --rm -m 64m alpine cat /sys/fs/cgroup/memory.max)
+    Test 'no network' 'unreachable' (sb run --rm --network none alpine wget -T 2 http://1.1.1.1)
+    Test 'packages' 'curl \d' (sb run --rm alpine sh -c 'apk add -q curl && curl --version')
+
+    sb run -d --name test-web -p 127.0.0.1:18080:80 nginx:alpine | Out-Null
+    $get = { curl.exe -s -m 2 http://127.0.0.1:18080/ }
+    Test 'published port' 'Welcome to nginx' (Wait-For 'Welcome' $get)
+    Test 'exec' 'nginx' (sb exec test-web cat /etc/hostname /proc/1/cmdline)
+    Test 'logs' 'start worker process' (sb logs test-web)
+    sb rm -f test-web | Out-Null
+
+    New-Item -ItemType Directory "$folder\shared" | Out-Null
+    sb run --rm -v "$folder\shared:/data" alpine sh -c 'echo kept > /data/file' | Out-Null
+    Test 'folder' '^kept$' (Get-Content "$folder\shared\file")
+
+    Set-Content "$folder\app.go" 'package main; import "fmt"; func main() { fmt.Println("built") }'
+    Set-Content "$folder\Dockerfile" @(
+        'FROM golang:1-alpine AS build'
+        'COPY app.go /app.go'
+        'RUN --mount=type=cache,target=/root/.cache CGO_ENABLED=0 go build -o /app /app.go'
+        'FROM scratch'
+        'COPY --from=build /app /app'
+        'ENTRYPOINT ["/app"]')
+    $log = sb build -t silobox-test $folder
+    Test 'build' '^0$' $LASTEXITCODE
+    Test 'what was built' '^built$' (sb run --rm silobox-test)
+    if ($failed) { $log }
+    sb rmi silobox-test | Out-Null
+
+    Set-Content "$folder\compose.yaml" @(
+        'name: silobox-test'
+        'services:'
+        '  db:'
+        '    image: postgres:17-alpine'
+        '    environment: {POSTGRES_PASSWORD: x}'
+        '    healthcheck: {test: pg_isready -U postgres, interval: 1s, retries: 60}'
+        '    volumes: ["data:/var/lib/postgresql/data"]'
+        '  client:'
+        '    image: postgres:17-alpine'
+        '    environment: {PGPASSWORD: x}'
+        '    command: sh -c "psql -h db -U postgres -Atc ''select 6*7'' && sleep 1000"'
+        '    depends_on: {db: {condition: service_healthy}}'
+        'volumes: {data: {}}')
+    $log = sb compose -f "$folder\compose.yaml" up -d
+    $logs = { sb compose -f "$folder\compose.yaml" logs client }
+    Test 'compose' '42' (Wait-For '42' $logs)
+    if ($failed) { $log }
+    sb compose -f "$folder\compose.yaml" down -v | Out-Null
+    Test 'nothing is left' '^$' (sb ps -a -q)
+} finally {
+    Remove-Item -Recurse -Force $folder
+}
+"$failed failed"
+exit $failed

@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::ptr::null_mut;
 
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,10 @@ pub enum Protocol {
 /// A port of the host that leads to one of the container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Port {
+    /// The only address of the host where it is, if not all of them. Windows cannot do that for
+    /// its containers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<IpAddr>,
     /// Port of the host.
     pub host: u16,
     /// Port of the container.
@@ -59,6 +63,11 @@ impl std::fmt::Display for Port {
             Protocol::Tcp => "tcp",
             Protocol::Udp => "udp",
         };
+        match self.address {
+            Some(IpAddr::V6(address)) => write!(f, "[{address}]:")?,
+            Some(address) => write!(f, "{address}:")?,
+            None => {}
+        }
         write!(f, "{}:{}/{protocol}", self.host, self.container)
     }
 }
@@ -293,12 +302,21 @@ impl Connection {
             "RequestType": "Add",
             "Settings": {"EndpointId": format_guid(&self.id)},
         });
-        // SAFETY: the namespace is open, the text NUL-terminated and `record` valid.
-        call("HcnModifyNamespace", |record| unsafe {
-            HcnModifyNamespace(namespace.0, wide(request.to_string()).as_ptr(), record)
-        })
-        .map_err(|(_, e)| e)?;
-        Ok(())
+        let request = wide(request.to_string());
+        // While the service is still deleting the connection of another container, it may not find
+        // one that has just been made.
+        let mut left = 20;
+        loop {
+            // SAFETY: the namespace is open, the text NUL-terminated and `record` valid.
+            let added = call("HcnModifyNamespace", |record| unsafe {
+                HcnModifyNamespace(namespace.0, request.as_ptr(), record)
+            });
+            match added {
+                Err((NOT_FOUND, _)) if left > 0 => left -= 1,
+                other => return other.map_err(|(_, e)| e),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 
     /// Its address in the network.
@@ -481,6 +499,7 @@ mod tests {
     #[test]
     fn ports_are_published() {
         let port = Port {
+            address: None,
             host: 8080,
             container: 80,
             protocol: Protocol::Udp,

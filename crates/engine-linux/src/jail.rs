@@ -1,0 +1,615 @@
+//! Processes that can do nothing in Windows but use what this engine gives them.
+//!
+//! The processes that run programs have a token whose restricting identifier was made up for
+//! their container. Windows only lets them open what names it, which are the other processes of
+//! the same container: no files, no registry, no other programs. Windows does not look at that
+//! for the network, so the token is also one of an application container without capabilities,
+//! which the firewall does not let out. It needs no profile, so nothing is written in the
+//! registry. They also have the lowest integrity, no privileges, no console, and only the handles
+//! in a list.
+//!
+//! Not even the libraries of Windows can be loaded that way, so their first thread starts with
+//! more rights, and [`lock`] takes them away before any program runs.
+
+use std::io::Error;
+use std::os::windows::ffi::OsStrExt;
+use std::ptr::{null, null_mut};
+
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DuplicateHandle, GetHandleInformation, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    ConvertStringSidToSidW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+};
+use windows_sys::Win32::Security::{
+    CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, GetSecurityDescriptorDacl,
+    GetTokenInformation, PSID, RevertToSelf, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
+    SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ALL_ACCESS,
+    TOKEN_DEFAULT_DACL, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TOKEN_USER, TokenDefaultDacl,
+    TokenGroups, TokenImpersonation, TokenIntegrityLevel, TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, FILE_TYPE_CHAR, GetFileType};
+use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
+use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
+use windows_sys::Win32::System::Threading::{
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DETACHED_PROCESS,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    OpenProcessToken, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_BASIC_INFORMATION,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetThreadToken,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+};
+
+/// What `GetTokenInformation` tells about a group that only serves to deny.
+const DENY_ONLY: u32 = 0x10;
+const IS_INTEGRITY: u32 = 0x20;
+/// Nothing can be lower.
+const UNTRUSTED: &str = "S-1-16-0";
+
+windows_link::link!("ntdll.dll" "system" fn NtCreateLowBoxToken(
+    token: *mut HANDLE,
+    from: HANDLE,
+    access: u32,
+    attributes: *const OBJECT_ATTRIBUTES,
+    package: PSID,
+    capabilities: u32,
+    capability: *const SID_AND_ATTRIBUTES,
+    handles: u32,
+    handle: *const HANDLE
+) -> i32);
+
+fn failure(what: &str) -> String {
+    format!("{what}: {}", Error::last_os_error())
+}
+
+fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    text.as_ref().encode_wide().chain([0]).collect()
+}
+
+/// Something that Windows allocated.
+struct Local(*mut std::ffi::c_void);
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        // SAFETY: Windows gave it to whoever made this value.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// A handle that is closed at the end.
+struct Owned(HANDLE);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: only this value has it.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn sid(text: &str) -> Result<Local, String> {
+    let mut sid: PSID = null_mut();
+    // SAFETY: the text ends in zero, and the pointer can be written.
+    if unsafe { ConvertStringSidToSidW(wide(text).as_ptr(), &mut sid) } == 0 {
+        return Err(failure("an identifier cannot be made"));
+    }
+    Ok(Local(sid))
+}
+
+/// What a token says about something, aligned for any of the structures.
+fn ask(token: HANDLE, what: i32) -> Result<Vec<u64>, String> {
+    let mut size = 0;
+    // SAFETY: the first call only tells the size, and the second has it.
+    unsafe {
+        GetTokenInformation(token, what, null_mut(), 0, &mut size);
+        let mut out = vec![0_u64; (size as usize).div_ceil(8).max(1)];
+        if GetTokenInformation(token, what, out.as_mut_ptr().cast(), size, &mut size) == 0 {
+            return Err(failure("who runs this is not known"));
+        }
+        Ok(out)
+    }
+}
+
+fn set_integrity(token: HANDLE) -> Result<(), String> {
+    let sid = sid(UNTRUSTED)?;
+    let label = TOKEN_MANDATORY_LABEL {
+        Label: SID_AND_ATTRIBUTES {
+            Sid: sid.0,
+            Attributes: IS_INTEGRITY,
+        },
+    };
+    let size = size_of_val(&label) as u32;
+    // SAFETY: the structure is the one of this class.
+    let set =
+        unsafe { SetTokenInformation(token, TokenIntegrityLevel, (&raw const label).cast(), size) };
+    if set == 0 {
+        return Err(failure("the integrity cannot be lowered"));
+    }
+    Ok(())
+}
+
+/// How the processes of a container are made.
+pub struct Jail {
+    /// The one that they keep.
+    token: Owned,
+    /// The one of the first thread, until [`lock`].
+    first: Owned,
+    /// Who may use them.
+    descriptor: Local,
+    job: HANDLE,
+    handles: Vec<HANDLE>,
+    errors: Option<Owned>,
+    program: Vec<u16>,
+    environment: Vec<u16>,
+    directory: Vec<u16>,
+}
+
+impl Jail {
+    /// For processes that belong to `job` and have `handles`.
+    pub fn new(job: HANDLE, mut handles: Vec<HANDLE>) -> Result<Self, String> {
+        let mut own = null_mut();
+        // SAFETY: the pointer can be written.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own) } == 0 {
+            return Err(failure("the token cannot be read"));
+        }
+        let own = Owned(own);
+        let user = ask(own.0, TokenUser)?;
+        let groups = ask(own.0, TokenGroups)?;
+        // SAFETY: that is what Windows wrote in them, and they outlive what is taken from them.
+        let (user, groups) = unsafe {
+            let user = &*user.as_ptr().cast::<TOKEN_USER>();
+            let groups = groups.as_ptr().cast::<TOKEN_GROUPS>();
+            let first = (&raw const (*groups).Groups).cast::<SID_AND_ATTRIBUTES>();
+            let groups = std::slice::from_raw_parts(first, (*groups).GroupCount as usize);
+            (user.User, groups)
+        };
+
+        let mut random = [0_u32; 7];
+        // SAFETY: that is the size of the buffer.
+        let status = unsafe {
+            BCryptGenRandom(
+                null_mut(),
+                random.as_mut_ptr().cast(),
+                size_of_val(&random) as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err("no random numbers".into());
+        }
+        let numbers = random.map(|n| n.to_string()).join("-");
+        let own_name = format!("S-1-9-{numbers}");
+        let only = sid(&own_name)?;
+        // The identifiers of application containers have this start and this length.
+        let package_name = format!("S-1-15-2-{numbers}");
+        let package = sid(&package_name)?;
+
+        let mut text = null_mut();
+        // SAFETY: the identifier is valid, and the text is copied before it is freed.
+        let user_name = unsafe {
+            if ConvertSidToStringSidW(user.Sid, &mut text) == 0 {
+                return Err(failure("who runs this is not known"));
+            }
+            let text = Local(text.cast());
+            let start = text.0.cast::<u16>();
+            let length = (0..).take_while(|&i| *start.add(i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(start, length))
+        };
+        let access = format!(
+            "D:(A;;GA;;;SY)(A;;GA;;;{user_name})(A;;GA;;;{own_name})\
+             (A;;GA;;;{package_name})S:(ML;;NW;;;{UNTRUSTED})"
+        );
+        let mut descriptor = null_mut();
+        // SAFETY: the text ends in zero, and the pointer can be written.
+        let made = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide(access).as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        };
+        if made == 0 {
+            return Err(failure("the rights of the processes cannot be made"));
+        }
+        let descriptor = Local(descriptor);
+
+        let entry = |sid| SID_AND_ATTRIBUTES {
+            Sid: sid,
+            Attributes: 0,
+        };
+        let token = confine(&restrict(own.0, &[entry(only.0)])?, &package)?;
+        // The same rights as this process. Without a list, Windows would not let a restricted
+        // process use it.
+        let mut same = vec![entry(user.Sid), entry(only.0)];
+        let useful = groups
+            .iter()
+            .filter(|g| g.Attributes & (DENY_ONLY | IS_INTEGRITY) == 0);
+        same.extend(useful.map(|g| entry(g.Sid)));
+        let wider = confine(&restrict(own.0, &same)?, &package)?;
+        let mut first = null_mut();
+        // SAFETY: the token is valid and the pointer can be written.
+        let copied = unsafe {
+            DuplicateTokenEx(
+                wider.0,
+                TOKEN_ALL_ACCESS,
+                null(),
+                SecurityImpersonation,
+                TokenImpersonation,
+                &mut first,
+            )
+        };
+        if copied == 0 {
+            return Err(failure("the token cannot be copied"));
+        }
+        let first = Owned(first);
+
+        // For what they make, as threads.
+        let (mut present, mut list, mut default) = (0, null_mut(), 0);
+        // SAFETY: the descriptor is valid and outlives the list, which Windows copies.
+        let set = unsafe {
+            GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut list, &mut default) != 0 && {
+                let list = TOKEN_DEFAULT_DACL { DefaultDacl: list };
+                let size = size_of_val(&list) as u32;
+                let list = (&raw const list).cast();
+                SetTokenInformation(token.0, TokenDefaultDacl, list, size) != 0
+                    && SetTokenInformation(first.0, TokenDefaultDacl, list, size) != 0
+            }
+        };
+        if !set {
+            return Err(failure("the rights of the processes cannot be set"));
+        }
+
+        let errors = errors();
+        handles.extend(errors.iter().map(|e| e.0));
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        // Nothing else of this environment is any of their business.
+        let mut environment = Vec::new();
+        for name in ["SystemRoot", "SILOBOX_TRACE"] {
+            if let Some(value) = std::env::var_os(name) {
+                environment.extend(name.encode_utf16().chain([u16::from(b'=')]));
+                environment.extend(wide(value));
+            }
+        }
+        environment.extend([0, 0]);
+        let program = std::env::current_exe().map_err(|e| e.to_string())?;
+        Ok(Self {
+            token,
+            first,
+            descriptor,
+            job,
+            handles,
+            errors,
+            program: wide(program),
+            environment,
+            directory: wide(root),
+        })
+    }
+
+    /// Starts one with these arguments, which have to be simple words.
+    pub fn start(&self, arguments: &[&str]) -> Result<Prisoner, String> {
+        let mut line = wide(format!("silobox {}", arguments.join(" ")));
+        let (jobs, no_children) = ([self.job], [1_u32]);
+        let mut attributes = Attributes::new(3)?;
+        // SAFETY: all of them outlive the list.
+        unsafe {
+            attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &self.handles)?;
+            attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+            // It cannot start others.
+            attributes.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &no_children)?;
+        }
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdError = self.errors.as_ref().map_or(null_mut(), |e| e.0);
+        startup.lpAttributeList = attributes.list();
+        let rights = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.descriptor.0,
+            bInheritHandle: 0,
+        };
+        let mut made = PROCESS_INFORMATION::default();
+        // SAFETY: all the texts end in zero, the line can be written, and the structures last.
+        let started = unsafe {
+            CreateProcessAsUserW(
+                self.token.0,
+                self.program.as_ptr(),
+                line.as_mut_ptr(),
+                &rights,
+                &rights,
+                1,
+                CREATE_SUSPENDED
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | DETACHED_PROCESS
+                    | EXTENDED_STARTUPINFO_PRESENT,
+                self.environment.as_ptr().cast(),
+                self.directory.as_ptr(),
+                &startup.StartupInfo,
+                &mut made,
+            )
+        };
+        if started == 0 {
+            return Err(failure("a process cannot be started"));
+        }
+        let prisoner = Prisoner(Owned(made.hProcess));
+        let thread = Owned(made.hThread);
+        // SAFETY: both handles are valid, and the thread has not started.
+        let ready = unsafe {
+            SetThreadToken(&thread.0, self.first.0) != 0 && load_in_one_thread(prisoner.0.0)
+        };
+        if !ready {
+            let error = failure("a process cannot be prepared");
+            prisoner.kill();
+            return Err(error);
+        }
+        // SAFETY: as above.
+        unsafe { ResumeThread(thread.0) };
+        Ok(prisoner)
+    }
+}
+
+/// Makes Windows load the libraries of a process that has not started in its first thread, as the
+/// others do not have the rights.
+unsafe fn load_in_one_thread(process: HANDLE) -> bool {
+    /// `ProcessParameters` in the `PEB`.
+    const PARAMETERS: usize = 0x20;
+    /// `LoaderThreads` in `RTL_USER_PROCESS_PARAMETERS`.
+    const THREADS: usize = 0x40c;
+    let mut about = PROCESS_BASIC_INFORMATION::default();
+    let mut parameters = 0_usize;
+    let one = 1_u32;
+    // SAFETY: the buffers have the sizes told, and the caller gives a process whose memory
+    // nobody uses yet.
+    unsafe {
+        NtQueryInformationProcess(
+            process,
+            ProcessBasicInformation,
+            (&raw mut about).cast(),
+            size_of_val(&about) as u32,
+            null_mut(),
+        ) == 0
+            && ReadProcessMemory(
+                process,
+                about.PebBaseAddress.byte_add(PARAMETERS).cast(),
+                (&raw mut parameters).cast(),
+                size_of_val(&parameters),
+                null_mut(),
+            ) != 0
+            && WriteProcessMemory(
+                process,
+                (parameters + THREADS) as *const _,
+                (&raw const one).cast(),
+                size_of_val(&one),
+                null_mut(),
+            ) != 0
+    }
+}
+
+/// A token that can only be used where both it and one of `only` are allowed.
+fn restrict(token: HANDLE, only: &[SID_AND_ATTRIBUTES]) -> Result<Owned, String> {
+    let mut out = null_mut();
+    // SAFETY: the list has that size, and the pointer can be written.
+    let made = unsafe {
+        CreateRestrictedToken(
+            token,
+            DISABLE_MAX_PRIVILEGE,
+            0,
+            null(),
+            0,
+            null(),
+            only.len() as u32,
+            only.as_ptr(),
+            &mut out,
+        )
+    };
+    if made == 0 {
+        return Err(failure("the rights cannot be taken away"));
+    }
+    Ok(Owned(out))
+}
+
+/// The same token, for an application container that has nothing.
+fn confine(token: &Owned, package: &Local) -> Result<Owned, String> {
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        ..Default::default()
+    };
+    let mut out = null_mut();
+    // SAFETY: the structure and the identifier are valid, the lists empty, and the pointer can be
+    // written.
+    let status = unsafe {
+        NtCreateLowBoxToken(
+            &mut out,
+            token.0,
+            TOKEN_ALL_ACCESS,
+            &attributes,
+            package.0,
+            0,
+            null(),
+            0,
+            null(),
+        )
+    };
+    if status != 0 {
+        return Err(format!("the token cannot be confined: {status:#x}"));
+    }
+    Ok(Owned(out))
+}
+
+/// Where to tell errors, if it is not a console: it can only be written.
+fn errors() -> Option<Owned> {
+    let mut out = null_mut();
+    // SAFETY: takes a handle of this process, or none, and the pointers can be written.
+    unsafe {
+        let from = GetStdHandle(STD_ERROR_HANDLE);
+        let mut flags = 0;
+        if from.is_null()
+            || from == INVALID_HANDLE_VALUE
+            || GetHandleInformation(from, &mut flags) == 0
+            || GetFileType(from) == FILE_TYPE_CHAR
+        {
+            return None;
+        }
+        let me = GetCurrentProcess();
+        let copied = DuplicateHandle(me, from, me, &mut out, FILE_GENERIC_WRITE, 1, 0);
+        (copied != 0).then(|| Owned(out))
+    }
+}
+
+/// The more unusual things to say when a process is started.
+struct Attributes(Vec<u64>);
+
+impl Attributes {
+    fn new(count: u32) -> Result<Self, String> {
+        let mut size = 0;
+        // SAFETY: the first call only tells the size, and the second has it.
+        unsafe {
+            InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size);
+            let mut out = vec![0_u64; size.div_ceil(8)];
+            if InitializeProcThreadAttributeList(out.as_mut_ptr().cast(), count, 0, &mut size) == 0
+            {
+                return Err(failure("a process cannot be described"));
+            }
+            Ok(Self(out))
+        }
+    }
+
+    fn list(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.0.as_mut_ptr().cast()
+    }
+
+    /// The value has to be there until the process is started.
+    unsafe fn set<T>(&mut self, what: u32, value: &[T]) -> Result<(), String> {
+        // SAFETY: the list is ready, and the caller keeps the value.
+        let set = unsafe {
+            UpdateProcThreadAttribute(
+                self.list(),
+                0,
+                what as usize,
+                value.as_ptr().cast(),
+                size_of_val(value),
+                null_mut(),
+                null(),
+            )
+        };
+        if set == 0 {
+            return Err(failure("a process cannot be described"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        // SAFETY: it was made in `new`.
+        unsafe { DeleteProcThreadAttributeList(self.list()) };
+    }
+}
+
+/// A process that a [`Jail`] started.
+pub struct Prisoner(Owned);
+
+impl Prisoner {
+    /// Its exit code, if it has ended.
+    pub fn status(&self) -> Option<u32> {
+        let mut code = 0;
+        // SAFETY: the handle is valid, and the code can be written.
+        unsafe {
+            (WaitForSingleObject(self.0.0, 0) == WAIT_OBJECT_0
+                && GetExitCodeProcess(self.0.0, &mut code) != 0)
+                .then_some(code)
+        }
+    }
+
+    pub fn kill(&self) {
+        // SAFETY: the handle is valid.
+        unsafe { TerminateProcess(self.0.0, 1) };
+    }
+
+    pub fn wait(&self) {
+        // SAFETY: the handle is valid.
+        unsafe { WaitForSingleObject(self.0.0, INFINITE) };
+    }
+}
+
+/// Takes away from this process the rights that it needed to start. For ever.
+pub fn lock() -> Result<(), String> {
+    // What Windows only gets ready the first time, and could not later.
+    let mut some = [0_u8; 8];
+    // SAFETY: that is the size of the buffer.
+    unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            some.as_mut_ptr(),
+            some.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    let _ = std::hash::RandomState::new();
+    let mut own = null_mut();
+    // SAFETY: the pointer can be written.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT, &mut own) } == 0 {
+        return Err(failure("the token cannot be opened"));
+    }
+    let own = Owned(own);
+    set_integrity(own.0)?;
+    // SAFETY: takes no arguments.
+    if unsafe { RevertToSelf() } == 0 {
+        return Err(failure("the rights cannot be left"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    #[test]
+    fn nothing_of_windows_can_be_used() {
+        let jail = Jail::new(null_mut(), Vec::new()).unwrap();
+        set_integrity(jail.token.0).unwrap();
+        let mut token = null_mut();
+        // SAFETY: the token is valid and the pointer can be written.
+        let copied = unsafe {
+            DuplicateTokenEx(
+                jail.token.0,
+                TOKEN_ALL_ACCESS,
+                null(),
+                SecurityImpersonation,
+                TokenImpersonation,
+                &mut token,
+            )
+        };
+        assert_ne!(copied, 0);
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let new = std::env::temp_dir().join("silobox-jail-test");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // SAFETY: only this thread changes, and it goes back before anything else.
+        let (read, written, connected, process) = unsafe {
+            assert_ne!(SetThreadToken(null(), token), 0);
+            let out = (
+                std::fs::read(file).is_ok(),
+                std::fs::write(&new, "x").is_ok(),
+                std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok(),
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id()),
+            );
+            RevertToSelf();
+            CloseHandle(token);
+            out
+        };
+        assert_eq!(
+            (read, written, connected, process.is_null()),
+            (false, false, false, true)
+        );
+    }
+}

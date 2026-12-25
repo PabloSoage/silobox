@@ -528,11 +528,17 @@ fn receive(c: &mut Connection, id: u32) {
     }
 }
 
-/// Takes the packets to a port of this computer to one of the container, and back.
-pub fn publish_packets(port: u16, to: u16) -> std::io::Result<()> {
-    let at = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
+/// Takes the packets to an address of this computer to a port of the container, and back.
+pub fn publish_packets(at: SocketAddr, to: u16) -> std::io::Result<()> {
+    // The socket will be one of the sixth version, that also takes the fourth.
+    let ip = match at.ip() {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+        IpAddr::V6(ip) => ip,
+    };
+    let own = at;
+    let at = SocketAddr::from((ip, at.port()));
     // Only to know now if somebody has it. The container takes it when it wants it.
-    std::net::UdpSocket::bind(at)?;
+    std::net::UdpSocket::bind(own)?;
     kernel(|k| k.net.published.push((to, at)));
     Ok(())
 }

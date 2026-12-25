@@ -779,8 +779,12 @@ fn read_service(
                 let [host, inside] =
                     [port.text("published")?, port.text("target")?].map(Option::unwrap_or_default);
                 let protocol = port.text("protocol")?.unwrap_or("tcp".into());
+                let address = port.text("host_ip")?;
                 port.finish(&["mode", "name", "app_protocol"]);
-                format!("{host}:{inside}/{protocol}")
+                match address {
+                    Some(address) => format!("{address}:{host}:{inside}/{protocol}"),
+                    None => format!("{host}:{inside}/{protocol}"),
+                }
             }
             simple => scalar("ports", simple)?,
         };
@@ -1068,7 +1072,6 @@ networks:
             "depends_on: [b]",
             "depends_on: [a]",
             "ports: [80]",
-            "ports: ['127.0.0.1:80:80']",
             r"volumes: ['data:C:\data']",
             "deploy: {replicas: 2}",
             "network_mode: host",

@@ -101,6 +101,8 @@ with the same exit code.
   -v NAME:PATH[:ro]    The same with a volume kept by silobox
   -p HOST:CONTAINER    Publish a port on every address of this computer; add
                        /udp for UDP
+  -p ADDRESS:HOST:CONTAINER
+                       The same only on that address, such as 127.0.0.1 (Linux)
   --network nat|none   Connect it through this computer (default) or not at all
   -m, --memory SIZE    The most memory it may use, such as 512m or 2g
   --cpus NUMBER        The most processors it may use, such as 1.5

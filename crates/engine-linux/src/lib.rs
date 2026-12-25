@@ -21,6 +21,7 @@ mod futex;
 mod host;
 mod image;
 mod ipc;
+mod jail;
 mod kernel;
 mod locks;
 mod memory;
@@ -40,10 +41,7 @@ mod tree;
 mod users;
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::ptr::null;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -51,16 +49,14 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetworkParams};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
-    JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_JOB_MEMORY,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicAccountingInformation, JobObjectCpuRateControlInformation,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    CreateJobObjectW, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject,
 };
-use windows_sys::Win32::System::Threading::{
-    DETACHED_PROCESS, GetCurrentProcessId, INFINITE, WaitForSingleObject,
-};
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, INFINITE, WaitForSingleObject};
 
 pub use folders::Folder;
 pub use host::{Started, Streams, signal, stop};
@@ -68,6 +64,7 @@ pub use image::{Image, Kind as ImageKind, Layer, Tag, unpack};
 pub use pack::{Setup, pack};
 
 use crate::errno::Errno;
+use crate::jail::{Jail, Prisoner};
 use crate::kernel::{End, Job, Key, SPARE, SUPERVISOR, Slot};
 use crate::shared::{EVENTS, SLOTS, kernel};
 use crate::tree::{Kind, Node, Tree};
@@ -92,8 +89,8 @@ pub struct Program {
     pub directory: String,
     /// Addresses of this computer, and the ports of the container where they lead.
     pub ports: Vec<(SocketAddr, u16)>,
-    /// The same for packets: ports of this computer, and of the container.
-    pub packets: Vec<(u16, u16)>,
+    /// The same for packets.
+    pub packets: Vec<(SocketAddr, u16)>,
     /// Whether it cannot reach anything outside.
     pub alone: bool,
     /// Its address, 172.30.0.N, if other containers can come to it.
@@ -208,19 +205,22 @@ struct Workers {
     section: HANDLE,
     /// Ends them all when this process ends, however it does.
     job: HANDLE,
-    children: Vec<Option<Child>>,
+    jail: Jail,
+    children: Vec<Option<Prisoner>>,
 }
 
 impl Workers {
     /// Starts as many as needed for some to be waiting, and takes note of those that have ended.
     fn look_after(&mut self) -> Result<(), String> {
         for (slot, child) in self.children.iter_mut().enumerate() {
-            let Some(status) = child.as_mut().and_then(|c| c.try_wait().ok().flatten()) else {
+            let Some(status) = child.as_ref().and_then(Prisoner::status) else {
                 continue;
             };
             *child = None;
             if kernel(|k| k.slots[slot].process) == 0 {
-                return Err(format!("a process to run programs ended with {status}"));
+                return Err(format!(
+                    "a process to run programs ended with code {status:#x}"
+                ));
             }
             // Those that end by themselves have found a mistake in this engine.
             let lost = kernel(|k| {
@@ -233,7 +233,7 @@ impl Workers {
                     .collect::<Vec<_>>()
             });
             for number in lost {
-                eprintln!("silobox: process {number} was lost ({status})");
+                eprintln!("silobox: process {number} was lost ({status:#x})");
                 kernel(|k| k.end(number, End::Signal(11)));
             }
         }
@@ -243,18 +243,8 @@ impl Workers {
             let (false, Some(slot)) = (enough, free) else {
                 return Ok(());
             };
-            let me = std::env::current_exe().map_err(|e| e.to_string())?;
-            let child = Command::new(me)
-                .arg(WORKER)
-                .arg((self.section as usize).to_string())
-                .arg(slot.to_string())
-                // The console, if there is one, is only for the supervisor.
-                .creation_flags(DETACHED_PROCESS)
-                .stdin(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("a process cannot be started: {e}"))?;
-            // SAFETY: both handles are valid.
-            unsafe { AssignProcessToJobObject(self.job, child.as_raw_handle()) };
+            let section = (self.section as usize).to_string();
+            let child = self.jail.start(&[WORKER, &section, &slot.to_string()])?;
             self.children[slot] = Some(child);
             kernel(|k| k.starting += 1);
         }
@@ -303,12 +293,12 @@ impl Workers {
     fn end(&mut self) {
         kernel(|k| {
             // With the lock, none of them is in the middle of a change.
-            for child in self.children.iter_mut().flatten() {
-                let _ = child.kill();
+            for child in self.children.iter().flatten() {
+                child.kill();
             }
             // Until they are over they could still take the lock, and end with it.
-            for child in self.children.iter_mut().flatten() {
-                let _ = child.wait();
+            for child in self.children.iter().flatten() {
+                child.wait();
             }
             for number in k.processes.keys().copied().collect::<Vec<_>>() {
                 k.end(number, End::Signal(9));
@@ -319,11 +309,11 @@ impl Workers {
 
 impl Drop for Workers {
     fn drop(&mut self) {
-        for child in self.children.iter_mut().flatten() {
-            let _ = child.kill();
+        for child in self.children.iter().flatten() {
+            child.kill();
         }
-        for child in self.children.iter_mut().flatten() {
-            let _ = child.wait();
+        for child in self.children.iter().flatten() {
+            child.wait();
         }
     }
 }
@@ -413,9 +403,11 @@ pub fn run(
         add_limits(&mut k.tree, program).map_err(|e| format!("/sys cannot be made: {e:?}"))
     })?;
     folders::mount(&program.folders)?;
+    let job = job(program)?;
     let mut workers = Workers {
         section,
-        job: job(program)?,
+        job,
+        jail: Jail::new(job, shared::handles(section))?,
         children: (0..SLOTS).map(|_| None).collect(),
     };
     let _ = JOB.set((workers.job as usize, Instant::now()));
@@ -423,8 +415,8 @@ pub fn run(
     for &(at, port) in &program.ports {
         bridge::publish(at, port).map_err(|e| format!("cannot listen at {at}: {e}"))?;
     }
-    for &(port, to) in &program.packets {
-        bridge::publish_packets(port, to).map_err(|e| format!("cannot listen at {port}: {e}"))?;
+    for &(at, port) in &program.packets {
+        bridge::publish_packets(at, port).map_err(|e| format!("cannot listen at {at}: {e}"))?;
     }
     LOW.set(low).map_err(|_| "only once per process")?;
     workers.look_after()?;
@@ -493,6 +485,7 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
     if kernel(|k| k.thread_slots) != thread::slot_numbers() {
         return Err("Windows has not started two processes in the same way".into());
     }
+    jail::lock()?;
     kernel(|k| {
         k.starting = k.starting.saturating_sub(1);
         k.slots[slot].process = process;

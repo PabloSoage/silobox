@@ -13,8 +13,8 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
-    WAIT_TIMEOUT,
+    CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::IO::{CreateIoCompletionPort, PostQueuedCompletionStatus};
@@ -277,7 +277,8 @@ fn is_over(process: u32) -> bool {
     unsafe {
         let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, process);
         if handle.is_null() {
-            return true;
+            // The supervisor does not let the others open it.
+            return GetLastError() != ERROR_ACCESS_DENIED;
         }
         let over = WaitForSingleObject(handle, 0) != WAIT_TIMEOUT;
         CloseHandle(handle);
@@ -593,6 +594,18 @@ pub fn create() -> Result<HANDLE, String> {
     }
     READY.store(true, Ordering::Release);
     Ok(section)
+}
+
+/// All that the other processes need, with the `section` that [`create`] returned.
+pub fn handles(section: HANDLE) -> Vec<HANDLE> {
+    // SAFETY: none of this changes once there are layers.
+    let all = unsafe {
+        let all = shared();
+        let events = &(*all).events;
+        let some = [section, (*all).lock_event, (*all).port, (*all).pages];
+        some.into_iter().chain(events.iter().copied())
+    };
+    all.chain(layers().iter().map(|l| l.0)).collect()
 }
 
 /// Joins the container that made `section`.

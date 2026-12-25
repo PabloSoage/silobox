@@ -443,6 +443,9 @@ impl<'a> Session<'a> {
         let record = self.record().clone();
         let settings = &record.settings;
         // Declared in this order so that they are dropped in the opposite one.
+        if settings.ports.iter().any(|p| p.address.is_some()) {
+            return Err("Windows publishes the ports of its containers on every address".into());
+        }
         let connection = if settings.network {
             // The network is shared, and created by the first that needs it.
             let _lock = self.home.lock()?;

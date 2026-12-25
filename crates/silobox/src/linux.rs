@@ -248,7 +248,12 @@ impl Session<'_> {
         let mut packets = Vec::new();
         for port in &settings.ports {
             if port.protocol == Protocol::Udp {
-                packets.push((port.host, port.container));
+                let address = port.address.unwrap_or(Ipv6Addr::UNSPECIFIED.into());
+                packets.push((SocketAddr::from((address, port.host)), port.container));
+                continue;
+            }
+            if let Some(address) = port.address {
+                ports.push((SocketAddr::from((address, port.host)), port.container));
                 continue;
             }
             let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port.host));
