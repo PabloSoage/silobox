@@ -762,8 +762,9 @@ pub fn tells_case(path: &str) -> bool {
 /// What to change in a file.
 #[derive(Default)]
 pub struct Changes<'a> {
-    /// Its size.
-    pub size: Option<u64>,
+    /// Its size, after the smallest that it has had since the last time: what was above that is
+    /// zeros.
+    pub size: Option<(u64, u64)>,
     /// What it has, and where.
     pub parts: Vec<(u64, &'a [u8])>,
     /// Whose it is.
@@ -956,7 +957,10 @@ pub fn change_other(
 /// Changes something of this kind. Returns its size and its time as they are left.
 pub fn change(file: &File, kind: u32, changes: &Changes) -> Result<(u64, i64), Errno> {
     let bad = |e: Error| from_windows(&e);
-    if let Some(size) = changes.size {
+    if let Some((least, size)) = changes.size {
+        if least < size {
+            file.set_len(least).map_err(bad)?;
+        }
         file.set_len(size).map_err(bad)?;
     }
     for &(at, bytes) in &changes.parts {
@@ -1188,7 +1192,7 @@ mod tests {
         make(&at("l"), &What::Link("a:1".into()), owner).unwrap();
         assert_eq!(make(&at("aux"), &What::Directory, owner), Err(Errno::EXIST));
         let changes = Changes {
-            size: Some(4),
+            size: Some((4, 4)),
             parts: vec![(1, b"xy")],
             owner: Some(Owner { user: 9, ..owner }),
             written: Some(ticks((1000, 500))),

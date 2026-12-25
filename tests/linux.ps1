@@ -293,6 +293,10 @@ print(seen > 25, good)
     Test 'a volume for two' '^2001000 2000$' (sb run --rm -v test-names:/v alpine sh -c 'cat /v/c/n* | awk "{s+=\$1} END {print s, NR}"')
     sb rm -f test-many | Out-Null
     sb volume rm test-names | Out-Null
+    # What was cut and grew again is zeros in the disk too, and not what it had.
+    sb run --rm -v test-cut:/v alpine sh -c 'yes | head -c 700 > /v/a; sync; truncate -s 411 /v/a; truncate -s 2000 /v/a' | Out-Null
+    Test 'a file that was cut and grew' '^2000 411$' ((sb run --rm -v test-cut:/v alpine sh -c 'cat /v/a | wc -c; tr -d "\0" < /v/a | wc -c') -join ' ')
+    sb volume rm test-cut | Out-Null
 
     # As when Windows starts: one was running, and somebody had stopped the other.
     sb run -d --name test-on --restart always alpine sleep 1000 | Out-Null

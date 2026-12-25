@@ -121,8 +121,10 @@ pub struct Host {
     /// For files: what is here, and what of it the disk does not have.
     loaded: Ranges,
     dirty: Ranges,
-    /// Whether the disk does not have its size, or its owner, mode and time.
-    resized: bool,
+    /// The smallest size that it has had since the disk has not had it. There, what was above it
+    /// has to become zeros.
+    resized: Option<u64>,
+    /// Whether the disk does not have its owner, mode and time.
     restyled: bool,
     /// Whether it is in the list of what has to be written, and whether it is being written.
     queued: bool,
@@ -562,7 +564,7 @@ impl Tree {
             host.loaded.cut(size);
             host.dirty.cut(size);
             host.loaded.add(old, size);
-            host.resized = true;
+            host.resized = Some(host.resized.map_or(size, |least| least.min(size)));
         });
         self.tell(id, notify::MODIFY);
         Ok(())
@@ -944,8 +946,12 @@ fn can_be_there(node: &Node) -> bool {
         }
         _ => false,
     };
-    let changes =
-        host.missing || host.kept || host.queued || host.writing || host.mapped || host.resized;
+    let changes = host.missing
+        || host.kept
+        || host.queued
+        || host.writing
+        || host.mapped
+        || host.resized.is_some();
     is_free && !changes && data.size() >= LARGE
 }
 
@@ -1469,7 +1475,7 @@ struct Plan {
     /// While the disk is being changed.
     using: Option<Use>,
     kind: u32,
-    size: Option<u64>,
+    size: Option<(u64, u64)>,
     /// A copy of a small one, or the pages of a large one.
     copy: Vec<u8>,
     pages: Option<Rc<Pages>>,
@@ -1567,7 +1573,7 @@ fn plan(tree: &mut Tree, id: Id, number: u64, hurry: Hurry) -> Next {
             host.dirty.add(0, size);
         }
         let dirty = std::mem::take(&mut host.dirty);
-        plan.size = std::mem::take(&mut host.resized).then_some(size);
+        plan.size = host.resized.take().map(|least| (least, size));
         plan.parts = shared::privately(|| dirty.0.clone());
         match data {
             Data::Pages(pages) => plan.pages = Some(pages.clone()),
@@ -1682,7 +1688,9 @@ fn write_so(id: Id, number: u64, hurry: Hurry) -> Result<(), Errno> {
                     let parts = plan.parts.clone();
                     k.tree.changed(id, |host| {
                         host.restyled = true;
-                        host.resized = plan.size.is_some();
+                        if let Some((least, _)) = plan.size {
+                            host.resized = Some(host.resized.map_or(least, |l| l.min(least)));
+                        }
                         for (start, end) in parts {
                             host.dirty.add(start, end.min(size));
                         }
