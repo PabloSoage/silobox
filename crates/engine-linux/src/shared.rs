@@ -255,7 +255,7 @@ fn lock() {
         }
         std::hint::spin_loop();
     }
-    let mut times = 0;
+    let (mut times, mut nobody) = (0, 0);
     loop {
         match state.swap(2, Ordering::Acquire) {
             0 => {
@@ -269,8 +269,10 @@ fn lock() {
         if unsafe { WaitForSingleObject(event, LONGEST) } == WAIT_TIMEOUT {
             times += 1;
             let has = owner.load(Ordering::Relaxed);
-            if times % 100 == 0 && has != 0 && is_over(has) && owner.load(Ordering::Relaxed) == has
-            {
+            // Between taking it and saying so there is only an instant: who had it died there.
+            nobody = if has == 0 { nobody + 1 } else { 0 };
+            let gone = times % 100 == 0 && has != 0 && is_over(has);
+            if nobody > 300 || gone && owner.load(Ordering::Relaxed) == has {
                 tell("a process ended while it changed the state");
                 give_up();
             }
@@ -392,12 +394,64 @@ fn unlock() {
     }
 }
 
+/// How many threads of this process want the lock or have it, if there are several.
+static INSIDE: AtomicU32 = AtomicU32::new(0);
+/// Whether this process is about to end, and only one of its threads can go on.
+static OVER: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Whether this is that thread.
+    static LAST: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Waits until no other thread of this process has the lock, and none will ask for it any more:
+/// the process is going to end, and with one of them in the middle nobody would have it again.
+/// Only comes back in the first thread that asks for it.
+pub fn be_the_last() {
+    if OVER.swap(true, Ordering::SeqCst) {
+        stay();
+    }
+    LAST.set(true);
+    while INSIDE.load(Ordering::SeqCst) != 0 {
+        std::thread::yield_now();
+    }
+}
+
+/// Waits for the process to end.
+fn stay() -> ! {
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Notes that a thread goes for the lock, for as long as this value is there.
+struct Inside;
+
+impl Inside {
+    fn new() -> Self {
+        INSIDE.fetch_add(1, Ordering::SeqCst);
+        let inside = Self;
+        if OVER.load(Ordering::SeqCst) && !LAST.get() {
+            drop(inside);
+            stay();
+        }
+        inside
+    }
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        INSIDE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Does something with the state of the container, while nobody else does.
 pub fn kernel<T>(f: impl FnOnce(&mut Kernel) -> T) -> T {
     if locked() || !READY.load(Ordering::Acquire) {
         // A mistake in this engine. Going on would break the state of all the processes.
         std::process::abort();
     }
+    let _inside = crate::processes::has_several().then(Inside::new);
     lock();
     LOCKED.set(true);
     let guard = Guard;

@@ -902,7 +902,13 @@ pub fn use_up() {
     MANY.store(true, Ordering::Relaxed);
 }
 
-/// Ends this process of Windows, when it had several threads: it cannot be left as new.
+/// Whether there are, or have been, several threads in this process of Windows.
+pub fn has_several() -> bool {
+    MANY.load(Ordering::Relaxed)
+}
+
+/// Ends this process of Windows, when it had several threads: it cannot be left as new. Needs
+/// [`shared::be_the_last`] before.
 fn vanish() -> ! {
     // SAFETY: the other threads are stopped, and none has the lock of the container.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
@@ -1130,6 +1136,9 @@ fn exec_elsewhere(
     })?;
     let slot = take_worker()?;
     let guest = is_guest();
+    if !guest {
+        shared::be_the_last();
+    }
     kernel(|k| {
         let number = current();
         if guest {
@@ -1712,6 +1721,9 @@ fn end_all(end: End) {
         return;
     }
     let many = MANY.load(Ordering::Relaxed);
+    if many {
+        shared::be_the_last();
+    }
     kernel(|k| {
         if many {
             // For ever.
