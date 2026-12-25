@@ -6,6 +6,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ops::Range;
 use std::os::windows::io::AsRawHandle;
@@ -13,8 +14,9 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
+    CloseHandle, DuplicateHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
     INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -25,7 +27,8 @@ use windows_sys::Win32::System::Memory::{
     UnmapViewOfFile, VirtualAlloc,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, GetProcessId, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent,
+    WaitForSingleObject,
 };
 
 use crate::data::{FILES, STORE, STORE_SIZE, Store};
@@ -275,11 +278,49 @@ fn lock() {
     }
 }
 
+/// The processes that run programs, by their number, for the supervisor. Windows does not let it
+/// open them, so it has them from who starts them.
+static PROGRAMS: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
+
+fn programs() -> MutexGuard<'static, BTreeMap<u32, usize>> {
+    PROGRAMS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Takes note of a process that has started, for the supervisor. Without the lock.
+pub fn add_process(handle: HANDLE) {
+    // SAFETY: the caller has it open.
+    programs().insert(unsafe { GetProcessId(handle) }, handle as usize);
+}
+
+/// Forgets it, before its handle is closed.
+pub fn forget_process(handle: HANDLE) {
+    programs().retain(|_, h| *h != handle as usize);
+}
+
+/// Opens another process of the container. Nothing if it cannot be.
+pub fn open_process(process: u32, rights: u32) -> HANDLE {
+    let programs = programs();
+    let Some(&handle) = programs.get(&process) else {
+        // SAFETY: takes no pointers.
+        return unsafe { OpenProcess(rights, 0, process) };
+    };
+    let mut out = null_mut();
+    // SAFETY: while it is in the list it is not closed, and the pointer can be written.
+    unsafe {
+        let me = GetCurrentProcess();
+        DuplicateHandle(me, handle as HANDLE, me, &mut out, rights, 0, 0);
+    }
+    out
+}
+
 /// Whether a process has ended.
 fn is_over(process: u32) -> bool {
+    if is_first() && process != std::process::id() && !programs().contains_key(&process) {
+        return true;
+    }
     // SAFETY: the handle is closed here, if there is one.
     unsafe {
-        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, process);
+        let handle = open_process(process, PROCESS_SYNCHRONIZE);
         if handle.is_null() {
             // The supervisor does not let the others open it.
             return GetLastError() != ERROR_ACCESS_DENIED;
@@ -368,7 +409,7 @@ pub fn kernel<T>(f: impl FnOnce(&mut Kernel) -> T) -> T {
 
 /// Where the supervisor waits for its connections.
 pub fn port() -> HANDLE {
-    // SAFETY: it does not change after `create`.
+    // SAFETY: it does not change after `start`.
     unsafe { (&raw const (*shared()).port).read() }
 }
 
@@ -380,7 +421,7 @@ pub fn post() {
 
 /// An event, for a thread to stop waiting.
 pub fn event(slot: usize) -> HANDLE {
-    // SAFETY: they do not change after `create`.
+    // SAFETY: they do not change after `start`.
     unsafe { (&raw const (*shared()).events[slot]).read() }
 }
 
@@ -410,7 +451,7 @@ pub fn taps() -> &'static mut Taps {
 
 /// The section of the files.
 pub fn pages() -> HANDLE {
-    // SAFETY: it does not change after `create`.
+    // SAFETY: it does not change after `start`.
     unsafe { (&raw const (*shared()).pages).read() }
 }
 
@@ -497,25 +538,32 @@ fn layers() -> &'static [(HANDLE, usize, usize)] {
     }
 }
 
+/// Makes a section of a file for the processes of a container, with its size.
+pub fn section_for_all(file: &std::fs::File) -> std::io::Result<(usize, usize)> {
+    let size = file.metadata()?.len() as usize;
+    // SAFETY: the structure is right, and the file is open.
+    let section = unsafe {
+        let handle = file.as_raw_handle();
+        CreateFileMappingW(handle, &inherited(), PAGE_EXECUTE_READ, 0, 0, null())
+    };
+    if section.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((section as usize, size))
+}
+
 /// Puts a file in the memory of all the processes, for ever, and returns its contents. Only
 /// before there are any.
-pub fn add_section(file: &std::fs::File) -> Result<&'static [u8], String> {
-    let failed = || std::io::Error::last_os_error().to_string();
-    let size = file.metadata().map_err(|e| e.to_string())?.len() as usize;
+pub fn add_section((section, size): (usize, usize)) -> Result<&'static [u8], String> {
     let at = layers()
         .last()
         .map_or(FIRST_LAYER, |l| (l.1 + l.2).next_multiple_of(1 << 30));
-    let inherit = inherited();
-    // SAFETY: the structure is right; the handles are never closed; nobody else uses the list.
+    let section = section as HANDLE;
+    // SAFETY: the handle is never closed, and nobody else uses the list.
     unsafe {
         let all = &mut *shared();
         if all.layers_used == LAYERS {
             return Err("too many layers".into());
-        }
-        let handle = file.as_raw_handle();
-        let section = CreateFileMappingW(handle, &inherit, PAGE_EXECUTE_READ, 0, 0, null());
-        if section.is_null() {
-            return Err(failed());
         }
         map(section, STORE + at, (0, size), FILE_MAP_READ)?;
         all.layers[all.layers_used] = (section, at, size);
@@ -604,50 +652,86 @@ fn inherited() -> SECURITY_ATTRIBUTES {
     }
 }
 
-/// Makes the memory of a new container, and returns the handle that its processes need.
-pub fn create() -> Result<HANDLE, String> {
-    let inherit = inherited();
-    let make = || {
-        // SAFETY: the structure is right and there is no name.
-        let event = unsafe { CreateEventW(&inherit, 0, 0, null()) };
-        if event.is_null() {
-            Err(std::io::Error::last_os_error().to_string())
-        } else {
-            Ok(event)
-        }
-    };
-    let sized = |size: usize, rights| {
-        // SAFETY: as above. Without memory, `map` fails.
-        unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                &inherit,
-                rights | SEC_RESERVE,
-                (size >> 32) as u32,
-                size as u32,
-                null(),
-            )
-        }
-    };
-    let section = sized(SIZE, PAGE_READWRITE);
-    map(section, BASE, (0, SIZE), FILE_MAP_ALL_ACCESS)?;
-    FIRST.store(true, Ordering::Relaxed);
-    let pages = sized(STORE_SIZE, PAGE_EXECUTE_READWRITE);
-    let mut events = [null_mut(); EVENTS];
-    for event in &mut events {
-        *event = make()?;
+/// What the processes of a container share. The handles have the same numbers in all of them,
+/// which inherit them.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Handles {
+    /// The memory with the state.
+    pub section: usize,
+    pages: usize,
+    port: usize,
+    lock_event: usize,
+    events: Vec<usize>,
+}
+
+impl Handles {
+    /// For a new container. This process does not put that memory in its own.
+    pub fn new() -> Result<Self, String> {
+        let inherit = inherited();
+        let failed = || std::io::Error::last_os_error().to_string();
+        let make = || {
+            // SAFETY: the structure is right and there is no name.
+            let event = unsafe { CreateEventW(&inherit, 0, 0, null()) };
+            (!event.is_null())
+                .then_some(event as usize)
+                .ok_or_else(failed)
+        };
+        let sized = |size: usize, rights| {
+            // SAFETY: as above.
+            let section = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    &inherit,
+                    rights | SEC_RESERVE,
+                    (size >> 32) as u32,
+                    size as u32,
+                    null(),
+                )
+            };
+            (!section.is_null())
+                .then_some(section as usize)
+                .ok_or_else(failed)
+        };
+        // SAFETY: takes no other handles, and this one is only made to be inherited.
+        let port = unsafe {
+            let port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1);
+            if port.is_null()
+                || SetHandleInformation(port, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0
+            {
+                return Err(failed());
+            }
+            port as usize
+        };
+        Ok(Self {
+            section: sized(SIZE, PAGE_READWRITE)?,
+            pages: sized(STORE_SIZE, PAGE_EXECUTE_READWRITE)?,
+            port,
+            lock_event: make()?,
+            events: (0..EVENTS).map(|_| make()).collect::<Result<_, _>>()?,
+        })
     }
-    let lock_event = make()?;
-    // SAFETY: takes no other handles, and this one is only made to be inherited.
-    let port = unsafe {
-        let port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1);
-        if port.is_null()
-            || SetHandleInformation(port, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0
-        {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        port
-    };
+
+    /// All of them.
+    pub fn all(&self) -> Vec<HANDLE> {
+        let some = [self.section, self.pages, self.port, self.lock_event];
+        let all = some.iter().chain(&self.events);
+        all.map(|&h| h as HANDLE).collect()
+    }
+}
+
+/// Makes the state of a new container, in the first of its processes.
+pub fn start(handles: &Handles) -> Result<(), String> {
+    map(
+        handles.section as HANDLE,
+        BASE,
+        (0, SIZE),
+        FILE_MAP_ALL_ACCESS,
+    )?;
+    FIRST.store(true, Ordering::Relaxed);
+    let mut events = [null_mut(); EVENTS];
+    for (to, &from) in events.iter_mut().zip(&handles.events) {
+        *to = from as HANDLE;
+    }
     // SAFETY: nobody else has the memory yet.
     unsafe {
         if VirtualAlloc(BASE as *const c_void, STEP, MEM_COMMIT, PAGE_READWRITE).is_null() {
@@ -656,9 +740,9 @@ pub fn create() -> Result<HANDLE, String> {
         shared().write(Shared {
             lock: AtomicU32::new(0),
             owner: AtomicU32::new(0),
-            lock_event,
-            port,
-            pages,
+            lock_event: handles.lock_event as HANDLE,
+            port: handles.port as HANDLE,
+            pages: handles.pages as HANDLE,
             events,
             next: BASE + size_of::<Shared>(),
             given: BASE + STEP,
@@ -672,19 +756,7 @@ pub fn create() -> Result<HANDLE, String> {
         });
     }
     READY.store(true, Ordering::Release);
-    Ok(section)
-}
-
-/// All that the other processes need, with the `section` that [`create`] returned.
-pub fn handles(section: HANDLE) -> Vec<HANDLE> {
-    // SAFETY: none of this changes once there are layers.
-    let all = unsafe {
-        let all = shared();
-        let events = &(*all).events;
-        let some = [section, (*all).lock_event, (*all).port, (*all).pages];
-        some.into_iter().chain(events.iter().copied())
-    };
-    all.chain(layers().iter().map(|l| l.0)).collect()
+    Ok(())
 }
 
 /// Joins the container that made `section`.

@@ -1,5 +1,7 @@
 //! Files of Windows, with what they need to be used as files of Linux: names that Windows does
 //! not allow, links, and who may use them. All of it is kept where WSL has it, so both agree.
+//!
+//! The half of the supervisor that cannot open files [asks](crate::wire) the other to do it.
 
 use std::fs::File;
 use std::io::Error;
@@ -7,12 +9,19 @@ use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 
+use serde::{Deserialize, Serialize};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    NtCreateFile, NtFlushBuffersFileEx, NtQueryEaFile, NtSetEaFile,
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_DISPOSITION_DELETE,
+    FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_POSIX_SEMANTICS,
+    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT,
+    FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, FILE_RENAME_POSIX_SEMANTICS,
+    FILE_RENAME_REPLACE_IF_EXISTS, FILE_SYNCHRONOUS_IO_NONALERT, FileDispositionInformation,
+    FileDispositionInformationEx, FileLinkInformation, FileRenameInformation,
+    FileRenameInformationEx, NtCreateFile, NtFlushBuffersFileEx, NtQueryEaFile, NtSetEaFile,
+    NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{HANDLE, RtlNtStatusToDosError, UNICODE_STRING};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -23,12 +32,13 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
     FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_WRITE_EA, FileBasicInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, ReadDirectoryChangesW, SYNCHRONIZE,
-    SetFileInformationByHandle,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    ReadDirectoryChangesW, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_NT,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 
 use crate::errno::Errno;
+use crate::wire::{self, Want};
 
 /// `FLUSH_FLAGS_FILE_DATA_SYNC_ONLY`, which windows-sys does not have.
 const FLUSH_FLAGS_FILE_DATA_SYNC_ONLY: u32 = 4;
@@ -44,7 +54,7 @@ const NAMES: [&[u8; 6]; 3] = [b"$LXUID", b"$LXGID", b"$LXMOD"];
 const ANYONE: u32 = 0o777;
 
 /// Who owns something, and its mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Owner {
     pub user: u32,
     pub group: u32,
@@ -52,7 +62,7 @@ pub struct Owner {
 }
 
 /// What something is.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum What {
     /// With its size.
     File(u64),
@@ -62,7 +72,7 @@ pub enum What {
 }
 
 /// Something in a directory.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub name: String,
     pub what: What,
@@ -119,6 +129,21 @@ fn failure() -> Errno {
     from_windows(&Error::last_os_error())
 }
 
+/// The error of Linux for one of the kernel of Windows.
+fn from_status(status: i32) -> Errno {
+    match status.cast_unsigned() {
+        // STATUS_DELETE_PENDING, which Windows gives as access denied.
+        0xc000_0056 => Errno::NOENT,
+        // STATUS_REPARSE_POINT_ENCOUNTERED
+        0xc000_050b => Errno::ACCES,
+        _ => {
+            // SAFETY: takes no pointers.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            from_windows(&Error::from_raw_os_error(code.cast_signed()))
+        }
+    }
+}
+
 /// The error of Linux for one of Windows.
 pub fn from_windows(error: &Error) -> Errno {
     match error.raw_os_error() {
@@ -139,7 +164,50 @@ pub fn from_windows(error: &Error) -> Errno {
     }
 }
 
-/// Opens a file. Paths start with `\\?\`, and nothing in them is changed.
+/// The folders where this process is to keep, as its paths say them, without `\\?\`, and as the
+/// kernel of Windows does.
+static ROOTS: OnceLock<Vec<(String, String)>> = OnceLock::new();
+
+fn bare(path: &str) -> &str {
+    path.strip_prefix(r"\\?\").unwrap_or(path)
+}
+
+/// From now on, nothing out of these folders and files is opened here, nor through links that
+/// lead out of them.
+pub fn keep_to<'a>(paths: impl Iterator<Item = &'a str>) -> Result<(), String> {
+    let all = paths.map(folder).collect::<Result<_, _>>()?;
+    ROOTS.set(all).map_err(|_| "only once per process".into())
+}
+
+/// A folder or a file, for [`ROOTS`].
+fn folder(path: &str) -> Result<(String, String), String> {
+    let bad = |e: String| format!("{path}: {e}");
+    let file = open(path, 0, FILE_OPEN, 0, &[]).map_err(|e| bad(format!("{e:?}")))?;
+    let mut buffer = vec![0_u16; 1 << 15];
+    let size = buffer.len() as u32;
+    // SAFETY: that is the size of the buffer.
+    let size = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            size,
+            VOLUME_NAME_NT,
+        )
+    };
+    if size == 0 || size as usize >= buffer.len() {
+        return Err(bad(Error::last_os_error().to_string()));
+    }
+    let there = String::from_utf16_lossy(&buffer[..size as usize]);
+    let there = there.trim_end_matches('\\').to_owned();
+    Ok((bare(path).to_owned(), there))
+}
+
+/// What follows the path of a folder, if it is in it.
+fn below<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(folder)?;
+    (rest.is_empty() || rest.starts_with('\\')).then_some(rest)
+}
+
 fn open(
     path: &str,
     access: u32,
@@ -147,10 +215,35 @@ fn open(
     options: u32,
     attributes: &[u8],
 ) -> Result<File, Errno> {
-    let own = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let roots = ROOTS.get().map(Vec::as_slice);
+    open_in(roots, path, access, disposition, options, attributes)
+}
+
+/// Opens a file, only if it is in these folders. Paths start with `\\?\`, and nothing in them is changed.
+fn open_in(
+    roots: Option<&[(String, String)]>,
+    path: &str,
+    access: u32,
+    disposition: u32,
+    options: u32,
+    attributes: &[u8],
+) -> Result<File, Errno> {
+    /// Not to go through links, wherever they are. It does not go with the letters of the disks,
+    /// which are links too.
+    const OBJ_DONT_REPARSE: u32 = 0x1000;
+    let own = bare(path);
     // Without it, it would be the whole disk and not its first directory.
     let end = if own.ends_with(':') { r"\" } else { "" };
-    let wide: Vec<u16> = format!(r"\??\{own}{end}").encode_utf16().collect();
+    let (whole, how) = match roots {
+        None => (format!(r"\??\{own}{end}"), 0),
+        Some(roots) => {
+            let there = roots
+                .iter()
+                .find_map(|(root, there)| Some(format!("{there}{}{end}", below(own, root)?)));
+            (there.ok_or(Errno::ACCES)?, OBJ_DONT_REPARSE)
+        }
+    };
+    let wide: Vec<u16> = whole.encode_utf16().collect();
     let bytes = u16::try_from(wide.len() * 2).map_err(|_| Errno::NAMETOOLONG)?;
     let name = UNICODE_STRING {
         Length: bytes,
@@ -161,7 +254,7 @@ fn open(
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         ObjectName: &raw const name,
         // Whatever the letters, as everywhere in Windows, if the directory does not say otherwise.
-        Attributes: 0x40,
+        Attributes: 0x40 | how,
         ..Default::default()
     };
     let mut handle: HANDLE = null_mut();
@@ -188,13 +281,7 @@ fn open(
         )
     };
     if result < 0 {
-        // STATUS_DELETE_PENDING, which Windows gives as access denied.
-        if result.cast_unsigned() == 0xc000_0056 {
-            return Err(Errno::NOENT);
-        }
-        // SAFETY: takes no pointers.
-        let code = unsafe { RtlNtStatusToDosError(result) };
-        return Err(from_windows(&Error::from_raw_os_error(code.cast_signed())));
+        return Err(from_status(result));
     }
     // SAFETY: just opened, and nobody else has it.
     Ok(unsafe { File::from_raw_handle(handle) })
@@ -271,8 +358,8 @@ fn owner_of(file: &File, read_only: bool) -> Owner {
     owner
 }
 
-/// Where a link of WSL leads.
-fn link_of(file: &File) -> Option<String> {
+/// What a link has, as the disk keeps it.
+fn reparse_data(file: &File) -> Option<Vec<u8>> {
     let mut buffer = vec![0_u8; 16 << 10];
     let mut size = 0;
     // SAFETY: the buffer says its size.
@@ -288,27 +375,80 @@ fn link_of(file: &File) -> Option<String> {
             null_mut(),
         )
     };
-    let length = usize::from(u16::from_le_bytes([buffer[4], buffer[5]]));
-    let text = buffer.get(12..8 + length.max(4))?;
-    (ok != 0).then(|| String::from_utf8_lossy(text).into_owned())
+    buffer.truncate(size as usize);
+    (ok != 0).then_some(buffer)
 }
 
-/// Where a link of Windows leads, if that can be said with a path of Linux.
+/// Where a link of WSL leads.
+fn link_of(file: &File) -> Option<String> {
+    let data = reparse_data(file)?;
+    let text = data.get(12..)?;
+    Some(String::from_utf8_lossy(text).into_owned())
+}
+
+/// Where a link of Windows leads, with a path of Linux. `path` is its own.
 fn windows_link(path: &str) -> Option<String> {
-    let to = std::fs::read_link(path).ok()?;
-    if to.is_absolute() || to.has_root() {
-        return None;
+    let file = open(path, 0, FILE_OPEN, FILE_OPEN_REPARSE_POINT, &[]).ok()?;
+    let data = reparse_data(&file)?;
+    let half = |at: usize| {
+        Some(usize::from(u16::from_le_bytes([
+            *data.get(at)?,
+            *data.get(at + 1)?,
+        ])))
+    };
+    // Those of directories do not say whether they are relative, as they never are.
+    let is_symbolic = data.get(..4)? == 0xa000_000c_u32.to_le_bytes();
+    let (names, relative) = if is_symbolic {
+        (20, half(16)? & 1 != 0)
+    } else {
+        (16, false)
+    };
+    let start = names + half(8)?;
+    let name = data.get(start..start + half(10)?)?;
+    let name: Vec<u16> = name
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    let to = String::from_utf16(&name).ok()?;
+    if relative {
+        return Some(to.replace('\\', "/"));
     }
-    Some(to.to_str()?.replace('\\', "/"))
+    let to = to.strip_prefix(r"\??\").unwrap_or(&to);
+    Some(link_to(
+        bare(path),
+        to,
+        ROOTS.get().map_or(&[], Vec::as_slice),
+    ))
+}
+
+/// What a link that leads to a whole path of Windows is on Linux: relative if that is in the same
+/// folder, and otherwise what WSL would say, which is nowhere in a container.
+fn link_to(link: &str, to: &str, folders: &[(String, String)]) -> String {
+    let small = |text: &str| text.to_lowercase();
+    let inside = folders.iter().find_map(|(folder, _)| {
+        below(&small(to), &small(folder))?;
+        let rest = below(link, folder)?;
+        // As the letters may be others, by parts: those of the folder are as many.
+        let parts = to.split('\\').skip(folder.split('\\').count());
+        let up = rest.split('\\').filter(|p| !p.is_empty()).count() - 1;
+        let all = std::iter::repeat_n("..", up).chain(parts.filter(|p| !p.is_empty()));
+        Some(all.collect::<Vec<_>>().join("/"))
+    });
+    match inside {
+        Some(path) if path.is_empty() => ".".into(),
+        Some(path) => path,
+        None => {
+            let (disk, rest) = to.split_once(':').unwrap_or(("", to));
+            format!("/mnt/{}{}", small(disk), rest.replace('\\', "/"))
+        }
+    }
 }
 
 /// An entry, from what the directory says of it. `None` for what cannot be used.
 fn entry(directory: &str, name: &str, info: &FILE_FULL_DIR_INFO) -> Option<Entry> {
-    let mut path = String::new();
-    let mut whole = || {
-        path = format!(r"{directory}\{name}");
-        path.clone()
-    };
+    let whole = || format!(r"{directory}\{name}");
     let is = |bit: u32| info.FileAttributes & bit != 0;
     let read_only = is(FILE_ATTRIBUTE_READONLY) && !is(FILE_ATTRIBUTE_DIRECTORY);
     let mut owner = Owner {
@@ -321,7 +461,6 @@ fn entry(directory: &str, name: &str, info: &FILE_FULL_DIR_INFO) -> Option<Entry
     } else {
         What::File(info.EndOfFile.cast_unsigned())
     };
-    let mut written = info.LastWriteTime;
     if is(FILE_ATTRIBUTE_REPARSE_POINT) {
         // For these, the size of the attributes is the tag.
         if info.EaSize == LINK {
@@ -329,20 +468,8 @@ fn entry(directory: &str, name: &str, info: &FILE_FULL_DIR_INFO) -> Option<Entry
             what = What::Link(link_of(&file)?);
             owner.mode = 0o777;
         } else if WINDOWS_LINKS.contains(&info.EaSize) {
-            let path = whole();
-            if let Some(to) = windows_link(&path) {
-                what = What::Link(to);
-            } else {
-                // What it leads to.
-                let file = open(&path, 0, FILE_OPEN, 0, &[]).ok()?;
-                let facts = facts(&file).ok()?;
-                what = if facts.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                    What::Directory
-                } else {
-                    What::File(size_of_file(&facts))
-                };
-                written = written_of(&facts);
-            }
+            what = What::Link(windows_link(&whole())?);
+            owner.mode = 0o777;
         }
     } else if info.EaSize > 0
         && let Ok(file) = open(&whole(), FILE_READ_EA, FILE_OPEN, 0, &[])
@@ -353,7 +480,7 @@ fn entry(directory: &str, name: &str, info: &FILE_FULL_DIR_INFO) -> Option<Entry
         name: name_here(name),
         what,
         owner,
-        written,
+        written: info.LastWriteTime,
     })
 }
 
@@ -375,6 +502,9 @@ fn written_of(facts: &BY_HANDLE_FILE_INFORMATION) -> i64 {
 
 /// All that there is in a directory.
 pub fn list(path: &str) -> Result<Vec<Entry>, Errno> {
+    if wire::asks() {
+        return wire::ask(&Want::List(path.into()));
+    }
     let access = FILE_LIST_DIRECTORY;
     let directory = open(path, access, FILE_OPEN, FILE_DIRECTORY_FILE, &[])?;
     let mut out = Vec::new();
@@ -421,6 +551,9 @@ pub fn list(path: &str) -> Result<Vec<Entry>, Errno> {
 
 /// How something is now.
 pub fn look(path: &str) -> Result<Entry, Errno> {
+    if wire::asks() {
+        return wire::ask(&Want::Look(path.into()));
+    }
     let access = FILE_READ_EA;
     let file = open(path, access, FILE_OPEN, FILE_OPEN_REPARSE_POINT, &[])
         .or_else(|_| open(path, 0, FILE_OPEN, FILE_OPEN_REPARSE_POINT, &[]))?;
@@ -448,10 +581,18 @@ pub fn look(path: &str) -> Result<Entry, Errno> {
     })
 }
 
+/// Opens a file to read it.
+pub fn to_read(path: &str) -> Result<File, Errno> {
+    if wire::asks() {
+        return wire::ask_file(&Want::Read(path.into()));
+    }
+    let options = FILE_NON_DIRECTORY_FILE;
+    open(path, FILE_GENERIC_READ, FILE_OPEN, options, &[])
+}
+
 /// Part of a file. What is past its end is not there.
 pub fn read(path: &str, start: u64, size: usize) -> Result<Vec<u8>, Errno> {
-    let options = FILE_NON_DIRECTORY_FILE;
-    let file = open(path, FILE_GENERIC_READ, FILE_OPEN, options, &[])?;
+    let file = to_read(path)?;
     let mut buffer = vec![0; size];
     let mut done = 0;
     while done < size {
@@ -465,10 +606,18 @@ pub fn read(path: &str, start: u64, size: usize) -> Result<Vec<u8>, Errno> {
     Ok(buffer)
 }
 
+/// Opens a file to read and run it.
+pub fn to_run(path: &str) -> Result<File, Errno> {
+    if wire::asks() {
+        return wire::ask_file(&Want::Map(path.into()));
+    }
+    let access = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    open(path, access, FILE_OPEN, FILE_NON_DIRECTORY_FILE, &[])
+}
+
 /// Opens a file to put it in memory, if it has this size.
 pub fn to_map(path: &str, size: u64) -> Option<File> {
-    let access = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
-    let file = open(path, access, FILE_OPEN, FILE_NON_DIRECTORY_FILE, &[]).ok()?;
+    let file = to_run(path).ok()?;
     (file.metadata().ok()?.len() == size).then_some(file)
 }
 
@@ -482,6 +631,9 @@ fn type_bits(what: &What) -> u32 {
 
 /// Makes something that is not there yet. Files are empty.
 pub fn make(path: &str, what: &What, owner: Owner) -> Result<(), Errno> {
+    if wire::asks() {
+        return wire::ask(&Want::Make(path.into(), what.clone(), owner));
+    }
     let options = match what {
         What::Directory => FILE_DIRECTORY_FILE,
         _ => FILE_NON_DIRECTORY_FILE,
@@ -521,7 +673,7 @@ pub fn make(path: &str, what: &What, owner: Owner) -> Result<(), Errno> {
     };
     if ok == 0 {
         drop(file);
-        let _ = std::fs::remove_file(path);
+        let _ = remove(path, false);
         return Err(Errno::PERM);
     }
     Ok(())
@@ -542,15 +694,149 @@ pub struct Changes<'a> {
     pub lasts: bool,
 }
 
-/// Opens something to change it.
-pub fn to_change(path: &str, is_directory: bool) -> Result<File, Errno> {
-    let mut access = FILE_GENERIC_READ | FILE_WRITE_EA;
-    // FILE_WRITE_ATTRIBUTES
-    access |= 0x100;
-    if !is_directory {
-        access |= FILE_GENERIC_WRITE;
+/// The directory where something is, and its name there.
+fn place(path: &str) -> Result<(File, &str), Errno> {
+    let (above, name) = path.rsplit_once('\\').ok_or(Errno::INVAL)?;
+    let access = FILE_LIST_DIRECTORY;
+    let directory = open(above, access, FILE_OPEN, FILE_DIRECTORY_FILE, &[])?;
+    Ok((directory, name))
+}
+
+/// `FILE_RENAME_INFORMATION`, or `FILE_LINK_INFORMATION`, which is the same.
+fn new_name(how: u32, directory: &File, name: &str) -> Vec<u8> {
+    let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut out = u64::from(how).to_le_bytes().to_vec();
+    out.extend((directory.as_raw_handle() as usize).to_le_bytes());
+    out.extend((name.len() as u32).to_le_bytes());
+    out.extend(name);
+    // Less than the whole structure is a mistake, however short the name is.
+    out.resize(out.len().max(24), 0);
+    out
+}
+
+/// Changes something of a file in the first way that its disk knows.
+fn set(file: &File, ways: &[(i32, Vec<u8>)]) -> Result<(), Errno> {
+    let mut last = Errno::IO;
+    for (class, bytes) in ways {
+        // Windows wants it at a multiple of eight.
+        let words: Vec<u64> = bytes
+            .chunks(8)
+            .map(|c| {
+                let mut word = [0; 8];
+                word[..c.len()].copy_from_slice(c);
+                u64::from_le_bytes(word)
+            })
+            .collect();
+        let mut status = IO_STATUS_BLOCK::default();
+        // SAFETY: the bytes are what each class has, and say their size.
+        let result = unsafe {
+            NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut status,
+                words.as_ptr().cast(),
+                bytes.len() as u32,
+                *class,
+            )
+        };
+        if result >= 0 {
+            return Ok(());
+        }
+        last = from_status(result);
+        // Not implemented, a wrong class, a wrong parameter, a wrong request, and not supported.
+        let unknown = [
+            0xc000_0002,
+            0xc000_0003,
+            0xc000_000d,
+            0xc000_0010,
+            0xc000_00bb,
+        ];
+        if !unknown.contains(&result.cast_unsigned()) {
+            break;
+        }
     }
-    open(path, access, FILE_OPEN, 0, &[])
+    Err(last)
+}
+
+/// Takes away a file, or a directory with nothing in it.
+pub fn remove(path: &str, is_directory: bool) -> Result<(), Errno> {
+    if wire::asks() {
+        return wire::ask(&Want::Remove(path.into(), is_directory));
+    }
+    let kind = if is_directory {
+        FILE_DIRECTORY_FILE
+    } else {
+        FILE_NON_DIRECTORY_FILE
+    };
+    let file = open(path, DELETE, FILE_OPEN, kind | FILE_OPEN_REPARSE_POINT, &[])?;
+    // As on Linux: the name goes away now, whoever has it open, and whatever its mode is.
+    let how = FILE_DISPOSITION_DELETE
+        | FILE_DISPOSITION_POSIX_SEMANTICS
+        | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE;
+    let ways = [
+        (FileDispositionInformationEx, how.to_le_bytes().to_vec()),
+        (FileDispositionInformation, vec![1]),
+    ];
+    set(&file, &ways)
+}
+
+/// Gives something another name, in the place of what had it.
+pub fn rename(from: &str, to: &str) -> Result<(), Errno> {
+    if wire::asks() {
+        return wire::ask(&Want::Rename(from.into(), to.into()));
+    }
+    let file = open(from, DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, &[])?;
+    let (directory, name) = place(to)?;
+    let how = FILE_RENAME_REPLACE_IF_EXISTS
+        | FILE_RENAME_POSIX_SEMANTICS
+        | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE;
+    let ways = [
+        (FileRenameInformationEx, new_name(how, &directory, name)),
+        (FileRenameInformation, new_name(1, &directory, name)),
+    ];
+    set(&file, &ways)
+}
+
+/// Gives a file one more name.
+pub fn name(from: &str, to: &str) -> Result<(), Errno> {
+    if wire::asks() {
+        return wire::ask(&Want::Name(from.into(), to.into()));
+    }
+    // FILE_WRITE_ATTRIBUTES
+    let file = open(from, 0x100, FILE_OPEN, FILE_OPEN_REPARSE_POINT, &[])?;
+    let (directory, name) = place(to)?;
+    set(
+        &file,
+        &[(FileLinkInformation, new_name(0, &directory, name))],
+    )
+}
+
+/// Opens a file to change it.
+pub fn to_change(path: &str) -> Result<File, Errno> {
+    if wire::asks() {
+        return wire::ask_file(&Want::Change(path.into()));
+    }
+    let access = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_WRITE_EA;
+    open(path, access, FILE_OPEN, FILE_NON_DIRECTORY_FILE, &[])
+}
+
+/// Changes a directory: whose it is, and its time. Returns its size and its time as they are left.
+pub fn change_directory(
+    path: &str,
+    owner: Option<Owner>,
+    written: Option<i64>,
+) -> Result<(u64, i64), Errno> {
+    if wire::asks() {
+        return wire::ask(&Want::ChangeDirectory(path.into(), owner, written));
+    }
+    // FILE_WRITE_ATTRIBUTES
+    let access = FILE_GENERIC_READ | FILE_WRITE_EA | 0x100;
+    let directory = open(path, access, FILE_OPEN, FILE_DIRECTORY_FILE, &[])?;
+    let changes = Changes {
+        owner,
+        written,
+        ..Changes::default()
+    };
+    change(&directory, true, &changes)
 }
 
 /// Changes a file or a directory. Returns its size and its time as they are left.
@@ -615,6 +901,10 @@ pub fn change(file: &File, is_directory: bool, changes: &Changes) -> Result<(u64
 /// The path that Windows gives to something that is there, for the rest of this file.
 pub fn real(path: &Path) -> Result<String, String> {
     let bad = |what: String| format!("{}: {what}", path.display());
+    if wire::asks() {
+        // The other half has looked for it already.
+        return Ok(path.to_string_lossy().into_owned());
+    }
     let real = std::fs::canonicalize(path).map_err(|e| bad(e.to_string()))?;
     let real = real.into_os_string().into_string();
     real.map_err(|_| bad("not valid Unicode".into()))
@@ -623,6 +913,9 @@ pub fn real(path: &Path) -> Result<String, String> {
 /// Calls `f` each time that something changes under a directory, with the paths from it. With
 /// nothing, there have been too many. Only returns if the directory cannot be watched any more.
 pub fn watch(path: &str, mut f: impl FnMut(Vec<String>)) {
+    if wire::asks() {
+        return wire::follow(&Want::Watch(path.into()), f);
+    }
     let access = FILE_LIST_DIRECTORY;
     let Ok(directory) = open(path, access, FILE_OPEN, FILE_DIRECTORY_FILE, &[]) else {
         return;
@@ -697,6 +990,78 @@ mod tests {
     }
 
     #[test]
+    fn links_of_windows_do_not_lead_out() {
+        let folders = [(r"D:\some\folder".to_owned(), String::new())];
+        for (to, expected) in [
+            (r"D:\some\folder\x\y", "../x/y"),
+            (r"d:\Some\folder\x\", "../x"),
+            (r"D:\some\folder", ".."),
+            (r"D:\some\folder2\x", "/mnt/d/some/folder2/x"),
+            (r"C:\Users", "/mnt/c/Users"),
+        ] {
+            assert_eq!(link_to(r"D:\some\folder\a\link", to, &folders), expected);
+        }
+        assert_eq!(
+            link_to(r"D:\some\folder\link", r"D:\some\folder", &folders),
+            "."
+        );
+    }
+
+    #[test]
+    fn nothing_is_opened_through_links_of_windows() {
+        let directory = tempfile("roots");
+        let at = |name: &str| format!(r"{directory}\{name}");
+        for name in ["in", r"in\sub", "out"] {
+            std::fs::create_dir(at(name)).unwrap();
+        }
+        for name in [r"in\sub\file", r"out\file"] {
+            std::fs::write(at(name), "x").unwrap();
+        }
+        let (link, to) = (at(r"in\link"), at("out"));
+        let done = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", bare(&link), bare(&to)])
+            .output();
+        assert!(done.unwrap().status.success());
+        let roots = [folder(&at("in")).unwrap()];
+        let can = |path: &str, options| {
+            open_in(Some(&roots), &at(path), 0, FILE_OPEN, options, &[]).map(|_| ())
+        };
+        assert_eq!(can("in", 0), Ok(()));
+        assert_eq!(can(r"in\sub\file", 0), Ok(()));
+        assert_eq!(can(r"in\none", 0), Err(Errno::NOENT));
+        assert_eq!(can(r"in\link\file", 0), Err(Errno::ACCES));
+        assert_eq!(can(r"in\link", 0), Err(Errno::ACCES));
+        assert_eq!(can(r"in\link", FILE_OPEN_REPARSE_POINT), Ok(()));
+        assert_eq!(can(r"out\file", 0), Err(Errno::ACCES));
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn names_change() {
+        let directory = tempfile("names");
+        let at = |name: &str| format!(r"{directory}\{name}");
+        for (from, to) in [("a", "b"), ("long", "c"), ("d", "another one"), ("e", "b")] {
+            std::fs::write(at(from), from).unwrap();
+            rename(&at(from), &at(to)).unwrap();
+            assert_eq!(std::fs::read_to_string(at(to)).unwrap(), from);
+            assert_eq!(remove(&at(from), false), Err(Errno::NOENT));
+        }
+        name(&at("b"), &at("f")).unwrap();
+        assert_eq!(name(&at("c"), &at("f")), Err(Errno::EXIST));
+        std::fs::create_dir(at("g")).unwrap();
+        std::fs::write(at(r"g\h"), "").unwrap();
+        assert_eq!(remove(&at("g"), true), Err(Errno::NOTEMPTY));
+        // As Linux does, also if it is only to be read.
+        let mut rights = std::fs::metadata(at(r"g\h")).unwrap().permissions();
+        rights.set_readonly(true);
+        std::fs::set_permissions(at(r"g\h"), rights).unwrap();
+        remove(&at(r"g\h"), false).unwrap();
+        remove(&at("g"), true).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn what_is_made_is_found() {
         let directory = tempfile("disk");
         let owner = Owner {
@@ -716,7 +1081,7 @@ mod tests {
             written: Some(ticks((1000, 500))),
             lasts: true,
         };
-        let file = to_change(&at("a:1"), false).unwrap();
+        let file = to_change(&at("a:1")).unwrap();
         let left = change(&file, false, &changes).unwrap();
         assert_eq!(left, (4, ticks((1000, 500))));
         assert_eq!(read(&at("a:1"), 0, 10).unwrap(), b"\0xy\0");

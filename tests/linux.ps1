@@ -65,6 +65,12 @@ try {
     sb run --rm -v "$folder\shared:/data" alpine sh -c 'echo kept > /data/file' | Out-Null
     Test 'folder' '^kept$' (Get-Content "$folder\shared\file")
 
+    New-Item -ItemType Directory "$folder\other", "$folder\shared\sub" | Out-Null
+    Set-Content "$folder\other\secret", "$folder\shared\sub\near" 'x'
+    New-Item -ItemType Junction "$folder\shared\out" -Target "$folder\other" | Out-Null
+    New-Item -ItemType Junction "$folder\shared\in" -Target "$folder\shared\sub" | Out-Null
+    Test 'links of Windows do not lead out' '^near ls: /data/out/: No such file' (sb run --rm -v "$folder\shared:/data" alpine sh -c `
+            'ls /data/in; ls /data/out/')
     sb run -d --name test-watch -v "$folder\shared:/data" alpine inotifyd - /data | Out-Null
     Start-Sleep 1
     Set-Content "$folder\shared\new" 'x'

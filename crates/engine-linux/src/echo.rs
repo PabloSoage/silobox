@@ -6,22 +6,16 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ICMP_ECHO_REPLY, IP_OPTION_INFORMATION, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
-};
-
 use crate::errno::Errno;
 use crate::kernel::Key;
 use crate::net::{Net, Socket, Work, from_windows, to_windows};
 use crate::packets::{self, Flow};
 use crate::pipe::{Address, Common, key};
 use crate::shared::kernel;
+use crate::wire::{self, Echoed, Want};
 
 /// How many can wait for an answer at once. Others get lost, as in any network.
 const MOST: usize = 256;
-/// How long, in milliseconds.
-const PATIENCE: u32 = 5000;
 
 /// What a socket for this has.
 #[derive(Debug, Clone, Copy)]
@@ -169,43 +163,17 @@ unsafe impl Send for Shared {}
 
 fn wait(question: &Question) -> Option<Answer> {
     let sent = &question.bytes;
-    let data = &sent[8..];
-    // With room for the message of a mistake, as they ask for.
-    let mut buffer = vec![0_u64; (size_of::<ICMP_ECHO_REPLY>() + data.len() + 64).div_ceil(8)];
-    let options = IP_OPTION_INFORMATION {
-        Ttl: question.hops,
-        ..Default::default()
-    };
-    // SAFETY: the sizes are the ones of the buffers, and the handle is closed once.
-    let reply = unsafe {
-        let handle = IcmpCreateFile();
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            return None;
-        }
-        let count = IcmpSendEcho(
-            handle,
-            u32::from_ne_bytes(to_windows(question.to).octets()),
-            data.as_ptr().cast(),
-            data.len() as u16,
-            &options,
-            buffer.as_mut_ptr().cast(),
-            (buffer.len() * 8) as u32,
-            PATIENCE,
-        );
-        IcmpCloseHandle(handle);
-        if count == 0 {
-            return None;
-        }
-        buffer.as_ptr().cast::<ICMP_ECHO_REPLY>().read()
-    };
-    let kind = match reply.Status {
+    let to = to_windows(question.to);
+    let reply = wire::ask(&Want::Echo(to, question.hops, sent[8..].to_vec())).ok()?;
+    let reply: Echoed = reply;
+    let kind = match reply.status {
         0 => [0, 0],
         // The network, the computer, the protocol or the port cannot be reached.
         status @ 11002..=11005 => [3, (status - 11002) as u8],
         11013 => [11, 0],
         _ => return None,
     };
-    let from = from_windows(Ipv4Addr::from(reply.Address.to_ne_bytes()));
+    let from = from_windows(Ipv4Addr::from(reply.from));
     let bytes = if kind[0] == 0 {
         // What comes back is what was sent.
         packets::message(kind, sent)
@@ -219,7 +187,7 @@ fn wait(question: &Question) -> Option<Answer> {
     };
     Some(Answer {
         from,
-        hops: reply.Options.Ttl,
+        hops: reply.hops,
         bytes,
     })
 }

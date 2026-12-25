@@ -183,7 +183,7 @@ impl Layer {
     pub fn new(image: Image, path: &Path) -> std::io::Result<Self> {
         Ok(Self {
             image,
-            writer: Writer::new(path)?,
+            writer: Writer::new(File::create(path)?)?,
         })
     }
 

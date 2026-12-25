@@ -2,7 +2,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::data::Data;
@@ -213,24 +212,6 @@ fn parts(path: &str) -> impl DoubleEndedIterator<Item = &str> {
 }
 
 impl Tree {
-    /// The files in a tar, over the ones there are.
-    pub fn add_tar(&mut self, tar: impl Read) -> std::io::Result<()> {
-        let mut archive = tar::Archive::new(tar);
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            let Some(item) = Item::of(&entry)? else {
-                continue;
-            };
-            let data = match item.what {
-                Piece::File(_, size) => Data::read(&mut entry, size)?,
-                _ => Data::default(),
-            };
-            self.apply(item, data)
-                .map_err(|e| std::io::Error::other(format!("a wrong entry in the tar: {e:?}")))?;
-        }
-        Ok(())
-    }
-
     /// Does what an entry of a layer says. `data` is what its file has.
     pub fn apply(&mut self, item: Item, data: Data) -> Result<(), Errno> {
         let all: Vec<_> = parts(&item.path).collect();

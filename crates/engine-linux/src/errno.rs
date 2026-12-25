@@ -3,7 +3,7 @@
 /// A Linux error number. Four are only for this engine: `WAIT`, when a call has to be tried again
 /// after something changes; `PIPE_QUIET`, for `PIPE` without its signal; `REFRESH`, when something
 /// in `/proc` has to be made first; and `HOST`, when the disk of Windows has to be asked first.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Errno(pub i32);
 
 macro_rules! numbers {

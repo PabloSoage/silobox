@@ -107,8 +107,8 @@ pub enum Job {
 /// A thread of Linux.
 #[derive(Debug, Default)]
 pub struct Thread {
-    /// Its number in Windows. 0 until it starts.
-    pub windows: u32,
+    /// Its handle, in its process of Windows. 0 until it starts.
+    pub handle: usize,
     /// The event that wakes it.
     pub event: usize,
     /// Where its [`crate::thread::Block`] is.

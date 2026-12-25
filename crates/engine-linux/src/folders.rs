@@ -27,8 +27,7 @@ use windows_sys::Win32::System::Memory::{
     SECTION_QUERY, UnmapViewOfFile2, WIN32_MEMORY_RANGE_ENTRY,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, INFINITE, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_VM_OPERATION,
-    WaitForSingleObject,
+    GetCurrentProcess, INFINITE, PROCESS_DUP_HANDLE, PROCESS_VM_OPERATION, WaitForSingleObject,
 };
 
 use crate::data::{Data, Pages, SMALL, STORE};
@@ -842,11 +841,8 @@ fn give(place: u64, process: Option<u32>) -> Result<u64, Errno> {
     let mut out = null_mut();
     // SAFETY: the handles are right. The process may end at any time, and then this fails.
     unsafe {
-        let process = OpenProcess(
-            PROCESS_DUP_HANDLE | PROCESS_VM_OPERATION,
-            0,
-            process.unwrap_or(0),
-        );
+        let rights = PROCESS_DUP_HANDLE | PROCESS_VM_OPERATION;
+        let process = shared::open_process(process.unwrap_or(0), rights);
         if process.is_null() {
             return Err(Errno::IO);
         }
@@ -1105,7 +1101,6 @@ fn see(path: &str) {
 
 /// Does what `ask` says. `process` is the one of Windows that wants it.
 fn look(ask: Ask, process: Option<u32>) -> Result<u64, Errno> {
-    let done = |result: std::io::Result<()>| result.map(|()| 0).map_err(|e| disk::from_windows(&e));
     for path in ask.changes() {
         let_go(path);
     }
@@ -1154,10 +1149,10 @@ fn look(ask: Ask, process: Option<u32>) -> Result<u64, Errno> {
             Ok(0)
         }
         Ask::Make(path, what, owner) => disk::make(&path, &what, owner).map(|()| 0),
-        Ask::Remove(path, true) => done(std::fs::remove_dir(path)),
-        Ask::Remove(path, false) => done(std::fs::remove_file(path)),
-        Ask::Rename(from, to) => done(std::fs::rename(from, to)),
-        Ask::Name(from, to) => done(std::fs::hard_link(from, to)),
+        Ask::Remove(path, true) => disk::remove(&path, true).map(|()| 0),
+        Ask::Remove(path, false) => disk::remove(&path, false).map(|()| 0),
+        Ask::Rename(from, to) => disk::rename(&from, &to).map(|()| 0),
+        Ask::Name(from, to) => disk::name(&from, &to).map(|()| 0),
         Ask::Sync(id) => {
             let number = kernel(|k| k.tree.node(id).number);
             write(id, number, true).map(|()| 0)
@@ -1278,7 +1273,7 @@ fn open_to_change(plan: &Plan, lasts: bool) -> Result<Arc<File>, Errno> {
     if let Some(file) = known {
         return Ok(file);
     }
-    let file = Arc::new(disk::to_change(&plan.path, plan.is_directory)?);
+    let file = Arc::new(disk::to_change(&plan.path)?);
     if lasts {
         let kept = (file.clone(), Instant::now());
         open_files(|all| all.insert(plan.path.clone(), kept));
@@ -1315,8 +1310,11 @@ fn write(id: Id, number: u64, lasts: bool) -> Result<(), Errno> {
         // Windows does not make a file smaller while it is in memory.
         let_files_go(false);
     }
-    let result = open_to_change(&plan, lasts)
-        .and_then(|file| disk::change(&file, plan.is_directory, &changes));
+    let result = if plan.is_directory {
+        disk::change_directory(&plan.path, plan.owner, plan.written)
+    } else {
+        open_to_change(&plan, lasts).and_then(|file| disk::change(&file, false, &changes))
+    };
     drop(changes);
     let (pages, path) = (plan.pages, plan.path);
     let result = kernel(|k| {
@@ -1661,7 +1659,7 @@ fn look_at_all(mount: usize) {
 }
 
 /// A folder to put in a container.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Folder {
     /// Where it is in Windows. It has to be there.
     pub path: std::path::PathBuf,
@@ -1711,7 +1709,7 @@ fn fill(id: Id, path: &str) -> Result<(), Errno> {
                     written: Some(written),
                     ..Changes::default()
                 };
-                disk::change(&disk::to_change(&path, false)?, false, &changes)?;
+                disk::change(&disk::to_change(&path)?, false, &changes)?;
             }
         }
     }
@@ -1753,13 +1751,7 @@ pub fn mount(folders: &[Folder]) -> Result<(), String> {
         {
             fill(old, &path).map_err(bad)?;
             own = kernel(|k| owner(k.tree.node(old)));
-            let changes = Changes {
-                owner: Some(own),
-                ..Changes::default()
-            };
-            disk::to_change(&path, true)
-                .and_then(|file| disk::change(&file, true, &changes))
-                .map_err(bad)?;
+            disk::change_directory(&path, Some(own), None).map_err(bad)?;
         }
         let watched = if is_file {
             path.rsplit_once('\\').map_or("", |p| p.0).to_owned()

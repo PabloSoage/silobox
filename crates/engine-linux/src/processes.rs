@@ -8,17 +8,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess,
-    GetCurrentThreadId, INFINITE, OpenProcess, OpenThread, PROCESS_QUERY_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ,
-    PROCESS_VM_WRITE, ResumeThread, SetWaitableTimer, SuspendThread, THREAD_GET_CONTEXT,
-    THREAD_SUSPEND_RESUME, TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects,
-    WaitForSingleObject,
+    GetCurrentThread, INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, ResumeThread, SetWaitableTimer,
+    SuspendThread, TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 use crate::errno::Errno;
@@ -56,6 +54,8 @@ thread_local! {
     static THREAD: Cell<u32> = const { Cell::new(0) };
     static EVENT: Cell<usize> = const { Cell::new(0) };
     static TIMER: Cell<usize> = const { Cell::new(0) };
+    /// What [`handle`] says.
+    static HANDLE_OF_THREAD: Cell<usize> = const { Cell::new(0) };
     /// Whether there may be signals to deal with. `wait` finds out on its way.
     static LOOK: Cell<bool> = const { Cell::new(true) };
 }
@@ -115,17 +115,32 @@ pub fn event() -> usize {
     EVENT.get()
 }
 
+/// The handle of this thread, for the others to stop it.
+fn handle() -> usize {
+    if HANDLE_OF_THREAD.get() == 0 {
+        let mut out = null_mut();
+        // SAFETY: the first ones are always valid, and the pointer can be written. It is closed
+        // when the thread ends.
+        unsafe {
+            let me = GetCurrentProcess();
+            let thread = GetCurrentThread();
+            DuplicateHandle(me, thread, me, &mut out, 0, 0, DUPLICATE_SAME_ACCESS);
+        }
+        HANDLE_OF_THREAD.set(out as usize);
+    }
+    HANDLE_OF_THREAD.get()
+}
+
 /// Says that this thread starts running a program. `false` if the process has already ended.
 pub fn begin(block: u64) -> bool {
-    // SAFETY: takes no arguments.
-    let windows = unsafe { GetCurrentThreadId() };
+    let handle = handle();
     kernel(|k| {
         let thread = k
             .processes
             .get_mut(&current())
             .and_then(|p| p.threads.get_mut(&THREAD.get()));
         thread
-            .map(|t| (t.windows, t.block) = (windows, block))
+            .map(|t| (t.handle, t.block) = (handle, block))
             .is_some()
     })
 }
@@ -276,8 +291,7 @@ fn open(slot: usize, process: u32) -> Result<HANDLE, Errno> {
         | PROCESS_VM_WRITE
         | PROCESS_QUERY_INFORMATION
         | PROCESS_TERMINATE;
-    // SAFETY: takes no pointers.
-    let handle = unsafe { OpenProcess(rights, 0, process) };
+    let handle = shared::open_process(process, rights);
     if handle.is_null() {
         known.remove(&slot);
         return Err(Errno::AGAIN);
@@ -418,8 +432,7 @@ fn take_worker() -> Result<usize, Errno> {
 /// program or ends. Nothing has to be copied.
 fn lend(block: &mut Block, stack: u64, pointer: Option<u64>) -> u64 {
     let (parent, thread) = (current(), THREAD.get());
-    // SAFETY: takes no arguments.
-    let windows = unsafe { GetCurrentThreadId() };
+    let handle = handle();
     let place = block as *mut Block as u64;
     let child = kernel(|k| {
         let child = k.number();
@@ -427,7 +440,7 @@ fn lend(block: &mut Block, stack: u64, pointer: Option<u64>) -> u64 {
             let mine = split(p).0;
             mine.waits = vec![Key::Released(child)];
             let new = Thread {
-                windows,
+                handle,
                 block: place,
                 event: EVENT.get(),
                 mask: mine.mask.fork(),
@@ -561,9 +574,11 @@ fn add_thread(block: &mut Block, flags: u64, a: [u64; 6]) -> Answer {
             THREAD.set(number);
             EVENT.set(event);
             let _ = thread::run(registers, pointer);
-            if TIMER.get() != 0 {
-                // SAFETY: only this thread had it.
-                unsafe { CloseHandle(TIMER.get() as HANDLE) };
+            for own in [TIMER.get(), HANDLE_OF_THREAD.get()] {
+                if own != 0 {
+                    // SAFETY: only this thread had it, and nobody looks for it any more.
+                    unsafe { CloseHandle(own as HANDLE) };
+                }
             }
         });
     if started.is_err() {
@@ -584,16 +599,12 @@ fn stop_others(process: &mut Process) -> Vec<usize> {
     let others = process
         .threads
         .iter()
-        .filter(|&(&n, t)| n != mine && t.windows != 0);
+        .filter(|&(&n, t)| n != mine && t.handle != 0);
     let mut out = Vec::new();
     for (_, thread) in others {
         // SAFETY: a thread of ours. Asking for its registers makes sure that it has stopped.
         unsafe {
-            let rights = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT;
-            let handle = OpenThread(rights, 0, thread.windows);
-            if handle.is_null() {
-                continue;
-            }
+            let handle = thread.handle as HANDLE;
             SuspendThread(handle);
             let mut context: Context = std::mem::zeroed();
             context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
@@ -607,11 +618,8 @@ fn stop_others(process: &mut Process) -> Vec<usize> {
 /// Undoes [`stop_others`].
 fn let_go(threads: &[usize]) {
     for &handle in threads {
-        // SAFETY: only that function had it.
-        unsafe {
-            ResumeThread(handle as HANDLE);
-            CloseHandle(handle as HANDLE);
-        }
+        // SAFETY: the thread is still there, as it could not go on.
+        unsafe { ResumeThread(handle as HANDLE) };
     }
 }
 
@@ -1234,9 +1242,9 @@ pub fn interrupt() -> bool {
                 continue;
             }
             let may = |at| memory::is_of_program(at) && !process.memory.is_detour(at);
-            let done = thread.windows != 0
+            let done = thread.handle != 0
                 && open(process.slot, k.slots[process.slot].process)
-                    .is_ok_and(|p| thread::interrupt(p, thread.windows, thread.block, may));
+                    .is_ok_and(|p| thread::interrupt(p, thread.handle, thread.block, may));
             if !done {
                 // It may be about to sleep without having looked.
                 shared::wake(thread.event);

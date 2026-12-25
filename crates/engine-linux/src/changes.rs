@@ -1,12 +1,13 @@
 //! What a container has changed in the files of its image.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
 
 use crate::data::Data;
+use crate::errno::Errno;
 use crate::pack::{self, Item, Piece, Writer};
 use crate::shared::{self, kernel};
 use crate::tree::{Id, Kind, ROOT, Tree};
+use crate::wire::{self, Want};
 
 /// What is of the engine, and not of the container.
 const OURS: [&str; 6] = [
@@ -186,8 +187,9 @@ fn place(data: &Data) -> u64 {
 }
 
 /// Writes a pack with all that is different from the layers.
-pub fn save(path: &Path) -> std::io::Result<()> {
-    let partial = path.with_extension("new");
+pub fn save() -> std::io::Result<()> {
+    let refused = |e: Errno| std::io::Error::other(format!("{e:?}"));
+    let file = wire::ask_file(&Want::Changes).map_err(refused)?;
     let layers = pack::lists();
     kernel(|k| {
         shared::privately(|| {
@@ -201,7 +203,7 @@ pub fn save(path: &Path) -> std::io::Result<()> {
                 tree: &k.tree,
                 below,
                 named: HashMap::new(),
-                writer: Writer::new(&partial)?,
+                writer: Writer::new(file)?,
             };
             changes.walk(ROOT, "")?;
             // What is left is not there any more. With a directory goes all that was in it.
@@ -229,7 +231,7 @@ pub fn save(path: &Path) -> std::io::Result<()> {
             writer.finish()
         })
     })?;
-    std::fs::rename(&partial, path)
+    wire::ask(&Want::ChangesDone).map_err(refused)
 }
 
 #[cfg(test)]

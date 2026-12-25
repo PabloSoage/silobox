@@ -6,12 +6,13 @@
 
 use std::arch::{asm, naked_asm};
 use std::mem::offset_of;
+use std::ptr::null_mut;
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_DATATYPE_MISALIGNMENT,
-    EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_INT_OVERFLOW,
-    EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_SINGLE_STEP, HANDLE,
+    CloseHandle, DuplicateHandle, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT,
+    EXCEPTION_DATATYPE_MISALIGNMENT, EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_INT_DIVIDE_BY_ZERO,
+    EXCEPTION_INT_OVERFLOW, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_SINGLE_STEP, HANDLE,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_XSTATE_AMD64,
@@ -19,7 +20,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     GetXStateFeaturesMask, LocateXStateFeature, ReadProcessMemory, SetThreadContext,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT,
+    GetCurrentProcess, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT,
     THREAD_SUSPEND_RESUME, TlsAlloc, TlsGetValue, TlsSetValue,
 };
 
@@ -563,15 +564,17 @@ pub fn slot_numbers() -> [u64; 4] {
 #[repr(C, align(16))]
 struct Context(CONTEXT);
 
-/// Stops a thread of another process that is calculating, for it to see its signals. `may` tells
+/// Stops a thread of another process that is calculating, for it to see its signals. `thread` is
+/// its handle there, as this process may not have the right to open it. `may` tells
 /// whether it can be stopped at an address. Returns whether it was.
-pub fn interrupt(process: HANDLE, thread: u32, block: u64, may: impl Fn(u64) -> bool) -> bool {
+pub fn interrupt(process: HANDLE, thread: usize, block: u64, may: impl Fn(u64) -> bool) -> bool {
     let rights = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT;
     // SAFETY: the thread is stopped while its registers change, and the block is there while the
     // thread is known. All the structures are right.
     unsafe {
-        let handle = OpenThread(rights, 0, thread);
-        if handle.is_null() {
+        let mut handle = null_mut();
+        let me = GetCurrentProcess();
+        if DuplicateHandle(process, thread as HANDLE, me, &mut handle, rights, 0, 0) == 0 {
             return false;
         }
         let mut context: Context = std::mem::zeroed();

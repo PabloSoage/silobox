@@ -2,7 +2,6 @@
 //! pages of a section, for them to be mapped and not copied.
 
 use std::cell::Cell;
-use std::io::Read;
 use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::atomic::AtomicU32;
@@ -362,22 +361,6 @@ impl Deref for Data {
 }
 
 impl Data {
-    /// All that comes from `from`, which says how much it is.
-    pub fn read(from: &mut impl Read, size: u64) -> std::io::Result<Self> {
-        if size <= SMALL as u64 {
-            let mut bytes = Vec::with_capacity(size as usize);
-            from.read_to_end(&mut bytes)?;
-            return Ok(Self::Bytes(bytes));
-        }
-        let full = |e: Errno| std::io::Error::other(format!("no room for a file: {e:?}"));
-        let pages = Pages::new(size).map_err(full)?;
-        pages.set_size(size).map_err(full)?;
-        // SAFETY: just made, so nobody else has it, and it has memory for all of it.
-        let buffer = unsafe { std::slice::from_raw_parts_mut(pages.address(), size as usize) };
-        from.read_exact(buffer)?;
-        Ok(Self::Pages(pages))
-    }
-
     /// Contents of this size that are not here yet.
     pub fn away(size: u64) -> Self {
         if size == 0 {

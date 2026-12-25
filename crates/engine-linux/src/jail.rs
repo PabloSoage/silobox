@@ -8,18 +8,22 @@
 //! registry. They also have the lowest integrity, no privileges, no console, and only the handles
 //! in a list.
 //!
+//! The [inner half](crate::inner) of the supervisor is made in the same way, but it can use the
+//! network, and has one more identifier, for the programs not to open it.
+//!
 //! Not even the libraries of Windows can be loaded that way, so their first thread starts with
 //! more rights, and [`lock`] takes them away before any program runs.
 
 use std::io::Error;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, IntoRawHandle};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, GetHandleInformation, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-    WAIT_OBJECT_0,
+    CloseHandle, DuplicateHandle, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -137,9 +141,20 @@ fn set_integrity(token: HANDLE) -> Result<(), String> {
     Ok(())
 }
 
-/// How the processes of a container are made.
+/// Who the processes of a container are: names made up for it, that nothing else in Windows knows.
+pub struct Cell {
+    own: Owned,
+    /// The one that programs have.
+    programs: (String, Local),
+    /// The one that only the supervisor has.
+    supervisor: (String, Local),
+    /// The application container of the programs.
+    package: (String, Local),
+}
+
+/// How some processes of a container are made.
 pub struct Jail {
-    /// The one that they keep.
+    /// The token that they keep.
     token: Owned,
     /// The one of the first thread, until [`lock`].
     first: Owned,
@@ -153,29 +168,24 @@ pub struct Jail {
     directory: Vec<u16>,
     /// Whether they use graphics cards.
     graphics: bool,
+    supervises: bool,
 }
 
-impl Jail {
-    /// For processes that belong to `job` and have `handles`.
-    pub fn new(job: HANDLE, mut handles: Vec<HANDLE>, graphics: bool) -> Result<Self, String> {
+// SAFETY: they are handles, and memory of Windows that does not change. All can be used from any
+// thread.
+unsafe impl Send for Jail {}
+// SAFETY: as above.
+unsafe impl Sync for Jail {}
+
+impl Cell {
+    /// For a new container.
+    pub fn new() -> Result<Self, String> {
         let mut own = null_mut();
         // SAFETY: the pointer can be written.
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own) } == 0 {
             return Err(failure("the token cannot be read"));
         }
-        let own = Owned(own);
-        let user = ask(own.0, TokenUser)?;
-        let groups = ask(own.0, TokenGroups)?;
-        // SAFETY: that is what Windows wrote in them, and they outlive what is taken from them.
-        let (user, groups) = unsafe {
-            let user = &*user.as_ptr().cast::<TOKEN_USER>();
-            let groups = groups.as_ptr().cast::<TOKEN_GROUPS>();
-            let first = (&raw const (*groups).Groups).cast::<SID_AND_ATTRIBUTES>();
-            let groups = std::slice::from_raw_parts(first, (*groups).GroupCount as usize);
-            (user.User, groups)
-        };
-
-        let mut random = [0_u32; 7];
+        let mut random = [[0_u32; 7]; 2];
         // SAFETY: that is the size of the buffer.
         let status = unsafe {
             BCryptGenRandom(
@@ -188,12 +198,57 @@ impl Jail {
         if status != 0 {
             return Err("no random numbers".into());
         }
-        let numbers = random.map(|n| n.to_string()).join("-");
-        let own_name = format!("S-1-9-{numbers}");
-        let only = sid(&own_name)?;
-        // The identifiers of application containers have this start and this length.
-        let package_name = format!("S-1-15-2-{numbers}");
-        let package = sid(&package_name)?;
+        let numbers = random.map(|r| r.map(|n| n.to_string()).join("-"));
+        let named = |name: String| sid(&name).map(|sid| (name, sid));
+        Ok(Self {
+            own: Owned(own),
+            programs: named(format!("S-1-9-{}", numbers[0]))?,
+            supervisor: named(format!("S-1-9-{}", numbers[1]))?,
+            // The identifiers of application containers have this start and this length.
+            package: named(format!("S-1-15-2-{}", numbers[0]))?,
+        })
+    }
+
+    /// For the processes that run programs, which belong to `job` and have `handles`.
+    pub fn for_programs(
+        &self,
+        job: HANDLE,
+        handles: Vec<HANDLE>,
+        graphics: bool,
+    ) -> Result<Jail, String> {
+        self.jail(false, job, (handles, errors()), graphics)
+    }
+
+    /// For the half of the supervisor that has no rights. It can use the network, and the
+    /// processes of the programs, which cannot use it.
+    pub fn for_supervisor(
+        &self,
+        job: HANDLE,
+        handles: Vec<HANDLE>,
+        errors: std::fs::File,
+    ) -> Result<Jail, String> {
+        let errors = Owned(errors.into_raw_handle());
+        self.jail(true, job, (handles, Some(errors)), false)
+    }
+
+    fn jail(
+        &self,
+        supervises: bool,
+        job: HANDLE,
+        (mut handles, errors): (Vec<HANDLE>, Option<Owned>),
+        graphics: bool,
+    ) -> Result<Jail, String> {
+        let own = &self.own;
+        let user = ask(own.0, TokenUser)?;
+        let groups = ask(own.0, TokenGroups)?;
+        // SAFETY: that is what Windows wrote in them, and they outlive what is taken from them.
+        let (user, groups) = unsafe {
+            let user = &*user.as_ptr().cast::<TOKEN_USER>();
+            let groups = groups.as_ptr().cast::<TOKEN_GROUPS>();
+            let first = (&raw const (*groups).Groups).cast::<SID_AND_ATTRIBUTES>();
+            let groups = std::slice::from_raw_parts(first, (*groups).GroupCount as usize);
+            (user.User, groups)
+        };
 
         let mut text = null_mut();
         // SAFETY: the identifier is valid, and the text is copied before it is freed.
@@ -206,10 +261,16 @@ impl Jail {
             let length = (0..).take_while(|&i| *start.add(i) != 0).count();
             String::from_utf16_lossy(std::slice::from_raw_parts(start, length))
         };
-        let access = format!(
-            "D:(A;;GA;;;SY)(A;;GA;;;{user_name})(A;;GA;;;{own_name})\
-             (A;;GA;;;{package_name})S:(ML;;NW;;;{UNTRUSTED})"
-        );
+        let mut access = format!("D:(A;;GA;;;SY)(A;;GA;;;{user_name})");
+        let names = if supervises {
+            vec![&self.supervisor]
+        } else {
+            vec![&self.programs, &self.package]
+        };
+        for (name, _) in names {
+            access += &format!("(A;;GA;;;{name})");
+        }
+        access += &format!("S:(ML;;NW;;;{UNTRUSTED})");
         let mut descriptor = null_mut();
         // SAFETY: the text ends in zero, and the pointer can be written.
         let made = unsafe {
@@ -229,15 +290,28 @@ impl Jail {
             Sid: sid,
             Attributes: 0,
         };
-        let token = confine(&restrict(own.0, &[entry(only.0)])?, &package)?;
+        let mut only = vec![entry(self.programs.1.0)];
+        if supervises {
+            only.push(entry(self.supervisor.1.0));
+        }
+        let limit = |only: &[SID_AND_ATTRIBUTES]| {
+            let token = restrict(own.0, only)?;
+            if supervises {
+                Ok(token)
+            } else {
+                confine(&token, &self.package.1)
+            }
+        };
+        let token = limit(&only)?;
         // The same rights as this process. Without a list, Windows would not let a restricted
         // process use it.
-        let mut same = vec![entry(user.Sid), entry(only.0)];
+        let mut same = only;
+        same.push(entry(user.Sid));
         let useful = groups
             .iter()
             .filter(|g| g.Attributes & (DENY_ONLY | IS_INTEGRITY) == 0);
         same.extend(useful.map(|g| entry(g.Sid)));
-        let wider = confine(&restrict(own.0, &same)?, &package)?;
+        let wider = limit(&same)?;
         let mut first = null_mut();
         // SAFETY: the token is valid and the pointer can be written.
         let copied = unsafe {
@@ -271,8 +345,15 @@ impl Jail {
             return Err(failure("the rights of the processes cannot be set"));
         }
 
-        let errors = errors();
         handles.extend(errors.iter().map(|e| e.0));
+        for &handle in &handles {
+            // SAFETY: the caller has them open. Only what is in the list is inherited.
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+                == 0
+            {
+                return Err(failure("the processes cannot share what they need"));
+            }
+        }
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         // Nothing else of this environment is any of their business.
         let mut environment = Vec::new();
@@ -284,7 +365,7 @@ impl Jail {
         }
         environment.extend([0, 0]);
         let program = std::env::current_exe().map_err(|e| e.to_string())?;
-        Ok(Self {
+        Ok(Jail {
             token,
             first,
             descriptor,
@@ -295,9 +376,12 @@ impl Jail {
             environment,
             directory: wide(root),
             graphics,
+            supervises,
         })
     }
+}
 
+impl Jail {
     /// Starts one with these arguments, which have to be simple words.
     pub fn start(&self, arguments: &[&str]) -> Result<Prisoner, String> {
         /// Windows chooses where it puts its own, and one time in four it is where the libraries
@@ -320,8 +404,11 @@ impl Jail {
         unsafe {
             attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &self.handles)?;
             attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
-            // It cannot start others.
-            attributes.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &no_children)?;
+            if !self.supervises {
+                // It cannot start others. With this Windows does not let the supervisor open the
+                // ones of the programs, so its job is what says it.
+                attributes.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &no_children)?;
+            }
         }
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -538,7 +625,27 @@ impl Drop for Attributes {
 /// A process that a [`Jail`] started.
 pub struct Prisoner(Owned);
 
+// SAFETY: it is a handle, which any thread can use.
+unsafe impl Send for Prisoner {}
+// SAFETY: as above.
+unsafe impl Sync for Prisoner {}
+
+impl AsRawHandle for Prisoner {
+    fn as_raw_handle(&self) -> HANDLE {
+        self.0.0
+    }
+}
+
 impl Prisoner {
+    /// One that the guard has started for this process.
+    pub fn given(handle: std::fs::File) -> Self {
+        Self(Owned(handle.into_raw_handle()))
+    }
+
+    pub fn handle(&self) -> HANDLE {
+        self.0.0
+    }
+
     /// Its exit code, if it has ended.
     pub fn status(&self) -> Option<u32> {
         let mut code = 0;
@@ -595,9 +702,9 @@ mod tests {
     use std::time::Duration;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-    #[test]
-    fn nothing_of_windows_can_be_used() {
-        let jail = Jail::new(null_mut(), Vec::new(), false).unwrap();
+    /// Whether something with these rights can read a file, write one, connect to this process and
+    /// open it.
+    fn tries(jail: &Jail) -> [bool; 4] {
         set_integrity(jail.token.0).unwrap();
         let mut token = null_mut();
         // SAFETY: the token is valid and the pointer can be written.
@@ -617,21 +724,29 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         // SAFETY: only this thread changes, and it goes back before anything else.
-        let (read, written, connected, process) = unsafe {
+        unsafe {
             assert_ne!(SetThreadToken(null(), token), 0);
-            let out = (
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id());
+            let out = [
                 std::fs::read(file).is_ok(),
                 std::fs::write(&new, "x").is_ok(),
                 std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok(),
-                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id()),
-            );
+                !process.is_null(),
+            ];
             RevertToSelf();
             CloseHandle(token);
             out
-        };
-        assert_eq!(
-            (read, written, connected, process.is_null()),
-            (false, false, false, true)
-        );
+        }
+    }
+
+    #[test]
+    fn nothing_of_windows_can_be_used() {
+        let cell = Cell::new().unwrap();
+        let programs = cell.for_programs(null_mut(), Vec::new(), false).unwrap();
+        assert_eq!(tries(&programs), [false; 4]);
+        // The supervisor has the network.
+        let errors = std::fs::File::open("NUL").unwrap();
+        let supervisor = cell.for_supervisor(null_mut(), Vec::new(), errors).unwrap();
+        assert_eq!(tries(&supervisor), [false, false, true, false]);
     }
 }

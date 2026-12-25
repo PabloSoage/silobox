@@ -19,6 +19,7 @@ use crate::memory::PAGE;
 use crate::rewrite::Codes;
 use crate::shared;
 use crate::tree::Device;
+use crate::wire::{self, Section, Step, Want};
 
 const MARK: &[u8; 8] = b"SILOPACK";
 const VERSION: u32 = 1;
@@ -185,8 +186,8 @@ pub struct Writer {
 }
 
 impl Writer {
-    pub fn new(path: &Path) -> std::io::Result<Self> {
-        let mut to = BufWriter::with_capacity(1 << 20, File::create(path)?);
+    pub fn new(to: File) -> std::io::Result<Self> {
+        let mut to = BufWriter::with_capacity(1 << 20, to);
         to.write_all(&[0; HEADER as usize])?;
         Ok(Self {
             to,
@@ -253,7 +254,7 @@ impl Writer {
 
 /// Makes a pack at `target` with what there is in a tar.
 pub fn pack(tar: impl Read, target: &Path) -> std::io::Result<()> {
-    let mut writer = Writer::new(target)?;
+    let mut writer = Writer::new(File::create(target)?)?;
     let mut archive = tar::Archive::new(tar);
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -268,16 +269,18 @@ pub fn pack(tar: impl Read, target: &Path) -> std::io::Result<()> {
     writer.finish()
 }
 
-/// Puts a pack in the memory of all the processes, and returns its list and all of it.
-pub fn open(path: &Path) -> Result<(Vec<Item>, &'static [u8]), String> {
+/// Opens a pack for the processes of a container.
+pub fn section(path: &Path) -> Result<Section, String> {
     const READ_AND_RUN: u32 = 0xa000_0000;
-    let bad = |what: &str| format!("{}: {what}", path.display());
-    let file = OpenOptions::new()
-        .access_mode(READ_AND_RUN)
-        .open(path)
-        .map_err(|e| bad(&e.to_string()))?;
-    let all = shared::add_section(&file).map_err(|e| bad(&e))?;
-    let items = list(all).ok_or_else(|| bad("not a layer, or damaged"))?;
+    let file = OpenOptions::new().access_mode(READ_AND_RUN).open(path);
+    let section = file.and_then(|f| shared::section_for_all(&f));
+    section.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Puts a pack in the memory of all the processes, and returns its list and all of it.
+pub fn open(section: Section) -> Result<(Vec<Item>, &'static [u8]), String> {
+    let all = shared::add_section(section)?;
+    let items = list(all).ok_or("a layer is damaged")?;
     Ok((items, all))
 }
 
@@ -316,19 +319,16 @@ fn items(mut list: &[u8]) -> Option<Vec<Item>> {
     Some(items)
 }
 
-/// The files of a container, before it starts.
-pub struct Setup<'a>(pub(crate) &'a mut Kernel);
+/// Where the layers of this container are in the store.
+static LAYERS: Mutex<Vec<Range<u64>>> = Mutex::new(Vec::new());
 
-/// The layers of this container: their files, and where they are in the store.
-static LAYERS: Mutex<Vec<(PathBuf, Range<u64>)>> = Mutex::new(Vec::new());
-
-fn layers() -> MutexGuard<'static, Vec<(PathBuf, Range<u64>)>> {
+fn layers() -> MutexGuard<'static, Vec<Range<u64>>> {
     LAYERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The files with code for a layer that this Windows and this silobox can use, and the start of
 /// the name of a new one. Takes away those of other versions of silobox.
-fn codes_of(layer: &Path) -> (Vec<PathBuf>, String) {
+pub fn codes_of(layer: &Path) -> (Vec<PathBuf>, String) {
     let name = layer.file_name().unwrap_or_default().to_string_lossy();
     let start = format!("{name}.code-{}-", Codes::mark());
     let folder = layer.parent().unwrap_or(Path::new("."));
@@ -351,27 +351,39 @@ fn codes_of(layer: &Path) -> (Vec<PathBuf>, String) {
     (out, start)
 }
 
+/// Where to write code for a layer.
+pub fn new_code(layer: &Path) -> PathBuf {
+    let folder = layer.parent().unwrap_or(Path::new("."));
+    let time = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos());
+    folder.join(format!("{}{time:x}.new", codes_of(layer).1))
+}
+
+/// Leaves for others the code that has been written there, if it went well.
+pub fn keep_code(layer: &Path, partial: &Path, well: bool) {
+    if !well {
+        let _ = std::fs::remove_file(partial);
+        return;
+    }
+    let old = codes_of(layer).0;
+    if std::fs::rename(partial, partial.with_extension("")).is_ok() {
+        // The new one has them all. Those that others are using stay for now.
+        for old in old {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+}
+
 /// Leaves the code that has been changed for this container, for the next ones not to do it
 /// again. It does not matter if it cannot be done.
 pub fn save_codes() {
-    for (layer, range) in layers().iter() {
-        let (old, start) = codes_of(layer);
-        let folder = layer.parent().unwrap_or(Path::new("."));
-        let time = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos());
-        let partial = folder.join(format!("{start}{time:x}.new"));
-        match shared::kernel(|k| k.codes.save(range.clone(), &partial)) {
-            Ok(true) => {
-                if std::fs::rename(&partial, partial.with_extension("")).is_ok() {
-                    // The new one has them all. Those that others are using stay for now.
-                    for old in old {
-                        let _ = std::fs::remove_file(old);
-                    }
-                }
-            }
-            Ok(false) => {}
-            Err(_) => {
-                let _ = std::fs::remove_file(&partial);
-            }
+    for (i, range) in layers().iter().enumerate() {
+        let make = || {
+            let file = wire::ask_file(&Want::Code(i));
+            file.map_err(|_| std::io::ErrorKind::PermissionDenied.into())
+        };
+        let done = shared::kernel(|k| k.codes.save(range.clone(), make));
+        if !matches!(done, Ok(false)) {
+            let _ = wire::ask::<()>(&Want::CodeDone(i, done.is_ok()));
         }
     }
 }
@@ -379,7 +391,7 @@ pub fn save_codes() {
 /// What each layer has, and the address where it starts.
 pub fn lists() -> Vec<(Vec<Item>, u64)> {
     let all = layers();
-    let lists = all.iter().filter_map(|(_, range)| {
+    let lists = all.iter().filter_map(|range| {
         let start = STORE + range.start as usize;
         let size = (range.end - range.start) as usize;
         // SAFETY: the layer is there until the process ends, and does not change.
@@ -389,60 +401,51 @@ pub fn lists() -> Vec<(Vec<Item>, u64)> {
     lists.collect()
 }
 
-impl Setup<'_> {
-    /// The files in a tar, over the ones there are.
-    pub fn add_tar(&mut self, tar: impl Read) -> std::io::Result<()> {
-        self.0.tree.add_tar(tar)
-    }
-
-    /// The files in a pack, over the ones there are.
-    pub fn add_layer(&mut self, path: &Path) -> Result<(), String> {
-        let all = self.add_pack(path)?;
-        let start = (all.as_ptr() as usize - STORE) as u64;
-        for file in codes_of(path).0 {
-            // A damaged one is of no use, and that is all.
-            let _ = self.0.codes.load(start, &file);
-        }
-        let layer = (path.to_owned(), start..start + all.len() as u64);
-        shared::privately(|| layers().push((layer.0.as_path().to_owned(), layer.1)));
-        Ok(())
-    }
-
-    /// What this same container had changed when it ended, over all its layers.
-    pub fn add_changes(&mut self, path: &Path) -> Result<(), String> {
-        self.add_pack(path).map(drop)
-    }
-
-    fn add_pack(&mut self, path: &Path) -> Result<&'static [u8], String> {
-        let bad = |what: &str| format!("{}: {what}", path.display());
-        let (items, all) = open(path)?;
-        for item in items {
-            let data = match item.what {
-                Piece::File(at, size) => {
-                    let end = at.checked_add(size).ok_or_else(|| bad("damaged"))?;
-                    let bytes = all.get(at as usize..end as usize);
-                    Data::fixed(bytes.ok_or_else(|| bad("damaged"))?)
+/// Puts the files of a container.
+pub fn fill(k: &mut Kernel, steps: Vec<Step>) -> Result<(), String> {
+    for step in steps {
+        match step {
+            Step::Layer(layer, codes) => {
+                let all = add(k, layer)?;
+                let start = (all.as_ptr() as usize - STORE) as u64;
+                for code in codes {
+                    let _ = k.codes.load(start, code);
                 }
-                _ => Data::default(),
-            };
-            let name = item.path.clone();
-            match self.0.tree.apply(item, data) {
-                // Another name for something that is not there: nothing to be done.
-                Ok(()) | Err(Errno::NOENT) => {}
-                Err(e) => return Err(bad(&format!("{name}: {e:?}"))),
+                shared::privately(|| layers().push(start..start + all.len() as u64));
+            }
+            Step::Changes(layer) => drop(add(k, layer)?),
+            Step::System(name, hosts, servers) => {
+                k.tree.add_devices()?;
+                k.tree.add_proc()?;
+                k.net.name.clone_from(&name);
+                let own = k.net.own();
+                crate::inner::add_host_files(&mut k.tree, own, &name, &hosts, &servers)?;
             }
         }
-        Ok(all)
     }
+    Ok(())
+}
 
-    /// What every container has: `/dev`, `/proc`, and who it is. `hosts` are more names, with
-    /// their addresses.
-    pub fn add_system(&mut self, name: &str, hosts: &[(String, String)]) -> Result<(), String> {
-        self.0.tree.add_devices()?;
-        self.0.tree.add_proc()?;
-        name.clone_into(&mut self.0.net.name);
-        crate::add_host_files(&mut self.0.tree, self.0.net.own(), name, hosts)
+fn add(k: &mut Kernel, layer: Section) -> Result<&'static [u8], String> {
+    let bad = |what: &str| format!("a layer: {what}");
+    let (items, all) = open(layer)?;
+    for item in items {
+        let data = match item.what {
+            Piece::File(at, size) => {
+                let end = at.checked_add(size).ok_or_else(|| bad("damaged"))?;
+                let bytes = all.get(at as usize..end as usize);
+                Data::fixed(bytes.ok_or_else(|| bad("damaged"))?)
+            }
+            _ => Data::default(),
+        };
+        let name = item.path.clone();
+        match k.tree.apply(item, data) {
+            // Another name for something that is not there: nothing to be done.
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(bad(&format!("{name}: {e:?}"))),
+        }
     }
+    Ok(all)
 }
 
 #[cfg(test)]

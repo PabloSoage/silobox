@@ -112,9 +112,12 @@ Do not run hostile code in them.
 
 The programs of a Linux container run in processes that Windows does not let open any file, registry
 key, network connection or program of the computer: they have a restricted token of an application
-container, the lowest integrity and no privileges. All they can use is what silobox does for them. But
-they share memory with the `silobox` process that serves them, which runs as you. A program written to
-attack silobox could try to go through it.
+container, the lowest integrity and no privileges. All they can use is what silobox does for them.
+
+They share memory with a process that serves them, so a program written to attack silobox could take
+that one over. It cannot open anything of the computer either, except the network. What it needs of
+your files it asks from the `silobox` process that you started, which never sees that memory, and only
+opens what is in the folders given with `-v`, without following links out of them.
 
 ## How it works
 

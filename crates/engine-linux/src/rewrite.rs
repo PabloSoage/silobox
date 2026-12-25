@@ -5,8 +5,10 @@
 //! `syscall` becomes an `int3`, a hundred times slower, that also leads to a detour.
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::File;
 use std::ops::Range;
-use std::path::Path;
+
+use crate::wire::Section;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -215,8 +217,8 @@ impl Codes {
     }
 
     /// Takes the code that other containers have left for the layer that starts at `start`.
-    pub fn load(&mut self, start: u64, path: &Path) -> Option<()> {
-        let (items, all) = crate::pack::open(path).ok()?;
+    pub fn load(&mut self, start: u64, section: Section) -> Option<()> {
+        let (items, all) = crate::pack::open(section).ok()?;
         for item in items {
             let numbers: Vec<u64> = item
                 .path
@@ -257,7 +259,11 @@ impl Codes {
     }
 
     /// Leaves the code of a layer for other containers, if there is something new.
-    pub fn save(&self, layer: Range<u64>, path: &Path) -> std::io::Result<bool> {
+    pub fn save(
+        &self,
+        layer: Range<u64>,
+        make: impl FnOnce() -> std::io::Result<File>,
+    ) -> std::io::Result<bool> {
         let mine = || {
             let all = self.images.iter().filter(|(o, _)| layer.contains(&o.0));
             all.flat_map(|(o, images)| images.iter().map(move |i| (o, i)))
@@ -265,7 +271,7 @@ impl Codes {
         if mine().all(|(_, image)| image.code.is_fixed()) {
             return Ok(false);
         }
-        let mut writer = Writer::new(path)?;
+        let mut writer = Writer::new(make()?)?;
         for (origin, image) in mine() {
             let mut put = |bytes: &[u8]| writer.pages(bytes);
             let code = put(image.code.bytes())?;

@@ -2,10 +2,10 @@
 //! read and write, starts others, and sends signals to them.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::rc::Rc;
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 
@@ -24,25 +24,15 @@ use crate::tree::{Id, Kind, ROOT, Tree};
 use crate::users::User;
 use crate::{Program, processes};
 
-/// Where the input of a program comes from, and where its output goes.
+/// Where the input of a program comes from, and where its output goes. The [guard](crate::guard)
+/// has the other ends.
 pub struct Streams {
     /// Its input. Without one, it is empty.
-    pub input: Option<Box<dyn Read + Send>>,
+    pub input: Option<File>,
     /// Its output, and with a terminal also its errors.
-    pub output: Box<dyn Write + Send>,
+    pub output: File,
     /// Its errors.
-    pub errors: Box<dyn Write + Send>,
-}
-
-impl Streams {
-    /// The ones of this process.
-    pub fn own() -> Self {
-        Self {
-            input: Some(Box::new(std::io::stdin())),
-            output: Box::new(std::io::stdout()),
-            errors: Box::new(std::io::stderr()),
-        }
-    }
+    pub errors: File,
 }
 
 /// The most bytes of packets that wait for who captures them.
@@ -62,6 +52,8 @@ pub enum Far {
 #[derive(Default)]
 pub struct Ends {
     all: BTreeMap<u32, Far>,
+    /// The ones of the terminals, by the number of the program that got each.
+    terminals: BTreeMap<u32, u32>,
     last: u32,
 }
 
@@ -183,6 +175,7 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
             k.tree.add_console(t.borrow().number).map_err(failed)?;
         }
         let end = k.ends.add(Far::Terminal(t));
+        k.ends.terminals.insert(number, end);
         terminal = Some(end);
         [end; 3]
     } else {
@@ -318,23 +311,24 @@ impl Started {
             let _ = carrier.join();
         }
         if let Some(end) = self.terminal {
-            kernel(|k| close(k, end));
-        }
-    }
-
-    /// What changes the size of its terminal, to be used from anywhere.
-    pub fn resizer(&self) -> impl Fn(Size) + Send + use<> {
-        let end = self.terminal;
-        move |size| {
             kernel(|k| {
-                let group = match end.and_then(|e| k.ends.all.get(&e)) {
-                    Some(Far::Terminal(t)) if t.borrow_mut().resize(size) => t.borrow().group(),
-                    _ => 0,
-                };
-                processes::signal_group(k, group, RESIZED);
+                k.ends.terminals.remove(&self.number);
+                close(k, end);
             });
         }
     }
+}
+
+/// Changes the size of the terminal of a program that was started from outside.
+pub fn resize(number: u32, size: Size) {
+    kernel(|k| {
+        let end = k.ends.terminals.get(&number);
+        let group = match end.and_then(|e| k.ends.all.get(e)) {
+            Some(Far::Terminal(t)) if t.borrow_mut().resize(size) => t.borrow().group(),
+            _ => return,
+        };
+        processes::signal_group(k, group, RESIZED);
+    });
 }
 
 /// Sends a signal to a program that was started from outside.
@@ -343,7 +337,7 @@ pub fn signal(number: u32, signal: u32) {
 }
 
 /// Takes what programs write to where it goes, until nobody can write any more.
-fn carry_out(end: u32, mut to: Box<dyn Write + Send>) {
+fn carry_out(end: u32, mut to: File) {
     let watch = Watch::new();
     let mut buffer = vec![0; LARGE];
     loop {
@@ -388,7 +382,7 @@ fn carry_out(end: u32, mut to: Box<dyn Write + Send>) {
 }
 
 /// Takes to a program what comes from outside.
-fn carry_in(mut from: Box<dyn Read + Send>, end: u32) {
+fn carry_in(mut from: File, end: u32) {
     let watch = Watch::new();
     let mut buffer = vec![0; 16 << 10];
     while let Ok(size @ 1..) = from.read(&mut buffer) {
@@ -438,8 +432,9 @@ fn carry_in(mut from: Box<dyn Read + Send>, end: u32) {
     });
 }
 
-/// Gives what goes through the network to `to`, until it does not want more.
-pub fn capture(mut to: impl FnMut(Duration, &[u8]) -> bool) {
+/// Gives what goes through the network to `to`, each packet after the microseconds of its time,
+/// until it does not want more.
+pub fn capture(mut to: impl FnMut(&[u8]) -> bool) {
     let watch = Watch::new();
     let mut buffer = vec![0; 8 + (1 << 16)];
     let end = kernel(|k| {
@@ -464,10 +459,7 @@ pub fn capture(mut to: impl FnMut(Duration, &[u8]) -> bool) {
                 Err(_) => Err(vec![key(&output)]),
             }
         });
-        let Some((time, packet)) = buffer[..size].split_first_chunk() else {
-            break;
-        };
-        if !to(Duration::from_micros(u64::from_le_bytes(*time)), packet) {
+        if size < 8 || !to(&buffer[..size]) {
             break;
         }
     }

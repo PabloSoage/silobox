@@ -613,6 +613,8 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "iced-x86",
+ "serde",
+ "serde_json",
  "tar",
  "windows-link",
  "windows-sys 0.101.0",

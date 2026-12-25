@@ -6,10 +6,11 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetProcessTimes, GetThreadTimes,
-    OpenProcess, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_INFORMATION,
 };
 
 use crate::calls::Structure;
+use crate::shared;
 
 /// Time of the program, and of the system for it.
 #[derive(Debug, Clone, Copy, Default)]
@@ -135,7 +136,7 @@ fn of(process: u32) -> Spent {
         let handle = if process == 0 {
             std::ptr::null_mut()
         } else {
-            OpenProcess(PROCESS_QUERY_INFORMATION, 0, process)
+            shared::open_process(process, PROCESS_QUERY_INFORMATION)
         };
         if handle.is_null() {
             return Spent::default();
