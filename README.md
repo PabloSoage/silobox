@@ -46,7 +46,7 @@ It runs two kinds of images, side by side:
   bzip2, xz and zstd), and `FROM scratch`.
 - **`compose`**: services that find each other by name, dependencies with conditions, volumes,
   secrets, configs and builds. Tried with projects of
-  [awesome-compose](https://github.com/docker/awesome-compose), such as WordPress, Gitea, Django, and Rust with React. What a file asks for and silobox cannot do is refused, or reported and left out.
+  [awesome-compose](https://github.com/docker/awesome-compose), such as WordPress, Gitea, Django, Spring, ASP.NET, MongoDB with Express, and Elasticsearch with Kibana. What a file asks for and silobox cannot do is refused, or reported and left out.
 
 Not there yet: choosing one graphics card for Windows images.
 

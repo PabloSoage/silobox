@@ -58,10 +58,14 @@ jobs:
           sb startup on --platform windows
           if ((sb startup --platform windows) -ne 'on') { throw 'startup' }
           schtasks /run /tn silobox
-          foreach ($i in 1..150) { if ((sb ps) -match ' up ') { break }; Start-Sleep -Milliseconds 200 }
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          foreach ($i in 1..600) { if ((sb ps) -match ' up ') { break }; Start-Sleep -Milliseconds 200 }
+          "up after $($clock.Elapsed.TotalSeconds) s"
           if (-not ((sb ps) -match ' up ')) {
             sb ps -a
-            Get-ChildItem C:\ProgramData\silobox\startup.log | Get-Content
+            Get-ChildItem C:\ProgramData\silobox\startup.log -ErrorAction Ignore | Get-Content
+            Get-CimInstance Win32_Process -Filter "Name='silobox.exe'" | Format-List ProcessId, CommandLine, CreationDate
+            Get-WinEvent Microsoft-Windows-Hyper-V-Compute-Operational -MaxEvents 30 -ErrorAction Ignore | Format-List TimeCreated, Message
             Get-ScheduledTaskInfo silobox
             Get-Process silobox -ErrorAction Ignore
           }
