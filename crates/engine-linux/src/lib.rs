@@ -65,9 +65,10 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcessId, INFINITE, WaitF
 
 pub use folders::Folder;
 pub use guard::{
-    Setup, Started, Streams, capture, exec, run, set_hosts, share_volumes, signal, stop, usage,
+    Setup, Started, Streams, capture, copy_changes, exec, processes, run, set_hosts, share_volumes,
+    signal, stop, usage,
 };
-pub use image::{Image, Kind as ImageKind, Layer, Tag, unpack};
+pub use image::{Change, Image, Kind as ImageKind, Layer, Tag, unpack};
 pub use pack::pack;
 
 use crate::errno::Errno;
@@ -106,6 +107,8 @@ pub struct Program {
     pub processor: Option<u32>,
     /// Columns and rows of its terminal, if it has one.
     pub terminal: Option<(u16, u16)>,
+    /// Directories that start empty and that anybody can write in, as those of `tmpfs`.
+    pub empty: Vec<String>,
     /// Where to leave what it has changed in the files, for [`Setup::add_changes`].
     pub save: Option<PathBuf>,
     /// Whether it can use the graphics cards.
@@ -125,6 +128,21 @@ pub struct Usage {
     pub processor: Duration,
     /// Memory, in bytes: of its programs, and of the files that it has changed.
     pub memory: u64,
+}
+
+/// A program that runs in a container.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    /// Its number.
+    pub number: u32,
+    /// The number of the one that started it.
+    pub parent: u32,
+    /// The number of its user.
+    pub user: u32,
+    /// The time of the processors that it has used.
+    pub time: Duration,
+    /// What it was started with.
+    pub arguments: Vec<String>,
 }
 
 /// To be called first of all by any program that uses this crate, before it uses the network or

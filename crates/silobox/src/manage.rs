@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
+use serde_json::Value;
 use silobox_engine_windows::{System, Terminal, Usage, catch_interrupts, interrupted};
 use silobox_oci::Reference;
 
@@ -13,11 +14,13 @@ use crate::Failure;
 use crate::attach::{Output, attend, raw};
 use crate::container::exit_code;
 use crate::control;
+use crate::describe;
 use crate::home::{Home, Os, is_attended, is_name, lock_container, registry};
 use crate::linux;
 use crate::log;
 use crate::quote;
 use crate::record::{Record, Status, now};
+use crate::template::Template;
 
 /// Time a container has to end after being asked to.
 pub const GRACE: u64 = 10;
@@ -63,9 +66,13 @@ impl Home {
 
     /// Lists the containers of a group.
     pub fn ps_of(&self, group: Option<&str>) -> Result<(), Failure> {
-        Self::list(std::slice::from_ref(self), true, false, |record, _| {
-            group.is_none() || record.settings.group.as_deref() == group
-        })
+        Self::list(
+            std::slice::from_ref(self),
+            true,
+            false,
+            None,
+            |record, _| group.is_none() || record.settings.group.as_deref() == group,
+        )
     }
 
     /// Lists the containers of these homes: the running ones, or `all`.
@@ -73,11 +80,13 @@ impl Home {
         homes: &[Self],
         all: bool,
         quiet: bool,
+        format: Option<&str>,
         wanted: impl Fn(&Record, Status) -> bool,
     ) -> Result<(), Failure> {
         let mut rows =
             vec![["CONTAINER", "IMAGE", "COMMAND", "STATUS", "PORTS", "NAME"].map(String::from)];
         let mut records = Vec::new();
+        let mut values = Vec::new();
         for home in homes {
             records.extend(home.records()?.into_iter().map(|r| (home, r)));
         }
@@ -100,6 +109,10 @@ impl Home {
                 println!("{}", record.id);
                 continue;
             }
+            if format.is_some() {
+                values.push(describe::row(home, &record));
+                continue;
+            }
             let ports: Vec<_> = record
                 .settings
                 .ports
@@ -115,10 +128,14 @@ impl Home {
                 record.name.clone().unwrap_or_default(),
             ]);
         }
-        if !quiet {
-            print!("{}", table(&rows));
+        match format {
+            Some(format) => print_all(format, &values),
+            None if quiet => Ok(()),
+            None => {
+                print!("{}", table(&rows));
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// Prints what a container has written, and with `follow` what it goes on writing.
@@ -358,11 +375,15 @@ impl Home {
     }
 
     /// Lists the images of these homes.
-    pub fn list_images(homes: &[Self], quiet: bool) -> Result<(), Failure> {
+    pub fn list_images(homes: &[Self], quiet: bool, format: Option<&str>) -> Result<(), Failure> {
         let mut rows = vec![["IMAGE", "SYSTEM", "ID", "SINCE", "SIZE"].map(String::from)];
         let mut images = Vec::new();
         for home in homes {
             images.extend(home.store()?.images()?.into_iter().map(|i| (home.os, i)));
+        }
+        if let Some(format) = format {
+            let rows = images.iter().map(|(os, i)| describe::image_row(*os, i));
+            return print_all(format, &rows.collect::<Vec<_>>());
         }
         for (os, stored) in images {
             if quiet {
@@ -440,7 +461,7 @@ impl Home {
     }
 }
 
-fn status(record: &Record, attended: bool, now: u64) -> String {
+pub fn status(record: &Record, attended: bool, now: u64) -> String {
     let state = &record.state;
     let since = |time: Option<u64>| span(now.saturating_sub(time.unwrap_or(now)));
     match state.status {
@@ -463,8 +484,51 @@ fn status(record: &Record, attended: bool, now: u64) -> String {
     }
 }
 
+/// Writes a line for each of these, as `--format` says.
+fn print_all(format: &str, values: &[Value]) -> Result<(), Failure> {
+    if format == "json" {
+        values.iter().for_each(|v| print_line(&v.to_string()));
+        return Ok(());
+    }
+    let format = format.replace(r"\t", "\t").replace(r"\n", "\n");
+    let (titled, format) = match format.strip_prefix("table ") {
+        Some(rest) => (true, rest),
+        None => (false, format.as_str()),
+    };
+    let template = Template::parse(format)?;
+    let mut lines: Vec<_> = titled.then(|| template.titles()).into_iter().collect();
+    for value in values {
+        lines.push(template.write(value)?);
+    }
+    if titled {
+        lines = columns(&lines);
+    }
+    lines.iter().for_each(|line| print_line(line));
+    Ok(())
+}
+
+/// Aligns what tabulators separate.
+fn columns(lines: &[String]) -> Vec<String> {
+    let mut widths = Vec::new();
+    for line in lines {
+        for (i, cell) in line.split('\t').enumerate() {
+            let width = cell.chars().count();
+            match widths.get_mut(i) {
+                Some(old) => *old = width.max(*old),
+                None => widths.push(width),
+            }
+        }
+    }
+    let align = |line: &String| {
+        let cells = line.split('\t').zip(&widths);
+        let line: String = cells.map(|(c, &w)| format!("{c:<w$}   ")).collect();
+        line.trim_end().to_owned()
+    };
+    lines.iter().map(align).collect()
+}
+
 /// Aligns the columns. Empty cells at the end take no room.
-fn table<const N: usize>(rows: &[[String; N]]) -> String {
+pub fn table<const N: usize>(rows: &[[String; N]]) -> String {
     let mut out = String::new();
     for row in rows {
         let mut line = String::new();
@@ -478,7 +542,7 @@ fn table<const N: usize>(rows: &[[String; N]]) -> String {
     out
 }
 
-fn shorten(text: &str, limit: usize) -> String {
+pub fn shorten(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         text.into()
     } else {
@@ -487,7 +551,7 @@ fn shorten(text: &str, limit: usize) -> String {
 }
 
 /// A time for people, in its largest unit.
-fn span(seconds: u64) -> String {
+pub fn span(seconds: u64) -> String {
     let (n, unit) = match seconds {
         0..60 => (seconds, "second"),
         60..3600 => (seconds / 60, "minute"),
@@ -522,6 +586,15 @@ mod tests {
     fn columns_are_aligned() {
         let rows = [["A", "B"], ["long", ""], ["x", "y"]].map(|r| r.map(String::from));
         assert_eq!(table(&rows), "A     B\nlong\nx     y\n");
+    }
+
+    #[test]
+    fn columns_of_a_format_are_aligned() {
+        let lines = ["NAMES\tIMAGE", "a\tb", "longer\tc"].map(String::from);
+        assert_eq!(
+            columns(&lines),
+            ["NAMES    IMAGE", "a        b", "longer   c"]
+        );
     }
 
     #[test]

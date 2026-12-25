@@ -75,6 +75,41 @@ pub struct Stand {
     pub key: Digest,
 }
 
+impl Stand {
+    /// An image as it is.
+    pub fn of(home: &Home, image: &Image) -> Result<Self, Failure> {
+        let digest = &image.manifest.config.digest;
+        let document = serde_json::from_slice(&fs::read(home.store()?.path(digest))?)?;
+        Ok(Self {
+            document,
+            config: image.config.config.clone(),
+            layers: image.manifest.layers.clone(),
+            key: digest.clone(),
+        })
+    }
+
+    /// Adds what a step has done to the configuration.
+    pub fn note(&mut self, step: &str, layer: Option<Made>) {
+        if let Some(new) = &layer {
+            self.layers.push(new.layer.clone());
+            let list = &mut self.document["rootfs"]["diff_ids"];
+            match list.as_array_mut() {
+                Some(list) => list.push(json!(new.diff_id)),
+                None => *list = json!([new.diff_id]),
+            }
+        }
+        let entry = json!({
+            "created": utc(now() * 1000),
+            "created_by": step,
+            "empty_layer": layer.is_none(),
+        });
+        match self.document["history"].as_array_mut() {
+            Some(list) => list.push(entry),
+            None => self.document["history"] = json!([entry]),
+        }
+    }
+}
+
 pub struct Builder<'a> {
     pub home: Home,
     pub build: &'a Build,
@@ -159,7 +194,7 @@ impl Home {
     }
 
     /// Stores the configuration of an image and returns its manifest.
-    fn write_image(&self, made: &Stand) -> Result<String, Failure> {
+    pub fn write_image(&self, made: &Stand) -> Result<String, Failure> {
         let mut document = made.document.clone();
         document["created"] = json!(utc(now() * 1000));
         merge(&mut document["config"], serde_json::to_value(&made.config)?);
@@ -295,20 +330,9 @@ impl<'a> Builder<'a> {
             }),
             None => {
                 let reference: Reference = name.parse()?;
-                self.image(&self.home.image(&reference)?)
+                Stand::of(&self.home, &self.home.image(&reference)?)
             }
         }
-    }
-
-    fn image(&self, image: &Image) -> Result<Stand, Failure> {
-        let digest = &image.manifest.config.digest;
-        let document = serde_json::from_slice(&fs::read(self.home.store()?.path(digest))?)?;
-        Ok(Stand {
-            document,
-            config: image.config.config.clone(),
-            layers: image.manifest.layers.clone(),
-            key: digest.clone(),
-        })
     }
 
     /// Makes a stage, and first those it needs.
@@ -500,7 +524,8 @@ impl<'a> Builder<'a> {
                 }
                 if os == Os::Linux {
                     layer = Some(self.copy(stage, made, &copy)?);
-                    return self.note(made, step, layer);
+                    made.note(&step.text, layer);
+                    return Ok(());
                 }
                 refuse(&copy)?;
                 let Copy {
@@ -533,28 +558,7 @@ impl<'a> Builder<'a> {
                 });
             }
         }
-        self.note(made, step, layer)
-    }
-
-    /// Adds what a step has done to the configuration.
-    fn note(&self, made: &mut Stand, step: &Step, layer: Option<Made>) -> Result<(), Failure> {
-        if let Some(new) = &layer {
-            made.layers.push(new.layer.clone());
-            let list = &mut made.document["rootfs"]["diff_ids"];
-            match list.as_array_mut() {
-                Some(list) => list.push(json!(new.diff_id)),
-                None => *list = json!([new.diff_id]),
-            }
-        }
-        let entry = json!({
-            "created": utc(now() * 1000),
-            "created_by": step.text,
-            "empty_layer": layer.is_none(),
-        });
-        match made.document["history"].as_array_mut() {
-            Some(list) => list.push(entry),
-            None => made.document["history"] = json!([entry]),
-        }
+        made.note(&step.text, layer);
         Ok(())
     }
 

@@ -11,7 +11,7 @@ use crate::ports::parse_ports;
 use silobox_oci::Healthcheck;
 
 use crate::builder::Build;
-use crate::container::Request;
+use crate::container::{NETWORK, Request};
 use crate::home::{Os, is_name};
 use crate::manage::Exec;
 use crate::record::Restart;
@@ -104,6 +104,11 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| UsageError(format!("{} needs a value", self.option)))?;
         self.rest = rest;
         Ok(value)
+    }
+
+    /// Tells that the option just read does nothing.
+    fn leave_out(&self) {
+        eprintln!("silobox: {} is not supported and is ignored", self.option);
     }
 
     fn unknown(&self) -> UsageError {
@@ -226,7 +231,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
             "-u" | "--user" => request.user = Some(reader.value()?.into()),
             "-w" | "--workdir" => request.directory = Some(reader.value()?.into()),
             "--entrypoint" => request.entrypoint = Some(vec![reader.value()?.into()]),
-            "--hostname" => settings.host_name = parse_host(reader.value()?)?,
+            "-h" | "--hostname" => settings.host_name = parse_host(reader.value()?)?,
             "--add-host" => {
                 let text = reader.value()?;
                 let (name, address) = text
@@ -245,12 +250,41 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 .push(parse_folder(reader.value()?, None)?),
             "-p" | "--publish" => settings.ports.extend(parse_ports(reader.value()?)?),
             "-P" | "--publish-all" => request.publishes = true,
-            "--network" => {
-                settings.network = match reader.value()? {
-                    "nat" => true,
-                    "none" => false,
-                    other => return Err(UsageError(format!("unknown network: {other}"))),
+            "-l" | "--label" => {
+                let text = reader.value()?;
+                let (name, value) = text.split_once('=').unwrap_or((text, ""));
+                settings.labels.insert(name.into(), value.into());
+            }
+            "--mount" => match parse_mount(reader.value()?)? {
+                Mounted::Folder(folder) => settings.resources.folders.push(folder),
+                Mounted::Empty(path) => settings.empty.push(path),
+            },
+            "--tmpfs" => settings.empty.push(parse_empty(reader.value()?)?),
+            "--network" | "--net" => match reader.value()? {
+                "nat" | "bridge" | "default" => settings.network = true,
+                "none" => settings.network = false,
+                "host" => {
+                    let why = "--network host: not supported; publish its ports with -p";
+                    return Err(UsageError(why.into()));
                 }
+                name if is_name(name) => settings.group = Some(format!("{NETWORK}{name}")),
+                other => return Err(UsageError(format!("unknown network: {other}"))),
+            },
+            "--network-alias" => settings.aliases.push(parse_host(reader.value()?)?),
+            "--pull" => {
+                request.pull = match reader.value()? {
+                    "always" => true,
+                    "missing" => false,
+                    other => return Err(UsageError(format!("--pull {other}: not supported"))),
+                }
+            }
+            // What most people write them for is already so, or has no place here.
+            "--init" | "--privileged" | "--read-only" => reader.leave_out(),
+            "--cap-add" | "--cap-drop" | "--security-opt" | "--ulimit" | "--shm-size" | "--ipc"
+            | "--pid" | "--userns" | "--log-driver" | "--log-opt" | "--device" | "--dns"
+            | "--memory-swap" | "--pids-limit" | "--cpuset-cpus" | "--sysctl" | "--group-add" => {
+                reader.value()?;
+                reader.leave_out();
             }
             "-m" | "--memory" => {
                 settings.resources.memory_mb = Some(parse_memory(reader.value()?)?);
@@ -290,8 +324,11 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
     if !request.settings.network && !request.settings.ports.is_empty() {
         return Err(UsageError("ports need a network".into()));
     }
-    if behind && (request.interactive || request.terminal) {
-        return Err(UsageError("-d does not go with -i or -t".into()));
+    if !request.settings.network && request.settings.group.is_some() {
+        return Err(UsageError("one network, or none".into()));
+    }
+    if request.settings.group.is_none() && !request.settings.aliases.is_empty() {
+        return Err(UsageError("--network-alias needs --network NAME".into()));
     }
     if !behind && request.settings.restart != Restart::No {
         return Err(UsageError("--restart needs -d".into()));
@@ -488,6 +525,54 @@ pub fn parse_folder(text: &str, base: Option<&Path>) -> Result<Folder, UsageErro
     })
 }
 
+/// What `--mount` puts.
+enum Mounted {
+    Folder(Folder),
+    /// An empty directory.
+    Empty(String),
+}
+
+fn parse_mount(text: &str) -> Result<Mounted, UsageError> {
+    let wrong = |why: &str| UsageError(format!("--mount {text}: {why}"));
+    let (mut kind, mut source, mut target, mut end) = ("volume", "", "", "");
+    for part in text.split(',') {
+        match part.split_once('=').unwrap_or((part, "true")) {
+            ("type", value) => kind = value,
+            ("source" | "src", value) => source = value,
+            ("target" | "dst" | "destination", value) => target = value,
+            ("readonly" | "ro", "true" | "1") => end = ":ro",
+            ("readonly" | "ro", _) => {}
+            (name, _) => {
+                eprintln!("silobox: --mount {name} is not supported and is ignored");
+            }
+        }
+    }
+    if target.is_empty() {
+        return Err(wrong("it needs a target"));
+    }
+    let paths = match kind {
+        "tmpfs" => return Ok(Mounted::Empty(parse_empty(target)?)),
+        "volume" if source.is_empty() => format!("{target}{end}"),
+        "volume" if !is_name(source) => return Err(wrong("not a name for a volume")),
+        "bind" if source.is_empty() => return Err(wrong("it needs a source")),
+        // Only a path tells a folder from a volume.
+        "bind" if is_name(source) => format!(".\\{source}:{target}{end}"),
+        "bind" | "volume" => format!("{source}:{target}{end}"),
+        _ => return Err(wrong("that type is not supported")),
+    };
+    Ok(Mounted::Folder(parse_folder(&paths, None)?))
+}
+
+/// Reads what follows `--tmpfs`: a path, and options that do not matter here.
+pub fn parse_empty(text: &str) -> Result<String, UsageError> {
+    let path = text.split(':').next().unwrap_or(text);
+    if path.starts_with('/') && !path.trim_matches('/').is_empty() {
+        Ok(path.into())
+    } else {
+        Err(UsageError(format!("not a path of Linux: {text}")))
+    }
+}
+
 /// Reads a size such as `512m` into MB. A plain number is bytes, as in Docker.
 pub fn parse_memory(text: &str) -> Result<u64, UsageError> {
     let lower = text.to_ascii_lowercase();
@@ -607,6 +692,28 @@ mod tests {
         assert_eq!(request.user.as_deref(), Some("me"));
         assert_eq!(request.image, "image");
         assert_eq!(request.arguments, args("cmd -p x"));
+    }
+
+    #[test]
+    fn what_docker_has_is_understood() {
+        let line = args(
+            "-dit -l a=b --label c -h host --network lan --network-alias other --tmpfs /run:size=1m \
+             --mount type=volume,source=data,target=/data,readonly --mount type=tmpfs,target=/tmp \
+             -p 127.0.0.1:0:80 --init image",
+        );
+        let settings = parse_run(&line).unwrap().request.settings;
+        assert_eq!(settings.labels["a"], "b");
+        assert_eq!(settings.labels["c"], "");
+        assert_eq!(settings.host_name, "host");
+        assert_eq!(settings.group.as_deref(), Some("network/lan"));
+        assert_eq!(settings.aliases, ["other"]);
+        assert_eq!(settings.empty, ["/run", "/tmp"]);
+        let folder = &settings.resources.folders[0];
+        assert_eq!(
+            (&*folder.host_path, &*folder.container_path),
+            ("data", "/data")
+        );
+        assert!(folder.read_only);
     }
 
     #[test]
@@ -741,14 +848,15 @@ mod tests {
             "-p",
             "-x image",
             "-p 80:81:x image",
-            "-p 0:80 image",
             "-p 1:70000 image",
             "-p 1:1/x image",
-            "--network lan image",
+            "--network host image",
             "--gpus 0 image",
             "--gpus device=GPU-1 image",
             "--network none -p 1:1 image",
-            "-dt image",
+            "--network a --network none image",
+            "--mount type=x,target=/a image",
+            "--mount type=bind,target=/a image",
             "--restart always image",
             "-d --rm --restart always image",
             "--name a/b image",

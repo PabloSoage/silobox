@@ -24,12 +24,14 @@ It runs two kinds of images, side by side:
   ([test](tests/linux.ps1)).
 - **Windows images**, for which Windows asks for an administrator and its `Containers` feature.
 
-- **Images**: `pull`, `push`, `tag`, `images`, `rmi`, with downloads that resume; `login` for private
+- **Images**: `pull`, `push`, `tag`, `images`, `history`, `rmi`, with downloads that resume; `login` for private
   registries, with the password kept by Windows; `save` and `load` for files that Docker reads too.
 - **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `ps`,
   `logs`, `exec`, `cp`, `stop`, `kill`, `start`, `restart`, `rename`, `wait`, `rm`, `inspect`, `stats`;
-  restart policies, health checks, memory and CPU limits.
+  restart policies, health checks, memory and CPU limits, labels. In Linux ones also `top`, `diff`, `export`,
+  `commit` and `--tmpfs`. `inspect` gives the JSON that Docker does, and `--format` takes the same templates.
 - **Network**: published ports, TCP and UDP, also ranges and any free one (`-P`, `port`), or no network at all.
+  Containers run with the same `--network NAME` find each other by theirs.
   In Linux containers `ping` works too.
 - **Packets**: `capture` saves the ones of a container, or the IPv4 ones of the computer, in a file for Wireshark,
   with no driver to install. In Linux containers `tcpdump` and `tshark` work too. As what their programs send goes
@@ -39,8 +41,8 @@ It runs two kinds of images, side by side:
   changes in them, also from Windows (`inotify`), so servers that reload on save do it.
 - **Graphics cards**: `--gpus all`, with the driver of the computer; the image needs none. CUDA has been tried
   with two NVIDIA cards. Linux images need glibc, such as `debian` or `python:slim`: `nvidia-smi` and PyTorch,
-  with `DataLoader` and several processes, and `ffmpeg` with NVENC and NVDEC, work in them, and `--gpus device=1` chooses the card. Windows images share
-  all the cards; it works in Server Core and not in Nano Server.
+  with `DataLoader` and several processes, and `ffmpeg` with NVENC and NVDEC, work in them, and
+  `--gpus device=1` chooses the card. Windows images share all the cards; it works in Server Core and not in Nano Server.
 - **`build`**: Dockerfiles with stages, cache, `.dockerignore`, `ARG`, `SHELL` and `HEALTHCHECK`. For
   Linux images also `RUN --mount`, here-documents, `ONBUILD`, `ADD` of addresses and archives (gzip,
   bzip2, xz and zstd), and `FROM scratch`.

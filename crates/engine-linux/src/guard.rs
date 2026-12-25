@@ -30,7 +30,7 @@ use crate::net::to_windows;
 use crate::pack::{self, codes_of};
 use crate::shared::{self, SLOTS};
 use crate::wire::{self, Command, Echoed, Order, Reply, Section, Start, Step, Want};
-use crate::{Folder, Program, Usage, WORKER, gpu, limits, thread};
+use crate::{Folder, ProcessInfo, Program, Usage, WORKER, gpu, limits, thread};
 
 /// Milliseconds to wait for an echo.
 const PATIENCE: u32 = 5000;
@@ -180,6 +180,8 @@ struct Guard {
     layers: Vec<PathBuf>,
     /// Where to leave the changes.
     save: Option<PathBuf>,
+    /// Where to leave a copy of them.
+    copy: Mutex<Option<PathBuf>>,
     /// The files of code that are being written.
     codes: Mutex<HashMap<usize, PathBuf>>,
     /// Where other containers find this one. While it is held, they know that it is there.
@@ -269,8 +271,8 @@ impl Guard {
                     self.code_done(layer, well);
                     answer!(Ok::<_, Errno>(()))
                 }
-                Want::Changes => answer!(self.changes()),
-                Want::ChangesDone => answer!(self.changes_done()),
+                Want::Changes(copy) => answer!(self.changes(copy)),
+                Want::ChangesDone(copy) => answer!(self.changes_done(copy)),
             };
             if sent.is_err() {
                 return;
@@ -370,17 +372,23 @@ impl Guard {
         }
     }
 
-    fn partial(&self) -> Result<(&Path, PathBuf), Errno> {
-        let path = self.save.as_deref().ok_or(Errno::INVAL)?;
-        Ok((path, path.with_extension("new")))
+    fn partial(&self, copy: bool) -> Result<(PathBuf, PathBuf), Errno> {
+        let path = if copy {
+            hold(&self.copy).clone()
+        } else {
+            self.save.clone()
+        };
+        let path = path.ok_or(Errno::INVAL)?;
+        let partial = path.with_extension("new");
+        Ok((path, partial))
     }
 
-    fn changes(&self) -> Result<usize, Errno> {
-        self.give(&File::create(self.partial()?.1)?)
+    fn changes(&self, copy: bool) -> Result<usize, Errno> {
+        self.give(&File::create(self.partial(copy)?.1)?)
     }
 
-    fn changes_done(&self) -> Result<(), Errno> {
-        let (path, partial) = self.partial()?;
+    fn changes_done(&self, copy: bool) -> Result<(), Errno> {
+        let (path, partial) = self.partial(copy)?;
         Ok(std::fs::rename(partial, path)?)
     }
 }
@@ -565,6 +573,28 @@ pub fn share_volumes() -> Result<(), String> {
     }
 }
 
+/// The programs that run in the container.
+pub fn processes() -> Result<Vec<ProcessInfo>, String> {
+    let mut answers = order(Order::Processes)?;
+    match wire::receive_all(&mut answers) {
+        Ok(Reply::Processes(all)) => Ok(all),
+        _ => Err("the container has ended".into()),
+    }
+}
+
+/// Writes a pack at `path` with what the container has changed until now in its files.
+pub fn copy_changes(path: &Path) -> Result<(), String> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = hold(&ONE_AT_A_TIME);
+    *hold(&running()?.guard.copy) = Some(path.to_owned());
+    let mut answers = order(Order::Copy)?;
+    match wire::receive_all(&mut answers) {
+        Ok(Reply::Done) => Ok(()),
+        Ok(Reply::Failed(error)) => Err(error),
+        _ => Err("the container has ended".into()),
+    }
+}
+
 /// Gives each packet that comes to the container or goes from it to `to`, from the header of the
 /// network on and with its time, until it says that it is enough.
 pub fn capture(mut to: impl FnMut(Duration, &[u8]) -> bool) {
@@ -680,6 +710,7 @@ pub fn run(
         places,
         layers: std::mem::take(&mut setup.layers),
         save: program.save.clone(),
+        copy: Mutex::default(),
         codes: Mutex::default(),
         place: program.address.map(to_windows).map(|a| (a, hold_place(a))),
         fills: AtomicBool::new(true),

@@ -211,7 +211,7 @@ pub struct Ended {
 }
 
 /// The file with what the container has changed: the last one that is whole.
-fn changes(container: &Path) -> (Option<PathBuf>, PathBuf) {
+pub fn changes(container: &Path) -> (Option<PathBuf>, PathBuf) {
     let number = |path: &PathBuf| -> Option<u64> { path.file_stem()?.to_str()?.parse().ok() };
     let mut all: Vec<_> = fs::read_dir(container)
         .into_iter()
@@ -236,7 +236,7 @@ impl Session<'_> {
         let record = self.record().clone();
         let linux = record.linux.clone().ok_or("not a container of Linux")?;
         let settings = &record.settings;
-        let terminal = self.terminal.is_some();
+        let terminal = record.process.emulate_console;
         let (last, next) = changes(&self.path);
         if record.keep {
             fs::create_dir_all(&self.path)?;
@@ -285,6 +285,7 @@ impl Session<'_> {
             memory: settings.resources.memory_mb.map(|mb| mb << 20),
             processor: settings.resources.processor,
             terminal: terminal.then(terminal_size),
+            empty: settings.empty.clone(),
             save: record.keep.then_some(next),
             graphics: settings.resources.gpus,
             cards: settings.resources.only_gpus.clone(),
@@ -301,7 +302,7 @@ impl Session<'_> {
             setup.add_system(&settings.host_name, &hosts)
         };
         let interactive = record.process.create_std_in_pipe;
-        let streams = control::streams(&self.output, interactive, terminal)?;
+        let streams = control::streams(&self.output, interactive, self.terminal.is_some())?;
         let over = AtomicBool::new(false);
         let stopped = AtomicBool::new(false);
         let (sender, resizer) = mpsc::channel();

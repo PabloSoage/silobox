@@ -87,10 +87,10 @@ pub fn run(file: &Path) -> Result<ExitCode, Failure> {
 }
 
 /// A folder that is deleted at the end.
-struct Temporary(PathBuf);
+pub struct Temporary(pub PathBuf);
 
 impl Temporary {
-    fn new(home: &Home) -> Result<Self, Failure> {
+    pub fn new(home: &Home) -> Result<Self, Failure> {
         let folder = Self(home.build(&new_id()));
         fs::create_dir(&folder.0)?;
         Ok(folder)
@@ -372,20 +372,15 @@ impl Mount {
     }
 }
 
-impl Builder<'_> {
-    /// The layers so far, as an image to look at.
-    fn view(&self, layers: &[PathBuf]) -> Result<Image, Failure> {
-        Ok(Image::open(layers)?)
-    }
-
+impl Home {
     /// Makes the layer that is in a pack.
-    fn keep(&self, pack: &Path) -> Result<Made, Failure> {
-        let mut tar = Hashing::new(Gzip::new(self.home.store()?.create()?));
+    pub fn keep(&self, pack: &Path) -> Result<Made, Failure> {
+        let mut tar = Hashing::new(Gzip::new(self.store()?.create()?));
         silobox_engine_linux::unpack(pack, &mut tar)?;
         let (compressed, diff_id, _) = tar.finish();
         let (digest, size) = compressed.finish()?.finish()?;
         // It is ready to be used as it is.
-        let ready = self.home.layer(&digest).with_extension("pack");
+        let ready = self.layer(&digest).with_extension("pack");
         if !ready.is_file() {
             fs::rename(pack, ready)?;
         }
@@ -397,6 +392,13 @@ impl Builder<'_> {
             },
             diff_id,
         })
+    }
+}
+
+impl Builder<'_> {
+    /// The layers so far, as an image to look at.
+    fn view(&self, layers: &[PathBuf]) -> Result<Image, Failure> {
+        Ok(Image::open(layers)?)
     }
 
     /// `WORKDIR`: only a layer if the directory is not there.
@@ -418,7 +420,7 @@ impl Builder<'_> {
             let mut layer = Layer::new(image, &pack)?;
             layer.directory(path, tag)?;
             layer.finish()?;
-            builder.keep(&pack)
+            builder.home.keep(&pack)
         })?;
         Ok(Some(made))
     }
@@ -507,7 +509,7 @@ impl Builder<'_> {
             let mut layer = Layer::new(image, &pack)?;
             place(&mut layer, &target, owner, mode, all)?;
             layer.finish()?;
-            builder.keep(&pack)
+            builder.home.keep(&pack)
         })
     }
 
@@ -624,7 +626,7 @@ impl Builder<'_> {
                 return Err("interrupted".into());
             }
             match status.code() {
-                Some(0) => builder.keep(&save),
+                Some(0) => builder.home.keep(&save),
                 Some(code) => Err(format!("the command failed with code {code}").into()),
                 None => Err("the command could not be run".into()),
             }

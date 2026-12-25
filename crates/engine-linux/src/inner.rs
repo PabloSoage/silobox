@@ -58,8 +58,13 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         if program.graphics {
             gpu::install(&mut k.tree)?;
         }
+        for path in &program.empty {
+            let made = k.tree.make_empty(path);
+            made.map_err(|e| format!("{path} cannot be made: {e:?}"))?;
+        }
         add_limits(&mut k.tree, program).map_err(|e| format!("/sys cannot be made: {e:?}"))
     })?;
+    let _ = changes::EMPTY.set(program.empty.clone());
     LOW.set(low).map_err(|_| "only once per process")?;
     // Windows gets each kind of network ready the first time, and could not later.
     for at in ["127.0.0.1:0", "[::1]:0"] {
@@ -103,7 +108,7 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
             folders::finish();
             pack::save_codes();
             if program.save.is_some() {
-                changes::save().map_err(|e| format!("the changes cannot be kept: {e}"))?;
+                changes::save(false).map_err(|e| format!("the changes cannot be kept: {e}"))?;
             }
             return Ok(end.code());
         }
@@ -159,6 +164,19 @@ fn obey(mut orders: File) {
             Order::Signal(number, signal) => host::signal(number, signal),
             Order::Resize(number, size) => host::resize(number, size),
             Order::Used => reply(&Reply::Used(kernel(|_| shared::store().used()))),
+            Order::Processes => reply(&Reply::Processes(kernel(|k| {
+                let all = k.processes.iter().filter(|(_, p)| p.ended.is_none());
+                shared::privately(|| all.map(|(&n, p)| processes::tell(n, p)).collect())
+            }))),
+            Order::Copy => {
+                if let Some(mut answers) = answers {
+                    std::thread::spawn(move || {
+                        let done = changes::save(true).map_err(|e| e.to_string());
+                        let reply = done.map_or_else(Reply::Failed, |()| Reply::Done);
+                        let _ = wire::send(&mut answers, &reply);
+                    });
+                }
+            }
             Order::Hosts(name, more) => {
                 let done = kernel(|k| {
                     let text = hosts(k.net.own(), &name, &more);

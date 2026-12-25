@@ -10,17 +10,20 @@ mod container;
 mod context;
 mod control;
 mod copy;
+mod describe;
 mod dockerfile;
 mod gzip;
 mod home;
 mod linux;
 mod log;
 mod manage;
+mod more;
 mod pcap;
 mod ports;
 mod quote;
 mod record;
 mod startup;
+mod template;
 mod unzip;
 
 use std::process::ExitCode;
@@ -33,6 +36,7 @@ use crate::arguments::{
 };
 use crate::home::{Home, Os, lock_container};
 use crate::manage::{print_line, size};
+use crate::template::Template;
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -44,7 +48,9 @@ Usage: silobox <command>
 Containers:
   run      Run a command in a new container
   ps       List running containers; -a, all; -q, only identifiers; --filter
-           name=TEXT, only those whose name has it, or status=running...
+           name=TEXT, only those whose name has it, status=running or
+           label=NAME[=VALUE];
+           --format '{{.Names}}: {{.Status}}', only that, or json
   logs     Print what a container has written; -f, go on; -t, with times;
            --tail N, only the last lines; --since 10m, only the last minutes
   exec     Run one more command in a container
@@ -61,7 +67,12 @@ Containers:
   rename   Give a container another name: rename NAME NEW
   cp       Copy files: cp NAME:PATH HERE, or cp HERE NAME:PATH; - is a tar. The
            container has to be running and to have tar
-  inspect  Print everything about a container, as JSON
+  inspect  Print everything about containers or images, as the JSON of Docker;
+           -f '{{.State.Status}}', only that
+  top      List the programs that run in a container (Linux)
+  diff     List the files that a container has changed (Linux)
+  export   Write all the files of a container as a tar; -o FILE (Linux)
+  commit   Make an image from a container: commit NAME IMAGE; -m TEXT (Linux)
   stats    Print the processor and memory that containers use, once
   port     Tell where the ports of a container are published: port NAME [PORT]
   capture  Save the packets of a container for Wireshark: capture -w FILE NAME;
@@ -77,7 +88,8 @@ Images and volumes:
   login    Sign in to a registry: login [-u USER] [REGISTRY]; it asks for the
            password, or reads it from its input
   logout   Forget the password of a registry
-  images   List images; -q, only names
+  images   List images; -q, only names; --format '{{.Repository}}', only that
+  history  Print how an image was made; --no-trunc, with whole lines
   rmi      Delete images; their files go with the next prune
   volume   ls, create NAME, or rm NAME...
   prune    Delete the files that no image or container uses, and the network if
@@ -87,6 +99,7 @@ Several containers at once, from a compose.yaml:
   compose  up, down, ps, logs, exec, build, stop, start, restart
 
 Other:
+  info     Print how many images, containers and volumes there are, and where
   doctor   Check whether this Windows can run containers; changes nothing
   version  Print the version
   help     Print this, or the options of `run`, `exec`, `build`
@@ -110,7 +123,7 @@ with the same exit code.
   -u USER              Run as this user, such as ContainerAdministrator
   -w PATH              Directory to start in
   --entrypoint PROGRAM Replace the program of the image
-  --hostname NAME      Name of the computer inside
+  -h, --hostname NAME  Name of the computer inside
   --add-host NAME:IP   Add a name to its hosts file
   --platform SYSTEM    The kind of image: linux or windows. Without it, linux if
                        the image has both
@@ -124,7 +137,15 @@ with the same exit code.
   -p CONTAINER         Publish it on any free port; `silobox port` tells which.
                        Ports can also be ranges: 8000-8009:80-89
   -P                   The same for all those that the image names
+  --tmpfs PATH         An empty directory each time it starts (Linux)
+  --mount type=bind|volume|tmpfs,source=...,target=...[,readonly]
+                       The same as -v and --tmpfs, in more words
   --network nat|none   Connect it through this computer (default) or not at all
+  --network NAME       The same as nat, and those with the same NAME find each
+                       other by theirs; --network-alias adds one more
+  -l, --label NAME=VALUE
+                       Something to find it by, with `ps --filter`
+  --pull always        Look for a newer image first
   -m, --memory SIZE    The most memory it may use, such as 512m or 2g
   --cpus NUMBER        The most processors it may use, such as 1.5
   --gpus all           Share the graphics cards; for Linux images, also device=0
@@ -219,7 +240,9 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 ("image", "rm") => "rmi",
                 ("container", "run" | "exec" | "logs" | "stop" | "restart" | "start" | "wait")
                 | ("container", "rm" | "inspect" | "port" | "stats" | "kill" | "rename" | "cp")
-                | ("image", "pull" | "push" | "tag" | "save" | "load" | "build") => what,
+                | ("container", "top" | "diff" | "export" | "commit")
+                | ("image", "pull" | "push" | "tag" | "save" | "load" | "build")
+                | ("image", "inspect" | "history") => what,
                 _ => return Err(UsageError(format!("unknown command: {command} {what}")).into()),
             };
             return dispatch(what, rest);
@@ -238,7 +261,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             return Home::having(&exec.container)?.0.exec(&exec);
         }
         "ps" => {
-            let options = Options::parse(rest, &["-a", "-q"], &["--filter"])?;
+            let options = Options::parse(rest, &["-a", "-q"], &["--filter", "--format"])?;
             options.names(0..=0)?;
             let filter = options.value("--filter").map(parse_filter).transpose()?;
             // Those that have ended are looked for among all.
@@ -247,7 +270,13 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 &Home::all()?,
                 all,
                 options.has("-q"),
+                options.value("--format"),
                 |record, status| match filter {
+                    Some(("label", text)) => {
+                        let (name, value) = text.split_once('=').unwrap_or((text, ""));
+                        let label = record.settings.labels.get(name);
+                        label.is_some_and(|l| !text.contains('=') || l == value)
+                    }
                     Some(("name", text)) => record.name.as_ref().is_some_and(|n| n.contains(text)),
                     Some((_, text)) => status.name() == text,
                     None => true,
@@ -346,10 +375,61 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             })?;
         }
         "inspect" => {
+            let options = Options::parse(rest, &[], &["-f", "--format"])?;
+            let format = options.value("-f").or(options.value("--format"));
+            let template = format.filter(|&f| f != "json").map(Template::parse);
+            let template = template.transpose()?;
+            let mut all = Vec::new();
+            for name in options.names(1..=usize::MAX)? {
+                let value = match Home::having(name) {
+                    Ok((home, record)) => describe::container(&home, &record),
+                    // Containers go first, as in Docker.
+                    Err(error) => match name.parse().map(|r| Home::having_image(&r)) {
+                        Ok(Ok(home)) => describe::image(&home, name)?,
+                        _ => return Err(error),
+                    },
+                };
+                match &template {
+                    Some(template) => print_line(&template.write(&value)?),
+                    None => all.push(value),
+                }
+            }
+            if format.is_some() && template.is_none() {
+                print_line(&serde_json::to_string(&all)?);
+            } else if template.is_none() {
+                print_line(&serde_json::to_string_pretty(&all)?);
+            }
+        }
+        "top" | "diff" => {
             let options = Options::parse(rest, &[], &[])?;
-            let names = options.names(1..=1)?;
-            let (_, record) = Home::having(&names[0])?;
-            print_line(&serde_json::to_string_pretty(&record)?);
+            let (home, record) = Home::having(&options.names(1..=1)?[0])?;
+            if command == "top" {
+                home.top(&record)?;
+            } else {
+                home.diff(&record)?;
+            }
+        }
+        "export" => {
+            let options = Options::parse(rest, &[], &["-o"])?;
+            let (home, record) = Home::having(&options.names(1..=1)?[0])?;
+            home.export(&record, options.value("-o"))?;
+        }
+        "commit" => {
+            let options = Options::parse(rest, &[], &["-m"])?;
+            let names = options.names(2..=2)?;
+            let (home, record) = Home::having(&names[0])?;
+            let note = options.value("-m").unwrap_or("silobox commit");
+            print_line(&home.commit(&record, &names[1], note)?);
+        }
+        "history" => {
+            let options = Options::parse(rest, &["--no-trunc"], &[])?;
+            let name = &options.names(1..=1)?[0];
+            let home = Home::having_image(&name.parse()?)?;
+            more::history(&home, name, options.has("--no-trunc"))?;
+        }
+        "info" => {
+            Options::parse(rest, &[], &[])?.names(0..=0)?;
+            more::info()?;
         }
         "port" => {
             let options = Options::parse(rest, &[], &[])?;
@@ -443,9 +523,9 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         }
         "compose" => return compose::compose(rest),
         "images" => {
-            let options = Options::parse(rest, &["-q"], &[])?;
+            let options = Options::parse(rest, &["-q"], &["--format"])?;
             options.names(0..=0)?;
-            Home::list_images(&Home::all()?, options.has("-q"))?;
+            Home::list_images(&Home::all()?, options.has("-q"), options.value("--format"))?;
         }
         "rmi" => {
             let options = Options::parse(rest, &[], &[])?;
@@ -551,7 +631,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
 /// Which containers to list: `name=TEXT` or `status=TEXT`.
 fn parse_filter(text: &str) -> Result<(&str, &str), UsageError> {
     text.split_once('=')
-        .filter(|(what, _)| matches!(*what, "name" | "status"))
+        .filter(|(what, _)| matches!(*what, "name" | "status" | "label"))
         .ok_or_else(|| UsageError(format!("not a filter such as name=web: {text}")))
 }
 

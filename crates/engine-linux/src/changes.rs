@@ -1,6 +1,7 @@
 //! What a container has changed in the files of its image.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 use crate::data::Data;
 use crate::errno::Errno;
@@ -18,6 +19,9 @@ const OURS: [&str; 6] = [
     "etc/hosts",
     "etc/resolv.conf",
 ];
+
+/// Directories that are of the container only while it runs.
+pub static EMPTY: OnceLock<Vec<String>> = OnceLock::new();
 
 /// What the layers have at each path. The places of the files are addresses.
 pub type Below = BTreeMap<String, Item>;
@@ -122,7 +126,8 @@ impl Changes<'_> {
                 format!("{above}/{name}")
             };
             let old = self.below.remove(&path);
-            if OURS.contains(&path.as_str()) {
+            let mut empty = EMPTY.get().into_iter().flatten();
+            if OURS.contains(&path.as_str()) || empty.any(|e| e.trim_matches('/') == path) {
                 remove(&mut self.below, &path, false);
                 continue;
             }
@@ -186,10 +191,11 @@ fn place(data: &Data) -> u64 {
     }
 }
 
-/// Writes a pack with all that is different from the layers.
-pub fn save() -> std::io::Result<()> {
+/// Writes a pack with all that is different from the layers: where the container will go on from,
+/// or a copy.
+pub fn save(copy: bool) -> std::io::Result<()> {
     let refused = |e: Errno| std::io::Error::other(format!("{e:?}"));
-    let file = wire::ask_file(&Want::Changes).map_err(refused)?;
+    let file = wire::ask_file(&Want::Changes(copy)).map_err(refused)?;
     let layers = pack::lists();
     kernel(|k| {
         shared::privately(|| {
@@ -231,7 +237,7 @@ pub fn save() -> std::io::Result<()> {
             writer.finish()
         })
     })?;
-    wire::ask(&Want::ChangesDone).map_err(refused)
+    wire::ask(&Want::ChangesDone(copy)).map_err(refused)
 }
 
 #[cfg(test)]

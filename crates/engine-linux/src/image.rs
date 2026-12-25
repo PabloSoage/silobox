@@ -38,6 +38,17 @@ pub enum Kind {
     Other,
 }
 
+/// What has happened to a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// It was not there.
+    New,
+    /// It is not as it was.
+    Changed,
+    /// It is not there any more.
+    Gone,
+}
+
 /// All that some layers have.
 pub struct Image {
     below: Below,
@@ -133,6 +144,38 @@ impl Image {
         let mut pack = BufReader::with_capacity(1 << 17, pack);
         pack.seek(SeekFrom::Start(at & ((1 << LAYER) - 1)))?;
         Ok(pack.take(*size))
+    }
+
+    /// Writes all that there is as a tar.
+    pub fn write_tar(&self, to: impl Write) -> std::io::Result<()> {
+        let mut tar = tar::Builder::new(to);
+        for (path, item) in &self.below {
+            let mut item = item.clone();
+            item.path.clone_from(path);
+            write_item(&mut tar, &item, |at, size| {
+                let pack = self.packs.get((at >> LAYER) as usize);
+                let pack = pack.ok_or(std::io::ErrorKind::NotFound)?;
+                part(pack, at & ((1 << LAYER) - 1), size)
+            })?;
+        }
+        tar.into_inner()?.flush()
+    }
+
+    /// What a pack changes here: each path, in order.
+    pub fn changes(&self, path: &Path) -> std::io::Result<Vec<(Change, String)>> {
+        let items = pack::read_list(&mut File::open(path)?)?;
+        let all = items.into_iter().map(|item| {
+            let at = direct(&self.below, &item.path);
+            let change = match item.what {
+                Piece::Gone => Change::Gone,
+                _ if self.below.contains_key(&at) => Change::Changed,
+                _ => Change::New,
+            };
+            (change, item.path)
+        });
+        let mut all: Vec<_> = all.collect();
+        all.sort_by(|a, b| a.1.cmp(&b.1));
+        Ok(all)
     }
 
     /// The user and group that `USER` or `USER:GROUP` means here.
@@ -314,65 +357,79 @@ impl Layer {
     }
 }
 
+/// Writes something in a tar. `contents` gives those of a file, by where they are and their size.
+fn write_item<R: Read>(
+    tar: &mut tar::Builder<impl Write>,
+    item: &Item,
+    contents: impl FnOnce(u64, u64) -> std::io::Result<R>,
+) -> std::io::Result<()> {
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(item.mode);
+    header.set_uid(item.user.into());
+    header.set_gid(item.group.into());
+    header.set_mtime(item.changed.0.max(0).cast_unsigned());
+    header.set_size(0);
+    let (above, name) = item.path.rsplit_once('/').unwrap_or(("", &item.path));
+    let start = if above.is_empty() {
+        String::new()
+    } else {
+        format!("{above}/")
+    };
+    match &item.what {
+        Piece::File(at, size) => {
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(*size);
+            tar.append_data(&mut header, &item.path, contents(*at, *size)?)?;
+        }
+        Piece::Link(of) | Piece::Name(of) => {
+            header.set_entry_type(if matches!(item.what, Piece::Link(_)) {
+                tar::EntryType::Symlink
+            } else {
+                tar::EntryType::Link
+            });
+            tar.append_link(&mut header, &item.path, of)?;
+        }
+        Piece::Gone => {
+            header.set_entry_type(tar::EntryType::Regular);
+            tar.append_data(&mut header, format!("{start}.wh.{name}"), &[][..])?;
+        }
+        Piece::Empty => {
+            header.set_entry_type(tar::EntryType::Regular);
+            let mark = format!("{}/.wh..wh..opq", item.path);
+            tar.append_data(&mut header, mark, &[][..])?;
+        }
+        Piece::Directory => {
+            header.set_entry_type(tar::EntryType::Directory);
+            tar.append_data(&mut header, format!("{}/", item.path), &[][..])?;
+        }
+        Piece::Fifo => {
+            header.set_entry_type(tar::EntryType::Fifo);
+            tar.append_data(&mut header, &item.path, &[][..])?;
+        }
+        Piece::Device(device) => {
+            let (major, minor) = device.numbers();
+            header.set_entry_type(tar::EntryType::Char);
+            header.set_device_major(major)?;
+            header.set_device_minor(minor)?;
+            tar.append_data(&mut header, &item.path, &[][..])?;
+        }
+    }
+    Ok(())
+}
+
+/// Part of a file, from where it is and its size.
+fn part(mut file: &File, at: u64, size: u64) -> std::io::Result<impl Read> {
+    file.seek(SeekFrom::Start(at))?;
+    Ok(BufReader::with_capacity(1 << 17, file).take(size))
+}
+
 /// Writes what a pack has as the tar of a layer.
 pub fn unpack(path: &Path, to: impl Write) -> std::io::Result<()> {
     let mut file = File::open(path)?;
     let items = pack::read_list(&mut file)?;
     let mut tar = tar::Builder::new(to);
     for item in items {
-        let mut header = tar::Header::new_gnu();
-        header.set_mode(item.mode);
-        header.set_uid(item.user.into());
-        header.set_gid(item.group.into());
-        header.set_mtime(item.changed.0.max(0).cast_unsigned());
-        header.set_size(0);
-        let (above, name) = item.path.rsplit_once('/').unwrap_or(("", &item.path));
-        let start = if above.is_empty() {
-            String::new()
-        } else {
-            format!("{above}/")
-        };
-        match &item.what {
-            Piece::File(at, size) => {
-                header.set_entry_type(tar::EntryType::Regular);
-                header.set_size(*size);
-                file.seek(SeekFrom::Start(*at))?;
-                let contents = BufReader::with_capacity(1 << 17, &file).take(*size);
-                tar.append_data(&mut header, &item.path, contents)?;
-            }
-            Piece::Link(of) | Piece::Name(of) => {
-                header.set_entry_type(if matches!(item.what, Piece::Link(_)) {
-                    tar::EntryType::Symlink
-                } else {
-                    tar::EntryType::Link
-                });
-                tar.append_link(&mut header, &item.path, of)?;
-            }
-            Piece::Gone => {
-                header.set_entry_type(tar::EntryType::Regular);
-                tar.append_data(&mut header, format!("{start}.wh.{name}"), &[][..])?;
-            }
-            Piece::Empty => {
-                header.set_entry_type(tar::EntryType::Regular);
-                let mark = format!("{}/.wh..wh..opq", item.path);
-                tar.append_data(&mut header, mark, &[][..])?;
-            }
-            Piece::Directory => {
-                header.set_entry_type(tar::EntryType::Directory);
-                tar.append_data(&mut header, format!("{}/", item.path), &[][..])?;
-            }
-            Piece::Fifo => {
-                header.set_entry_type(tar::EntryType::Fifo);
-                tar.append_data(&mut header, &item.path, &[][..])?;
-            }
-            Piece::Device(device) => {
-                let (major, minor) = device.numbers();
-                header.set_entry_type(tar::EntryType::Char);
-                header.set_device_major(major)?;
-                header.set_device_minor(minor)?;
-                tar.append_data(&mut header, &item.path, &[][..])?;
-            }
-        }
+        write_item(&mut tar, &item, |at, size| part(&file, at, size))?;
     }
     tar.finish()
 }

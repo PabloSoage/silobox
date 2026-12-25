@@ -19,6 +19,8 @@ pub fn parse_ports(text: &str) -> Result<Vec<Port>, UsageError> {
     };
     let read = || {
         let number = |text: &str| text.parse::<u16>().ok().filter(|&n| n != 0);
+        // 0 is any that is free.
+        let is_any = |host: &str| matches!(host, "" | "0");
         let range = |text: &str| match text.split_once('-') {
             None => number(text).map(|n| n..=n),
             Some((first, last)) => Some(number(first)?..=number(last)?).filter(|r| !r.is_empty()),
@@ -29,11 +31,12 @@ pub fn parse_ports(text: &str) -> Result<Vec<Port>, UsageError> {
         };
         let (address, host) = match host.map(|h| h.rsplit_once(':').ok_or(h)) {
             None => (None, None),
+            Some(Err(host)) if is_any(host) && !host.is_empty() => (None, None),
             Some(Err(host)) => (None, Some(range(host)?)),
             Some(Ok((address, host))) => {
                 let inside = address.strip_prefix('[').and_then(|a| a.strip_suffix(']'));
                 let address = inside.unwrap_or(address).parse().ok()?;
-                let host = (!host.is_empty()).then(|| range(host));
+                let host = (!is_any(host)).then(|| range(host));
                 (
                     Some(address),
                     match host {
@@ -132,7 +135,7 @@ mod tests {
         assert_eq!(text, ["8000:80/tcp", "8001:81/tcp", "8002:82/tcp"]);
         for text in [
             "",
-            "0:80",
+            "80:0",
             "1-2:80",
             "3-2",
             "x:80",
@@ -146,6 +149,9 @@ mod tests {
 
     #[test]
     fn free_ones_are_chosen() {
+        for text in ["0:80", "127.0.0.1:0:80"] {
+            assert_eq!(parse_ports(text).unwrap()[0].host, 0, "{text}");
+        }
         let mut ports = parse_ports("127.0.0.1::80").unwrap();
         ports.extend(parse_ports("81").unwrap());
         ports.extend(parse_ports("9:82").unwrap());

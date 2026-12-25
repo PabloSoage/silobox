@@ -5,6 +5,7 @@
 //! output if it runs in the background; `ID.stop`, a request to stop it; and `ID.name`,
 //! another one to call it something else.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -50,6 +51,12 @@ pub struct Settings {
     pub group: Option<String>,
     /// Names the group knows it by.
     pub aliases: Vec<String>,
+    /// Free text for people and tools: that of the image, and its own.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    /// Directories that are empty each time it starts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub empty: Vec<String>,
     /// More names, with their addresses.
     pub hosts: Vec<(String, String)>,
     /// The signal that asks its program to end, instead of the one of the image.

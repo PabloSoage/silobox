@@ -19,8 +19,8 @@ use silobox_oci::{Digest, Healthcheck, Reference};
 
 use crate::Failure;
 use crate::arguments::{
-    Options, UsageError, add_variable, add_variables, parse_cards, parse_folder, parse_memory,
-    parse_os, parse_processors, parse_restart, parse_seconds, parse_time,
+    Options, UsageError, add_variable, add_variables, parse_cards, parse_empty, parse_folder,
+    parse_memory, parse_os, parse_processors, parse_restart, parse_seconds, parse_time,
 };
 use crate::attach::raw;
 use crate::builder::Build;
@@ -441,6 +441,10 @@ impl Project {
             }
         }
         request.recipe = Some(recipe);
+        if home.os == Os::Windows {
+            // Nobody would be at the other side.
+            (request.interactive, request.terminal) = (false, false);
+        }
         home.run_behind(&request)?;
         eprintln!("{} started", request.name.as_deref().unwrap_or(name));
         Ok(())
@@ -1035,12 +1039,19 @@ fn read_service(
             }
         }
     }
+    for pair in pairs("labels", fields.take("labels"), '=')? {
+        let (name, value) = pair.split_once('=').unwrap_or((&pair, ""));
+        settings.labels.insert(name.into(), value.into());
+    }
+    for path in list(fields.take("tmpfs")) {
+        settings.empty.push(parse_empty(&scalar("tmpfs", path)?)?);
+    }
+    let is_on = |value: Option<&Value>| value == Some(&Value::Bool(true));
+    request.interactive = is_on(fields.take("stdin_open"));
+    request.terminal = is_on(fields.take("tty"));
     let os = fields.text("platform")?.map(|p| parse_os(&p)).transpose()?;
     fields.finish(&[
-        "labels",
         "expose",
-        "stdin_open",
-        "tty",
         "init",
         "links",
         "isolation",

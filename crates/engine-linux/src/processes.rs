@@ -1041,6 +1041,17 @@ fn wait_for(
     })
 }
 
+/// What there is to know of a process from outside.
+pub fn tell(number: u32, process: &Process) -> crate::ProcessInfo {
+    crate::ProcessInfo {
+        number,
+        parent: process.parent,
+        user: process.user.effective.0,
+        time: process.usage.spent().all(),
+        arguments: process.info.arguments.clone(),
+    }
+}
+
 /// Sends a signal to all the processes of a group.
 pub fn signal_group(k: &mut Kernel, group: u32, number: u32) {
     if group == 0 {

@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use silobox_engine_linux::{Program, Streams, Usage};
+use silobox_engine_linux::{ProcessInfo, Program, Streams, Usage};
 use silobox_engine_windows::{Keys, Terminal, interrupted};
 use silobox_host::{Mailbox, write_to};
 
@@ -36,6 +36,13 @@ enum Question {
     Share { answer: String },
     /// The packets that go through its network.
     Capture { answer: String },
+    /// The programs that run in it.
+    Processes { answer: String },
+    /// To write what it has changed in a file.
+    Changes {
+        answer: String,
+        path: std::path::PathBuf,
+    },
     /// To send a signal to its program.
     Signal { answer: String, signal: u32 },
 }
@@ -175,6 +182,17 @@ fn answer(from: File) -> Result<(), Failure> {
             silobox_engine_linux::signal(1, signal);
             send(&mut write_to(&answer)?, END, &[])?;
         }
+        Question::Processes { answer } => {
+            let all = silobox_engine_linux::processes().unwrap_or_default();
+            send(&mut write_to(&answer)?, END, &serde_json::to_vec(&all)?)?;
+        }
+        Question::Changes { answer, path } => {
+            let mut to = write_to(&answer)?;
+            match silobox_engine_linux::copy_changes(&path) {
+                Ok(()) => send(&mut to, END, &[])?,
+                Err(error) => send(&mut to, FAILED, error.as_bytes())?,
+            }
+        }
         Question::Capture { answer } => {
             let mut to = write_to(&answer)?;
             // To say that it has started.
@@ -286,6 +304,31 @@ pub fn signal(id: &str, signal: u32) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The programs that run in a container.
+pub fn processes(id: &str) -> Result<Vec<ProcessInfo>, Failure> {
+    let answer = new_id();
+    let question = Question::Processes {
+        answer: answer.clone(),
+    };
+    let (_to, mut mailbox) = ask(id, &question, &answer)?;
+    let (_, bytes) = receive(&mut mailbox.accept()?)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Writes what a container has changed until now in its files.
+pub fn changes(id: &str, path: &std::path::Path) -> Result<(), Failure> {
+    let answer = new_id();
+    let question = Question::Changes {
+        answer: answer.clone(),
+        path: path.into(),
+    };
+    let (_to, mut mailbox) = ask(id, &question, &answer)?;
+    match receive(&mut mailbox.accept()?)? {
+        (END, _) => Ok(()),
+        (_, why) => Err(String::from_utf8_lossy(&why).into_owned().into()),
+    }
+}
+
 /// Something seen in the network: when, and the packet from the header of the network on.
 pub type Packet = (Duration, Vec<u8>);
 
@@ -386,7 +429,17 @@ pub fn exec(id: &str, program: Command) -> Result<i32, Failure> {
 
 /// Where the output of the program of a container goes, and where its input comes from.
 pub fn streams(output: &Output, interactive: bool, keys: bool) -> Result<Streams, Failure> {
+    /// What nobody writes in, but somebody could.
+    struct Quiet;
+    impl Read for Quiet {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            loop {
+                thread::park();
+            }
+        }
+    }
     let input: Option<Box<dyn Read + Send>> = match (interactive, keys) {
+        (true, _) if matches!(output, Output::Log(_)) => Some(Box::new(Quiet)),
         (false, _) => None,
         (true, true) => Some(Box::new(Keys::default())),
         (true, false) => Some(Box::new(io::stdin())),

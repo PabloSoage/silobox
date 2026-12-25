@@ -62,10 +62,10 @@ pub enum Want {
     Code(usize),
     /// It is written, or it could not be.
     CodeDone(usize, bool),
-    /// A file for what the container has changed.
-    Changes,
+    /// A file for what the container has changed, to go on from there or as a copy.
+    Changes(bool),
     /// It is written.
-    ChangesDone,
+    ChangesDone(bool),
 }
 
 /// The answer to an echo.
@@ -92,6 +92,10 @@ pub enum Order {
     Hosts(String, Vec<(String, String)>),
     /// To tell how much memory its files take.
     Used,
+    /// To tell its processes.
+    Processes,
+    /// To write a copy of what it has changed.
+    Copy,
     /// That another container is going to use its volumes.
     Share,
     /// To give the packets of its network.
@@ -113,6 +117,7 @@ pub enum Reply {
     /// It has ended.
     Ended(i32),
     Used(u64),
+    Processes(Vec<crate::ProcessInfo>),
     Done,
     Failed(String),
 }

@@ -38,6 +38,27 @@ try {
     Test 'interfaces' 'eth0.*172\.30\.0\.' (sb run --rm alpine ip addr)
     Test 'ping' ' 0% packet loss' (sb run --rm alpine sh -c 'ping -c 1 -W 2 $(hostname)')
     Test 'host name' '^me 172\.30\.0\.\d+\s+me$' (sb run --rm --hostname me alpine sh -c 'echo $(hostname) $(grep me /etc/hosts | tail -n 1)')
+    # What Docker calls the same.
+    $run = '-dit', '--name', 'test-many', '-l', 'kind=test', '-p', '127.0.0.1:0:80', '--tmpfs', '/srv', '--network', 'test-net'
+    sb run @run alpine sh | Out-Null
+    Test 'a shell alone goes on' '^running true kind=test$' (sb inspect -f '{{.State.Status}} {{.Config.Tty}} kind={{.Config.Labels.kind}}' test-many)
+    Test 'ps by label' '^test-many 127\.0\.0\.1:\d+:80/tcp$' (sb ps --filter label=kind=test --format '{{.Names}} {{.Ports}}')
+    Test 'top' 'PID.* 1 +0 +0 .*sh' (sb top test-many)
+    Test 'a network with a name' ' 0% packet loss' (sb run --rm --network test-net alpine ping -c 1 -W 2 test-many)
+    sb exec test-many sh -c 'echo a > /new; rm /etc/motd; echo x >> /etc/issue; ln /new /same; ln -s /new /link' | Out-Null
+    $changes = '^C /etc C /etc/issue D /etc/motd A /link A /new A /same$'
+    Test 'diff' $changes ((sb diff test-many) -join ' ')
+    Test 'commit' 'test-image:latest$' (sb commit -m 'by hand' test-many test-image)
+    Test 'what commit makes' '^a a gone 1777$' (sb run --rm test-image sh -c 'echo $(cat /same /link) $(test -e /etc/motd || echo gone) $(stat -c %a /tmp)')
+    Test 'history' 'by hand' (sb history test-image)
+    sb export -o "$folder\all.tar" test-many | Out-Null
+    Test 'export' '^3$' (tar -tf "$folder\all.tar" | Select-String '^(new|same|link)$').Count
+    sb stop -t 0 test-many | Out-Null
+    Test 'diff of one that has ended' 'A /new' (sb diff test-many)
+    sb start test-many | Out-Null
+    Test 'tmpfs' '^drwxrwxrwt ' (sb exec test-many ls -ld /srv)
+    sb rm -f test-many | Out-Null
+    sb rmi test-image | Out-Null
     $sockets = 'apk add -q iproute2; nc -l -p 99 & sleep 0.3; ss -tlnH; grep -c "eth0: *[1-9]" /proc/net/dev'
     Test 'sockets and counts' '^LISTEN.*:99 .* 1$' ((sb run --rm alpine sh -c $sockets) -join ' ')
     Test 'nobody there' '100% packet loss' (sb run --rm alpine ping -c 1 -W 2 172.30.0.254)

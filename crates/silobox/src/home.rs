@@ -270,6 +270,11 @@ impl Home {
         self.root.join("layers").join(id.hex())
     }
 
+    /// One of its folders.
+    pub fn folder(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
     /// Where a container is, or would be.
     pub fn container(&self, id: &str) -> PathBuf {
         self.root.join("containers").join(id)

@@ -213,8 +213,9 @@ fn parts(path: &str) -> impl DoubleEndedIterator<Item = &str> {
 
 impl Tree {
     /// Does what an entry of a layer says. `data` is what its file has.
-    pub fn apply(&mut self, item: Item, data: Data) -> Result<(), Errno> {
-        let all: Vec<_> = parts(&item.path).collect();
+    pub fn apply(&mut self, mut item: Item, data: Data) -> Result<(), Errno> {
+        let path = std::mem::take(&mut item.path);
+        let all: Vec<_> = parts(&path).collect();
         let Some((&name, above)) = all.split_last() else {
             // The root itself.
             if item.what == Piece::Directory {
@@ -238,6 +239,14 @@ impl Tree {
                 Err(_) => self.add(directory, part, Node::new(self.directory(directory), 0o755))?,
             };
         }
+        // Its time is the one that a layer says, and not that of now.
+        let changed = self.node(directory).changed;
+        let done = self.apply_in(directory, name, item, data);
+        self.node_mut(directory).changed = changed;
+        done
+    }
+
+    fn apply_in(&mut self, directory: Id, name: &str, item: Item, data: Data) -> Result<(), Errno> {
         let kind = match item.what {
             Piece::Gone => {
                 if let Ok(id) = self.child(directory, name) {
@@ -355,6 +364,14 @@ impl Tree {
         Ok(id)
     }
 
+    /// Has a directory at this path with nothing in it, where anybody can write.
+    pub fn make_empty(&mut self, path: &str) -> Result<(), Errno> {
+        let id = self.make_path(path)?;
+        self.empty(id);
+        self.node_mut(id).mode = 0o1777;
+        Ok(())
+    }
+
     /// Puts a file in a directory of the root, which is made if needed.
     pub fn put_file(&mut self, directory: &str, name: &str, bytes: &[u8]) -> Result<(), String> {
         let id = match self.child(ROOT, directory) {
@@ -362,11 +379,12 @@ impl Tree {
             Err(_) => self.add(ROOT, directory, Node::new(self.directory(ROOT), 0o755)),
         };
         id.and_then(|id| {
-            self.add(
-                id,
-                name,
-                Node::new(Kind::File(bytes.to_vec().into()), 0o644),
-            )
+            let changed = self.node(id).changed;
+            let node = Node::new(Kind::File(bytes.to_vec().into()), 0o644);
+            let done = self.add(id, name, node);
+            // The program has not done it.
+            self.node_mut(id).changed = changed;
+            done
         })
         .map(drop)
         .map_err(|e| format!("/{directory}/{name} cannot be made: {e:?}"))

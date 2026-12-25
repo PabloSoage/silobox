@@ -56,6 +56,8 @@ pub struct Request {
     pub environment: BTreeMap<String, String>,
     /// Publish all the ports that the image names.
     pub publishes: bool,
+    /// Download the image even if it is here.
+    pub pull: bool,
     /// How to make it. Folders with a relative path are volumes, by name.
     pub settings: Settings,
     /// Do not check its health, even if the image says how.
@@ -83,6 +85,7 @@ impl Default for Request {
             },
             unchecked: false,
             publishes: false,
+            pull: false,
             recipe: None,
         }
     }
@@ -143,6 +146,9 @@ impl Home {
     /// is running.
     pub fn run_behind(&self, request: &Request) -> Result<String, Failure> {
         let _using = self.using()?;
+        if self.os == Os::Windows && (request.interactive || request.terminal) {
+            return Err("in Windows images, -d does not go with -i or -t".into());
+        }
         let record = self.prepare(request)?;
         self.register(&record)?;
         let started = self.start_behind(&record.id);
@@ -309,7 +315,11 @@ impl Home {
     fn prepare(&self, request: &Request) -> Result<Record, Failure> {
         mark("setup");
         let reference: Reference = request.image.parse()?;
-        let image = self.image(&reference)?;
+        let image = if request.pull {
+            self.pull(&reference)?
+        } else {
+            self.image(&reference)?
+        };
         mark("image");
         let layers = self.layers(&image.manifest.layers)?;
         mark("layers");
@@ -329,6 +339,9 @@ impl Home {
         }
         ports::choose(&mut record.settings.ports)?;
         if self.os == Os::Windows {
+            if !record.settings.empty.is_empty() {
+                return Err("--tmpfs is only for Linux images".into());
+            }
             if record.settings.ports.iter().any(|p| p.address.is_some()) {
                 return Err(
                     "Windows publishes the ports of its containers on every address".into(),
@@ -388,6 +401,14 @@ impl Home {
         }
         Ok(hosts)
     }
+}
+
+/// How the groups that are networks with a name start, unlike those of compose.
+pub const NETWORK: &str = "network/";
+
+/// Whether a group is one of them.
+pub fn is_network(group: &str) -> bool {
+    group.starts_with(NETWORK)
 }
 
 /// Time before a program that ended is started again. It doubles each time.
@@ -790,6 +811,16 @@ fn record(request: &Request, image: &Image) -> Result<Record, Failure> {
         && !is_name(name)
     {
         return Err(format!("not a name for a container: {name}").into());
+    }
+    for (name, value) in config.labels.iter().flatten() {
+        let label = settings.labels.entry(name.clone());
+        label.or_insert_with(|| value.clone());
+    }
+    if settings.group.as_deref().is_some_and(is_network) {
+        // As Docker does in the networks that people make.
+        let names = [request.name.as_deref(), Some(&id[..12])];
+        let names = names.into_iter().flatten().map(String::from);
+        settings.aliases.extend(names);
     }
     if request.unchecked {
         settings.health = None;
