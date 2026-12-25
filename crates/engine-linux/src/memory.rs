@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use crate::data::Pages;
+use crate::data::{FILES, Pages};
 use crate::errno::Errno;
 use crate::rewrite::{self, Codes, Image};
 use crate::shared;
@@ -228,6 +228,8 @@ impl Snapshot {
         let mut size = 0;
         for part in &parts {
             size += match part {
+                // The child does not have those files yet.
+                Part::Piece(_, Kind::View(v)) if v.offset >= FILES => return Err(parts),
                 Part::Piece(..) => 0,
                 Part::Private {
                     range,
@@ -517,7 +519,9 @@ impl View {
         } else {
             PAGE_EXECUTE_READWRITE
         };
-        let (section, offset) = shared::section(self.offset).ok_or(Errno::NOMEM)?;
+        let (section, offset, left) = shared::section(self.offset).ok_or(Errno::NOMEM)?;
+        // The last page of a file may not be whole, and Windows wants it said.
+        let size = length(range).min(left as usize);
         // SAFETY: the hole is of this size, and only the program uses what is there.
         let view = unsafe {
             MapViewOfFile3(
@@ -525,7 +529,7 @@ impl View {
                 process,
                 range.start as *const c_void,
                 offset,
-                length(range),
+                size,
                 MEM_REPLACE_PLACEHOLDER,
                 rights,
                 null_mut(),
@@ -873,6 +877,24 @@ impl Memory {
         }
         self.pieces.insert(range.start, (range.end, Kind::Hole));
         Ok(())
+    }
+
+    /// The files of Windows that it has: their places and sizes.
+    pub fn files(&self) -> Vec<(u64, u64)> {
+        let views = self.pieces.values().filter_map(|(_, kind)| match kind {
+            Kind::View(view) => view.pages.as_ref().filter(|p| p.is_there()),
+            _ => None,
+        });
+        let mut all: Vec<_> = views.map(|p| (p.offset(), p.size())).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    /// Addresses for `size` bytes, that the program cannot use yet, where files go.
+    pub fn map_nothing(&mut self, size: u64) -> Result<u64, Errno> {
+        let at = self.find_in(&VIEWS, pages(size)?)?;
+        self.map(Some(at), size, Rights::NONE)
     }
 
     /// Puts pages of a file in the memory of the program, with code ready to run.

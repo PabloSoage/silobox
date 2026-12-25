@@ -8,18 +8,30 @@
 //!
 //! Only the supervisor touches the disk.
 
+use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::c_void;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
+use std::ptr::null_mut;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DUPLICATE_CLOSE_SOURCE, DuplicateHandle, HANDLE,
+};
+use windows_sys::Win32::System::Memory::{
+    MEMORY_MAPPED_VIEW_ADDRESS, PrefetchVirtualMemory, SECTION_MAP_EXECUTE, SECTION_MAP_READ,
+    SECTION_QUERY, UnmapViewOfFile2, WIN32_MEMORY_RANGE_ENTRY,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, INFINITE, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_VM_OPERATION,
+    WaitForSingleObject,
+};
 
-use crate::data::{Data, Pages, SMALL};
+use crate::data::{Data, Pages, SMALL, STORE};
 use crate::disk::{self, Changes, Entry, Owner, What};
 use crate::errno::Errno;
 use crate::kernel::Kernel;
@@ -34,6 +46,9 @@ const PATIENCE: Duration = Duration::from_millis(10);
 /// The least that is read of a large file, and what is read when it goes on.
 const PIECE: u64 = 256 << 10;
 const AHEAD: u64 = 2 << 20;
+/// Files of this size or more are not copied while nobody changes them: Windows puts them in the
+/// memory of the processes.
+const LARGE: u64 = 4 << 20;
 /// The most that is read at once.
 const LARGEST: u64 = 4 << 20;
 /// Files that programs change in their memory are written every second only up to this size.
@@ -112,6 +127,11 @@ pub struct Host {
     untimed: bool,
     /// Whether programs may change it in their memory.
     mapped: bool,
+    /// For files: whether their contents have to be in the memory of the container, as a program
+    /// changes them, or Windows cannot put them there.
+    kept: bool,
+    /// Whether somebody has wanted it since the last time that this was looked at.
+    wanted: Cell<bool>,
     /// Its size and its time in the disk, when they were last seen.
     seen: (u64, i64),
 }
@@ -133,6 +153,10 @@ pub enum Ask {
     List(Id, String),
     /// A piece of a file, that has this size.
     Load(Id, String, (u64, u64), u64),
+    /// To have a file, that has this size, without a copy.
+    Map(Id, String, u64),
+    /// To have in the process that asks the file that is in this place.
+    Give(u64),
     Make(String, What, Owner),
     /// `true` for a directory.
     Remove(String, bool),
@@ -189,6 +213,11 @@ pub struct Folders {
     dirty: Vec<(Id, u64)>,
     /// What programs may change in their memory.
     mapped: Vec<(Id, u64)>,
+    /// The files that Windows has put in memory, by their place in the tree and their number.
+    there: Vec<(Id, u64)>,
+    /// Which processes of Windows have the files that are in each place: the handle of the process,
+    /// and the one that it has.
+    given: Vec<(u64, usize, u64)>,
     /// The event of the thread that sends to write, if it has nothing to do.
     writer: Option<usize>,
     /// How many bytes of files are in memory, and how many there may be.
@@ -303,8 +332,62 @@ impl Tree {
         Ok(())
     }
 
+    /// The pages of a file that Windows has put in memory.
+    pub fn there_now(&self, id: Id) -> Option<&Rc<Pages>> {
+        match &self.node(id).kind {
+            Kind::File(data) => data.there(),
+            _ => None,
+        }
+    }
+
+    /// Makes sure that this process has a file that Windows has put in memory.
+    pub fn take_file(&self, place: u64, size: u64) -> Result<(), Errno> {
+        if !shared::has_file(place) {
+            let section = self.ask(Ask::Give(place))? as HANDLE;
+            shared::take_file(place, size, section).map_err(|_| Errno::NOMEM)?;
+        }
+        Ok(())
+    }
+
+    /// If a file is large and nobody is changing it, makes Windows put it in memory, and in this
+    /// process, instead of having a copy. Its contents may not be there yet.
+    pub fn take_there(&self, id: Id) -> Result<(), Errno> {
+        let node = self.node(id);
+        if let Some(pages) = self.there_now(id) {
+            if let Some(host) = &node.host {
+                host.wanted.set(true);
+            }
+            return self.take_file(pages.offset(), pages.size());
+        }
+        if can_be_there(node) {
+            let Kind::File(data) = &node.kind else {
+                return Ok(());
+            };
+            // If it cannot be, it is read as the small ones.
+            if self.ask(Ask::Map(id, self.there(id)?, data.size())) == Err(Errno::HOST) {
+                return Err(Errno::HOST);
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the contents of a file be in the memory of the container from now on, for them to be
+    /// changed.
+    pub fn keep(&mut self, id: Id) {
+        let node = self.node_mut(id);
+        let (Some(host), Kind::File(data)) = (&mut node.host, &mut node.kind) else {
+            return;
+        };
+        host.kept = true;
+        if data.there().is_some() {
+            *data = Data::away(data.size());
+            host.loaded = Ranges::default();
+        }
+    }
+
     /// Makes sure that a piece of a file is here.
     pub fn ready(&self, id: Id, start: u64, end: u64) -> Result<(), Errno> {
+        self.take_there(id)?;
         let node = self.node(id);
         let (Some(host), Kind::File(data)) = (&node.host, &node.kind) else {
             return Ok(());
@@ -334,6 +417,7 @@ impl Tree {
     /// Makes sure that a file can be written.
     pub fn ready_to_write(&mut self, id: Id) -> Result<(), Errno> {
         self.may_change(id)?;
+        self.keep(id);
         let node = self.node_mut(id);
         let (Some(_), Kind::File(data)) = (&node.host, &mut node.kind) else {
             return Ok(());
@@ -493,7 +577,13 @@ impl Tree {
         let node = self.node(id);
         match &node.host {
             Some(host) if host.at.is_empty() => Err(Errno::BUSY),
-            Some(host) if host.at.len() == 1 && node.held > 0 => self.ready_all(id),
+            Some(host) if host.at.len() == 1 && node.held > 0 => {
+                self.take_there(id)?;
+                match self.there_now(id) {
+                    Some(_) => Ok(()),
+                    None => self.ready_all(id),
+                }
+            }
             _ => Ok(()),
         }
     }
@@ -615,6 +705,7 @@ impl Tree {
         if let Kind::File(data) = &mut node.kind {
             *data = Data::away(size);
             host.loaded = Ranges::default();
+            host.kept = false;
         }
     }
 
@@ -627,6 +718,7 @@ impl Tree {
                 continue;
             };
             let shared = match data {
+                Data::Pages(pages) if pages.is_there() => continue,
                 Data::Pages(pages) => Rc::strong_count(pages) > 1 || pages.mapped.get(),
                 Data::Away(_) => continue,
                 _ => false,
@@ -637,13 +729,14 @@ impl Tree {
             } else {
                 *data = Data::away(data.size());
                 host.loaded = Ranges::default();
+                host.kept = false;
             }
         }
         self.folders.cached = left;
     }
 
     /// Puts here a piece of a file that has come from the disk.
-    fn load(&mut self, id: Id, size: u64, start: u64, bytes: &[u8]) -> Result<(), Errno> {
+    fn load(&mut self, id: Id, size: u64, start: u64, end: u64, bytes: &[u8]) -> Result<(), Errno> {
         let node = self.node_mut(id);
         let (Some(host), Kind::File(data)) = (&mut node.host, &mut node.kind) else {
             return Ok(());
@@ -652,10 +745,17 @@ impl Tree {
             // It has changed meanwhile, and whoever wants it will ask again.
             return Ok(());
         }
+        if data.there().is_some() {
+            host.loaded.add(start, end);
+            return Ok(());
+        }
+        if bytes.is_empty() {
+            // It was in memory by Windows, and is not any more.
+            return Ok(());
+        }
         if matches!(data, Data::Away(_)) {
             *data = Data::blank(size)?;
         }
-        let end = start + bytes.len() as u64;
         for (from, to) in host.loaded.gaps(start, end) {
             data.write(from, &bytes[(from - start) as usize..(to - start) as usize])?;
         }
@@ -665,6 +765,166 @@ impl Tree {
             self.spare(id);
         }
         Ok(())
+    }
+}
+
+/// Whether Windows may put a file in memory instead of having a copy.
+fn can_be_there(node: &Node) -> bool {
+    let (Some(host), Kind::File(data)) = (&node.host, &node.kind) else {
+        return false;
+    };
+    let is_free = match data {
+        Data::Away(_) => true,
+        Data::Pages(pages) => {
+            !pages.is_fixed() && !pages.mapped.get() && Rc::strong_count(pages) == 1
+        }
+        _ => false,
+    };
+    let changes = host.kept || host.queued || host.writing || host.mapped || host.resized;
+    is_free && !changes && data.size() >= LARGE
+}
+
+/// Makes Windows put a file in memory, for whoever wants it.
+fn put_there(id: Id, path: &str, size: u64) -> Result<u64, Errno> {
+    let section = disk::to_map(path, size).and_then(|f| shared::section_of(&f));
+    let left = kernel(|k| {
+        let node = k.tree.node_mut(id);
+        let good = can_be_there(node);
+        let number = node.number;
+        let (Some(host), Kind::File(data)) = (&mut node.host, &mut node.kind) else {
+            return section;
+        };
+        if !good || data.size() != size {
+            return section;
+        }
+        let done = section.and_then(|section| {
+            let place = shared::store().place(size)?;
+            shared::take_file(place, size, section).ok()?;
+            Some(place)
+        });
+        let Some(place) = done else {
+            host.kept = true;
+            return section;
+        };
+        *data = Data::Pages(Pages::there(place, size));
+        host.loaded = Ranges::default();
+        host.wanted.set(true);
+        k.tree.folders.there.push((id, number));
+        None
+    });
+    if let Some(section) = left {
+        // SAFETY: just made, and nobody else has it.
+        unsafe { CloseHandle(section) };
+    }
+    Ok(0)
+}
+
+/// Gives a process the section of the file that is in a place.
+fn give(place: u64, process: Option<u32>) -> Result<u64, Errno> {
+    let section = kernel(|_| shared::section(place)).ok_or(Errno::IO)?.0;
+    let mut out = null_mut();
+    // SAFETY: the handles are right. The process may end at any time, and then this fails.
+    unsafe {
+        let process = OpenProcess(
+            PROCESS_DUP_HANDLE | PROCESS_VM_OPERATION,
+            0,
+            process.unwrap_or(0),
+        );
+        if process.is_null() {
+            return Err(Errno::IO);
+        }
+        let rights = SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_EXECUTE;
+        let me = GetCurrentProcess();
+        if DuplicateHandle(me, section, process, &mut out, rights, 0, 0) == 0 {
+            CloseHandle(process);
+            return Err(Errno::IO);
+        }
+        let item = (place, process as usize, out as u64);
+        kernel(|k| k.tree.folders.given.push(item));
+    }
+    Ok(out as u64)
+}
+
+/// Lets the files go that nobody uses, for Windows to do what it wants with them. With `idle`,
+/// also those that nobody has wanted for a while.
+fn let_files_go(idle: bool) {
+    let given = kernel(|k| {
+        let tree = &mut k.tree;
+        let mut there = std::mem::take(&mut tree.folders.there);
+        there.retain(|&(id, number)| {
+            let node = tree.node_mut(id);
+            let same = node.number == number;
+            let (Some(host), Kind::File(data)) = (&mut node.host, &mut node.kind) else {
+                return false;
+            };
+            let Some(pages) = data.there().filter(|_| same) else {
+                return false;
+            };
+            let wanted = !idle || host.wanted.take() || Rc::strong_count(pages) > 1;
+            if !wanted {
+                *data = Data::away(data.size());
+                host.loaded = Ranges::default();
+            }
+            wanted
+        });
+        tree.folders.there = there;
+        let gone = shared::store().gone();
+        if gone.is_empty() {
+            return Vec::new();
+        }
+        for &place in &gone {
+            if let Some(section) = shared::leave_file(place) {
+                // SAFETY: nobody uses it any more.
+                unsafe { CloseHandle(section) };
+            }
+        }
+        let given = &mut tree.folders.given;
+        let out = shared::privately(|| {
+            let of_those = given.iter().filter(|g| gone.contains(&g.0));
+            of_those.copied().collect::<Vec<_>>()
+        });
+        given.retain(|g| !gone.contains(&g.0));
+        out
+    });
+    for (place, process, section) in given {
+        let process = process as HANDLE;
+        // SAFETY: the process has them for this place, which nobody uses any more nor will be used
+        // again. If it has ended, this does nothing. Only the list had the handle.
+        unsafe {
+            let view = MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: (STORE as u64 + place) as *mut c_void,
+            };
+            UnmapViewOfFile2(process, view, 0);
+            let none = null_mut();
+            let section = section as HANDLE;
+            DuplicateHandle(
+                process,
+                section,
+                none,
+                none.cast(),
+                0,
+                0,
+                DUPLICATE_CLOSE_SOURCE,
+            );
+            CloseHandle(process);
+        }
+    }
+}
+
+/// Brings a piece of a file that Windows has put in memory, without the lock.
+fn bring(place: u64, start: u64, end: u64) {
+    const PAGE: u64 = crate::memory::PAGE;
+    let range = WIN32_MEMORY_RANGE_ENTRY {
+        VirtualAddress: (STORE as u64 + place + start) as *mut c_void,
+        NumberOfBytes: (end - start) as usize,
+    };
+    // SAFETY: whoever calls this has the pages, so they stay there. If the disk fails, so does
+    // the read, and there is nothing to do.
+    unsafe {
+        PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+        for at in (start..end).step_by(PAGE as usize) {
+            ((STORE as u64 + place + at) as *const u8).read_volatile();
+        }
     }
 }
 
@@ -772,7 +1032,12 @@ fn serve(ticket: u64) {
         return;
     };
     let changes: Vec<String> = ask.changes().into_iter().map(str::to_owned).collect();
-    let answer = look(ask);
+    let process = kernel(|k| {
+        let asked = k.tree.folders.asks.get(&ticket)?;
+        let process = k.processes.get(&asked.process)?;
+        Some(k.slots[process.slot].process)
+    });
+    let answer = look(ask, process);
     if answer == Err(Errno::EXIST)
         && let Some(path) = changes.last()
     {
@@ -821,7 +1086,8 @@ fn see(path: &str) {
     }
 }
 
-fn look(ask: Ask) -> Result<u64, Errno> {
+/// Does what `ask` says. `process` is the one of Windows that wants it.
+fn look(ask: Ask, process: Option<u32>) -> Result<u64, Errno> {
     let done = |result: std::io::Result<()>| result.map(|()| 0).map_err(|e| disk::from_windows(&e));
     for path in ask.changes() {
         let_go(path);
@@ -846,13 +1112,26 @@ fn look(ask: Ask) -> Result<u64, Errno> {
                 Ok(0)
             })
         }
+        Ask::Map(id, path, size) => put_there(id, &path, size),
+        Ask::Give(place) => give(place, process),
         Ask::Load(id, path, (mut start, end), size) => {
+            // With the pages in the hand, for them not to go away.
+            let there = kernel(|k| k.tree.there_now(id).cloned());
+            if let Some(pages) = there {
+                if end <= pages.size() {
+                    bring(pages.offset(), start, end);
+                }
+                return kernel(|k| {
+                    drop(pages);
+                    k.tree.load(id, size, start, end, &[]).map(|()| 0)
+                });
+            }
             while start < end {
                 let part = (end - start).min(LARGEST) as usize;
                 let mut bytes = disk::read(&path, start, part)?;
                 // It may be shorter by now. Whoever watches it will tell.
                 bytes.resize(part, 0);
-                kernel(|k| k.tree.load(id, size, start, &bytes))?;
+                kernel(|k| k.tree.load(id, size, start, start + part as u64, &bytes))?;
                 start += part as u64;
             }
             Ok(0)
@@ -1015,6 +1294,10 @@ fn write(id: Id, number: u64, lasts: bool) -> Result<(), Errno> {
         written: plan.written,
         lasts,
     };
+    if plan.size.is_some() {
+        // Windows does not make a file smaller while it is in memory.
+        let_files_go(false);
+    }
     let result = open_to_change(&plan, lasts)
         .and_then(|file| disk::change(&file, plan.is_directory, &changes));
     drop(changes);
@@ -1032,7 +1315,9 @@ fn write(id: Id, number: u64, lasts: bool) -> Result<(), Errno> {
             Ok(seen) => seen,
             Err(error) => {
                 let moved = k.tree.there(id).is_ok_and(|now| now != path);
-                if moved && error == Errno::NOENT {
+                // A program still has it in memory as it was.
+                let held = error == Errno::BUSY && plan.size.is_some() && !lasts;
+                if moved && error == Errno::NOENT || held {
                     // All of it again, at its new place.
                     let size = match &k.tree.node(id).kind {
                         Kind::File(data) => data.size(),
@@ -1100,6 +1385,7 @@ fn send_to_write() {
         return;
     };
     let mut seconds = Instant::now();
+    let mut turns = 0_u32;
     loop {
         let nothing = kernel(|k| {
             let folders = &mut k.tree.folders;
@@ -1116,6 +1402,8 @@ fn send_to_write() {
         if every_second {
             seconds = Instant::now();
             open_files(|all| all.retain(|_, f| f.1.elapsed() < Duration::from_secs(5)));
+            turns += 1;
+            let_files_go(turns.is_multiple_of(5));
         }
         kernel(|k| {
             for (id, number) in std::mem::take(&mut k.tree.folders.dirty) {

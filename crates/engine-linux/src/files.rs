@@ -315,6 +315,7 @@ impl Files {
             if flags & TRUNCATE != 0 {
                 tree.cut(found, 0)?;
             }
+            tree.keep(found);
         }
         match &tree.node(found).kind {
             Kind::Directory(..) if writes => return Err(Errno::ISDIR),

@@ -571,6 +571,13 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
                     kernel(|_| drop(snapshot));
                     loaded.map_err(|_| "no memory for a new process")?;
                 }
+                let files = kernel(|k| {
+                    let process = k.processes.get(&number);
+                    shared::privately(|| process.map(|p| p.memory.files()))
+                });
+                for (place, size) in files.unwrap_or_default() {
+                    let _ = folders::settle(|k| k.tree.take_file(place, size));
+                }
                 if let Some(place) = place {
                     kernel(|k| {
                         let process = k.processes.get_mut(&number);

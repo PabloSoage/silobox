@@ -22,12 +22,20 @@ const ROOM: u64 = 16 << 20;
 
 /// The class of the pages that are in the file of an image, and never change.
 const FIXED: u8 = u8::MAX;
+/// The same for a file of a folder of Windows, that is only there while it is used.
+const THERE: u8 = FIXED - 1;
+/// Where those files start after [`STORE`], and where they end. Places are not used twice.
+pub const FILES: u64 = 1 << 41;
+const FILES_END: u64 = 1 << 44;
 
 /// Which pages are free.
 #[derive(Debug, Default)]
 pub struct Store {
     next: u32,
     stamps: u64,
+    /// The next place for a file of Windows, and the places that nobody uses any more.
+    place: u64,
+    gone: Vec<u64>,
     /// How many pages have memory. They keep it when they are free.
     given: u64,
     /// By size, as powers of two: where they start, and how many already have memory.
@@ -43,6 +51,22 @@ impl Store {
     fn stamp(&mut self) -> u64 {
         self.stamps += 1;
         self.stamps
+    }
+
+    /// A place for a file of Windows of this size.
+    pub fn place(&mut self, size: u64) -> Option<u64> {
+        const STEP: u64 = 64 << 10;
+        let start = self.place.max(FILES);
+        let end = start.checked_add(size)?.next_multiple_of(STEP);
+        (end <= FILES_END).then(|| {
+            self.place = end;
+            start
+        })
+    }
+
+    /// The places that nobody uses since the last time.
+    pub fn gone(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.gone)
     }
 }
 
@@ -108,6 +132,24 @@ impl Pages {
         })
     }
 
+    /// A file of Windows, that is in this place.
+    pub fn there(place: u64, size: u64) -> Rc<Self> {
+        Rc::new(Self {
+            start: (place / PAGE) as u32,
+            class: THERE,
+            given: Cell::new(0),
+            clean: Cell::new(0),
+            size: Cell::new(size),
+            stamp: Cell::new(shared::store().stamp()),
+            mapped: Cell::new(false),
+        })
+    }
+
+    /// Whether they are a file of Windows. Not all the processes have it.
+    pub fn is_there(&self) -> bool {
+        self.class == THERE
+    }
+
     /// What tells their contents from any others, if programs cannot change them on their own.
     pub fn stamp(&self) -> Option<u64> {
         (!self.mapped.get()).then(|| self.stamp.get())
@@ -132,9 +174,9 @@ impl Pages {
         self.size.get()
     }
 
-    /// Whether they are of the file of an image. They cannot be changed.
+    /// Whether they are of the file of an image, or of Windows. They cannot be changed.
     pub fn is_fixed(&self) -> bool {
-        self.class == FIXED
+        self.class >= THERE
     }
 
     /// How many bytes fit.
@@ -248,6 +290,9 @@ impl Pages {
 
 impl Drop for Pages {
     fn drop(&mut self) {
+        if self.is_there() {
+            shared::store().gone.push(self.offset());
+        }
         if self.is_fixed() {
             return;
         }
@@ -346,6 +391,11 @@ impl Data {
             return Self::Fixed(at, size as u32);
         }
         Pages::fixed(bytes).map_or(Self::Fixed(at, size as u32), Self::Pages)
+    }
+
+    /// The pages, if they are a file of Windows.
+    pub fn there(&self) -> Option<&Rc<Pages>> {
+        self.pages().filter(|p| p.is_there())
     }
 
     /// Whether they are in the file of an image.

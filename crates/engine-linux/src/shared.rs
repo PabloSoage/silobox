@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
@@ -19,14 +20,15 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::IO::{CreateIoCompletionPort, PostQueuedCompletionStatus};
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_ALL_ACCESS, FILE_MAP_READ, MEM_COMMIT, MapViewOfFileEx,
-    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, SEC_RESERVE, VirtualAlloc,
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, FILE_MAP_READ, MEM_COMMIT, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFileEx, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, SEC_RESERVE,
+    UnmapViewOfFile, VirtualAlloc,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent, WaitForSingleObject,
 };
 
-use crate::data::{STORE, STORE_SIZE, Store};
+use crate::data::{FILES, STORE, STORE_SIZE, Store};
 use crate::kernel::Kernel;
 
 const BASE: usize = 0x2000_0000_0000;
@@ -401,14 +403,79 @@ pub fn pages() -> HANDLE {
     unsafe { (&raw const (*shared()).pages).read() }
 }
 
-/// The section where something is after [`STORE`], and its place there.
-pub fn section(offset: u64) -> Option<(HANDLE, u64)> {
+/// The section where something is after [`STORE`], its place there, and how much there is from it.
+pub fn section(offset: u64) -> Option<(HANDLE, u64, u64)> {
     let at = offset as usize;
     if at < STORE_SIZE {
-        return Some((pages(), offset));
+        return Some((pages(), offset, (STORE_SIZE - at) as u64));
+    }
+    if offset >= FILES {
+        let all = files();
+        let found = all.iter().find(|f| (f.0..f.0 + f.1).contains(&offset))?;
+        let from = offset - found.0;
+        return Some((found.2 as HANDLE, from, found.1 - from));
     }
     let layer = layers().iter().find(|l| (l.1..l.1 + l.2).contains(&at))?;
-    Some((layer.0, (at - layer.1) as u64))
+    let from = at - layer.1;
+    Some((layer.0, from as u64, (layer.2 - from) as u64))
+}
+
+/// The files of Windows that this process has: where after [`STORE`], their size and their section.
+static HERE: Mutex<Vec<(u64, u64, usize)>> = Mutex::new(Vec::new());
+
+/// Only with the lock: a thread that is stopped for a copy of its process may not have this.
+fn files() -> MutexGuard<'static, Vec<(u64, u64, usize)>> {
+    HERE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether this process has the file of Windows that is in this place.
+pub fn has_file(place: u64) -> bool {
+    files().iter().any(|f| f.0 == place)
+}
+
+/// Puts a file of Windows in its place, in this process.
+pub fn take_file(place: u64, size: u64, section: HANDLE) -> Result<(), String> {
+    let mut all = files();
+    if all.iter().any(|f| f.0 == place) {
+        return Ok(());
+    }
+    map(
+        section,
+        STORE + place as usize,
+        (0, size as usize),
+        FILE_MAP_READ,
+    )?;
+    privately(|| all.push((place, size, section as usize)));
+    Ok(())
+}
+
+/// Takes a file of Windows out of this process, and returns its section.
+pub fn leave_file(place: u64) -> Option<HANDLE> {
+    let mut all = files();
+    let i = all.iter().position(|f| f.0 == place)?;
+    let section = all.swap_remove(i).2 as HANDLE;
+    let view = MEMORY_MAPPED_VIEW_ADDRESS {
+        Value: (STORE + place as usize) as *mut c_void,
+    };
+    // SAFETY: `take_file` put it there, and nobody uses it any more.
+    unsafe { UnmapViewOfFile(view) };
+    Some(section)
+}
+
+/// The section of a file, as large as it is now.
+pub fn section_of(file: &std::fs::File) -> Option<HANDLE> {
+    // SAFETY: the file is open, and whoever gets the section closes it.
+    let section = unsafe {
+        CreateFileMappingW(
+            file.as_raw_handle(),
+            null(),
+            PAGE_EXECUTE_READ,
+            0,
+            0,
+            null(),
+        )
+    };
+    (!section.is_null()).then_some(section)
 }
 
 fn layers() -> &'static [(HANDLE, usize, usize)] {

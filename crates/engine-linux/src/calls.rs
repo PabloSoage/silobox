@@ -780,7 +780,7 @@ impl Call<'_> {
         let Ok(What::Node(id)) = self.files.what(descriptor) else {
             return Ok(());
         };
-        if self.tree.mount_of(id) == 0 {
+        if self.tree.mount_of(id) == 0 && self.tree.there_now(id).is_none() {
             return Ok(());
         }
         let mut all = 0_u64;
@@ -858,7 +858,14 @@ impl Call<'_> {
             other => other,
         })?;
         let writes = self.files.flags(descriptor)? & 3 != 0;
-        if flags & SHARED != 0 {
+        if flags & SHARED != 0 && writes {
+            self.tree.keep(id);
+        } else {
+            self.tree.take_there(id)?;
+        }
+        if self.tree.there_now(id).is_some() {
+            // Windows brings it when it is used.
+        } else if flags & SHARED != 0 {
             // They have to stay where they are.
             self.tree.ready_all(id)?;
             if writes {
@@ -874,11 +881,33 @@ impl Call<'_> {
                 && let Some(table) = crate::elf::sections(contents)
             {
                 self.tree.ready(id, table.start, table.end)?;
+                for part in crate::elf::code(contents).unwrap_or_default() {
+                    let end = part.end.min(offset.saturating_add(size));
+                    if part.start < end {
+                        self.tree.ready(id, part.start.max(offset), end)?;
+                    }
+                }
             }
         }
         let Kind::File(contents) = &mut self.tree.node_mut(id).kind else {
             return Err(Errno::NODEV);
         };
+        // Libraries ask for more than there is in the file, for what they put after it.
+        if let Some(pages) = contents.pages().filter(|p| p.is_fixed())
+            && let Some(left) = pages.room().checked_sub(offset)
+            && left >= MAP_FROM
+            && crate::memory::pages(size)? > left
+            && !(flags & SHARED != 0 && writes)
+        {
+            let from = (&pages.clone(), offset);
+            let at = match at {
+                Some(at) => self.memory.map(Some(at), size, Rights::NONE)?,
+                None => self.memory.map_nothing(size)?,
+            };
+            let what = (Some(at), left, rights);
+            map_file(self.memory, self.codes, contents, what, from)?;
+            return Ok(at);
+        }
         if flags & SHARED != 0 {
             if rights.0 & 2 != 0 && !writes {
                 return Err(Errno::ACCES);
