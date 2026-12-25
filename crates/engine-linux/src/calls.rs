@@ -25,6 +25,7 @@ use crate::signals::{Mask, Signals};
 use crate::terminal;
 use crate::thread::Block;
 use crate::tree::{Device, Id, Kind, Node, Tree, now};
+use crate::usage::Usage;
 use crate::users::{RUN, User, WRITE};
 use crate::{Answer, signals};
 
@@ -200,6 +201,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                     locks: &mut k.locks,
                     user: &mut process.user,
                     name: &mut thread.name,
+                    usage: &process.usage,
                 };
                 let answer = if keep {
                     call.serve(number, a)
@@ -307,8 +309,13 @@ pub fn clock_time(clock: u64) -> Result<(i64, u32), Errno> {
     match clock {
         // The time of day, also the coarse one and the one of the calendar.
         0 | 5 | 11 => Ok(now()),
-        // Time since the start, in all its kinds, and the one of the process.
-        1..=4 | 6 | 7 => {
+        // The one of the processor that this thread has had.
+        2 | 3 => {
+            let spent = crate::usage::of_thread().all();
+            Ok((spent.as_secs().cast_signed(), spent.subsec_nanos()))
+        }
+        // Time since the start, in all its kinds.
+        1 | 4 | 6 | 7 => {
             let (mut count, mut second) = (0, 1);
             // SAFETY: writes on two numbers.
             unsafe {
@@ -492,6 +499,7 @@ pub struct Call<'a> {
     pub user: &'a mut User,
     /// The name of this thread.
     name: &'a mut Option<String>,
+    usage: &'a Usage,
 }
 
 impl Call<'_> {
@@ -1096,15 +1104,6 @@ impl Call<'_> {
                 }
                 Ok(0)
             }
-            // getrusage, times
-            98 => self.put(a[1], &[0; 144]),
-            100 => {
-                if a[0] != 0 {
-                    self.put(a[0], &[0; 32])?;
-                }
-                let (seconds, nanoseconds) = clock_time(1)?;
-                Ok(seconds.cast_unsigned() * 100 + u64::from(nanoseconds) / 10_000_000)
-            }
             99 => {
                 let (total, free) = physical_memory();
                 let seconds = clock_time(1)?.0.cast_unsigned();
@@ -1258,6 +1257,12 @@ impl Call<'_> {
                     self.put(a[0], &seconds.to_le_bytes())?;
                 }
                 Ok(seconds)
+            }
+            // The time of the processor that the process has had is not a clock of Windows.
+            228 if a[0] == 2 => {
+                let spent = self.usage.spent().all();
+                let time = (spent.as_secs().cast_signed(), spent.subsec_nanos());
+                self.put(a[1], &Structure::default().time(time).0)
             }
             228 => self.put(a[1], &Structure::default().time(clock_time(a[0])?).0),
             97 => self.limits(a[0], a[1]),

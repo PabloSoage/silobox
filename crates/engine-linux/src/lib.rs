@@ -40,6 +40,7 @@ mod terminal;
 mod thread;
 mod timers;
 mod tree;
+mod usage;
 mod users;
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -510,6 +511,11 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
             continue;
         };
         processes::set_current(number);
+        kernel(|k| {
+            if let Some(process) = k.processes.get_mut(&number) {
+                process.usage.begin();
+            }
+        });
         match job {
             Job::Exec {
                 path,

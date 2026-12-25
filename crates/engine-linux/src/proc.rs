@@ -530,10 +530,12 @@ impl Kernel {
                 let (parent, group, session) = (process.parent, process.group, process.session);
                 let started = info.started;
                 let pages = resident >> 12;
+                let [user, system] = process.usage.spent().ticks();
+                let [user_below, system_below] = process.usage.children.ticks();
                 writeln!(
                     out,
-                    "{thread} ({name}) {state} {parent} {group} {session} {terminal} {front} 4194304 0 0 0 0 0 0 0 \
-                     0 20 0 {count} 0 {started} {all} {pages} 18446744073709551615 1 1 0 0 0 0 0 0 0 \
+                    "{thread} ({name}) {state} {parent} {group} {session} {terminal} {front} 4194304 0 0 0 0 \
+                     {user} {system} {user_below} {system_below} 20 0 {count} 0 {started} {all} {pages} 18446744073709551615 1 1 0 0 0 0 0 0 0 \
                      0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
                 )
             }

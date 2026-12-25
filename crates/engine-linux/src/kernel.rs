@@ -19,6 +19,7 @@ use crate::signals::{self, CHILD, HANG_UP, Mask, Signals};
 use crate::thread::Registers;
 use crate::timers::Timers;
 use crate::tree::{Id, Tree};
+use crate::usage::Usage;
 use crate::users::User;
 
 /// Process of Windows that start the others.
@@ -150,6 +151,8 @@ pub struct Process {
     pub slot: usize,
     /// Its threads.
     pub threads: BTreeMap<u32, Thread>,
+    /// The time of the processor that it has used.
+    pub usage: Usage,
     /// Its clocks.
     pub timers: Timers,
     /// Set when it has ended and its parent does not know yet.
@@ -336,6 +339,7 @@ impl Kernel {
             return;
         }
         process.ended = Some(end);
+        process.usage.finish();
         let is_leader = process.session == number;
         for thread in std::mem::take(&mut process.threads).into_values() {
             if thread.event >= SLOTS && !process.borrowed {

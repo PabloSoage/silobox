@@ -24,7 +24,7 @@ const JUMP: usize = 5;
 /// How many instructions at each side of a call may be needed for a jump to fit.
 const AROUND: usize = 4;
 /// To be changed each time that this file makes code in another way.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// The most a detour can take: a few instructions, larger when they move, and the way out.
 const DETOUR: usize = 160;
 
@@ -425,6 +425,13 @@ fn loads_pointer(i: &Instruction) -> bool {
         && i.len() == 9
 }
 
+/// Whether it only looks at `fs:0x28`, the number with which compilers of C watch over the stack.
+fn loads_canary(i: &Instruction) -> bool {
+    i.memory_base() == Register::None
+        && i.memory_index() == Register::None
+        && i.memory_displacement64() == 0x28
+}
+
 /// Whether it uses the memory of the thread, in a way that can be changed. Windows forgets where
 /// that is each time that another thread has its turn. The fault that follows would be enough to
 /// put it right, but Windows writes some kilobytes on the stack for it, and programs in Go have
@@ -433,6 +440,7 @@ fn uses_thread(i: &Instruction) -> bool {
     let is_wide = |r: Register| r == Register::None || r.is_gpr64();
     i.segment_prefix() == Register::FS
         && !loads_pointer(i)
+        && !loads_canary(i)
         && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)
         && i.flow_control() == FlowControl::Next
         && is_wide(i.memory_base())

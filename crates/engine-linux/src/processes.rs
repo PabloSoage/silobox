@@ -30,8 +30,9 @@ use crate::signals::{CHILD, CONTINUE, Info, Next, PIPE, RAX, Signals, State};
 use crate::thread::{Block, Registers};
 use crate::timers::Timers;
 use crate::tree::{Kind, ROOT, Tree};
+use crate::usage::{Spent, Usage};
 use crate::users::RUN;
-use crate::{Answer, elf, futex, memory, proc, rewrite, thread};
+use crate::{Answer, elf, futex, memory, proc, rewrite, thread, usage};
 
 /// The slot of this process.
 static SLOT: AtomicUsize = AtomicUsize::new(0);
@@ -374,6 +375,7 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                     ..Thread::default()
                 },
             )]),
+            usage: Usage::default(),
             timers: Timers::default(),
             ended: None,
             stopped: None,
@@ -442,6 +444,7 @@ fn lend(block: &mut Block, stack: u64, pointer: Option<u64>) -> u64 {
                 session: p.session,
                 slot: p.slot,
                 threads: BTreeMap::from([(child, new)]),
+                usage: Usage::default(),
                 timers: Timers::default(),
                 ended: None,
                 stopped: None,
@@ -885,9 +888,9 @@ fn exec_elsewhere(
 }
 
 /// `wait4`.
-fn wait_child(which: i32, status: u64, options: u64) -> Answer {
+fn wait_child(which: i32, status: u64, options: u64, usage: u64) -> Answer {
     // It always wants to know about the end.
-    wait_for(which, options | ENDED, |p, number, state| {
+    wait_for(which, options | ENDED, usage, |p, number, state| {
         if status != 0 {
             let value = match state {
                 Change::Ended(End::Code(code)) => u32::from(code) << 8,
@@ -904,7 +907,7 @@ fn wait_child(which: i32, status: u64, options: u64) -> Answer {
 const ENDED: u64 = 4;
 
 /// `waitid`.
-fn wait_id(kind: u64, which: u64, to: u64, options: u64) -> Answer {
+fn wait_id([kind, which, to, options, usage, _]: [u64; 6]) -> Answer {
     let which = match kind {
         0 => -1,
         1 => which as i32,
@@ -915,7 +918,7 @@ fn wait_id(kind: u64, which: u64, to: u64, options: u64) -> Answer {
     if to != 0 {
         kernel(|k| me(k, |p| p.memory.put(to, &[0; 128])))?;
     }
-    wait_for(which, options, |p, number, state| {
+    wait_for(which, options, usage, |p, number, state| {
         let (code, status) = match state {
             Change::Ended(End::Code(code)) => (1, u32::from(code)),
             Change::Ended(End::Signal(signal)) => (2, signal),
@@ -941,6 +944,7 @@ enum Change {
 fn wait_for(
     which: i32,
     options: u64,
+    usage: u64,
     tell: impl Fn(&mut Process, u32, Change) -> Answer,
 ) -> Answer {
     const DO_NOT_WAIT: u64 = 1;
@@ -978,6 +982,17 @@ fn wait_for(
         match found {
             Some((number, state)) => {
                 let answer = me(k, |p| tell(p, number, state))?;
+                let spent = k.processes.get(&number).map(|p| &p.usage);
+                let spent = spent.map(|u| u.spent().and(u.children)).unwrap_or_default();
+                me(k, |p| {
+                    if matches!(state, Change::Ended(_)) && options & LEAVE == 0 {
+                        p.usage.children = p.usage.children.and(spent);
+                    }
+                    if usage == 0 {
+                        return Ok(());
+                    }
+                    p.memory.put(usage, &spent.report(0))
+                })?;
                 if options & LEAVE == 0 {
                     match state {
                         Change::Ended(_) => drop(k.processes.remove(&number)),
@@ -1421,6 +1436,31 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
             }
         }
         39 => Ok(u64::from(current())),
+        // getrusage, times
+        98 => kernel(|k| {
+            me(k, |p| {
+                let spent = match a[0] as i32 {
+                    0 => p.usage.spent(),
+                    -1 => p.usage.children,
+                    1 => usage::of_thread(),
+                    _ => return Err(Errno::INVAL),
+                };
+                let resident = p.memory.size().1;
+                p.memory.put(a[1], &spent.report(resident)).map(|()| 0)
+            })
+        }),
+        100 => crate::calls::clock_time(1).and_then(|(seconds, nanoseconds)| {
+            if a[0] != 0 {
+                kernel(|k| {
+                    me(k, |p| {
+                        let all = [p.usage.spent(), p.usage.children].map(Spent::ticks);
+                        let all = all.as_flattened().iter().flat_map(|t| t.to_le_bytes());
+                        p.memory.put(a[0], &all.collect::<Vec<_>>())
+                    })
+                })?;
+            }
+            Ok(seconds.cast_unsigned() * 100 + u64::from(nanoseconds) / 10_000_000)
+        }),
         186 => Ok(u64::from(THREAD.get())),
         // set_tid_address
         218 => {
@@ -1428,8 +1468,8 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
             Ok(u64::from(THREAD.get()))
         }
         110 => kernel(|k| me(k, |p| Ok(u64::from(p.parent)))),
-        61 => wait_child(a[0] as i32, a[1], a[2]),
-        247 => wait_id(a[0], a[1], a[2], a[3]),
+        61 => wait_child(a[0] as i32, a[1], a[2], a[3]),
+        247 => wait_id(a),
         62 => kill(a[0] as i32, a[1]),
         200 => kill_thread(a[0] as u32, a[1]),
         129 => queue(a[0] as u32, None, a[1], a[2]),
