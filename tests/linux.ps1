@@ -108,6 +108,16 @@ configs:
     $names = 'mkdir -p /v/a; for i in $(seq 3000); do echo $i > /v/a/.t$i; mv /v/a/.t$i /v/a/f$i; done; mv /v/a /v/b'
     Test 'names changed in a hurry' '^$' ((sb run --rm -v test-names:/v alpine sh -c $names) -join "`n")
     Test 'nothing is lost' '^4501500 3000$' (sb run --rm -v test-names:/v alpine sh -c 'cat /v/b/f* | awk "{s+=\$1} END {print s, NR}"')
+    # Names of the same file, and a volume that a second container begins to use.
+    $two = 'cd /v; mkdir c; echo one > c/x; ln c/x b/y; ln c/x z; mv z c/w; echo two >> b/y; rm c/x; stat -c %h c/w'
+    Test 'several names' '^2$' (sb run --rm -v test-names:/v alpine sh -c $two)
+    $same = 'cd /v; stat -c %h c/w; echo three >> c/w; echo $(cat b/y) $(stat -c %h b/y)'
+    Test 'in another container too' '^2 one two three 2$' ((sb run --rm -v test-names:/v alpine sh -c $same) -join ' ')
+    $many = 'for i in $(seq 2000); do echo $i > /v/c/n$i; done; echo end; sleep 100'
+    sb run -d --name test-many -v test-names:/v alpine sh -c $many | Out-Null
+    foreach ($i in 1..100) { if ((sb logs test-many) -match 'end') { break }; Start-Sleep -Milliseconds 20 }
+    Test 'a volume for two' '^2001000 2000$' (sb run --rm -v test-names:/v alpine sh -c 'cat /v/c/n* | awk "{s+=\$1} END {print s, NR}"')
+    sb rm -f test-many | Out-Null
     sb volume rm test-names | Out-Null
 
     # As when Windows starts: one was running, and somebody had stopped the other.

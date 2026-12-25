@@ -83,7 +83,8 @@ options. Some things differ from Docker:
 - **Linux or Windows.** If an image exists for both, silobox takes the Linux one, unless told
   `--platform windows`.
 - **What a Linux container changes in its files** is saved when it ends. If its `silobox` process is
-  killed, those changes are lost; volumes and folders are not.
+  killed, those changes are lost. Those of volumes and folders are not, but for the last ones that no program had
+  asked to have in the disk (`fsync`), as when a Linux computer loses its power.
 - **Windows images must match your Windows.** They share the kernel, so silobox picks the variant for your
   version, and an image for a newer Windows does not run.
 - **Shared folders and users.** Images such as Nano Server run as `ContainerUser`, who cannot open
