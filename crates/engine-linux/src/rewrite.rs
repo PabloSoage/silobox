@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use iced_x86::{
@@ -24,7 +25,7 @@ const JUMP: usize = 5;
 /// How many instructions at each side of a call may be needed for a jump to fit.
 const AROUND: usize = 4;
 /// To be changed each time that this file makes code in another way.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 /// The most a detour can take: a few instructions, larger when they move, and the way out.
 const DETOUR: usize = 160;
 
@@ -137,6 +138,25 @@ impl Codes {
         let from = |at: u64| at.saturating_sub(offset + after) as usize;
         let parts = parts.iter().map(|p| from(p.start)..from(p.end));
         Some(parts.filter(|p| !p.is_empty()).collect())
+    }
+
+    /// The whole pages, of the first `size` bytes, out of which there is no code.
+    pub fn around(&self, size: u64) -> Range<u64> {
+        const PAGE: u64 = crate::memory::PAGE;
+        let Some(parts) = self.parts(0) else {
+            return 0..size;
+        };
+        let start = parts.iter().map(|p| p.start as u64).min().unwrap_or(size);
+        let end = parts.iter().map(|p| p.end as u64).max().unwrap_or(0);
+        let start = (start / PAGE * PAGE).min(size);
+        start..end.next_multiple_of(PAGE).clamp(start, size)
+    }
+
+    /// Tells that a part of the file is not going to memory with the rest.
+    pub fn skip(&mut self, size: u64) {
+        if let Some((_, offset)) = &mut self.parts {
+            *offset += size;
+        }
     }
 
     /// Too little to be worth it, and the most to keep.
@@ -335,62 +355,29 @@ pub struct Plan {
 /// `parts` are the places where there is code, if they are known: in many libraries there are tables
 /// between it, which may look like it.
 pub fn plan(code: &[u8], base: u64, parts: Option<Vec<Range<usize>>>) -> Option<Plan> {
+    let all = 0..code.len();
+    let mut parts = parts.unwrap_or_else(|| Vec::from([all]));
     // Reading a whole program is slow, and much of what is mapped to run has nothing to change.
     let suspicious = |w: &[u8]| w[0] == 0x0f && w[1] == 0x05 || w[0] == 0x64;
-    if !code.windows(2).any(suspicious) {
-        return None;
-    }
-    // Where jumps lead: a bit for each byte.
-    let mut targets = vec![0_u64; code.len().div_ceil(64)];
-    let mut calls: Vec<(Vec<Instruction>, usize)> = Vec::new();
-    let mut pointers = Vec::new();
-    // The last ones, and how many of the next ones the last call still wants.
-    let mut last: VecDeque<Instruction> = VecDeque::with_capacity(AROUND + 1);
-    let mut missing = 0;
-    let all = 0..code.len();
-    let parts = parts.unwrap_or_else(|| Vec::from([all]));
-    let decode = |part: Range<usize>| {
-        let part = part.start.min(code.len())..part.end.min(code.len());
-        let start = base + part.start as u64;
-        Decoder::with_ip(64, &code[part], start, DecoderOptions::NONE)
+    parts.retain_mut(|part| {
+        *part = part.start.min(code.len())..part.end.min(code.len());
+        code[part.clone()].windows(2).any(suspicious)
+    });
+    let reader = Reader {
+        code,
+        base,
+        targets: (0..code.len().div_ceil(64))
+            .map(|_| AtomicU64::new(0))
+            .collect(),
     };
-    for instruction in parts.into_iter().flat_map(decode) {
-        // What is not next to the last one has nothing to do with it.
-        if last.back().is_some_and(|l| l.next_ip() != instruction.ip()) {
-            last.clear();
-            missing = 0;
-        }
-        if instruction.op0_kind() == OpKind::NearBranch64 {
-            let at = instruction.near_branch64().wrapping_sub(base) as usize;
-            if at < code.len() {
-                targets[at / 64] |= 1 << (at % 64);
-            }
-        }
-        if missing > 0
-            && let Some((list, _)) = calls.last_mut()
-        {
-            missing -= 1;
-            list.push(instruction);
-        }
-        if instruction.code() == Code::Syscall || uses_thread(&instruction) {
-            let mut list: Vec<_> = last.iter().copied().collect();
-            list.push(instruction);
-            calls.push((list, last.len()));
-            missing = AROUND;
-        } else if loads_pointer(&instruction) {
-            pointers.push(instruction.ip());
-        }
-        if last.len() == AROUND {
-            last.pop_front();
-        }
-        last.push_back(instruction);
-    }
+    let (calls, pointers) = reader.read_all(&parts);
+    let targets = &reader.targets;
     if calls.is_empty() && pointers.is_empty() {
         return None;
     }
     let is_target = |i: &Instruction| {
         let at = (i.ip() - base) as usize;
-        targets[at / 64] >> (at % 64) & 1 != 0
+        targets[at / 64].load(Ordering::Relaxed) >> (at % 64) & 1 != 0
     };
     // The start of the code is where others may enter it.
     let mut taken = base;
@@ -411,6 +398,137 @@ pub fn plan(code: &[u8], base: u64, parts: Option<Vec<Range<usize>>>) -> Option<
         sites,
         pointers,
     })
+}
+
+/// Instructions that are to be changed, with those around them, and which one it is.
+type Calls = Vec<(Vec<Instruction>, usize)>;
+
+/// Some instructions in a row, by their addresses. If two readers that started at different places
+/// have seen the same ones, all that follows is the same too.
+type Edge = Vec<u64>;
+
+/// Reads code to find what has to change.
+struct Reader<'a> {
+    code: &'a [u8],
+    base: u64,
+    /// Where jumps lead: a bit for each byte.
+    targets: Vec<AtomicU64>,
+}
+
+/// What there is in a piece of the code.
+#[derive(Default)]
+struct Found {
+    calls: Calls,
+    pointers: Vec<u64>,
+    /// What was read just before and after its two ends.
+    start: Edge,
+    end: Edge,
+}
+
+impl Reader<'_> {
+    /// How much each thread reads at once.
+    const PIECE: usize = 2 << 20;
+    /// How much before a piece it starts: it takes a few instructions to find where they are.
+    const BEFORE: usize = 1 << 10;
+
+    /// Reads all the parts, large ones with several threads.
+    fn read_all(&self, parts: &[Range<usize>]) -> (Calls, Vec<u64>) {
+        let pieces: Vec<_> = parts
+            .iter()
+            .flat_map(|part| {
+                let pieces = part.clone().step_by(Self::PIECE);
+                pieces.map(move |start| (part, start..part.end.min(start + Self::PIECE)))
+            })
+            .collect();
+        let count = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let (next, found) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+        let work = || {
+            while let Some((part, piece)) = pieces.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let new = (piece.start, self.read(part, piece));
+                found
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(new);
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..count.min(pieces.len()).min(16) {
+                // If there cannot be more, the others do it.
+                let _ = std::thread::Builder::new()
+                    .stack_size(256 << 10)
+                    .spawn_scoped(scope, work);
+            }
+            work();
+        });
+        let mut found = found.into_inner().unwrap_or_else(PoisonError::into_inner);
+        found.sort_unstable_by_key(|f| f.0);
+        let mut found: Vec<_> = found.into_iter().map(|f| f.1).collect();
+        let agree = |i: usize| pieces[i].0 != pieces[i + 1].0 || found[i].end == found[i + 1].start;
+        if !(0..pieces.len().saturating_sub(1)).all(agree) {
+            // One started in the middle of an instruction, and did not notice.
+            found = parts.iter().map(|part| self.read(part, part)).collect();
+        }
+        let (mut calls, mut pointers) = (Vec::new(), Vec::new());
+        for mut piece in found {
+            calls.append(&mut piece.calls);
+            pointers.append(&mut piece.pointers);
+        }
+        (calls, pointers)
+    }
+
+    /// Reads a piece of a part.
+    fn read(&self, part: &Range<usize>, piece: &Range<usize>) -> Found {
+        let from = piece.start.saturating_sub(Self::BEFORE).max(part.start);
+        let address = |at: usize| self.base + at as u64;
+        let mine = address(piece.start)..address(piece.end);
+        let code = &self.code[from..part.end];
+        let mut out = Found::default();
+        // The last ones, and how many of the next ones the last call still wants.
+        let mut last: VecDeque<Instruction> = VecDeque::with_capacity(AROUND + 1);
+        let mut missing = 0;
+        let edge = |last: &VecDeque<Instruction>, next: &Instruction| {
+            let all = last.iter().chain([next]);
+            all.map(Instruction::ip).collect()
+        };
+        for instruction in Decoder::with_ip(64, code, address(from), DecoderOptions::NONE) {
+            let here = instruction.ip();
+            if here >= mine.start && out.start.is_empty() {
+                out.start = edge(&last, &instruction);
+            }
+            if here >= mine.end && out.end.is_empty() {
+                out.end = edge(&last, &instruction);
+            }
+            if missing > 0
+                && let Some((list, _)) = out.calls.last_mut()
+            {
+                missing -= 1;
+                list.push(instruction);
+            } else if here >= mine.end {
+                break;
+            }
+            if mine.contains(&here) {
+                if instruction.op0_kind() == OpKind::NearBranch64 {
+                    let at = instruction.near_branch64().wrapping_sub(self.base) as usize;
+                    if at < self.code.len() {
+                        self.targets[at / 64].fetch_or(1 << (at % 64), Ordering::Relaxed);
+                    }
+                }
+                if instruction.code() == Code::Syscall || uses_thread(&instruction) {
+                    let mut list: Vec<_> = last.iter().copied().collect();
+                    list.push(instruction);
+                    out.calls.push((list, last.len()));
+                    missing = AROUND;
+                } else if loads_pointer(&instruction) {
+                    out.pointers.push(here);
+                }
+            }
+            if last.len() == AROUND {
+                last.pop_front();
+            }
+            last.push_back(instruction);
+        }
+        out
+    }
 }
 
 /// `mov REGISTER, fs:0`, how programs get the address of what belongs to their thread. The
@@ -643,6 +761,28 @@ mod tests {
     fn site(code: &[u8]) -> (u64, u64) {
         let plan = plan(code, BASE, None).unwrap();
         (plan.sites[0].start() - BASE, plan.sites[0].end() - BASE)
+    }
+
+    #[test]
+    fn many_threads_find_the_same_as_one() {
+        // mov eax, 39; syscall; mov rax, fs:0; and then instructions of all sizes.
+        let one = [
+            0xb8, 39, 0, 0, 0, 0x0f, 5, 0x64, 0x48, 0x8b, 4, 0x25, 0, 0, 0, 0, 0x90, 0x48, 0xb8, 1,
+            2, 3, 4, 5, 6, 7, 8, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0, 0x74, 0x10,
+        ];
+        let code = one.repeat((5 << 20) / one.len());
+        let part = 0..code.len();
+        let reader = Reader {
+            code: &code,
+            base: BASE,
+            targets: (0..code.len().div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        };
+        let one = reader.read(&part, &part);
+        let (calls, pointers) = reader.read_all(std::slice::from_ref(&part));
+        assert!(calls.len() > 100_000 && calls == one.calls);
+        assert_eq!(pointers, one.pointers);
     }
 
     #[test]

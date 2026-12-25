@@ -6,8 +6,9 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ops::Range;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, WriteProcessMemory};
@@ -17,7 +18,9 @@ use windows_sys::Win32::System::Memory::{
     MapViewOfFile3, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
     PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, UnmapViewOfFile2, VirtualAlloc,
     VirtualAlloc2, VirtualAllocEx, VirtualFree, VirtualFreeEx, VirtualProtectEx, VirtualQuery,
+    VirtualUnlock,
 };
+use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::data::Pages;
@@ -177,6 +180,8 @@ pub enum Part {
         range: Range<u64>,
         /// Where its contents matter from. Before it, it only has to be there.
         from: u64,
+        /// Those that have to be copied. The others are still as they were at first.
+        used: Vec<Range<u64>>,
         /// What the program can do with it.
         rights: Rights,
     },
@@ -233,7 +238,7 @@ impl Snapshot {
                     rights: Rights::NONE,
                     ..
                 } => 0,
-                Part::Private { range, from, .. } => range.end - from,
+                Part::Private { used, .. } => used.iter().map(|c| c.end - c.start).sum(),
                 Part::View {
                     rights: Rights::NONE,
                     changed,
@@ -315,7 +320,7 @@ impl Part {
     fn contents(&self) -> Vec<Range<u64>> {
         match self {
             Self::Private { rights, .. } if *rights == Rights::NONE => Vec::new(),
-            Self::Private { range, from, .. } => std::iter::once(*from..range.end).collect(),
+            Self::Private { used, .. } => used.clone(),
             Self::View { changed, .. } => changed.clone(),
             Self::Piece(..) => Vec::new(),
         }
@@ -337,12 +342,14 @@ impl Part {
                 range,
                 from,
                 rights: Rights::NONE,
+                ..
             } => copy_hidden(range, *from, process),
             Self::Private {
                 range,
-                from,
                 rights,
-            } => copy_private(range, *from, *rights, process),
+                used,
+                ..
+            } => copy_private(range, used, *rights, process),
             Self::View {
                 range,
                 rights,
@@ -364,10 +371,84 @@ impl Part {
     }
 }
 
+/// Whether Windows tells which pages were written, also if they are not in memory now.
+fn tells_written() -> bool {
+    static TELLS: OnceLock<bool> = OnceLock::new();
+    *TELLS.get_or_init(|| {
+        // SAFETY: one page only for this, that is written and taken out of what the process uses.
+        unsafe {
+            let kind = MEM_RESERVE | MEM_COMMIT;
+            let page = VirtualAlloc(null(), PAGE as usize, kind, PAGE_READWRITE);
+            if page.is_null() {
+                return false;
+            }
+            page.cast::<u8>().write_volatile(1);
+            VirtualUnlock(page, PAGE as usize);
+            let mut state = [(page as u64, 0)];
+            let good = ask_written(&mut state) && is_written(state[0].1);
+            VirtualFree(page, 0, MEM_RELEASE);
+            good
+        }
+    })
+}
+
+/// Asks Windows about some pages: the address of each and, after this, its state.
+fn ask_written(pages: &mut [(u64, u64)]) -> bool {
+    // SAFETY: each item is as `PSAPI_WORKING_SET_EX_INFORMATION`, and the size is right.
+    unsafe {
+        let size = size_of_val(pages) as u32;
+        K32QueryWorkingSetEx(own_process(), pages.as_mut_ptr().cast(), size) != 0
+    }
+}
+
+/// Whether a page is not as at first: zeros, or what is in the file.
+fn is_written(state: u64) -> bool {
+    const VALID: u64 = 1;
+    const SHARED: u64 = 1 << 15;
+    /// Where it is, if it is not at hand. Nowhere if nobody has used it.
+    const PLACE: u64 = 3 << 22;
+    state & SHARED == 0 && state & (VALID | PLACE) != 0
+}
+
+/// Adds the parts of `range`, which are whole pages, that are not as at first. A few of the others
+/// may be there too.
+fn add_written(range: &Range<u64>, out: &mut Vec<Range<u64>>) {
+    /// It is not worth it for less, nor to leave out less.
+    const LEAST: u64 = 16 * PAGE;
+    const GAP: u64 = 4 * PAGE;
+    if range.is_empty() {
+        return;
+    }
+    if range.end - range.start < LEAST || !tells_written() {
+        out.push(range.clone());
+        return;
+    }
+    let mut pages = [(0, 0); 512];
+    let mut at = range.start;
+    let mut last: Option<Range<u64>> = None;
+    while at < range.end {
+        let count = ((range.end - at) / PAGE).min(pages.len() as u64);
+        let pages = &mut pages[..count as usize];
+        for (page, i) in pages.iter_mut().zip(0..) {
+            *page = (at + i * PAGE, 0);
+        }
+        // Without an answer they count as written.
+        let known = ask_written(pages);
+        for &(page, _) in pages.iter().filter(|p| !known || is_written(p.1)) {
+            match &mut last {
+                Some(last) if page - last.end <= GAP => last.end = page + PAGE,
+                _ => out.extend(last.replace(page..page + PAGE)),
+            }
+        }
+        at += count * PAGE;
+    }
+    out.extend(last);
+}
+
 /// Copies memory of this process, and gives it the same rights.
 fn copy_private(
     range: &Range<u64>,
-    from: u64,
+    used: &[Range<u64>],
     rights: Rights,
     process: HANDLE,
 ) -> Result<(), Errno> {
@@ -377,8 +458,9 @@ fn copy_private(
     // waiting, so its memory stays as it is.
     unsafe {
         windows(!VirtualAllocEx(process, start, size, MEM_COMMIT, PAGE_READWRITE).is_null())?;
-        let bytes = std::slice::from_raw_parts(from as *const u8, (range.end - from) as usize);
-        write_to(process, from, bytes)?;
+    }
+    for range in used {
+        write_to(process, range.start, bytes_at(range))?;
     }
     if rights == Rights::WRITE {
         return Ok(());
@@ -404,7 +486,7 @@ fn copy_hidden(range: &Range<u64>, from: u64, process: HANDLE) -> Result<(), Err
         if found.State == MEM_COMMIT {
             let range = at..end;
             set_rights(&range, Rights::WRITE, false)?;
-            copy_private(&range, at, Rights::NONE, process)?;
+            copy_private(&range, std::slice::from_ref(&range), Rights::NONE, process)?;
             set_rights(&range, Rights::NONE, false)?;
         }
         at = end;
@@ -669,6 +751,7 @@ impl Memory {
                     parts.push(Part::Private {
                         range,
                         from,
+                        used: Vec::new(),
                         rights,
                     });
                 } else if let Some(view) = view {
@@ -679,6 +762,20 @@ impl Memory {
                         own: view.own,
                     });
                 }
+            }
+        }
+        for part in &mut parts {
+            match part {
+                Part::Private { rights, .. } if *rights == Rights::NONE => {}
+                Part::Private {
+                    range, from, used, ..
+                } => add_written(&(*from..range.end), used),
+                Part::View { changed, .. } => {
+                    for range in std::mem::take(changed) {
+                        add_written(&range, changed);
+                    }
+                }
+                Part::Piece(..) => {}
             }
         }
         parts
@@ -791,6 +888,24 @@ impl Memory {
             Some(at) => at,
             None => self.find_in(&VIEWS, size)?,
         };
+        // Some libraries have more tables than code. Those are as in the file.
+        let code = codes.around(size);
+        if code != (0..size) {
+            for part in [0..code.start, code.end..size] {
+                if !part.is_empty() {
+                    let (at, size) = (start + part.start, part.end - part.start);
+                    self.map_view(Some(at), size, pages, offset + part.start, true)?;
+                    self.set_region(at, size, rights, Contents::File)?;
+                }
+            }
+            if !code.is_empty() {
+                codes.skip(code.start);
+                let from = (pages, offset + code.start);
+                let size = code.end - code.start;
+                self.map_file(Some(start + code.start), size, rights, from, codes)?;
+            }
+            return Ok(start);
+        }
         if self.map_image(start, size, rights, codes.images(&origin))? {
             return Ok(start);
         }
