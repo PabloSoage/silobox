@@ -23,6 +23,7 @@ mod image;
 mod ipc;
 mod jail;
 mod kernel;
+mod links;
 mod locks;
 mod memory;
 mod more;
@@ -37,6 +38,7 @@ mod shared;
 mod signals;
 mod terminal;
 mod thread;
+mod timers;
 mod tree;
 mod users;
 
@@ -110,6 +112,7 @@ pub struct Program {
 /// Puts the files that say how to use the network and who the container is.
 pub(crate) fn add_host_files(
     tree: &mut Tree,
+    own: Ipv4Addr,
     name: &str,
     more: &[(String, String)],
 ) -> Result<(), String> {
@@ -119,7 +122,7 @@ pub(crate) fn add_host_files(
     }
     for (file, contents) in [
         ("resolv.conf", servers),
-        ("hosts", hosts(net::OWN, name, more)),
+        ("hosts", hosts(own, name, more)),
         ("hostname", format!("{name}\n")),
     ] {
         tree.put_file("etc", file, contents.as_bytes())?;
@@ -145,7 +148,7 @@ fn hosts(own: Ipv4Addr, name: &str, more: &[(String, String)]) -> String {
 pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
     LOW.get().ok_or("there is no container")?;
     kernel(|k| {
-        let text = hosts(k.net.address.unwrap_or(net::OWN), name, more);
+        let text = hosts(k.net.own(), name, more);
         k.tree.put_file("etc", "hosts", text.as_bytes())
     })
 }
@@ -397,9 +400,9 @@ pub fn run(
         k.slots.resize_with(SLOTS, Slot::default);
         k.thread_slots = thread::slot_numbers();
         k.events = (SLOTS..EVENTS).collect();
-        fill(&mut Setup(k))?;
         k.net.alone = program.alone;
         k.net.address = program.address;
+        fill(&mut Setup(k))?;
         add_limits(&mut k.tree, program).map_err(|e| format!("/sys cannot be made: {e:?}"))
     })?;
     folders::mount(&program.folders)?;
@@ -446,16 +449,15 @@ pub fn run(
             }
             return Ok(end.code());
         }
-        let mut time = Duration::from_millis(50);
-        if let Some(next) = processes::alarms() {
-            time = time.min(next.saturating_duration_since(Instant::now()));
+        let mut until = Instant::now() + Duration::from_millis(50);
+        if let Some(next) = timers::look() {
+            until = until.min(next);
         }
         if processes::interrupt() {
-            time = time.min(Duration::from_millis(1));
+            until = until.min(Instant::now() + Duration::from_millis(1));
         }
         // From time to time, to see those that ended without saying.
-        // SAFETY: the handle is never closed.
-        unsafe { WaitForSingleObject(shared::event(SUPERVISOR), time.as_millis() as u32) };
+        processes::pause_for(SUPERVISOR, Some(until));
     }
 }
 

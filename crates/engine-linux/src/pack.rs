@@ -433,7 +433,8 @@ impl Setup<'_> {
     pub fn add_system(&mut self, name: &str, hosts: &[(String, String)]) -> Result<(), String> {
         self.0.tree.add_devices()?;
         self.0.tree.add_proc()?;
-        crate::add_host_files(&mut self.0.tree, name, hosts)
+        name.clone_into(&mut self.0.net.name);
+        crate::add_host_files(&mut self.0.tree, self.0.net.own(), name, hosts)
     }
 }
 

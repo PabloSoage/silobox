@@ -208,7 +208,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                 };
                 last.set(process.files.must_last.take());
                 let waits = std::mem::take(&mut process.files.waits);
-                (thread.waits, thread.until) = (waits.keys, waits.until);
+                (thread.waits, thread.until, thread.limit) = (waits.keys, waits.until, waits.limit);
                 let released = std::mem::take(&mut process.files.released);
                 if !released.is_empty()
                     && let Some(key) = k.unlock(released)
@@ -356,6 +356,11 @@ impl Structure {
     fn time(self, (seconds, nanoseconds): (i64, u32)) -> Self {
         self.u64(seconds.cast_unsigned())
             .u64(u64::from(nanoseconds))
+    }
+    /// Adds bytes.
+    pub fn bytes(mut self, bytes: &[u8]) -> Self {
+        self.0.extend(bytes);
+        self
     }
     /// Makes it have this size, with zeros.
     pub fn zeros(mut self, size: usize) -> Self {
@@ -697,6 +702,7 @@ impl Call<'_> {
             // FIOCLEX, FIONCLEX
             0x5451 => self.files.set_close_on_exec(a[0], true).map(|()| 0),
             0x5450 => self.files.set_close_on_exec(a[0], false).map(|()| 0),
+            request if matches!(what, What::Socket(_)) => self.control_socket(request, a[2]),
             request => self.control_terminal(&what, request, a[2]),
         }
     }
@@ -713,7 +719,18 @@ impl Call<'_> {
             self.files.waits.keys.push(Key::Signal);
             return Err(Errno::WAIT);
         };
-        self.put(to, &Structure::default().u32(signal).zeros(128).0)?;
+        let info = self.signals.cause(signal);
+        let out = Structure::default()
+            .u32(signal)
+            .u32(0)
+            .u32(info.code.cast_unsigned())
+            .u64(info.address)
+            .zeros(40)
+            .u32(info.value as u32)
+            .zeros(48)
+            .u64(info.value)
+            .zeros(128);
+        self.put(to, &out.0)?;
         Ok(128)
     }
 
@@ -901,7 +918,7 @@ impl Call<'_> {
         let mut out = Vec::new();
         for (i, name) in [
             "Linux",
-            "silobox",
+            self.net.name.as_str(),
             "6.6.0",
             "#1 SMP silobox",
             "x86_64",
@@ -910,7 +927,7 @@ impl Call<'_> {
         .iter()
         .enumerate()
         {
-            out.extend(name.as_bytes());
+            out.extend(name.bytes().take(64));
             out.resize((i + 1) * 65, 0);
         }
         self.put(address, &out)

@@ -58,8 +58,8 @@ pub struct Pipe {
     pub changes: u64,
     /// How many times it has been opened to read and to write, if it has a name.
     pub opened: [u64; 2],
-    /// The connection to the outside whose data this has.
-    pub bridge: Option<u32>,
+    /// The connections to the outside whose data this has: one, or two for packets.
+    pub bridges: [Option<u32>; 2],
     /// The supervisor writes in it.
     pub host_writes: bool,
 }
@@ -101,9 +101,14 @@ impl Pipe {
             writers: 1,
             changes: 0,
             opened: [0; 2],
-            bridge: None,
+            bridges: [None; 2],
             host_writes: false,
         }
+    }
+
+    /// What to wake when this changes, for the supervisor to go on.
+    pub fn bridge_keys(&self) -> impl Iterator<Item = Key> + use<> {
+        self.bridges.into_iter().flatten().map(Key::Bridge)
     }
 
     /// Whether there is something to read, even if it is only the end.

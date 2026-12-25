@@ -43,6 +43,8 @@ pub struct Waits {
     pub keys: Vec<Key>,
     /// The time.
     pub until: Option<Instant>,
+    /// The most to wait in all.
+    pub limit: Option<Duration>,
     /// Signals that have come to this thread, and are blocked: a bit for each.
     pub signals: u64,
 }

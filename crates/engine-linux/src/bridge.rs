@@ -251,6 +251,8 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
     let (packets, six) = match work {
         Work::Connect(to) => (false, to.ip().to_canonical().is_ipv6()),
         Work::Packets(six, _) => (true, *six),
+        // They only have the fourth.
+        Work::Near(_) => (true, false),
         Work::Accepted(_) | Work::Listen(_) => (false, false),
     };
     // SAFETY: takes no pointers but an empty one.
@@ -304,11 +306,21 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
                     failed.then(|| WSAGetLastError() as u32)
                 })
             }
+            Work::Near(at) => {
+                let (address, size) = store(*at, false);
+                let failed = bind(socket, (&raw const address).cast(), size) != 0;
+                failed.then(|| WSAGetLastError() as u32)
+            }
             Work::Accepted(_) | Work::Listen(_) => None,
         }
     };
     if let Some(number) = failure {
-        connected(id, Err(error(number)));
+        if let Work::Near(at) = work {
+            let port = at.port();
+            eprintln!("silobox: packets of other containers cannot come to port {port}: {number}");
+        } else {
+            connected(id, Err(error(number)));
+        }
         c.closed = true;
         // SAFETY: only this had it.
         unsafe { closesocket(socket) };

@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use crate::Answer;
 use crate::calls::{Call, Structure};
@@ -17,8 +18,11 @@ use crate::poll::{CLOSED, ERROR, IN, OUT, READ_CLOSED, Ready, Waits};
 use crate::tree::{Id, Kind, Node};
 
 const UNIX: u16 = 1;
-const INET: u16 = 2;
-const INET6: u16 = 10;
+/// The fourth version of the protocol of the network, and the sixth.
+pub const INET: u16 = 2;
+pub const INET6: u16 = 10;
+/// To ask the system about the network.
+const NETLINK: u16 = 16;
 const STREAM: u32 = 1;
 const PACKETS: u32 = 2;
 
@@ -74,6 +78,10 @@ pub struct Socket {
     /// What comes, and what goes. Those that are not of streams always have the first.
     input: Option<Common<Pipe>>,
     output: Option<Common<Pipe>>,
+    /// What goes to other containers, if it is of packets.
+    near: Option<Common<Pipe>>,
+    /// The most that receiving and sending wait.
+    limits: [Option<Duration>; 2],
     read_shut: bool,
     write_shut: bool,
     error: Option<Errno>,
@@ -101,6 +109,8 @@ pub enum Work {
     /// Send and receive packets: whether of the sixth version, and at which address of this
     /// computer, if it matters. There, of both versions.
     Packets(bool, Option<SocketAddr>),
+    /// The same with other containers, at this address of this computer.
+    Near(SocketAddr),
     /// Go on with a connection that came from the outside.
     Accepted(usize),
     /// Let other containers come to a port, as long as somebody listens there.
@@ -150,6 +160,8 @@ pub struct Net {
     last_name: u32,
     /// Ports for packets, and the addresses of this computer that lead to them.
     pub published: Vec<(u16, SocketAddr)>,
+    /// The name of the container.
+    pub name: String,
     /// Whether there is nothing outside.
     pub alone: bool,
     /// The address where other containers find this one, if they do.
@@ -160,7 +172,7 @@ pub struct Net {
 
 impl Net {
     /// The address of the container.
-    fn own(&self) -> Ipv4Addr {
+    pub fn own(&self) -> Ipv4Addr {
         self.address.unwrap_or(OWN)
     }
 
@@ -242,8 +254,8 @@ impl Net {
             None => common(Pipe::new(LARGE, packets)),
         };
         let output = common(Pipe::new(LARGE, packets));
-        input.borrow_mut().bridge = Some(id);
-        output.borrow_mut().bridge = Some(id);
+        input.borrow_mut().bridges[0] = Some(id);
+        output.borrow_mut().bridges[0] = Some(id);
         s.input = Some(input.clone());
         s.output = Some(output.clone());
         let outside = Outside {
@@ -253,6 +265,37 @@ impl Net {
         };
         self.outside.insert(id, outside);
         self.work.push((id, work));
+    }
+
+    /// Lets a socket send packets to other containers, and get theirs at a port. 0 for any.
+    fn add_near(&mut self, socket: &Common<Socket>, port: u16) {
+        self.last += 1;
+        let id = self.last;
+        let mut s = socket.borrow_mut();
+        let output = common(Pipe::new(LARGE, true));
+        output.borrow_mut().bridges[0] = Some(id);
+        s.near = Some(output.clone());
+        // They always have it.
+        let Some(input) = s.input.clone() else { return };
+        input.borrow_mut().bridges[1] = Some(id);
+        let outside = Outside {
+            socket: Rc::downgrade(socket),
+            input,
+            output,
+        };
+        self.outside.insert(id, outside);
+        let at = SocketAddr::from((to_windows(self.own()), port));
+        self.work.push((id, Work::Near(at)));
+    }
+
+    /// Whether an address is of another container.
+    fn is_near(&self, ip: IpAddr) -> bool {
+        match ip.to_canonical() {
+            IpAddr::V4(ip) => {
+                self.address.is_some() && ip != HOST && ip != self.own() && to_windows(ip) != ip
+            }
+            IpAddr::V6(_) => false,
+        }
     }
 
     /// The sockets with an address, as `/proc/net/tcp` and its family tell them.
@@ -378,6 +421,8 @@ impl Socket {
             state: State::New,
             input: (kind != STREAM).then(|| common(Pipe::new(LARGE, true))),
             output: None,
+            near: None,
+            limits: [None; 2],
             read_shut: false,
             write_shut: false,
             error: None,
@@ -475,17 +520,17 @@ impl Socket {
                 p.readers = p.readers.saturating_sub(1);
                 p.changes += 1;
                 wakes.push(key(input));
-                wakes.extend(p.bridge.map(Key::Bridge));
+                wakes.extend(p.bridge_keys());
             }
         }
         if write && !self.write_shut {
             self.write_shut = true;
-            if let Some(output) = &self.output {
+            for output in [&self.output, &self.near].into_iter().flatten() {
                 let mut p = output.borrow_mut();
                 p.writers = p.writers.saturating_sub(1);
                 p.changes += 1;
                 wakes.push(key(output));
-                wakes.extend(p.bridge.map(Key::Bridge));
+                wakes.extend(p.bridge_keys());
             }
         }
     }
@@ -545,6 +590,11 @@ fn unparse(address: &Address, family: u16) -> Vec<u8> {
     let mut out = Vec::new();
     match address {
         Address::None if family == UNIX => out.extend(UNIX.to_le_bytes()),
+        // From the system, whose number is 0.
+        Address::None if family == NETLINK => {
+            out.extend(NETLINK.to_le_bytes());
+            out.resize(12, 0);
+        }
         Address::None => {
             out.extend(family.to_le_bytes());
             out.resize(if family == INET { 16 } else { 28 }, 0);
@@ -606,9 +656,16 @@ impl Call<'_> {
 
     fn new_socket(&mut self, family: u64, kind: u64, protocol: u64) -> Result<Socket, Errno> {
         let family = u16::try_from(family).map_err(|_| Errno::AFNOSUPPORT)?;
-        let base = kind as u32 & 0xf;
+        let mut base = kind as u32 & 0xf;
+        if family == NETLINK {
+            // Only about the network. The other systems that can be asked are not there.
+            if protocol != 0 {
+                return Err(Errno::PROTONOSUPPORT);
+            }
+            base = PACKETS;
+        }
         let good = match (family, base) {
-            (UNIX, 1 | 2 | 5) | (INET | INET6, 1 | 2) => true,
+            (UNIX, 1 | 2 | 5) | (INET | INET6, 1 | 2) | (NETLINK, _) => true,
             (UNIX | INET | INET6, _) => return Err(Errno::SOCKTNOSUPPORT),
             _ => false,
         };
@@ -635,6 +692,7 @@ impl Call<'_> {
     }
 
     fn bind(&mut self, socket: &Common<Socket>, address: Address) -> Answer {
+        let wants_port = matches!(&address, Address::Net(to) if to.port() != 0);
         let (stream, family) = {
             let s = socket.borrow();
             if s.local != Address::None {
@@ -703,6 +761,10 @@ impl Call<'_> {
         socket.borrow_mut().local = address;
         if let Some(&(_, at)) = self.net.published.iter().find(|p| p.0 == port) {
             self.net.add_outside(socket, Work::Packets(true, Some(at)));
+            self.files.wakes.push(Key::Bridge(0));
+        }
+        if port != 0 && wants_port && self.net.address.is_some() {
+            self.net.add_near(socket, port);
             self.files.wakes.push(Key::Bridge(0));
         }
         Ok(0)
@@ -835,10 +897,12 @@ impl Call<'_> {
             return Err(Errno::INVAL);
         };
         let was_full = queue.len() > *most;
-        let Some(new) = queue.pop_front() else {
+        let new = queue.pop_front();
+        self.files.waits.limit = s.limits[0];
+        drop(s);
+        let Some(new) = new else {
             return self.not_now(number, 0, &[key(&socket)]);
         };
-        drop(s);
         if was_full {
             self.files.wakes.push(key(&socket));
         }
@@ -909,6 +973,7 @@ impl Call<'_> {
 
     fn send(&mut self, number: u64, message: &Message, flags: u64, given: Option<&[u8]>) -> Answer {
         let socket = self.socket(number)?;
+        self.files.waits.limit = socket.borrow().limits[1];
         let mut bytes = Vec::new();
         // The usual case does not need a copy.
         let one = match message.parts[..] {
@@ -920,6 +985,12 @@ impl Call<'_> {
                 None
             }
         };
+        if socket.borrow().family == NETLINK {
+            if let Some((at, size)) = one {
+                bytes.extend(self.memory.read(at, size)?);
+            }
+            return self.ask_system(&socket, given.unwrap_or(&bytes));
+        }
         let to = if message.name.0 == 0 || message.name.1 == 0 {
             None
         } else {
@@ -962,8 +1033,7 @@ impl Call<'_> {
         match given {
             Ok(()) => {
                 self.files.wakes.push(key(&output));
-                let bridge = output.borrow().bridge;
-                self.files.wakes.extend(bridge.map(Key::Bridge));
+                self.files.wakes.extend(output.borrow().bridge_keys());
                 Ok(size)
             }
             Err(Errno::WAIT) => self.not_now(number, flags, &[key(&output)]),
@@ -971,6 +1041,19 @@ impl Call<'_> {
             Err(Errno::PIPE) => self.no_pipe(flags),
             Err(error) => Err(error),
         }
+    }
+
+    /// Leaves in a netlink socket the answers to what a program asks.
+    fn ask_system(&mut self, socket: &Common<Socket>, request: &[u8]) -> Answer {
+        let s = socket.borrow();
+        let input = s.input.clone().ok_or(Errno::INVAL)?;
+        for answer in self.net.answer(request, s.process) {
+            input
+                .borrow_mut()
+                .give(&answer, Address::None, Vec::new())?;
+        }
+        self.files.wakes.push(key(&input));
+        Ok(request.len() as u64)
     }
 
     fn no_pipe(&self, flags: u64) -> Answer {
@@ -1005,6 +1088,13 @@ impl Call<'_> {
                 }
                 // For the outside, the address that goes with the packet is where it goes to.
                 *from = Address::Net(*to);
+                if self.net.is_near(to.ip()) {
+                    if socket.borrow().near.is_none() {
+                        self.net.add_near(socket, 0);
+                        self.files.wakes.push(Key::Bridge(0));
+                    }
+                    return socket.borrow().near.clone().ok_or(Errno::INVAL);
+                }
                 if socket.borrow().output.is_none() {
                     let six = to.ip().to_canonical().is_ipv6();
                     self.net.add_outside(socket, Work::Packets(six, None));
@@ -1036,6 +1126,7 @@ impl Call<'_> {
     ) -> Result<(u64, Address, Vec<Descriptor>, u32), Errno> {
         let socket = self.socket(number)?;
         let mut s = socket.borrow_mut();
+        self.files.waits.limit = s.limits[0];
         let input = match (&s.input, &s.state) {
             (Some(input), State::Connected) => input.clone(),
             (Some(input), _) if s.kind == PACKETS => input.clone(),
@@ -1093,7 +1184,7 @@ impl Call<'_> {
         };
         if taken.was_full {
             self.files.wakes.push(key(&input));
-            self.files.wakes.extend(pipe.bridge.map(Key::Bridge));
+            self.files.wakes.extend(pipe.bridge_keys());
         }
         drop((pipe, s));
         let mut rest = &temporary[..taken.size.min(temporary.len())];
@@ -1122,7 +1213,7 @@ impl Call<'_> {
         let (size, from, rights, mut out) = self.receive(number, &message.parts, flags)?;
         let family = self.socket(number)?.borrow().family;
         if message.name.0 != 0 {
-            let bytes = if from == Address::None {
+            let bytes = if from == Address::None && family != NETLINK {
                 Vec::new()
             } else {
                 unparse(&from, family)
@@ -1158,6 +1249,29 @@ impl Call<'_> {
         Ok(size)
     }
 
+    fn is_netlink(&self, number: u64) -> bool {
+        self.socket(number)
+            .is_ok_and(|s| s.borrow().family == NETLINK)
+    }
+
+    /// `setsockopt`. What only makes a difference in a real network is accepted.
+    fn set_option(&mut self, a: [u64; 6]) -> Answer {
+        let socket = self.socket(a[0])?;
+        if a[1] == 1 && matches!(a[2], 20 | 21 | 66 | 67) {
+            if a[4] < 16 {
+                return Err(Errno::INVAL);
+            }
+            let (seconds, rest) = (self.memory.number(a[3])?, self.memory.number(a[3] + 8)?);
+            if rest >= 1_000_000 {
+                return Err(Errno::DOM);
+            }
+            let limit = Duration::from_secs(seconds.min(1 << 32)) + Duration::from_micros(rest);
+            let which = usize::from(matches!(a[2], 21 | 67));
+            socket.borrow_mut().limits[which] = Some(limit).filter(|l| !l.is_zero());
+        }
+        Ok(0)
+    }
+
     fn option(&mut self, a: [u64; 6]) -> Answer {
         const SOCKET: u64 = 1;
         let socket = self.socket(a[0])?;
@@ -1169,6 +1283,16 @@ impl Call<'_> {
             (SOCKET, 30) => u32::from(matches!(s.state, State::Listening(..))),
             (SOCKET, 38) => s.protocol,
             (SOCKET, 39) => u32::from(s.family),
+            // SO_RCVTIMEO and SO_SNDTIMEO, with their old and new numbers.
+            (SOCKET, 20 | 21 | 66 | 67) => {
+                let limit = s.limits[usize::from(matches!(a[2], 21 | 67))].unwrap_or_default();
+                let out = Structure::default().u64(limit.as_secs());
+                let out = out.u64(limit.subsec_micros().into());
+                drop(s);
+                self.memory.put(a[3], &out.0)?;
+                self.memory.put(a[4], &16_u32.to_le_bytes())?;
+                return Ok(0);
+            }
             (SOCKET, 17) => {
                 let out = Structure::default().u32(s.process).u32(0).u32(0);
                 drop(s);
@@ -1213,6 +1337,8 @@ impl Call<'_> {
                 let socket = common(s);
                 self.add_socket(socket, a[1])
             }),
+            // They have the number of the process as address, whatever they ask for.
+            49 | 42 if self.is_netlink(a[0]) => Ok(0),
             42 => self
                 .address(a[1], a[2])
                 .and_then(|address| self.connect(a[0], address)),
@@ -1267,6 +1393,12 @@ impl Call<'_> {
             50 => self.listen(a[0], a[1]),
             51 | 52 => self.socket(a[0]).and_then(|socket| {
                 let s = socket.borrow();
+                if s.family == NETLINK {
+                    let own = if number == 51 { s.process } else { 0 };
+                    let out = Structure::default().u32(NETLINK.into()).u32(own).u32(0);
+                    drop(s);
+                    return self.put_address(&out.0, a[1], a[2]).map(|()| 0);
+                }
                 if number == 52 && s.remote == Address::None && !matches!(s.state, State::Connected)
                 {
                     return Err(Errno::NOTCONN);
@@ -1276,7 +1408,7 @@ impl Call<'_> {
                 self.put_address(&bytes, a[1], a[2]).map(|()| 0)
             }),
             53 => self.pair(a),
-            54 => self.socket(a[0]).map(|_| 0),
+            54 => self.set_option(a),
             55 => self.option(a),
             _ => return None,
         })

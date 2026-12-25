@@ -82,8 +82,23 @@ pub struct Info {
     pub signal: u32,
     /// The kind of cause.
     pub code: i32,
-    /// The address that was wrong.
+    /// The address that was wrong. If it was no mistake, the process and the user that sent it, or
+    /// the number of the clock.
     pub address: u64,
+    /// What comes with it.
+    pub value: u64,
+}
+
+impl Info {
+    /// As `siginfo_t`.
+    pub fn bytes(&self) -> [u8; 128] {
+        let mut out = [0; 128];
+        out[..4].copy_from_slice(&self.signal.to_le_bytes());
+        out[8..12].copy_from_slice(&self.code.to_le_bytes());
+        out[16..24].copy_from_slice(&self.address.to_le_bytes());
+        out[24..32].copy_from_slice(&self.value.to_le_bytes());
+        out
+    }
 }
 
 /// What to do with a signal: the numbers of `rt_sigaction`.
@@ -101,6 +116,8 @@ pub struct Signals {
     actions: [Action; 65],
     /// Signals for any of its threads: a bit for each, from signal 1.
     pending: u64,
+    /// Why the last ones have come, if it was told.
+    causes: Vec<Info>,
 }
 
 /// What a thread does with signals.
@@ -140,6 +157,7 @@ impl Default for Signals {
         Self {
             actions: [Action::default(); 65],
             pending: 0,
+            causes: Vec::new(),
         }
     }
 }
@@ -262,6 +280,23 @@ impl Signals {
     /// Whether the parent wants to know that its children stop.
     pub fn wants_stops(&self) -> bool {
         self.actions[CHILD as usize].flags & NO_STOPS == 0
+    }
+
+    /// Notes why the next signal comes. To be called before it is sent.
+    pub fn explain(&mut self, info: Info) {
+        self.causes.retain(|c| c.signal != info.signal);
+        self.causes.push(info);
+    }
+
+    /// Why a signal came.
+    pub fn cause(&mut self, signal: u32) -> Info {
+        match self.causes.iter().position(|c| c.signal == signal) {
+            Some(place) => self.causes.swap_remove(place),
+            None => Info {
+                signal,
+                ..Info::default()
+            },
+        }
     }
 
     /// Leaves a signal for a thread, or for any of the process.
@@ -456,7 +491,7 @@ impl Signals {
         call: Option<u64>,
     ) -> Result<(), Errno> {
         let action = self.actions[info.signal as usize];
-        let again = call.filter(|_| action.flags & RESTART != 0);
+        let again = call.filter(|&c| action.flags & RESTART != 0 && !only_waits(c));
         let old = state.words[RSP];
         let mut top = old.wrapping_sub(128);
         let is_on_stack = mask.is_on_stack(old);
@@ -493,6 +528,7 @@ impl Signals {
         put(8 + CONTEXT, u64::from(info.signal));
         put(8 + CONTEXT + 8, u64::from(info.code as u32));
         put(8 + CONTEXT + 16, info.address);
+        put(8 + CONTEXT + 24, info.value);
         memory.put(at, &frame)?;
         mask.blocked |= action.blocked & !ALWAYS;
         if action.flags & NO_DEFER == 0 {
@@ -509,6 +545,20 @@ impl Signals {
         state.words[RSP] = at;
         Ok(())
     }
+}
+
+/// Whether a call is one of those that a handler always ends, whatever the program wants: the ones
+/// that wait for something to happen, or for some time.
+fn only_waits(call: u64) -> bool {
+    matches!(
+        call,
+        // poll, select, pause, nanosleep, semop, msgsnd, msgrcv
+        7 | 23 | 34 | 35 | 65 | 69 | 70
+            // rt_sigtimedwait, rt_sigsuspend, io_getevents, semtimedop, clock_nanosleep
+            | 128 | 130 | 208 | 220 | 230
+            // epoll_wait, pselect6, ppoll, epoll_pwait, io_pgetevents, epoll_pwait2
+            | 232 | 270 | 271 | 281 | 333 | 441
+    )
 }
 
 /// `rt_sigreturn`: what a thread had when the signal came. `stack` is where the handler left the

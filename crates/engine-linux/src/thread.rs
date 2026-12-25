@@ -741,6 +741,7 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
             signal,
             code: kind,
             address,
+            value: 0,
         })
     };
     // Windows has left all this on the stack of the program, where the signal has to write. So

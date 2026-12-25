@@ -27,12 +27,16 @@ try {
         sb pull $image | Out-Null
         Test "pull $image" '^0$' $LASTEXITCODE
     }
+    # The first one says that it unpacks the image.
+    sb run --rm alpine true | Out-Null
     Test 'run' '^Linux 0$' (sb run --rm alpine sh -c 'echo $(uname) $(id -u)')
     sb run --rm alpine sh -c 'exit 7' | Out-Null
     Test 'exit code' '^7$' $LASTEXITCODE
     Test 'input' '^3$' ('a', 'b', 'c' | & $program run --rm -i alpine wc -l)
     Test 'memory' '^67108864$' (sb run --rm -m 64m alpine cat /sys/fs/cgroup/memory.max)
     Test 'no network' 'unreachable' (sb run --rm --network none alpine wget -T 2 http://1.1.1.1)
+    Test 'interfaces' 'eth0.*172\.30\.0\.' (sb run --rm alpine ip addr)
+    Test 'host name' '^me 172\.30\.0\.\d+\s+me$' (sb run --rm --hostname me alpine sh -c 'echo $(hostname) $(grep me /etc/hosts | tail -n 1)')
     Test 'packages' 'curl \d' (sb run --rm alpine sh -c 'apk add -q curl && curl --version')
 
     sb run -d --name test-web -p 127.0.0.1:18080:80 nginx:alpine | Out-Null

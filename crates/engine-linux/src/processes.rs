@@ -26,8 +26,9 @@ use crate::folders::{Asking, settle};
 use crate::kernel::{End, Job, Kernel, Key, News, Process, SUPERVISOR, Thread};
 use crate::memory::{Memory, Snapshot};
 use crate::shared::{self, SLOTS, kernel};
-use crate::signals::{ALARM, CHILD, CONTINUE, Info, Next, PIPE, RAX, Signals, State};
+use crate::signals::{CHILD, CONTINUE, Info, Next, PIPE, RAX, Signals, State};
 use crate::thread::{Block, Registers};
+use crate::timers::Timers;
 use crate::tree::{Kind, ROOT, Tree};
 use crate::users::RUN;
 use crate::{Answer, elf, futex, memory, proc, rewrite, thread};
@@ -154,9 +155,14 @@ pub fn me<T>(kernel: &mut Kernel, f: impl FnOnce(&mut Process) -> T) -> T {
     }
 }
 
-/// Waits until this process is woken, or until the time comes.
+/// Waits until this thread is woken, or until the time comes.
 pub fn pause(until: Option<Instant>) {
-    let event = shared::event(EVENT.get());
+    pause_for(EVENT.get(), until);
+}
+
+/// The same with another event.
+pub fn pause_for(event: usize, until: Option<Instant>) {
+    let event = shared::event(event);
     let Some(until) = until else {
         // SAFETY: the handle is never closed.
         unsafe { WaitForSingleObject(event, INFINITE) };
@@ -188,13 +194,13 @@ pub fn pause(until: Option<Instant>) {
 
 /// Tries something until it does not have to wait, a signal comes or it is too late.
 pub fn wait(
-    until: Option<Instant>,
-    late: Answer,
+    mut until: Option<Instant>,
+    mut late: Answer,
     mut f: impl FnMut(&mut Kernel) -> Answer,
 ) -> Answer {
     let mut asking = Asking::default();
     loop {
-        let mut again = None;
+        let (mut again, mut limit) = (None, None);
         let answer = kernel(|k| {
             let answer = asking.attempt(k, &mut f);
             if answer == Err(Errno::HOST) {
@@ -212,6 +218,7 @@ pub fn wait(
                     thread.waits.clear();
                 }
                 again = thread.until.take();
+                limit = thread.limit.take();
                 (std::mem::take(&mut p.files.wakes), signals)
             });
             if !wakes.is_empty() {
@@ -229,6 +236,11 @@ pub fn wait(
         }
         if answer != Err(Errno::WAIT) {
             return answer;
+        }
+        if until.is_none()
+            && let Some(limit) = limit
+        {
+            (until, late) = (Some(Instant::now() + limit), Err(Errno::AGAIN));
         }
         if until.is_some_and(|until| until <= Instant::now()) {
             kernel(|k| set_waits(k, Vec::new()));
@@ -362,7 +374,7 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                     ..Thread::default()
                 },
             )]),
-            alarm: None,
+            timers: Timers::default(),
             ended: None,
             stopped: None,
             news: None,
@@ -430,7 +442,7 @@ fn lend(block: &mut Block, stack: u64, pointer: Option<u64>) -> u64 {
                 session: p.session,
                 slot: p.slot,
                 threads: BTreeMap::from([(child, new)]),
-                alarm: None,
+                timers: Timers::default(),
                 ended: None,
                 stopped: None,
                 news: None,
@@ -764,6 +776,7 @@ fn exec_in(
         thread.mask.exec();
     }
     process.signals.exec();
+    process.timers.exec();
     process.files.exec(&mut k.tree);
     let mut keys = std::mem::take(&mut process.files.wakes);
     keys.push(Key::Released(current()));
@@ -1114,9 +1127,54 @@ fn kill(which: i32, number: u64) -> Answer {
         if targets.is_empty() {
             return Err(Errno::SRCH);
         }
+        let info = sent(k, number as u32, 0);
         for target in targets {
+            explain(k, target, info);
             signal(k, target, None, number as u32);
         }
+        Ok(0)
+    })
+}
+
+/// What a signal tells when this process sends it.
+fn sent(k: &mut Kernel, signal: u32, code: i32) -> Info {
+    let user = me(k, |p| p.user.real.0);
+    Info {
+        signal,
+        code,
+        address: u64::from(current()) | u64::from(user) << 32,
+        value: 0,
+    }
+}
+
+fn explain(k: &mut Kernel, process: u32, info: Info) {
+    if let Some(process) = k.processes.get_mut(&process).filter(|_| info.signal != 0) {
+        process.signals.explain(info);
+    }
+}
+
+/// `rt_sigqueueinfo` and `rt_tgsigqueueinfo`: a signal with what the program wants to tell.
+fn queue(process: u32, thread: Option<u32>, number: u64, at: u64) -> Answer {
+    if number > 64 {
+        return Err(Errno::INVAL);
+    }
+    kernel(|k| {
+        let get = |place| {
+            let mine = k.processes.get(&current()).ok_or(Errno::SRCH)?;
+            mine.memory.number(at + place)
+        };
+        let info = Info {
+            signal: number as u32,
+            code: get(8)? as i32,
+            address: get(16)?,
+            value: get(24)?,
+        };
+        let known = |p: &Process| thread.is_none_or(|t| p.threads.contains_key(&t));
+        if !k.processes.get(&process).is_some_and(known) {
+            return Err(Errno::SRCH);
+        }
+        explain(k, process, info);
+        signal(k, process, thread, number as u32);
         Ok(0)
     })
 }
@@ -1130,6 +1188,9 @@ fn kill_thread(which: u32, number: u64) -> Answer {
         let mut all = k.processes.iter();
         let found = all.find(|(_, p)| p.threads.contains_key(&which));
         let process = *found.ok_or(Errno::SRCH)?.0;
+        // SI_TKILL
+        let info = sent(k, number as u32, -6);
+        explain(k, process, info);
         signal(k, process, Some(which), number as u32);
         Ok(0)
     })
@@ -1202,10 +1263,7 @@ fn next_signal(state: &mut State, call: Option<u64>) -> Outcome {
                         Outcome::Stop
                     }
                     Next::Handle(signal) => {
-                        let info = Info {
-                            signal,
-                            ..Info::default()
-                        };
+                        let info = signals.cause(signal);
                         match signals.enter(&mut thread.mask, memory, state, info, call) {
                             Ok(()) => Outcome::Handler,
                             // Without a stack for the handler, it ends as with a bad access.
@@ -1309,42 +1367,6 @@ pub fn after_end(block: &mut Block) {
     }
 }
 
-/// Sets the time for the next alarm, and how often it comes after it. Returns what was left.
-fn set_alarm(first: Duration, every: Duration) -> (Duration, Duration) {
-    kernel(|k| {
-        let new = (!first.is_zero()).then(|| (Instant::now() + first, every));
-        let old = me(k, |p| std::mem::replace(&mut p.alarm, new));
-        shared::wake(SUPERVISOR);
-        old.map_or((Duration::ZERO, Duration::ZERO), |(at, every)| {
-            (at.saturating_duration_since(Instant::now()), every)
-        })
-    })
-}
-
-/// Sends the alarms whose time has come, and tells when the next one is. Only for the supervisor.
-pub fn alarms() -> Option<Instant> {
-    kernel(|k| {
-        let now = Instant::now();
-        let mut due = Vec::new();
-        let mut next: Option<Instant> = None;
-        for (&number, process) in &mut k.processes {
-            let Some((at, every)) = process.alarm else {
-                continue;
-            };
-            if at <= now {
-                due.push(number);
-                process.alarm = (!every.is_zero()).then(|| (now + every, every));
-            }
-            let at = process.alarm.map(|(at, _)| at);
-            next = [next, at].into_iter().flatten().min();
-        }
-        for number in due {
-            signal(k, number, None, ALARM);
-        }
-        next
-    })
-}
-
 /// Serves the calls of this file, or says that it is another one.
 pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
     let answer = match number {
@@ -1371,9 +1393,7 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
                     let wanted = memory.number(a[0])?;
                     if let Some(signal) = signals.take(&mut thread.mask, wanted) {
                         if a[1] != 0 {
-                            let mut info = [0; 128];
-                            info[0] = signal as u8;
-                            memory.put(a[1], &info)?;
+                            memory.put(a[1], &signals.cause(signal).bytes())?;
                         }
                         return Ok(u64::from(signal));
                     }
@@ -1382,12 +1402,6 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
                 })
             })
         }
-        // alarm, setitimer
-        37 => {
-            let (left, _) = set_alarm(Duration::from_secs(a[0] & 0xffff_ffff), Duration::ZERO);
-            Ok(left.as_secs() + u64::from(left.subsec_nanos() > 0))
-        }
-        38 if a[0] == 0 => set_timer(a[1], a[2]),
         202 => futex::serve(a, crate::calls::time_at, |clock| {
             let (seconds, nanoseconds) = crate::calls::clock_time(clock)?;
             Ok(Duration::new(seconds.cast_unsigned(), nanoseconds))
@@ -1418,6 +1432,8 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
         247 => wait_id(a[0], a[1], a[2], a[3]),
         62 => kill(a[0] as i32, a[1]),
         200 => kill_thread(a[0] as u32, a[1]),
+        129 => queue(a[0] as u32, None, a[1], a[2]),
+        297 => queue(a[0] as u32, Some(a[1] as u32), a[2], a[3]),
         234 => kill_thread(a[1] as u32, a[2]),
         111 => kernel(|k| me(k, |p| Ok(u64::from(p.group)))),
         // getpgid, getsid
@@ -1448,32 +1464,9 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
                 Ok(u64::from(current()))
             })
         }),
-        _ => return None,
+        _ => return crate::timers::serve(number, a),
     };
     Some(answer)
-}
-
-/// `setitimer`, for real time.
-fn set_timer(new: u64, old: u64) -> Answer {
-    let time = |at| {
-        let value = crate::calls::pair_at(at)?;
-        Ok::<_, Errno>(Duration::from_secs(value.0) + Duration::from_micros(value.1))
-    };
-    let (left, every) = if new == 0 {
-        return Err(Errno::FAULT);
-    } else {
-        set_alarm(time(new + 16)?, time(new)?)
-    };
-    if old != 0 {
-        let words = [every, left].map(|t| [t.as_secs(), u64::from(t.subsec_micros())]);
-        let bytes: Vec<u8> = words
-            .concat()
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
-        kernel(|k| me(k, |p| p.memory.put(old, &bytes)))?;
-    }
-    Ok(0)
 }
 
 /// What writing to a pipe without readers brings.

@@ -40,8 +40,8 @@ It runs two kinds of images, side by side:
 - **`compose`**: services that find each other by name, dependencies with conditions, volumes and
   builds. What a file asks for and silobox cannot do is refused, or reported and left out.
 
-Not there yet: graphics cards and `capture` for Linux images, UDP between Linux containers, choosing
-one graphics card, and starting containers with Windows.
+Not there yet: graphics cards and `capture` for Linux images, choosing one graphics card, and starting
+containers with Windows.
 
 ## Install
 

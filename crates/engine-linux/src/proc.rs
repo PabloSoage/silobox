@@ -72,6 +72,7 @@ pub enum Subject {
     Uptime,
     Load,
     Uuid,
+    HostName,
     Tcp(bool),
     Udp(bool),
     Unix,
@@ -132,6 +133,7 @@ const SYSTEM: &[(&str, Subject)] = &[
     ("net/udp6", Subject::Udp(true)),
     ("net/unix", Subject::Unix),
     ("sys/kernel/random/uuid", Subject::Uuid),
+    ("sys/kernel/hostname", Subject::HostName),
 ];
 
 /// Files that always say the same.
@@ -768,6 +770,10 @@ impl Kernel {
             }
             Subject::Udp(six) => {
                 out = self.net.table(false, six);
+                Ok(())
+            }
+            Subject::HostName => {
+                out = format!("{}\n", self.net.name);
                 Ok(())
             }
             Subject::Unix => {

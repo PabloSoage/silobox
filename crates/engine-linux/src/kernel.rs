@@ -15,8 +15,9 @@ use crate::proc::Info;
 use crate::processes;
 use crate::rewrite::Codes;
 use crate::shared::{self, SLOTS};
-use crate::signals::{CHILD, HANG_UP, Mask, Signals};
+use crate::signals::{self, CHILD, HANG_UP, Mask, Signals};
 use crate::thread::Registers;
+use crate::timers::Timers;
 use crate::tree::{Id, Tree};
 use crate::users::User;
 
@@ -115,6 +116,8 @@ pub struct Thread {
     pub waits: Vec<Key>,
     /// When it has to look again, whatever happens.
     pub until: Option<Instant>,
+    /// The most that a call without another limit waits.
+    pub limit: Option<Duration>,
     /// The word of shared memory that it waits for, and with which bits.
     pub word: Option<(u64, u32)>,
     /// What it does with signals.
@@ -147,8 +150,8 @@ pub struct Process {
     pub slot: usize,
     /// Its threads.
     pub threads: BTreeMap<u32, Thread>,
-    /// When SIGALRM comes, and how often after that.
-    pub alarm: Option<(Instant, Duration)>,
+    /// Its clocks.
+    pub timers: Timers,
     /// Set when it has ended and its parent does not know yet.
     pub ended: Option<End>,
     /// The signal that has stopped it.
@@ -307,6 +310,23 @@ impl Kernel {
         slot
     }
 
+    /// Notes what a parent has to know about the end of a child, with its signal.
+    fn explain_child(&mut self, parent: u32, child: u32, end: End) {
+        let (code, status) = match end {
+            End::Code(code) => (1, code.into()),
+            End::Signal(signal) => (2, signal),
+        };
+        let user = self.processes.get(&child).map_or(0, |p| p.user.real.0);
+        if let Some(parent) = self.processes.get_mut(&parent) {
+            parent.signals.explain(signals::Info {
+                signal: CHILD,
+                code,
+                address: u64::from(child) | u64::from(user) << 32,
+                value: status.into(),
+            });
+        }
+    }
+
     /// Ends a process: closes its files, and tells its parent and its children.
     pub fn end(&mut self, number: u32, end: End) {
         let Some(process) = self.processes.get_mut(&number) else {
@@ -357,6 +377,7 @@ impl Kernel {
         if ignored && number != 1 {
             self.processes.remove(&number);
         } else {
+            self.explain_child(parent, number, end);
             self.raise(parent, None, CHILD);
         }
         if let Some(asked) = self.asked.get_mut(&number) {

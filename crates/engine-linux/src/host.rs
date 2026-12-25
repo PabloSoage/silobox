@@ -220,7 +220,7 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
                 ..Thread::default()
             },
         )]),
-        alarm: None,
+        timers: crate::timers::Timers::default(),
         ended: None,
         stopped: None,
         news: None,
