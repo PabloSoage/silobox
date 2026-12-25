@@ -64,6 +64,11 @@ impl Net {
         out
     }
 
+    /// Whether there is an interface with this number.
+    pub fn has_link(&self, number: u32) -> bool {
+        self.links().iter().any(|l| l.number == number)
+    }
+
     /// What the system answers to what a program writes in a netlink socket. `port` is the number
     /// of that socket.
     pub fn answer(&self, request: &[u8], port: u32) -> Vec<Vec<u8>> {

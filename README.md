@@ -29,8 +29,11 @@ It runs two kinds of images, side by side:
 - **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `ps`,
   `logs`, `exec`, `stop`, `start`, `restart`, `wait`, `rm`, `inspect`, `stats`; restart policies,
   health checks, memory and CPU limits.
-- **Network**: published ports, TCP and UDP, or no network at all. `capture` saves the IPv4 packets
-  of a Windows container, or of the computer, in a file for Wireshark, with no driver to install.
+- **Network**: published ports, TCP and UDP, or no network at all.
+- **Packets**: `capture` saves the ones of a container, or the IPv4 ones of the computer, in a file for Wireshark,
+  with no driver to install. In Linux containers `tcpdump` and `tshark` work too. As what their programs send goes
+  through no wire, their packets are made from it: the data, its order and its time are real, but retransmissions,
+  windows and the like are not there to be seen, and neither are the packets of the rest of the computer.
 - **Files**: shared folders and volumes, also read-only.
 - **Graphics cards**: `--gpus all`, with the driver of the computer; the image needs none. CUDA has been tried
   with two NVIDIA cards. Linux images need glibc, such as `debian` or `python:slim`: `nvidia-smi` and PyTorch,
@@ -42,7 +45,7 @@ It runs two kinds of images, side by side:
 - **`compose`**: services that find each other by name, dependencies with conditions, volumes and
   builds. What a file asks for and silobox cannot do is refused, or reported and left out.
 
-Not there yet: `capture` for Linux images, choosing one graphics card for Windows images, and starting containers with
+Not there yet: choosing one graphics card for Windows images, and starting containers with
 Windows.
 
 ## Install

@@ -30,6 +30,7 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::data::{FILES, STORE, STORE_SIZE, Store};
 use crate::kernel::Kernel;
+use crate::packets::Taps;
 
 const BASE: usize = 0x2000_0000_0000;
 const SIZE: usize = 4 << 30;
@@ -67,6 +68,7 @@ struct Shared {
     /// First free block of each size.
     free: [usize; 256],
     store: Store,
+    taps: Taps,
     /// What went wrong in the engine.
     message: [u8; 256],
     /// The layers of the image: their sections, where they are after [`STORE`] and their size.
@@ -397,6 +399,15 @@ pub fn store() -> &'static mut Store {
     unsafe { &mut (*shared()).store }
 }
 
+/// Those who look at the packets. Only with the lock.
+pub fn taps() -> &'static mut Taps {
+    if !locked() {
+        std::process::abort();
+    }
+    // SAFETY: as in `store`.
+    unsafe { &mut (*shared()).taps }
+}
+
 /// The section of the files.
 pub fn pages() -> HANDLE {
     // SAFETY: it does not change after `create`.
@@ -653,6 +664,7 @@ pub fn create() -> Result<HANDLE, String> {
             given: BASE + STEP,
             free: [0; 256],
             store: Store::default(),
+            taps: Taps::default(),
             message: [0; 256],
             layers: [(null_mut(), 0, 0); LAYERS],
             layers_used: 0,

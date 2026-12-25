@@ -853,6 +853,12 @@ impl Call<'_> {
         if flags & ANONYMOUS != 0 {
             return self.memory.map(at, size, rights);
         }
+        if let Some(pages) = self.ring(descriptor) {
+            if flags & SHARED == 0 || offset != 0 || size > pages.room() {
+                return Err(Errno::INVAL);
+            }
+            return self.map_pages(at, size, rights, &pages, 0);
+        }
         let id = self.files.node(descriptor).map_err(|e| match e {
             Errno::INVAL => Errno::NODEV,
             other => other,

@@ -37,6 +37,8 @@ pub enum Address {
     Net(SocketAddr),
     /// A path, or a name that starts with 0.
     Unix(Vec<u8>),
+    /// An interface, as Linux writes it.
+    Link([u8; 20]),
 }
 
 /// Bytes that go in one way. Or packets, that are not to be joined.
@@ -127,6 +129,11 @@ impl Pipe {
             Some(packets) => packets.len(),
             None => self.data.len(),
         }
+    }
+
+    /// All that has gone in.
+    pub fn total(&self) -> u64 {
+        self.taken + self.data.len() as u64
     }
 
     /// Bytes to read at once.

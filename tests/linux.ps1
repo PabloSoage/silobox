@@ -50,7 +50,15 @@ try {
     Test 'published port' 'Welcome to nginx' (Wait-For 'Welcome' $get)
     Test 'exec' 'nginx' (sb exec test-web cat /etc/hostname /proc/1/cmdline)
     Test 'logs' 'start worker process' (sb logs test-web)
+    $capture = Start-Process $silobox 'capture', '-w', "`"$folder\web.pcap`"", 'test-web' -PassThru -NoNewWindow `
+        -RedirectStandardError "$folder\capture"
+    Wait-For 'capturing' { Get-Content "$folder\capture" } | Out-Null
+    & $get | Out-Null
     sb rm -f test-web | Out-Null
+    Test 'capture ends with the container' '^True$' $capture.WaitForExit(10000)
+    Test 'capture' 'GET / HTTP/1.1[\s\S]*Welcome to nginx' ([IO.File]::ReadAllText("$folder\web.pcap"))
+    Test 'tcpdump' 'Flags \[S\][\s\S]*Flags \[R\.\]' (sb run --rm alpine sh -c `
+            'apk add -q tcpdump; tcpdump -nn -c 2 -i lo tcp port 7777 2>&1 & sleep 1; nc -z 127.0.0.1 7777; wait')
 
     New-Item -ItemType Directory "$folder\shared" | Out-Null
     sb run --rm -v "$folder\shared:/data" alpine sh -c 'echo kept > /data/file' | Out-Null

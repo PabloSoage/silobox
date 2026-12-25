@@ -10,11 +10,14 @@ use std::time::Duration;
 
 use crate::Answer;
 use crate::calls::{Call, Structure};
+use crate::data::Pages;
 use crate::errno::Errno;
 use crate::files::{Descriptor, NO_WAIT, What};
 use crate::kernel::Key;
+use crate::packets::{Flow, LINK, Numbers, Tap};
 use crate::pipe::{Address, Common, LARGE, Pipe, common, key};
 use crate::poll::{CLOSED, ERROR, IN, OUT, READ_CLOSED, Ready, Waits};
+use crate::shared;
 use crate::tree::{Id, Kind, Node};
 
 const UNIX: u16 = 1;
@@ -25,6 +28,9 @@ pub const INET6: u16 = 10;
 const NETLINK: u16 = 16;
 const STREAM: u32 = 1;
 const PACKETS: u32 = 2;
+
+/// The options of the sockets that see packets.
+const PACKET: u64 = 263;
 
 const PEEK: u64 = 2;
 const TRUNCATED: u32 = 0x20;
@@ -90,6 +96,8 @@ pub struct Socket {
     changes: u64,
     /// The process that made it.
     process: u32,
+    /// What it sees, if it is for looking at packets.
+    tap: Option<Common<Tap>>,
 }
 
 /// What a name of a local socket is.
@@ -376,7 +384,7 @@ impl Net {
 
     /// A connection has come from the outside to a port. `handle` is the socket of Windows.
     /// Returns whom to wake.
-    pub fn accept(&mut self, port: u16, from: SocketAddr, handle: usize) -> Option<Key> {
+    pub fn accept(&mut self, port: u16, from: SocketAddr, handle: usize) -> Option<Vec<Key>> {
         let to = SocketAddr::new(self.own().into(), port);
         let listener = self.find(true, to)?;
         let mut l = listener.borrow_mut();
@@ -385,11 +393,16 @@ impl Net {
             return None;
         }
         let new = common(Socket::new(l.family, STREAM, 0, l.process));
+        let mut wakes = vec![key(&listener), Key::Bridge(0)];
         {
             let mut n = new.borrow_mut();
             n.state = State::Connected;
             n.local = Address::Net(widen(to, six));
             n.remote = Address::Net(widen(from, six));
+            if let Some(flow) = n.flow() {
+                flow.asks(false, &mut wakes);
+                flow.answers(false, true, &mut wakes);
+            }
         }
         self.add_outside(&new, Work::Accepted(handle));
         let State::Listening(queue, _) = &mut l.state else {
@@ -398,7 +411,7 @@ impl Net {
         queue.push_back(new);
         l.changes += 1;
         drop(l);
-        Some(key(&listener))
+        Some(wakes)
     }
 }
 
@@ -429,11 +442,54 @@ impl Socket {
             told: true,
             changes: 0,
             process,
+            tap: None,
         }
     }
 
     fn is_stream(&self) -> bool {
         self.kind == STREAM
+    }
+
+    /// Its ends, if they are in the network and somebody wants to see what goes between them.
+    fn flow(&self) -> Option<Flow> {
+        if !shared::taps().any() {
+            return None;
+        }
+        match (&self.local, &self.remote) {
+            (&Address::Net(local), &Address::Net(remote)) => Some(Flow { local, remote }),
+            _ => None,
+        }
+    }
+
+    fn numbers(&self) -> Numbers {
+        let total = |p: &Option<Common<Pipe>>| p.as_ref().map_or(0, |p| p.borrow().total());
+        Numbers {
+            sent: total(&self.output),
+            got: total(&self.input),
+        }
+    }
+
+    /// Shows what the supervisor has brought from the outside, before it is in the socket.
+    pub fn show_arrived(&self, bytes: &[u8], from: Option<SocketAddr>, wakes: &mut Vec<Key>) {
+        if self.kind == PACKETS {
+            if let (Address::Net(local), Some(remote), true) =
+                (&self.local, from, shared::taps().any())
+            {
+                let local = *local;
+                Flow { local, remote }.packet(false, bytes, wakes);
+            }
+        } else if let Some(flow) = self.flow() {
+            let Numbers { sent, got } = self.numbers();
+            let numbers = Numbers {
+                sent: got,
+                got: sent,
+            };
+            if bytes.is_empty() {
+                flow.ends(false, false, numbers, wakes);
+            } else {
+                flow.data(false, numbers, bytes, wakes);
+            }
+        }
     }
 
     /// How it is, for `poll`.
@@ -448,6 +504,14 @@ impl Socket {
         }
         if self.error.is_some() {
             out.events |= ERROR | IN | OUT | CLOSED;
+        }
+        if let Some(any) = self.tap.as_ref().and_then(|t| t.borrow().has_some()) {
+            if let Some(input) = &self.input {
+                waits.keys.push(key(input));
+                out.changes += input.borrow().changes;
+            }
+            out.events = if any { IN } else { 0 };
+            return out;
         }
         if self.kind != PACKETS && !matches!(self.state, State::Connected) {
             if matches!(self.state, State::New) {
@@ -494,8 +558,13 @@ impl Socket {
     }
 
     /// The connection with the outside is there, or not.
-    pub fn connected(&mut self, how: Result<SocketAddr, Errno>) {
+    pub fn connected(&mut self, how: Result<SocketAddr, Errno>, wakes: &mut Vec<Key>) {
         self.changes += 1;
+        if let Some(flow) = self.flow()
+            && matches!(how, Ok(_) | Err(Errno::CONNREFUSED))
+        {
+            flow.answers(true, how.is_ok(), wakes);
+        }
         match how {
             Ok(_) => self.state = State::Connected,
             Err(error) => {
@@ -507,8 +576,16 @@ impl Socket {
     }
 
     /// The other end has broken the connection.
-    pub fn broken(&mut self) {
+    pub fn broken(&mut self, wakes: &mut Vec<Key>) {
         self.changes += 1;
+        if let Some(flow) = self.flow() {
+            let Numbers { sent, got } = self.numbers();
+            let numbers = Numbers {
+                sent: got,
+                got: sent,
+            };
+            flow.ends(false, true, numbers, wakes);
+        }
         self.error = Some(Errno::CONNRESET);
     }
 
@@ -525,6 +602,13 @@ impl Socket {
         }
         if write && !self.write_shut {
             self.write_shut = true;
+            if self.is_stream()
+                && self.output.is_some()
+                && matches!(self.state, State::Connected)
+                && let Some(flow) = self.flow()
+            {
+                flow.ends(true, false, self.numbers(), wakes);
+            }
             for output in [&self.output, &self.near].into_iter().flatten() {
                 let mut p = output.borrow_mut();
                 p.writers = p.writers.saturating_sub(1);
@@ -581,7 +665,13 @@ fn parse(bytes: &[u8]) -> Result<Address, Errno> {
             let ip: [u8; 16] = *bytes[8..].first_chunk().ok_or(Errno::INVAL)?;
             Ok(Address::Net((Ipv6Addr::from(ip), port(bytes)).into()))
         }
-        INET | INET6 => Err(Errno::INVAL),
+        LINK if bytes.len() >= 12 => {
+            let mut out = [0; 20];
+            let size = bytes.len().min(20);
+            out[..size].copy_from_slice(&bytes[..size]);
+            Ok(Address::Link(out))
+        }
+        INET | INET6 | LINK => Err(Errno::INVAL),
         _ => Err(Errno::AFNOSUPPORT),
     }
 }
@@ -606,6 +696,7 @@ fn unparse(address: &Address, family: u16) -> Vec<u8> {
                 out.push(0);
             }
         }
+        Address::Link(address) => out.extend(address),
         Address::Net(SocketAddr::V4(a)) => {
             out.extend(INET.to_le_bytes());
             out.extend(a.port().to_be_bytes());
@@ -664,6 +755,22 @@ impl Call<'_> {
             }
             base = PACKETS;
         }
+        let process = crate::processes::current();
+        if family == LINK {
+            if !matches!(base, 2 | 3) {
+                return Err(Errno::SOCKTNOSUPPORT);
+            }
+            if self.user.effective.0 != 0 {
+                return Err(Errno::PERM);
+            }
+            let mut socket = Socket::new(family, PACKETS, protocol as u32, process);
+            let output = socket.input.clone().ok_or(Errno::INVAL)?;
+            let tap = Tap::new(output, base == 2, (protocol as u16).swap_bytes());
+            let tap = common(tap);
+            shared::taps().add(&tap);
+            socket.tap = Some(tap);
+            return Ok(socket);
+        }
         let good = match (family, base) {
             (UNIX, 1 | 2 | 5) | (INET | INET6, 1 | 2) | (NETLINK, _) => true,
             (UNIX | INET | INET6, _) => return Err(Errno::SOCKTNOSUPPORT),
@@ -672,7 +779,6 @@ impl Call<'_> {
         if !good {
             return Err(Errno::AFNOSUPPORT);
         }
-        let process = crate::processes::current();
         Ok(Socket::new(family, base, protocol as u32, process))
     }
 
@@ -691,7 +797,31 @@ impl Call<'_> {
         Ok(Name::Node(id))
     }
 
+    /// `bind` of a socket that sees packets: which ones.
+    fn bind_tap(&mut self, tap: &Common<Tap>, address: &Address) -> Answer {
+        let Address::Link(address) = address else {
+            return Err(Errno::INVAL);
+        };
+        let number = u32::from_le_bytes([4, 5, 6, 7].map(|i| address[i]));
+        if number != 0 && !self.net.has_link(number) {
+            return Err(Errno::NODEV);
+        }
+        let mut tap = tap.borrow_mut();
+        tap.interface = number;
+        let protocol = u16::from_be_bytes([address[2], address[3]]);
+        if protocol != 0 {
+            tap.protocol = protocol;
+        }
+        Ok(0)
+    }
+
     fn bind(&mut self, socket: &Common<Socket>, address: Address) -> Answer {
+        let tap = socket.borrow().tap.clone();
+        if let Some(tap) = tap {
+            let done = self.bind_tap(&tap, &address)?;
+            socket.borrow_mut().local = address;
+            return Ok(done);
+        }
         let wants_port = matches!(&address, Address::Net(to) if to.port() != 0);
         let (stream, family) = {
             let s = socket.borrow();
@@ -752,7 +882,7 @@ impl Call<'_> {
                 self.net.names.push((name, Rc::downgrade(socket)));
                 Address::Unix(path)
             }
-            Address::None => return Err(Errno::INVAL),
+            Address::None | Address::Link(_) => return Err(Errno::INVAL),
         };
         let port = match &address {
             Address::Net(at) if !stream && !at.ip().is_loopback() => at.port(),
@@ -840,13 +970,25 @@ impl Call<'_> {
                     s.state = State::Connecting;
                     s.remote = address;
                     s.told = false;
+                    if let Some(flow) = s.flow() {
+                        flow.asks(true, &mut self.files.wakes);
+                    }
                     if waits {
                         self.files.waits.keys.push(key(&socket));
                         return Err(Errno::WAIT);
                     }
                     return Err(Errno::INPROGRESS);
                 }
-                self.net.find(true, *to).ok_or(Errno::CONNREFUSED)?
+                let found = self.net.find(true, *to);
+                if found.is_none() && shared::taps().any() {
+                    self.bind_any(&socket, &address)?;
+                    if let Address::Net(local) = socket.borrow().local {
+                        let flow = Flow { local, remote: *to };
+                        flow.asks(true, &mut self.files.wakes);
+                        flow.answers(true, false, &mut self.files.wakes);
+                    }
+                }
+                found.ok_or(Errno::CONNREFUSED)?
             }
             Address::Unix(path) => self.named(path)?,
             _ => return Err(Errno::AFNOSUPPORT),
@@ -882,6 +1024,10 @@ impl Call<'_> {
         other.process = s.process;
         s.process = process;
         s.remote = address;
+        if let Some(flow) = s.flow() {
+            flow.asks(true, &mut self.files.wakes);
+            flow.answers(true, true, &mut self.files.wakes);
+        }
         queue.push_back(common(other));
         l.changes += 1;
         drop(l);
@@ -996,14 +1142,21 @@ impl Call<'_> {
         } else {
             Some(self.address(message.name.0, message.name.1)?)
         };
+        if socket.borrow().tap.is_some() {
+            return Err(Errno::OPNOTSUPP);
+        }
         let rights = self.rights(message.control)?;
         let kind = socket.borrow().kind;
+        let mut target = None;
         let mut from = Address::None;
         let output = if kind == PACKETS {
             let to = match to {
                 Some(to) => to,
                 None => socket.borrow().remote.clone(),
             };
+            if let Address::Net(to) = &to {
+                target = Some(*to);
+            }
             self.packet_target(&socket, &to, &mut from)?
         } else {
             let mut s = socket.borrow_mut();
@@ -1032,6 +1185,19 @@ impl Call<'_> {
         let given = output.borrow_mut().give(bytes, from, rights);
         match given {
             Ok(()) => {
+                if shared::taps().any() {
+                    let s = socket.borrow();
+                    if kind == STREAM
+                        && let Some(flow) = s.flow()
+                    {
+                        let mut numbers = s.numbers();
+                        numbers.sent -= size;
+                        flow.data(true, numbers, bytes, &mut self.files.wakes);
+                    } else if let (Address::Net(local), Some(remote)) = (&s.local, target) {
+                        let local = *local;
+                        Flow { local, remote }.packet(true, bytes, &mut self.files.wakes);
+                    }
+                }
                 self.files.wakes.push(key(&output));
                 self.files.wakes.extend(output.borrow().bridge_keys());
                 Ok(size)
@@ -1074,6 +1240,7 @@ impl Call<'_> {
     ) -> Result<Common<Pipe>, Errno> {
         self.bind_any(socket, to)?;
         let target = match to {
+            Address::Link(_) => return Err(Errno::AFNOSUPPORT),
             Address::None => {
                 // A pair, made by `socketpair`.
                 return socket.borrow().output.clone().ok_or(Errno::DESTADDRREQ);
@@ -1257,6 +1424,12 @@ impl Call<'_> {
     /// `setsockopt`. What only makes a difference in a real network is accepted.
     fn set_option(&mut self, a: [u64; 6]) -> Answer {
         let socket = self.socket(a[0])?;
+        let tap = socket.borrow().tap.clone();
+        if let Some(tap) = tap
+            && let Some(answer) = self.set_tap(&mut tap.borrow_mut(), a)
+        {
+            return answer;
+        }
         if a[1] == 1 && matches!(a[2], 20 | 21 | 66 | 67) {
             if a[4] < 16 {
                 return Err(Errno::INVAL);
@@ -1272,11 +1445,82 @@ impl Call<'_> {
         Ok(0)
     }
 
+    /// The options of the sockets that see packets. `None` for those of all.
+    fn set_tap(&mut self, tap: &mut Tap, a: [u64; 6]) -> Option<Answer> {
+        let number = |i: u64| -> Result<u32, Errno> {
+            let bytes = self.memory.read(a[3] + i * 4, 4)?;
+            Ok(u32::from_le_bytes(
+                *bytes.first_chunk().ok_or(Errno::FAULT)?,
+            ))
+        };
+        let done = match (a[1], a[2]) {
+            // SO_ATTACH_FILTER: how many steps, and where they are.
+            (1, 26) => self.memory.number(a[3]).and_then(|count| {
+                let from = self.memory.number(a[3] + 8)?;
+                let size = u64::from(count as u16) * 8;
+                tap.set_filter(Some(self.memory.read(from, size)?))
+            }),
+            (1, 27) => tap.set_filter(None),
+            // PACKET_RX_RING
+            (PACKET, 5) => (|| {
+                let numbers = [number(0)?, number(1)?, number(2)?, number(3)?];
+                tap.set_ring(numbers)
+            })(),
+            // PACKET_VERSION: only the second.
+            (PACKET, 10) => number(0).and_then(|version| {
+                if version == 1 {
+                    Ok(())
+                } else {
+                    Err(Errno::INVAL)
+                }
+            }),
+            (PACKET, 12) => number(0).and_then(|size| tap.set_reserve(size)),
+            // PACKET_IGNORE_OUTGOING
+            (PACKET, 23) => number(0).map(|value| tap.only_in = value != 0),
+            // Being a member of what comes, PACKET_AUXDATA and PACKET_TIMESTAMP
+            (PACKET, 1 | 2 | 8 | 17) => Ok(()),
+            (PACKET, _) => Err(Errno::NOPROTOOPT),
+            _ => return None,
+        };
+        Some(done.map(|()| 0))
+    }
+
+    /// What can be asked to them.
+    fn tap_option(&mut self, tap: &mut Tap, a: [u64; 6]) -> Answer {
+        let out = match a[2] {
+            6 => tap.counts().map(u32::to_le_bytes).concat(),
+            // PACKET_HDRLEN: the size of the header of a version.
+            11 => {
+                if self.memory.read(a[3], 4)? != 1_u32.to_le_bytes() {
+                    return Err(Errno::INVAL);
+                }
+                32_u32.to_le_bytes().to_vec()
+            }
+            10 => 1_u32.to_le_bytes().to_vec(),
+            _ => return Err(Errno::NOPROTOOPT),
+        };
+        self.put_address(&out, a[3], a[4]).map(|()| 0)
+    }
+
+    /// The memory of the ring of a socket, for the program to have it.
+    pub fn ring(&self, number: u64) -> Option<Rc<Pages>> {
+        let socket = self.socket(number).ok()?;
+        let tap = socket.borrow().tap.clone()?;
+        tap.borrow().pages()
+    }
+
     fn option(&mut self, a: [u64; 6]) -> Answer {
         const SOCKET: u64 = 1;
         let socket = self.socket(a[0])?;
+        let tap = socket.borrow().tap.clone();
+        if let Some(tap) = tap
+            && a[1] == PACKET
+        {
+            return self.tap_option(&mut tap.borrow_mut(), a);
+        }
         let mut s = socket.borrow_mut();
         let value = match (a[1], a[2]) {
+            (SOCKET, 3) if s.tap.as_ref().is_some_and(|t| !t.borrow().bare) => 3,
             (SOCKET, 3) => s.kind,
             (SOCKET, 4) => s.error.take().map_or(0, |e| e.0 as u32),
             (SOCKET, 7 | 8) => 212_992,

@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::io::Read;
 use std::ops::Deref;
 use std::rc::Rc;
+use std::sync::atomic::AtomicU32;
 
 use crate::calls::MAP_FROM;
 use crate::errno::Errno;
@@ -278,6 +279,24 @@ impl Pages {
                 bytes.len(),
             );
         }
+    }
+
+    /// Writes where there is memory, even after the end of the contents.
+    pub fn put(&self, at: u64, bytes: &[u8]) {
+        let end = at + bytes.len() as u64;
+        assert!(end <= u64::from(self.clean.get()) * PAGE && !self.is_fixed());
+        // SAFETY: there is memory up to there, as in `write`.
+        unsafe {
+            let to = self.address().add(at as usize);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len());
+        }
+    }
+
+    /// A number that programs may change at the same time.
+    pub fn word(&self, at: u64) -> &AtomicU32 {
+        assert!(at.is_multiple_of(4) && at + 4 <= u64::from(self.clean.get()) * PAGE);
+        // SAFETY: aligned, with memory for as long as this has its pages, and always used so.
+        unsafe { AtomicU32::from_ptr(self.address().add(at as usize).cast()) }
     }
 
     /// What they have.

@@ -30,6 +30,7 @@ mod memory;
 mod more;
 mod net;
 mod pack;
+mod packets;
 mod pipe;
 mod poll;
 mod proc;
@@ -384,6 +385,12 @@ pub fn usage() -> Usage {
     }
 }
 
+/// Gives each packet that comes to the container or goes from it to `to`, from the header of the
+/// network on and with its time, until it says that it is enough.
+pub fn capture(to: impl FnMut(Duration, &[u8]) -> bool) {
+    host::capture(to);
+}
+
 /// To be called first of all by any program that uses this crate, before it uses the network or
 /// loads anything.
 pub fn prepare() -> Result<(), String> {
@@ -408,6 +415,7 @@ pub fn run(
         k.events = (SLOTS..EVENTS).collect();
         k.net.alone = program.alone;
         k.net.address = program.address;
+        shared::taps().own = Some(k.net.own());
         k.graphics = program.graphics;
         k.cards.clone_from(&program.cards);
         fill(&mut Setup(k))?;

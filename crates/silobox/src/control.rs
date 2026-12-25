@@ -32,6 +32,8 @@ enum Question {
     },
     /// What the container uses.
     Usage { answer: String },
+    /// The packets that go through its network.
+    Capture { answer: String },
 }
 
 /// A program to run.
@@ -160,6 +162,15 @@ fn answer(from: File) -> Result<(), Failure> {
             let bytes = numbers.map(u64::to_le_bytes).concat();
             send(&mut write_to(&answer)?, END, &bytes)?;
         }
+        Question::Capture { answer } => {
+            let mut to = write_to(&answer)?;
+            // To say that it has started.
+            send(&mut to, OUTPUT, &[])?;
+            silobox_engine_linux::capture(|time, packet| {
+                let time = (time.as_micros() as u64).to_le_bytes();
+                send(&mut to, OUTPUT, &[&time, packet].concat()).is_ok()
+            });
+        }
         Question::Exec { answer, program } => {
             let to = Sender(Arc::new(Mutex::new(write_to(&answer)?)));
             let (input, received) = mpsc::sync_channel(4);
@@ -234,6 +245,34 @@ pub fn usage(id: &str) -> Result<Usage, Failure> {
         processor: Duration::from_nanos(next()),
         memory: next(),
     })
+}
+
+/// Something seen in the network: when, and the packet from the header of the network on.
+pub type Packet = (Duration, Vec<u8>);
+
+/// Gets the packets of a container, until it ends or nobody takes them.
+pub fn capture(id: &str) -> Result<mpsc::Receiver<Packet>, Failure> {
+    let answer = new_id();
+    let question = Question::Capture {
+        answer: answer.clone(),
+    };
+    let (to, mut mailbox) = ask(id, &question, &answer)?;
+    let mut from = BufReader::with_capacity(256 << 10, mailbox.accept()?);
+    receive(&mut from)?;
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _to = to;
+        while let Ok((_, bytes)) = receive(&mut from) {
+            let Some((time, packet)) = bytes.split_first_chunk() else {
+                return;
+            };
+            let time = Duration::from_micros(u64::from_le_bytes(*time));
+            if sender.send((time, packet.to_vec())).is_err() {
+                return;
+            }
+        }
+    });
+    Ok(receiver)
 }
 
 /// Runs a program in a container, with the input and output of this process. Returns its code.

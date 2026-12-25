@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::rc::Rc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 
@@ -13,6 +14,7 @@ use crate::files::{Files, READ_WRITE, WRITE_ONLY, What};
 use crate::folders::settle;
 use crate::kernel::{End, Job, Kernel, Key, Process, Thread};
 use crate::memory::Memory;
+use crate::packets::Tap;
 use crate::pipe::{Common, LARGE, Pipe, common, key};
 use crate::proc::{self, Info};
 use crate::shared::{self, kernel};
@@ -43,12 +45,17 @@ impl Streams {
     }
 }
 
+/// The most bytes of packets that wait for who captures them.
+const CAPTURED: usize = 16 << 20;
+
 /// The end that the supervisor has of something that a program has open.
 pub enum Far {
     /// Of a pipe.
     Pipe(Common<Pipe>),
     /// Of a terminal.
     Terminal(Common<Terminal>),
+    /// Of what goes through the network.
+    Tap(Common<Tap>),
 }
 
 /// What the supervisor has open, by number.
@@ -350,7 +357,7 @@ fn carry_out(end: u32, mut to: Box<dyn Write + Send>) {
                     let taken = t.borrow_mut().watch(&mut buffer);
                     (taken.map(|n| n as usize), key(t))
                 }
-                None => return Ok(0),
+                Some(Far::Tap(_)) | None => return Ok(0),
             };
             match answer {
                 Ok(size) => {
@@ -408,7 +415,7 @@ fn carry_in(mut from: Box<dyn Read + Send>, end: u32) {
                         let signals = terminal.press(part);
                         (key(t), Some((terminal.group(), signals)))
                     }
-                    None => return Ok(false),
+                    Some(Far::Tap(_)) | None => return Ok(false),
                 };
                 k.wake(&[key]);
                 if let Some((group, signals)) = signals {
@@ -431,6 +438,42 @@ fn carry_in(mut from: Box<dyn Read + Send>, end: u32) {
     });
 }
 
+/// Gives what goes through the network to `to`, until it does not want more.
+pub fn capture(mut to: impl FnMut(Duration, &[u8]) -> bool) {
+    let watch = Watch::new();
+    let mut buffer = vec![0; 8 + (1 << 16)];
+    let end = kernel(|k| {
+        let pipe = common(Pipe::new(CAPTURED, true));
+        let mut tap = Tap::new(pipe, true, 3);
+        // Not what it says to itself.
+        tap.interface = 2;
+        tap.timed = true;
+        let tap = common(tap);
+        shared::taps().add(&tap);
+        k.ends.add(Far::Tap(tap))
+    });
+    loop {
+        let size = watch.until(|k| {
+            let Some(Far::Tap(tap)) = k.ends.all.get(&end) else {
+                return Ok(0);
+            };
+            let output = tap.borrow().output();
+            let taken = output.borrow_mut().take(&mut buffer, false);
+            match taken {
+                Ok(taken) => Ok(taken.size),
+                Err(_) => Err(vec![key(&output)]),
+            }
+        });
+        let Some((time, packet)) = buffer[..size].split_first_chunk() else {
+            break;
+        };
+        if !to(Duration::from_micros(u64::from_le_bytes(*time)), packet) {
+            break;
+        }
+    }
+    kernel(|k| drop(k.ends.all.remove(&end)));
+}
+
 /// Closes an end of the supervisor.
 fn close(k: &mut Kernel, end: u32) {
     let (key, group) = match k.ends.all.remove(&end) {
@@ -447,7 +490,7 @@ fn close(k: &mut Kernel, end: u32) {
             (key(&pipe), None)
         }
         Some(Far::Terminal(t)) => (key(&t), k.tree.close_terminal(&t)),
-        None => return,
+        Some(Far::Tap(_)) | None => return,
     };
     k.wake(&[key]);
     if let Some(group) = group {

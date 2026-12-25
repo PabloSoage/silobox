@@ -341,20 +341,21 @@ fn connected(id: u32, how: Result<SocketAddr, Errno>) {
             return;
         };
         if let Some(socket) = outside.socket.upgrade() {
-            socket.borrow_mut().connected(how);
-            let key = key(&socket);
-            k.wake(&[key]);
+            let mut keys = vec![key(&socket)];
+            socket.borrow_mut().connected(how, &mut keys);
+            k.wake(&keys);
         }
     });
 }
 
 /// Does something with a connection, and wakes those who wait for it.
-fn with<T>(id: u32, f: impl FnOnce(&Outside) -> (T, bool)) -> Option<T> {
+fn with<T>(id: u32, f: impl FnOnce(&Outside, &mut Vec<Key>) -> (T, bool)) -> Option<T> {
     kernel(|k| {
         let outside = k.net.outside.get(&id)?;
-        let (result, wakes) = f(outside);
+        let mut keys = Vec::new();
+        let (result, wakes) = f(outside, &mut keys);
         if wakes {
-            let mut keys = vec![key(&outside.input), key(&outside.output)];
+            keys.extend([key(&outside.input), key(&outside.output)]);
             keys.extend(outside.socket.upgrade().map(|s| key(&s)));
             k.wake(&keys);
         }
@@ -384,10 +385,11 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
     c.receiving.going = false;
     if c.packets {
         if failure == 0 {
-            let from = Address::Net(seen(load(&c.from)));
+            let from = seen(load(&c.from));
             let bytes = &c.receiving.buffer[..size];
-            with(id, |o| {
-                let from = o.seen_from(from.clone());
+            with(id, |o, keys| {
+                show(o, bytes, Some(from), keys);
+                let from = o.seen_from(Address::Net(from));
                 let _ = o.input.borrow_mut().give(bytes, from, Vec::new());
                 ((), true)
             });
@@ -397,7 +399,8 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
     } else {
         c.ended = size == 0;
         let bytes = &c.receiving.buffer[..size];
-        with(id, |o| {
+        with(id, |o, keys| {
+            show(o, bytes, None, keys);
             let mut input = o.input.borrow_mut();
             if bytes.is_empty() {
                 input.writers = 0;
@@ -410,13 +413,22 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
     }
 }
 
+/// Shows what has come to those who look at the packets.
+fn show(o: &Outside, bytes: &[u8], from: Option<SocketAddr>, keys: &mut Vec<Key>) {
+    if shared::taps().any()
+        && let Some(socket) = o.socket.upgrade()
+    {
+        socket.borrow().show_arrived(bytes, from, keys);
+    }
+}
+
 fn broken(c: &mut Connection, id: u32) {
     (c.ended, c.shut) = (true, true);
-    with(id, |o| {
+    with(id, |o, keys| {
         o.input.borrow_mut().writers = 0;
         o.output.borrow_mut().readers = 0;
         if let Some(socket) = o.socket.upgrade() {
-            socket.borrow_mut().broken();
+            socket.borrow_mut().broken(keys);
         }
         ((), true)
     });
@@ -434,7 +446,7 @@ fn advance(all: &mut HashMap<u32, Box<Connection>>, id: u32) {
         send(c, id);
     }
     if !c.closed {
-        let (room, readers) = with(id, |o| {
+        let (room, readers) = with(id, |o, _| {
             let input = o.input.borrow();
             ((input.can_write(), input.readers > 0), false)
         })
@@ -462,7 +474,7 @@ fn send(c: &mut Connection, id: u32) {
     let mut to = Address::None;
     c.sending.buffer.resize(BUFFER, 0);
     let buffer = &mut c.sending.buffer;
-    let taken = with(id, |o| {
+    let taken = with(id, |o, _| {
         let mut output = o.output.borrow_mut();
         let size = output.next_size().min(BUFFER);
         match output.take(&mut buffer[..size], false) {
@@ -574,8 +586,8 @@ pub fn publish(at: SocketAddr, port: u16) -> std::io::Result<SOCKET> {
             let handle = connection.as_raw_socket() as usize;
             let from = seen(from);
             let taken = kernel(|k| {
-                let key = k.net.accept(port, from, handle)?;
-                k.wake(&[key, Key::Bridge(0)]);
+                let keys = k.net.accept(port, from, handle)?;
+                k.wake(&keys);
                 Some(())
             });
             if taken.is_some() {

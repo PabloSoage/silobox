@@ -4,76 +4,119 @@
 use std::fs::File;
 use std::io::{self, BufWriter, IsTerminal, Write};
 use std::net::Ipv4Addr;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use silobox_engine_windows::{Capture, catch_interrupts, interrupted};
 
 use crate::Failure;
-use crate::home::{Home, number};
+use crate::control;
+use crate::home::{Home, Os, number};
 
 /// The most a packet can be.
 const LARGEST: usize = 65535;
+/// How often what has come is left in the file, for others to read it.
+const PAUSE: Duration = Duration::from_millis(200);
 
 /// Writes packets to `file`, or to the output if it is `-`, until Ctrl+C or, for a container,
 /// its end. `target` is a container, or an address of this computer.
 pub fn capture(target: &str, file: &str) -> Result<(), Failure> {
-    let (address, container) = match target.parse::<Ipv4Addr>() {
-        Ok(address) => (address, None),
-        Err(_) => {
-            let home = Home::windows()?;
-            let record = home.find(target)?;
-            let address = record
-                .state
-                .address
-                .as_deref()
-                .filter(|_| home.is_running(&record))
-                .ok_or("it is not running with a network")?
-                .parse()?;
-            (address, Some((home, record)))
-        }
-    };
     if file == "-" && io::stdout().is_terminal() {
         return Err("packets are not text: choose a file with -w, or pipe them".into());
     }
-    let capture = match &container {
-        Some((_, record)) => Capture::inside(number(&record.id)?, address)?,
-        None => Capture::start(address)?,
-    };
-    catch_interrupts()?;
-    let mut out: Box<dyn Write> = match file {
-        "-" => Box::new(io::stdout().lock()),
-        file => Box::new(File::create(file).map_err(|e| format!("{file}: {e}"))?),
-    };
-    out = Box::new(BufWriter::new(out));
-    out.write_all(&header())?;
-    out.flush()?;
-    eprintln!("capturing on {address}; Ctrl+C to end");
+    if let Ok(address) = target.parse::<Ipv4Addr>() {
+        return follow(&Capture::start(address)?, address, file, || true);
+    }
+    let (home, record) = Home::having(target)?;
+    if !home.is_running(&record) {
+        return Err(format!("{} is not running", record.title()).into());
+    }
+    let address = record.state.address.as_deref();
+    let address = address.ok_or("it has no network")?.parse()?;
+    if home.os == Os::Linux {
+        return follow_linux(&record.id, address, file);
+    }
+    let capture = Capture::inside(number(&record.id)?, address)?;
+    follow(&capture, address, file, || home.is_running(&record))
+}
+
+/// Writes what comes to an interface of Windows, while `goes_on` says so.
+fn follow(
+    capture: &Capture,
+    address: Ipv4Addr,
+    file: &str,
+    goes_on: impl Fn() -> bool,
+) -> Result<(), Failure> {
+    let mut out = Pcap::start(file, address)?;
     let mut buffer = vec![0; LARGEST];
-    let mut count = 0_u64;
     let mut checked = Instant::now();
     while !interrupted() {
         let packet = capture.next(&mut buffer)?;
-        if checked.elapsed() > Duration::from_millis(200) {
+        if checked.elapsed() > PAUSE {
             checked = Instant::now();
-            out.flush()?;
-            if container
-                .as_ref()
-                .is_some_and(|(home, record)| !home.is_running(record))
-            {
+            out.to.flush()?;
+            if !goes_on() {
                 break;
             }
         }
-        let Some(packet) = packet else {
-            continue;
-        };
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
-        out.write_all(&packet_header(packet.len(), now))?;
-        out.write_all(packet)?;
-        count += 1;
+        if let Some(packet) = packet {
+            out.add(SystemTime::now().duration_since(UNIX_EPOCH)?, packet)?;
+        }
     }
-    out.flush()?;
-    eprintln!("{count} packets");
-    Ok(())
+    out.end()
+}
+
+/// The same for a container of Linux, whose silobox has its packets.
+fn follow_linux(id: &str, address: Ipv4Addr, file: &str) -> Result<(), Failure> {
+    let packets = control::capture(id)?;
+    let mut out = Pcap::start(file, address)?;
+    let mut checked = Instant::now();
+    while !interrupted() {
+        let packet = packets.recv_timeout(PAUSE);
+        if checked.elapsed() > PAUSE {
+            checked = Instant::now();
+            out.to.flush()?;
+        }
+        match packet {
+            Ok((time, packet)) => out.add(time, &packet)?,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    out.end()
+}
+
+/// The file where packets go.
+struct Pcap {
+    to: BufWriter<Box<dyn Write>>,
+    count: u64,
+}
+
+impl Pcap {
+    fn start(file: &str, address: Ipv4Addr) -> Result<Self, Failure> {
+        catch_interrupts()?;
+        let to: Box<dyn Write> = match file {
+            "-" => Box::new(io::stdout().lock()),
+            file => Box::new(File::create(file).map_err(|e| format!("{file}: {e}"))?),
+        };
+        let mut to = BufWriter::new(to);
+        to.write_all(&header())?;
+        to.flush()?;
+        eprintln!("capturing on {address}; Ctrl+C to end");
+        Ok(Self { to, count: 0 })
+    }
+
+    fn add(&mut self, time: Duration, packet: &[u8]) -> io::Result<()> {
+        self.count += 1;
+        self.to.write_all(&packet_header(packet.len(), time))?;
+        self.to.write_all(packet)
+    }
+
+    fn end(mut self) -> Result<(), Failure> {
+        self.to.flush()?;
+        eprintln!("{} packets", self.count);
+        Ok(())
+    }
 }
 
 /// The start of a pcap file with packets that begin at their IP header.
