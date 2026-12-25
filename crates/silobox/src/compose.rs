@@ -20,7 +20,7 @@ use silobox_oci::{Digest, Healthcheck, Reference};
 use crate::Failure;
 use crate::arguments::{
     Options, UsageError, add_variable, add_variables, parse_cards, parse_folder, parse_memory,
-    parse_os, parse_port, parse_processors, parse_restart, parse_time,
+    parse_os, parse_processors, parse_restart, parse_time,
 };
 use crate::attach::raw;
 use crate::builder::Build;
@@ -29,6 +29,7 @@ use crate::dockerfile::expand;
 use crate::home::{Home, Os, is_attended, is_name};
 use crate::log;
 use crate::manage::{Exec, GRACE, print_line};
+use crate::ports::parse_ports;
 use crate::record::{Health, Record, Status};
 
 /// What to wait for in a service another one depends on.
@@ -788,7 +789,7 @@ fn read_service(
             }
             simple => scalar("ports", simple)?,
         };
-        settings.ports.push(parse_port(&text)?);
+        settings.ports.extend(parse_ports(&text)?);
     }
     for volume in list(fields.take("volumes")) {
         let text = match volume {
@@ -1085,7 +1086,7 @@ networks:
         for bad in [
             "depends_on: [b]",
             "depends_on: [a]",
-            "ports: [80]",
+            "ports: [none]",
             r"volumes: ['data:C:\data']",
             "deploy: {replicas: 2}",
             "network_mode: host",

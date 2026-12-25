@@ -24,6 +24,7 @@ use crate::attach::{Output, attend};
 use crate::home::{Home, Os, is_name, lock_container, number};
 use crate::linux;
 use crate::log::Log;
+use crate::ports::{self, parse_ports};
 use crate::quote;
 use crate::record::{Health, Record, Restart, Settings, State, Status, now};
 
@@ -53,6 +54,8 @@ pub struct Request {
     pub directory: Option<String>,
     /// Variables added to those of the image.
     pub environment: BTreeMap<String, String>,
+    /// Publish all the ports that the image names.
+    pub publishes: bool,
     /// How to make it. Folders with a relative path are volumes, by name.
     pub settings: Settings,
     /// Do not check its health, even if the image says how.
@@ -79,6 +82,7 @@ impl Default for Request {
                 ..Settings::default()
             },
             unchecked: false,
+            publishes: false,
             recipe: None,
         }
     }
@@ -317,6 +321,13 @@ impl Home {
         if self.os == Os::Linux {
             linux::fill(&mut record, request, &image)?;
         }
+        if request.publishes {
+            let named = image.config.config.exposed_ports.iter().flatten();
+            for (port, _) in named {
+                record.settings.ports.extend(parse_ports(port)?);
+            }
+        }
+        ports::choose(&mut record.settings.ports)?;
         for folder in &record.settings.resources.folders {
             if folder.container_path.starts_with('/') != (self.os == Os::Linux) {
                 let path = &folder.container_path;

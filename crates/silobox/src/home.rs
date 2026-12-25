@@ -19,6 +19,7 @@ use silobox_oci::{Descriptor, Digest, Image, Platform, Reference, Registry, Stor
 
 use crate::Failure;
 use crate::record::{Record, now};
+use crate::unzip;
 
 /// Files beside a container's directory.
 const BESIDE: [&str; 4] = ["json", "log", "log.old", "stop"];
@@ -584,6 +585,8 @@ fn open_layer(
 ) -> Result<Box<dyn Read>, Failure> {
     if media_type.ends_with("gzip") {
         Ok(Box::new(Ahead::new(MultiGzDecoder::new(blob))))
+    } else if media_type.ends_with("zstd") {
+        Ok(Box::new(Ahead::new(unzip::open(blob)?)))
     } else if media_type.ends_with("tar") {
         Ok(Box::new(blob))
     } else {

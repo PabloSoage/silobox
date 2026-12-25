@@ -5,7 +5,9 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Duration;
 
-use silobox_engine_windows::{Folder, Port, Protocol};
+use silobox_engine_windows::Folder;
+
+use crate::ports::parse_ports;
 use silobox_oci::Healthcheck;
 
 use crate::builder::Build;
@@ -235,7 +237,8 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 .resources
                 .folders
                 .push(parse_folder(reader.value()?, None)?),
-            "-p" | "--publish" => settings.ports.push(parse_port(reader.value()?)?),
+            "-p" | "--publish" => settings.ports.extend(parse_ports(reader.value()?)?),
+            "-P" | "--publish-all" => request.publishes = true,
             "--network" => {
                 settings.network = match reader.value()? {
                     "nat" => true,
@@ -460,35 +463,6 @@ pub fn parse_folder(text: &str, base: Option<&Path>) -> Result<Folder, UsageErro
     })
 }
 
-/// Reads `HOST:CONTAINER`, maybe with an address of the host before it, and with `/tcp` or `/udp` after it.
-pub fn parse_port(text: &str) -> Result<Port, UsageError> {
-    let (ports, protocol) = match text.split_once('/') {
-        None => (text, Protocol::Tcp),
-        Some((ports, "tcp")) => (ports, Protocol::Tcp),
-        Some((ports, "udp")) => (ports, Protocol::Udp),
-        Some(_) => return Err(UsageError(format!("unknown protocol: {text}"))),
-    };
-    let number = |text: &str| text.parse::<u16>().ok().filter(|&n| n != 0);
-    ports
-        .rsplit_once(':')
-        .and_then(|(host, container)| {
-            let (address, host) = match host.rsplit_once(':') {
-                Some((address, host)) => {
-                    let inside = address.strip_prefix('[').and_then(|a| a.strip_suffix(']'));
-                    (Some(inside.unwrap_or(address).parse().ok()?), host)
-                }
-                None => (None, host),
-            };
-            Some(Port {
-                address,
-                host: number(host)?,
-                container: number(container)?,
-                protocol,
-            })
-        })
-        .ok_or_else(|| UsageError(format!("not [ADDRESS:]HOST:CONTAINER: {text}")))
-}
-
 /// Reads a size such as `512m` into MB. A plain number is bytes, as in Docker.
 pub fn parse_memory(text: &str) -> Result<u64, UsageError> {
     let lower = text.to_ascii_lowercase();
@@ -590,6 +564,8 @@ pub fn parse_cards(text: &str) -> Result<Vec<u32>, UsageError> {
 
 #[cfg(test)]
 mod tests {
+    use silobox_engine_windows::Protocol;
+
     use super::*;
 
     fn args(line: &str) -> Vec<String> {
@@ -606,16 +582,6 @@ mod tests {
         assert_eq!(request.user.as_deref(), Some("me"));
         assert_eq!(request.image, "image");
         assert_eq!(request.arguments, args("cmd -p x"));
-    }
-
-    #[test]
-    fn a_port_may_have_an_address() {
-        for text in ["8080:80/tcp", "127.0.0.1:8080:80/udp", "[::1]:8080:80/tcp"] {
-            assert_eq!(parse_port(text).unwrap().to_string(), text);
-        }
-        for text in ["80", "0:80", "x:8080:80", "8080:80:"] {
-            assert!(parse_port(text).is_err(), "{text}");
-        }
     }
 
     #[test]
@@ -742,7 +708,7 @@ mod tests {
             "-i",
             "-p",
             "-x image",
-            "-p 80 image",
+            "-p 80:81:x image",
             "-p 0:80 image",
             "-p 1:70000 image",
             "-p 1:1/x image",

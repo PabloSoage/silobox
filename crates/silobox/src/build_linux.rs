@@ -5,13 +5,12 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use silobox_engine_linux::{Folder, Image, ImageKind, Layer, Program, Setup, Tag};
 use silobox_engine_windows::{catch_interrupts, interrupted};
@@ -27,6 +26,7 @@ use crate::dockerfile::{Copy, Line};
 use crate::gzip::Gzip;
 use crate::home::{Home, Made};
 use crate::linux::{PATH, shell};
+use crate::unzip;
 
 /// Where the plan of a copy believes that it puts things.
 const PLANNED: &str = r"T:\";
@@ -158,27 +158,10 @@ fn archive(path: &Path) -> Result<Option<Box<dyn Read>>, Failure> {
         let read = from.take(512).read_to_end(&mut first);
         read.is_ok() && first.get(257..262) == Some(b"ustar")
     };
-    let mut file = File::open(path)?;
-    let mut start = Vec::new();
-    (&mut file).take(6).read_to_end(&mut start)?;
-    file.seek(SeekFrom::Start(0))?;
-    let again = File::open(path)?;
-    if is_tar(&mut file) {
-        return Ok(Some(Box::new(BufReader::with_capacity(1 << 20, again))));
+    if !is_tar(&mut unzip::open(File::open(path)?)?) {
+        return Ok(None);
     }
-    file.seek(SeekFrom::Start(0))?;
-    if start.starts_with(&[0x1f, 0x8b]) && is_tar(&mut MultiGzDecoder::new(file)) {
-        let again = BufReader::with_capacity(1 << 20, again);
-        return Ok(Some(Box::new(MultiGzDecoder::new(again))));
-    }
-    let others: [&[u8]; 3] = [b"BZh", b"\xfd7zXZ\0", b"\x28\xb5\x2f\xfd"];
-    if others.iter().any(|mark| start.starts_with(mark)) {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if [".tar.", ".tbz2", ".txz"].iter().any(|t| name.contains(t)) {
-            return Err(format!("{name}: only gzip archives can be unpacked").into());
-        }
-    }
-    Ok(None)
+    Ok(Some(unzip::open(File::open(path)?)?))
 }
 
 /// Seconds since 1970, and nanoseconds, of the last change of a file.

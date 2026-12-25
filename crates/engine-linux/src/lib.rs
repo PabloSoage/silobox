@@ -440,10 +440,10 @@ pub fn run(
     let _ = JOB.set((workers.job as usize, Instant::now()));
     std::thread::spawn(bridge::run);
     for &(at, port) in &program.ports {
-        bridge::publish(at, port).map_err(|e| format!("cannot listen at {at}: {e}"))?;
+        bridge::publish(at, port).map_err(|e| cannot(at, &e))?;
     }
     for &(at, port) in &program.packets {
-        bridge::publish_packets(at, port).map_err(|e| format!("cannot listen at {at}: {e}"))?;
+        bridge::publish_packets(at, port).map_err(|e| cannot(at, &e))?;
     }
     LOW.set(low).map_err(|_| "only once per process")?;
     workers.look_after()?;
@@ -483,6 +483,19 @@ pub fn run(
         // From time to time, to see those that ended without saying.
         processes::pause_for(SUPERVISOR, Some(until));
     }
+}
+
+/// Why a port cannot be published.
+fn cannot(at: SocketAddr, error: &std::io::Error) -> String {
+    let why = match error.raw_os_error() {
+        Some(10013) => {
+            "Windows keeps it for itself, or a program wants it only for it; \
+             `netsh int ip show excludedportrange tcp` tells the first"
+        }
+        Some(10048) => "another program has it",
+        _ => return format!("cannot listen at {at}: {error}"),
+    };
+    format!("cannot listen at {at}: {why}")
 }
 
 /// The memory of the first addresses that programs may use.

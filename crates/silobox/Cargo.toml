@@ -19,6 +19,9 @@ silobox-engine-windows.workspace = true
 silobox-host.workspace = true
 silobox-oci.workspace = true
 tar = "0.4.47"
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
+bzip2 = "0.6"
 
 [lints]
 workspace = true

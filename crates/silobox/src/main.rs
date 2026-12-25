@@ -16,8 +16,10 @@ mod linux;
 mod log;
 mod manage;
 mod pcap;
+mod ports;
 mod quote;
 mod record;
+mod unzip;
 
 use std::process::ExitCode;
 
@@ -47,6 +49,7 @@ Containers:
   rm       Delete containers; -f, even if they are running
   inspect  Print everything about a container, as JSON
   stats    Print the processor and memory that containers use
+  port     Tell where the ports of a container are published: port NAME [PORT]
   capture  Save the packets of a container for Wireshark: capture -w FILE NAME;
            also those of this computer, with one of its addresses as NAME
 
@@ -103,6 +106,9 @@ with the same exit code.
                        /udp for UDP
   -p ADDRESS:HOST:CONTAINER
                        The same only on that address, such as 127.0.0.1 (Linux)
+  -p CONTAINER         Publish it on any free port; `silobox port` tells which.
+                       Ports can also be ranges: 8000-8009:80-89
+  -P                   The same for all those that the image names
   --network nat|none   Connect it through this computer (default) or not at all
   -m, --memory SIZE    The most memory it may use, such as 512m or 2g
   --cpus NUMBER        The most processors it may use, such as 1.5
@@ -254,6 +260,14 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             let names = options.names(1..=1)?;
             let (_, record) = Home::having(&names[0])?;
             print_line(&serde_json::to_string_pretty(&record)?);
+        }
+        "port" => {
+            let options = Options::parse(rest, &[], &[])?;
+            let names = options.names(1..=2)?;
+            let (_, record) = Home::having(&names[0])?;
+            for line in ports::tell(&record.settings.ports, names.get(1).map(String::as_str))? {
+                print_line(&line);
+            }
         }
         "stats" => {
             Options::parse(rest, &[], &[])?.names(0..=0)?;

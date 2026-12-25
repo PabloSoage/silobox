@@ -183,7 +183,9 @@ fn kind(from: &Path) -> Result<Os, Failure> {
     let mut tar = tar::Archive::new(file);
     for entry in tar.entries_with_seek()? {
         let entry = entry?;
-        if !entry.path_bytes().starts_with(b"blobs/sha256/") || entry.size() > LIMIT {
+        let name = entry.path_bytes();
+        let name = name.strip_prefix(b"./").unwrap_or(&name);
+        if !name.starts_with(b"blobs/sha256/") || entry.size() > LIMIT {
             continue;
         }
         let document = serde_json::from_reader::<_, Value>(BufReader::new(entry));
