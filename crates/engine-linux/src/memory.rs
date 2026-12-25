@@ -3,6 +3,7 @@
 //! It all comes from two ranges reserved at the start, where Windows gives and takes single
 //! pages: a large one, and the low addresses that programs not made to be moved want.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ops::Range;
@@ -106,6 +107,17 @@ enum Contents {
     /// Pages that may be written and run, but for Windows only one of the two at a time: so what
     /// they have is looked at before it runs. See [`Memory::turn`].
     Either,
+    /// Zeros that the program may never use. Windows counts all that it gives, used or not, so it
+    /// only gives what is used.
+    Later,
+}
+
+/// What an instruction wanted to do at an address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+    Run,
 }
 
 /// Pages of a file that are in the memory of a program.
@@ -183,6 +195,10 @@ pub struct Memory {
     /// The program has libraries of Windows inside: it has asked for `gs`, which others do not
     /// use.
     libraries: bool,
+    /// Whether there is, or was, memory left for [later](Contents::Later).
+    later: bool,
+    /// The last piece of it that was given, as asking Windows again is slower than most calls.
+    now: Cell<(u64, u64)>,
 }
 
 /// Rounds up to whole pages.
@@ -700,6 +716,29 @@ fn leave(process: HANDLE, range: &Range<u64>) -> Result<(), Errno> {
     windows(unsafe { UnmapViewOfFile2(process, view, MEM_PRESERVE_PLACEHOLDER) != 0 })
 }
 
+/// The parts of private memory that Windows has given.
+fn given(range: &Range<u64>) -> Vec<Range<u64>> {
+    let mut out: Vec<Range<u64>> = Vec::new();
+    let mut at = range.start;
+    while at < range.end {
+        let mut found = MEMORY_BASIC_INFORMATION::default();
+        let size = size_of_val(&found);
+        // SAFETY: the structure has the size it says.
+        if unsafe { VirtualQuery(at as *const c_void, &mut found, size) } == 0 {
+            break;
+        }
+        let end = (at + found.RegionSize as u64).min(range.end);
+        if found.State == MEM_COMMIT {
+            match out.last_mut() {
+                Some(last) if last.end == at => last.end = end,
+                _ => out.push(at..end),
+            }
+        }
+        at = end;
+    }
+    out
+}
+
 /// Takes memory back, but not its addresses.
 fn decommit(range: &Range<u64>) -> Result<(), Errno> {
     // SAFETY: the pages are in our ranges and the program has given them up.
@@ -736,6 +775,8 @@ impl Memory {
             cards,
             more: Vec::new(),
             libraries: false,
+            later: false,
+            now: Cell::default(),
         }
     }
 
@@ -867,6 +908,15 @@ impl Memory {
             };
             for (at, region) in self.overlapping(&range) {
                 let range = at.max(range.start)..region.end.min(range.end);
+                if region.kind == Contents::Later && region.rights != Rights::NONE {
+                    parts.extend(given(&range).into_iter().map(|range| Part::Private {
+                        from: range.start,
+                        range,
+                        used: Vec::new(),
+                        rights: region.rights,
+                    }));
+                    continue;
+                }
                 let rights = match region.kind {
                     Contents::Either => Rights::WRITE,
                     _ => region.rights,
@@ -1354,6 +1404,7 @@ impl Memory {
 
     /// Takes `range` out of the regions, cutting those that are only partly in it.
     fn cut(&mut self, range: &Range<u64>) {
+        self.now.take();
         let files: Vec<_> = self.files_in(range).map(|(part, _)| part).collect();
         for part in files {
             let Some((&start, &(end, file))) = self.files.range(..=part.start).next_back() else {
@@ -1414,6 +1465,45 @@ impl Memory {
         Ok(start)
     }
 
+    /// The same for a lot of memory that the program does not expect to use whole. Whoever calls
+    /// it has asked for its exceptions to be [watched](crate::deep), as stacks may be there too.
+    pub fn map_later(&mut self, at: Option<u64>, size: u64) -> Result<u64, Errno> {
+        // The cards of graphics use the memory without asking.
+        if self.cards {
+            return self.map(at, size, Rights::WRITE);
+        }
+        let start = self.map(at, size, Rights::NONE)?;
+        if let Some(region) = self.regions.get_mut(&start) {
+            (region.rights, region.kind) = (Rights::WRITE, Contents::Later);
+        }
+        self.later = true;
+        Ok(start)
+    }
+
+    /// Whether the process has to be [watched](crate::deep).
+    pub fn is_deep(&self) -> bool {
+        self.later || self.libraries
+    }
+
+    /// Makes sure that there is memory in `range`, if it was left for later.
+    fn use_now(&self, range: &Range<u64>) -> Result<(), Errno> {
+        /// How much is given at once.
+        const STEP: u64 = 16 << 20;
+        let (first, last) = self.now.get();
+        if first <= range.start && range.end <= last {
+            return Ok(());
+        }
+        for (start, region) in self.overlapping(range) {
+            if region.kind == Contents::Later {
+                let from = (range.start & !(STEP - 1)).max(start);
+                let end = range.end.next_multiple_of(STEP).min(region.end);
+                self.commit(&(from..end), region.rights, false)?;
+                self.now.set((from, end));
+            }
+        }
+        Ok(())
+    }
+
     /// Memory for a program, which will have files in it.
     pub fn map_for_files(&mut self, size: u64) -> Result<u64, Errno> {
         let at = self.find_in(&VIEWS, pages(size)?)?;
@@ -1431,11 +1521,16 @@ impl Memory {
         self.check(&range)?;
         for (start, region) in self.overlapping(&range).collect::<Vec<_>>() {
             let part = start.max(range.start)..region.end.min(range.end);
-            if region.kind != Contents::Nothing || region.rights == Rights::NONE {
+            let is_later = region.kind == Contents::Later;
+            if !is_later && (region.kind != Contents::Nothing || region.rights == Rights::NONE) {
                 continue;
             }
             for (piece, _) in self.pieces_in(&part) {
                 decommit(&(piece.start.max(part.start)..piece.end.min(part.end)))?;
+            }
+            if is_later {
+                self.now.take();
+                continue;
             }
             self.commit(&part, region.rights, true)?;
         }
@@ -1482,6 +1577,7 @@ impl Memory {
         let to = if region.kind == Contents::Shared {
             self.move_shared(&kept, new, how.to)?
         } else {
+            self.use_now(&kept)?;
             self.move_own(&kept, new, how.to)?
         };
         for (part, file) in files {
@@ -1490,7 +1586,7 @@ impl Memory {
         }
         if !how.leaves {
             self.unmap(range)?;
-        } else if region.kind == Contents::Nothing {
+        } else if matches!(region.kind, Contents::Nothing | Contents::Later) {
             self.renew(range)?;
         }
         Ok(to)
@@ -1607,6 +1703,9 @@ impl Memory {
         if !self.allows(address, size, false) {
             return Err(Errno::FAULT);
         }
+        if self.later {
+            self.use_now(&(address..address + size))?;
+        }
         // SAFETY: the program has it and may read it. Its other threads may change it meanwhile,
         // as on Linux; nothing here depends on it staying the same.
         Ok(unsafe { std::slice::from_raw_parts(address as *const u8, size as usize) })
@@ -1619,6 +1718,9 @@ impl Memory {
         }
         if !self.allows(address, size, true) {
             return Err(Errno::FAULT);
+        }
+        if self.later {
+            self.use_now(&(address..address + size))?;
         }
         if is_apart(address) {
             let end = pages(address + size)?;
@@ -1713,10 +1815,27 @@ impl Memory {
         if next < range.end {
             return Err(Errno::NOMEM);
         }
-        for (start, region) in found {
+        for (start, mut region) in found {
             let part = start.max(range.start)..region.end.min(range.end);
             if region.rights == rights {
                 continue;
+            }
+            if region.kind == Contents::Later {
+                if !rights.executes() {
+                    for given in given(&part) {
+                        set_rights(&given, rights, false)?;
+                    }
+                    self.cut(&part);
+                    let end = part.end;
+                    let new = Region {
+                        end,
+                        rights,
+                        ..region
+                    };
+                    self.regions.insert(part.start, new);
+                    continue;
+                }
+                region.kind = Contents::Nothing;
             }
             // The libraries of Windows change their own code. Programs of Linux that make theirs
             // have nothing in it that matters here.
@@ -1766,12 +1885,27 @@ impl Memory {
 
     /// Lets the program do what it wanted at an address, if it is in pages that Windows only lets
     /// write or run. `from` is the instruction that wanted it. Returns whether it was that.
-    pub fn turn(&mut self, address: u64, runs: bool, from: u64) -> Result<bool, Errno> {
+    pub fn turn(&mut self, address: u64, how: Access, from: u64) -> Result<bool, Errno> {
+        let runs = how == Access::Run;
         if address >= TOP {
             return Ok(false);
         }
         let page = address & !(PAGE - 1);
         let found = self.overlapping(&(page..page + PAGE)).next();
+        if let Some((_, region)) = found
+            && region.kind == Contents::Later
+        {
+            let needed = match how {
+                Access::Read => 7,
+                Access::Write => 2,
+                Access::Run => 4,
+            };
+            if region.rights.0 & needed == 0 {
+                return Ok(false);
+            }
+            self.use_now(&(page..page + PAGE))?;
+            return Ok(true);
+        }
         let Some((start, region)) = found.filter(|(_, r)| r.kind == Contents::Either) else {
             return Ok(false);
         };
@@ -1820,7 +1954,7 @@ impl Memory {
 
     /// Makes sure that there is memory in `range`, all of which is of the program. Files are
     /// always there, and with `files` they get the rights too.
-    fn commit(&mut self, range: &Range<u64>, rights: Rights, files: bool) -> Result<(), Errno> {
+    fn commit(&self, range: &Range<u64>, rights: Rights, files: bool) -> Result<(), Errno> {
         for (piece, kind) in self.pieces_in(range) {
             let part = piece.start.max(range.start)..piece.end.min(range.end);
             match kind {

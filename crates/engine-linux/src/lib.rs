@@ -74,7 +74,7 @@ pub use image::{Change, Image, Kind as ImageKind, Layer, Tag, unpack};
 pub use pack::pack;
 
 use crate::errno::Errno;
-use crate::kernel::{End, Job, Key, SUPERVISOR};
+use crate::kernel::{End, Job, Kernel, Key, SUPERVISOR};
 use crate::shared::kernel;
 
 /// What a system call answers: a number, or an error.
@@ -241,6 +241,11 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
                     // What it has is shared.
                     kernel(|_| drop(snapshot));
                     loaded.map_err(|_| "no memory for a new process")?;
+                    let process =
+                        |k: &mut Kernel| k.processes.get(&number).map(|p| p.memory.is_deep());
+                    if kernel(process) == Some(true) {
+                        processes::be_watched();
+                    }
                 }
                 let files = kernel(|k| {
                     let process = k.processes.get(&number);

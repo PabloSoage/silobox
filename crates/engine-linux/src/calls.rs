@@ -145,7 +145,18 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
     }
 }
 
+/// Whether a call to `mmap` asks for a lot of memory without expecting to use it all.
+fn is_for_later(a: &[u64; 6]) -> bool {
+    /// `PRIVATE`, `ANONYMOUS` and `NORESERVE`, among them and `SHARED`.
+    const WANTED: (u64, u64) = (0x4022, 0x4023);
+    const LEAST: u64 = 64 << 20;
+    a[1] >= LEAST && a[2] & 7 == 3 && a[3] & WANTED.1 == WANTED.0
+}
+
 fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
+    if number == 9 && is_for_later(&a) {
+        processes::be_watched();
+    }
     match number {
         60 => {
             processes::end_thread(block, a[0] as u8);
@@ -928,6 +939,9 @@ impl Call<'_> {
             let size = crate::memory::pages(size)?;
             let pages = Data::default().share(size.max(1))?;
             return self.map_pages(at, size, rights, &pages, 0);
+        }
+        if is_for_later(&a) {
+            return self.memory.map_later(at, size);
         }
         if flags & ANONYMOUS != 0 {
             return self.memory.map(at, size, rights);

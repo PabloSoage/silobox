@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Threading::{
 use crate::errno::Errno;
 use crate::folders::{Asking, settle};
 use crate::kernel::{End, Job, Kernel, Key, News, Process, SUPERVISOR, Thread};
-use crate::memory::{Memory, Snapshot};
+use crate::memory::{Access, Memory, Snapshot};
 use crate::shared::{self, SLOTS, kernel};
 use crate::signals::{CHILD, CONTINUE, Info, Next, PIPE, RAX, Signals, State};
 use crate::thread::{Block, Registers};
@@ -1477,12 +1477,16 @@ pub fn see_signals(state: &mut State) -> bool {
 /// Deals with something wrong that a thread has done, in the same way.
 pub fn fault(state: &mut State, mut info: Info) -> bool {
     if (info.signal, info.code) == (11, 1) {
-        const RUNS: i32 = 8;
-        let (at, runs) = (info.address, info.error == RUNS);
+        let how = match info.error {
+            8 => Access::Run,
+            1 => Access::Write,
+            _ => Access::Read,
+        };
+        let (at, runs) = (info.address, how == Access::Run);
         let from = state.words[crate::signals::RIP];
         let (done, there) = kernel(|k| {
             me(k, |p| {
-                let done = p.memory.turn(at, runs, from)?;
+                let done = p.memory.turn(at, how, from)?;
                 Ok::<_, Errno>((done, p.memory.is_given(at)))
             })
         })
