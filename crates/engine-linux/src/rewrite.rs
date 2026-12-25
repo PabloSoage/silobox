@@ -30,7 +30,7 @@ const AROUND: usize = 4;
 /// How many to look at before a call that is in no function that is known.
 const LOOK: usize = 12;
 /// To be changed each time that this file makes code in another way.
-const VERSION: u32 = 11;
+const VERSION: u32 = 12;
 /// The most a detour can take: a few instructions, larger when they move, and the way out.
 const DETOUR: usize = 160;
 
@@ -786,6 +786,29 @@ pub fn fixed_places(code: &[u8]) -> Vec<Range<usize>> {
     starts.filter_map(|(at, _)| one(at)).collect()
 }
 
+/// Makes the code of libraries of Windows use the page that is instead of the one that Windows
+/// [keeps](crate::memory::real). They have its address alone in an instruction, or load it in a
+/// register. Returns whether there was any.
+pub fn use_page_apart(code: &mut [u8]) -> bool {
+    const HIGH_HALF: [u8; 2] = [0xfe, 0x7f];
+    let mut found = false;
+    for at in 2..code.len().saturating_sub(4) {
+        if code[at + 3..at + 5] != HIGH_HALF {
+            continue;
+        }
+        // `[ADDRESS]`, or `mov REGISTER, ADDRESS`, which can only be the start.
+        let is_alone = code[at] == 0x25 && code[at - 1] & 0xc7 == 4;
+        let is_loaded = code[at] & 0xf8 == 0xb8 && code[at + 1..at + 3] == [0, 0];
+        if is_alone || is_loaded {
+            let address = u32::from_le_bytes([code[at + 1], code[at + 2], 0xfe, 0x7f]);
+            let real = crate::memory::real(address.into()) as u32;
+            code[at + 1..at + 5].copy_from_slice(&real.to_le_bytes());
+            found = true;
+        }
+    }
+    found
+}
+
 /// The instruction to put in the place of one of a library of Windows that loads something of the
 /// thread: a call, of the same size, that finds where to go in `gs`. Nothing has to be near it,
 /// which matters because who loads these libraries gives addresses around them without asking. In
@@ -1124,6 +1147,23 @@ mod tests {
             let sure = plan(table, BASE, None, Vec::new);
             assert!(sure.is_none_or(|p| p.sites.is_empty()), "{table:x?}");
         }
+    }
+
+    #[test]
+    fn the_page_of_windows_is_elsewhere() {
+        // test byte [0x7ffe0308], 1; call [0x7ffe1000]; mov eax, 0x7ffe0000; mov eax, 0x7ffe0001
+        let mut code = [
+            &[0xf6, 0x04, 0x25, 0x08, 0x03, 0xfe, 0x7f, 1][..],
+            &[0xff, 0x14, 0x25, 0x00, 0x10, 0xfe, 0x7f],
+            &[0xb8, 0, 0, 0xfe, 0x7f, 0xb8, 1, 0, 0xfe, 0x7f],
+        ]
+        .concat();
+        assert!(use_page_apart(&mut code));
+        assert_eq!(code[3..7], 0x6fff_0308_u32.to_le_bytes());
+        assert_eq!(code[11..15], 0x6fff_1000_u32.to_le_bytes());
+        assert_eq!(code[16..20], 0x6fff_0000_u32.to_le_bytes());
+        assert_eq!(code[21..25], 0x7ffe_0001_u32.to_le_bytes());
+        assert!(!use_page_apart(&mut code));
     }
 
     #[test]

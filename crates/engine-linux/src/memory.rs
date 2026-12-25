@@ -47,9 +47,27 @@ const FAR: [Range<u64>; 3] = [
 ];
 /// Where programs that cannot be moved go. Windows keeps a page of its own at 0x7ffe0000.
 const LOW: Range<u64> = 0x40_0000..0x7000_0000;
+/// What Windows keeps in every process: a page that tells the time and what it is, and nobody can
+/// change. Libraries of Windows look there for it, so Wine wants a page of its own there.
+const TOLD: Range<u64> = 0x7ffe_0000..0x7fff_0000;
+/// Where that is instead, the end of [`LOW`], as the code that uses it is
+/// [changed](rewrite::use_page_apart).
+const TOLD_APART: Range<u64> = 0x6fff_0000..0x7000_0000;
+
+/// Where something that a program wants in the page that Windows keeps is.
+pub fn real(address: u64) -> u64 {
+    match TOLD.contains(&address) {
+        true => address - TOLD.start + TOLD_APART.start,
+        false => address,
+    }
+}
+
 /// Where Windows puts its own at random. Programs that want an address there have it if it is free,
 /// as SQL Server does for the libraries of Windows that it has inside.
 const BETWEEN: Range<u64> = 0x8000_0000..0x0800_0000_0000;
+/// The same at the other end, where Windows has its libraries. Wine looks for room from the top
+/// down.
+const ABOVE: Range<u64> = 0x7000_0000_0000..0x7fff_ffff_0000;
 /// Where the libraries of graphics cards want addresses that are the same for the card. Windows may
 /// have put something there, so only those containers have it.
 const CARDS: Range<u64> = 0x2_0000_0000..0x42_0000_0000;
@@ -190,7 +208,7 @@ pub struct Memory {
     stack: Range<u64>,
     low: bool,
     cards: bool,
-    /// What it has of [`BETWEEN`], besides the ones for the cards.
+    /// What it has of [`BETWEEN`] and [`ABOVE`], besides the ones for the cards.
     more: Vec<Range<u64>>,
     /// The program has libraries of Windows inside: it has asked for `gs`, which others do not
     /// use.
@@ -791,7 +809,8 @@ impl Memory {
     pub fn reach(&mut self, range: &Range<u64>) {
         /// Windows only gives addresses in pieces of this size.
         const STEP: u64 = 64 << 10;
-        if range.is_empty() || range.start < BETWEEN.start || range.end > BETWEEN.end {
+        let inside = |all: &Range<u64>| all.start <= range.start && range.end <= all.end;
+        if range.is_empty() || ![BETWEEN, ABOVE].iter().any(inside) {
             return;
         }
         let range = range.start / STEP * STEP..range.end.next_multiple_of(STEP);
@@ -1330,7 +1349,8 @@ impl Memory {
     /// The same below 2 GB; `None` if Windows has not left those addresses to the program.
     pub fn find_low(&self, size: u64) -> Result<Option<u64>, Errno> {
         let size = pages(size)?;
-        self.low.then(|| self.find_in(&LOW, size)).transpose()
+        let all = LOW.start..TOLD_APART.start;
+        self.low.then(|| self.find_in(&all, size)).transpose()
     }
 
     fn find_in(&self, all: &Range<u64>, size: u64) -> Result<u64, Errno> {
@@ -1373,13 +1393,14 @@ impl Memory {
                 && memory.check(&range).is_ok()
                 && memory.overlapping(&range).next().is_none()
         };
-        if BETWEEN.contains(&code.start) {
+        let all = [BETWEEN, ABOVE];
+        if let Some(all) = all.iter().find(|r| r.contains(&code.start)) {
             // The same here, where most is of nobody yet. SQL Server puts each of its processes at
             // the start of 2 GB, so the end of them is the best.
             const STEP: usize = 1 << 20;
             let top = (code.start + 1).next_multiple_of(1 << 31).min(highest);
             let top = (top - size) & !(STEP as u64 - 1);
-            for at in (lowest.max(BETWEEN.start)..=top).rev().step_by(STEP) {
+            for at in (lowest.max(all.start)..=top).rev().step_by(STEP) {
                 self.reach(&(at..at + size));
                 if is_good(self, at) {
                     return Ok(at);
@@ -1926,6 +1947,7 @@ impl Memory {
         // changed while it can run.
         let code =
             unsafe { std::slice::from_raw_parts_mut(range.start as *mut u8, length(&range)) };
+        rewrite::use_page_apart(code);
         let plan = shared::privately(|| {
             let parts = rewrite::fixed_places(code);
             rewrite::plan(code, range.start, Some(parts), Vec::new)
@@ -2004,6 +2026,9 @@ impl Memory {
             return Ok(());
         }
         let before = code.to_vec();
+        if has_libraries(range.start) && rewrite::use_page_apart(code) {
+            self.note_changes(range);
+        }
         let parts = codes.parts(after).or_else(|| self.library_parts(range));
         let Some(plan) = shared::privately(|| {
             rewrite::plan(code, range.start, parts, || codes.functions(after))

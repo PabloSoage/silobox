@@ -20,7 +20,7 @@ silobox compose up -d
 It runs two kinds of images, side by side:
 
 - **Linux images** (x86-64), without being an administrator or turning anything on. Tried with Alpine,
-  Debian, nginx, PostgreSQL, MariaDB, Redis, Java, Python, Node.js and Go
+  Debian, nginx, PostgreSQL, MariaDB, Redis, SQL Server, Java, Python, Node.js, Go and Wine
   ([test](tests/linux.ps1)).
 - **Windows images**, for which Windows asks for an administrator and its `Containers` feature.
 

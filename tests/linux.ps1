@@ -349,13 +349,14 @@ print(seen > 25, good)
     sb unpause test-pause | Out-Null
     Test 'unpause' 'True' (Wait-For 'True' { (sb logs test-pause).Count -gt $before })
     sb rm -f test-pause | Out-Null
+    $began = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
     sb run -d -i --name test-attach alpine sh -c 'read x; echo got $x; exit 7' | Out-Null
     Test 'attach' '^got it\s*$' ('it' | & $program attach test-attach)
     Test 'exit code of attach' '^7$' $LASTEXITCODE
     Test 'start and see' '^got again\s*$' ('again' | & $program start -ai test-attach)
     sb commit --change 'CMD ["echo", "changed"]' test-attach test-changed | Out-Null
     Test 'commit with changes' '^changed$' (sb run --rm test-changed)
-    $events = sb events --since 1m --until 0s --filter container=test-attach --format '{{.Action}}'
+    $events = sb events --since $began --until 0s --filter container=test-attach --format '{{.Action}}'
     Test 'events' '^create start die start die commit$' "$events"
     sb rm test-attach | Out-Null
     sb rmi test-changed | Out-Null

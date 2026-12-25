@@ -105,7 +105,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
                 let (s, n) = clock_time(1).unwrap_or_default();
                 // Those that take a path say which one.
                 let path = match number {
-                    2 | 4 | 6 | 21 | 83 | 87 | 89 => a[0],
+                    2 | 4 | 6 | 21 | 80 | 83 | 85 | 87 | 89 => a[0],
                     257 | 262 | 263 | 267 | 269 | 332 | 437 | 439 => a[1],
                     _ => 0,
                 };
@@ -147,10 +147,16 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
 
 /// Whether a call to `mmap` asks for a lot of memory without expecting to use it all.
 fn is_for_later(a: &[u64; 6]) -> bool {
-    /// `PRIVATE`, `ANONYMOUS` and `NORESERVE`, among them and `SHARED`.
-    const WANTED: (u64, u64) = (0x4022, 0x4023);
-    const LEAST: u64 = 64 << 20;
-    a[1] >= LEAST && a[2] & 7 == 3 && a[3] & WANTED.1 == WANTED.0
+    /// `PRIVATE` and `ANONYMOUS`, among them and `SHARED`.
+    const WANTED: (u64, u64) = (0x22, 0x23);
+    const NO_RESERVE: u64 = 0x4000;
+    // So much that Linux would also give it without having it.
+    let least = if a[3] & NO_RESERVE != 0 {
+        64 << 20
+    } else {
+        1 << 30
+    };
+    a[1] >= least && a[2] & 7 == 3 && a[3] & WANTED.1 == WANTED.0
 }
 
 fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
@@ -880,8 +886,10 @@ impl Call<'_> {
         self.files.write(self.tree, descriptor, bytes, at)
     }
 
-    fn map(&mut self, a: [u64; 6]) -> Answer {
+    fn map(&mut self, mut a: [u64; 6]) -> Answer {
         const ANONYMOUS: u64 = 0x20;
+        let asked = a[0];
+        a[0] = crate::memory::real(asked);
         let at = self.map_any(a)?;
         if a[3] & ANONYMOUS == 0
             && let Ok(id) = self.files.node(a[4])
@@ -894,7 +902,9 @@ impl Call<'_> {
             let end = at + crate::memory::pages(a[1])?;
             self.memory.note_file(at..end, file);
         }
-        Ok(at)
+        // As it was asked for: SQL Server also wants the page of Windows, but with an address that
+        // was changed in its code.
+        Ok(if at == a[0] { asked } else { at })
     }
 
     fn map_any(&mut self, a: [u64; 6]) -> Answer {
@@ -1128,12 +1138,17 @@ impl Call<'_> {
     }
 
     #[allow(clippy::too_many_lines, reason = "a line or two for each call")]
-    fn serve(&mut self, number: u64, a: [u64; 6]) -> Answer {
+    fn serve(&mut self, number: u64, mut a: [u64; 6]) -> Answer {
         match number {
             0 => self.read(a[0], a[1], a[2], None),
             1 => self.write(a[0], a[1], a[2], None),
             2 => self.open(HERE, a[0], a[1], a[2]),
             257 => self.open(a[0], a[1], a[2], a[3]),
+            // creat: to write, from nothing.
+            85 => self.open(HERE, a[0], 0o1101, a[1]),
+            // splice, tee and vmsplice. This is what Linux says of files that cannot do it, and
+            // then programs copy by themselves.
+            275 | 276 | 278 => Err(Errno::INVAL),
             3 => self.files.close(self.tree, a[0]).map(|()| 0),
             // stat, fstat, lstat, newfstatat
             4 => self
@@ -1191,6 +1206,7 @@ impl Call<'_> {
             8 => self.files.seek(self.tree, a[0], a[1].cast_signed(), a[2]),
             9 => self.map(a),
             10 => {
+                a[0] = crate::memory::real(a[0]);
                 let end = a[0]
                     .checked_add(crate::memory::pages(a[1])?)
                     .ok_or(Errno::NOMEM)?;
@@ -1199,6 +1215,7 @@ impl Call<'_> {
                     .map(|()| 0)
             }
             11 => {
+                a[0] = crate::memory::real(a[0]);
                 let end = a[0]
                     .checked_add(crate::memory::pages(a[1])?)
                     .ok_or(Errno::INVAL)?;

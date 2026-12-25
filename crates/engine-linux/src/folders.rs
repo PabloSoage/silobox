@@ -1511,7 +1511,13 @@ fn plan(tree: &mut Tree, id: Id, number: u64, hurry: Hurry) -> Next {
     }
     let path = match tree.there(id) {
         Ok(path) => shared::privately(|| path.clone()),
-        Err(_) => return Next::Nothing,
+        Err(_) => {
+            // It has no name. If it gets one again, what changes then has to come here.
+            if let Some(host) = &mut tree.node_mut(id).host {
+                host.queued = false;
+            }
+            return Next::Nothing;
+        }
     };
     if tree.folders.moves(&path) {
         if hurry != Hurry::None {
@@ -1830,10 +1836,14 @@ pub fn finish() {
                 Work::Write(id, number) => Some((id, number)),
                 Work::Ask(_) | Work::See(_) => None,
             }));
-            let writing = |id: Id| k.tree.node(id).host.as_ref().is_some_and(|h| h.writing);
+            // Also what a thread has taken from the list and has not begun to write.
+            let left = |id: Id| {
+                let host = k.tree.node(id).host.as_ref();
+                host.is_some_and(|h| h.queued || h.writing)
+            };
             all.extend(
                 (0..k.tree.count())
-                    .filter(|&id| writing(id))
+                    .filter(|&id| left(id))
                     .map(|id| (id, k.tree.node(id).number)),
             );
             shared::privately(|| all.clone())

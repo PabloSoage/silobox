@@ -1494,6 +1494,20 @@ pub fn fault(state: &mut State, mut info: Info) -> bool {
         if done {
             return true;
         }
+        // Wine has the address of the page that Windows keeps in a register, to write there.
+        let page = crate::memory::real(at);
+        let is_apart = page != at
+            && kernel(|k| me(k, |p| Ok::<_, Errno>(p.memory.is_given(page)))).unwrap_or(false);
+        if is_apart {
+            let mut found = false;
+            for word in &mut state.words[..crate::signals::RIP] {
+                found |= crate::memory::real(*word) != *word;
+                *word = crate::memory::real(*word);
+            }
+            if found {
+                return true;
+            }
+        }
         // Of a program, and which page, what it did and whether there is one.
         info.error = 4 | i32::from(there) | (info.error & 1) << 1 | i32::from(runs) << 4;
         info.code += i32::from(there);
