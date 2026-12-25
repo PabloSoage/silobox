@@ -5,14 +5,17 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::bridge;
+use crate::counters::Counters;
 use crate::files::Files;
 use crate::host::Ends;
 use crate::ipc::Segments;
 use crate::locks::{Locks, Owner};
 use crate::memory::{Memory, Snapshot};
 use crate::net::Net;
+use crate::pipe::{Common, key};
 use crate::proc::Info;
 use crate::processes;
+use crate::queues::Queues;
 use crate::rewrite::Codes;
 use crate::shared::{self, SLOTS};
 use crate::signals::{self, CHILD, HANG_UP, Mask, Signals};
@@ -48,6 +51,19 @@ pub enum Key {
     Signal,
     /// The program of this process, which started with `vfork`, to be another one or to end.
     Released(u32),
+    /// Something to change in the counters with this number, or in this row of messages.
+    Counters(u32),
+    /// The same, for messages.
+    Messages(u32),
+}
+
+/// What tells others about a process, even when it is not there any more: `pidfd`.
+#[derive(Debug)]
+pub struct Handle {
+    /// Its number.
+    pub process: u32,
+    /// Whether it has ended.
+    pub ended: bool,
 }
 
 /// How a process has ended.
@@ -167,6 +183,8 @@ pub struct Process {
     pub news: Option<News>,
     /// Whether it is in the memory of its parent, after a `vfork`.
     pub borrowed: bool,
+    /// For those who want to know about it, if there is any.
+    pub handle: Option<Common<Handle>>,
 }
 
 /// A process of Windows.
@@ -193,6 +211,10 @@ pub struct Kernel {
     pub net: Net,
     /// Memory shared by number.
     pub segments: Segments,
+    /// Counters and messages by number.
+    pub counters: Counters,
+    /// Messages by name.
+    pub queues: Queues,
     /// Locks on files.
     pub locks: Locks,
     /// The processes.
@@ -378,6 +400,11 @@ impl Kernel {
         }
         let parent = process.parent;
         keys.extend([Key::Child(parent), Key::Released(number)]);
+        if let Some(handle) = &process.handle {
+            handle.borrow_mut().ended = true;
+            keys.push(key(handle));
+        }
+        keys.extend(self.counters.end(number));
         keys.extend(self.unlock(released));
         let mut orphans = Vec::new();
         for (&child, process) in &mut self.processes {

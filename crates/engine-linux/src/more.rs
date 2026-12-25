@@ -222,10 +222,58 @@ impl Call<'_> {
                 _ => Err(Errno::INVAL),
             },
             // mount, umount2, pivot_root, unshare, setns, ptrace, reboot, sethostname,
-            // setdomainname, swapon, swapoff, clock_settime, settimeofday, bpf, chroot for others
+            // setdomainname, swapon, swapoff, clock_settime, settimeofday, bpf
             165 | 166 | 155 | 272 | 308 | 101 | 169 | 170 | 171 | 167 | 168 | 227 | 164 | 321 => {
                 Err(Errno::PERM)
             }
+            // syslog, vhangup, adjtimex, acct, iopl, ioperm, create_module and its family,
+            // quotactl, kexec_load, add_key, request_key, keyctl, fanotify_init, fanotify_mark,
+            // open_by_handle_at, clock_adjtime, finit_module, kexec_file_load, userfaultfd,
+            // and to mount in the new way. Docker does not let them either.
+            103
+            | 153
+            | 159
+            | 163
+            | 172
+            | 173..=176
+            | 179
+            | 246
+            | 248..=250
+            | 300
+            | 301
+            | 304
+            | 305
+            | 313
+            | 320
+            | 323
+            | 428..=433
+            | 442 => Err(Errno::PERM),
+            // name_to_handle_at: files have none.
+            303 => Err(Errno::OPNOTSUPP),
+            // sched_rr_get_interval
+            148 => {
+                let time = Structure::default().time((0, 4_000_000));
+                self.memory.put(a[1], &time.0).map(|()| 0)
+            }
+            // sched_setattr: any that does not go before the others.
+            314 => self.memory.number(a[1]).and_then(|start| {
+                matches!(start >> 32, 0 | 3 | 5)
+                    .then_some(0)
+                    .ok_or(Errno::PERM)
+            }),
+            // sched_getattr
+            315 => {
+                let size = (a[2] as usize).min(56);
+                if size < 48 {
+                    return Some(Err(Errno::INVAL));
+                }
+                let out = Structure::default().u32(size as u32).zeros(size);
+                self.memory.put(a[1], &out.0).map(|()| 0)
+            }
+            // pkey_mprotect with no key, pkey_alloc, pkey_free
+            329 if a[3] == u64::MAX => self.serve(10, a),
+            329 | 331 => Err(Errno::INVAL),
+            330 => Err(Errno::NOSPC),
             // perf_event_open, and io_uring: programs do without
             298 => Err(Errno::ACCES),
             // rt_sigpending

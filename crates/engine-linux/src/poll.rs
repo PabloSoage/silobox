@@ -167,6 +167,18 @@ pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
                 changes: t.changes + passed,
             }
         }
+        What::Queue(queue) => {
+            waits.keys.push(key(queue));
+            queue.borrow().ready()
+        }
+        What::Process(handle) => {
+            waits.keys.push(key(handle));
+            let ended = handle.borrow().ended;
+            Ready {
+                events: if ended { IN } else { 0 },
+                changes: ended.into(),
+            }
+        }
         What::Signals(wanted) => {
             waits.keys.push(Key::Signal);
             Ready {

@@ -171,6 +171,8 @@ pub struct Tree {
     last: u64,
     /// Who makes the current call, unless it may do everything.
     pub user: Option<User>,
+    /// Where paths start for it.
+    pub root: Id,
     /// What has to be made before trying again, after `REFRESH`.
     pub wanted: Cell<Option<Id>>,
     /// What has been made for the current call.
@@ -195,6 +197,7 @@ impl Default for Tree {
             free: Vec::new(),
             last: 1,
             user: None,
+            root: ROOT,
             wanted: Cell::new(None),
             fresh: Vec::new(),
             folders: Folders::default(),
@@ -590,7 +593,12 @@ impl Tree {
     fn child(&self, directory: Id, name: &str) -> Result<Id, Errno> {
         let entries = self.entries(directory)?;
         if name == ".." {
-            return Ok(self.parent(directory));
+            let is_top = directory == self.root;
+            return Ok(if is_top {
+                directory
+            } else {
+                self.parent(directory)
+            });
         }
         self.allow(directory, RUN)?;
         entries.get(name).copied().ok_or(Errno::NOENT)
@@ -606,7 +614,11 @@ impl Tree {
         if path.is_empty() {
             return Err(Errno::NOENT);
         }
-        let mut at = if path.starts_with('/') { ROOT } else { from };
+        let mut at = if path.starts_with('/') {
+            self.root
+        } else {
+            from
+        };
         let mut left = parts(path).peekable();
         while let Some(part) = left.next() {
             let next = self.child(at, part)?;
@@ -790,10 +802,15 @@ impl Tree {
         Ok(())
     }
 
-    /// The path of a directory.
-    pub fn path(&self, mut id: Id) -> String {
+    /// The path of a directory, as whoever makes the current call sees it.
+    pub fn path(&self, id: Id) -> String {
+        self.path_under(id, self.root)
+    }
+
+    /// The path of a directory from another one that has it.
+    pub fn path_under(&self, mut id: Id, top: Id) -> String {
         let mut names = Vec::new();
-        while id != ROOT {
+        while id != ROOT && id != top {
             let parent = self.parent(id);
             let name = self
                 .entries(parent)

@@ -11,7 +11,7 @@ use windows_sys::Win32::Security::Cryptography::{
 use crate::aio::Ring;
 use crate::data::Data;
 use crate::errno::Errno;
-use crate::kernel::Key;
+use crate::kernel::{Handle, Key};
 use crate::locks::Owner;
 use crate::net::Socket;
 use crate::notify::{self, Notifier};
@@ -19,6 +19,7 @@ use crate::pipe::{Address, Common, Pipe, SIZE, common, key};
 use crate::poll::{self, Counter, List, Timer, Waits};
 use crate::proc::{Live, Text};
 use crate::processes;
+use crate::queues::Queue;
 use crate::signals::HANG_UP;
 use crate::terminal::Terminal;
 use crate::tree::{Device, Id, Kind, ROOT, Tree, now};
@@ -85,6 +86,10 @@ pub enum What {
     List(Common<List>),
     /// `inotify`.
     Notifier(Common<Notifier>),
+    /// Messages with a name: `mq_open`.
+    Queue(Common<Queue>),
+    /// A process: `pidfd_open`.
+    Process(Common<Handle>),
 }
 
 /// An open file. Copies of a descriptor share it, and with it the position.
@@ -114,6 +119,8 @@ pub struct Files {
     table: Vec<Option<Descriptor>>,
     /// The current directory.
     pub current: Id,
+    /// Where paths start for it: `chroot`.
+    pub root: Id,
     /// Permissions that new files do not get.
     pub mask: u32,
     /// What the last call has changed, for those who wait for it.
@@ -165,6 +172,7 @@ impl Files {
         Self {
             table: Vec::new(),
             current: ROOT,
+            root: ROOT,
             mask: 0o022,
             wakes: Vec::new(),
             waits: Waits::default(),
@@ -618,6 +626,7 @@ impl Files {
         Self {
             table: self.table.clone(),
             current: self.current,
+            root: self.root,
             mask: self.mask,
             wakes: Vec::new(),
             waits: Waits::default(),

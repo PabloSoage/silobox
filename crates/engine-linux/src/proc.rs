@@ -487,15 +487,15 @@ impl Kernel {
         if process.ended.is_some() {
             return;
         }
-        let current = process.files.current;
+        let (current, root) = (process.files.current, process.files.root);
         self.tree.give_live(id, process.user.effective);
         let path = process.info.path.clone();
         let program = self.tree.find(ROOT, &path, true).ok();
-        let here = self.tree.path(current);
+        let here = self.tree.path_under(current, root);
         for (name, target, to) in [
             ("exe", path, program),
             ("cwd", here, Some(current)),
-            ("root", "/".to_owned(), Some(ROOT)),
+            ("root", self.tree.path_under(root, ROOT), Some(root)),
         ] {
             let node = link(target, to.map(Live::To));
             let _ = self.tree.add_live(id, name, node);
@@ -917,6 +917,8 @@ fn name_of(what: &What) -> String {
         What::Signals(_) => "anon_inode:[signalfd]".into(),
         What::List(_) => "anon_inode:[eventpoll]".into(),
         What::Notifier(_) => "anon_inode:inotify".into(),
+        What::Queue(_) => "/dev/mqueue".into(),
+        What::Process(_) => "anon_inode:[pidfd]".into(),
         What::Node(_) | What::Text(..) => String::new(),
     }
 }

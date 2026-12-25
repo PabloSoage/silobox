@@ -22,8 +22,9 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::errno::Errno;
 use crate::folders::{Asking, settle};
-use crate::kernel::{End, Job, Kernel, Key, News, Process, SUPERVISOR, Thread};
+use crate::kernel::{End, Handle, Job, Kernel, Key, News, Process, SUPERVISOR, Thread};
 use crate::memory::{Access, Memory, Snapshot};
+use crate::pipe::common;
 use crate::shared::{self, SLOTS, kernel};
 use crate::signals::{CHILD, CONTINUE, Info, Next, PIPE, RAX, Signals, State};
 use crate::thread::{Block, Registers};
@@ -31,7 +32,7 @@ use crate::timers::Timers;
 use crate::tree::{Kind, ROOT, Tree};
 use crate::usage::{Spent, Usage};
 use crate::users::RUN;
-use crate::{Answer, elf, filters, futex, proc, rewrite, thread, usage};
+use crate::{Answer, elf, files, filters, futex, proc, rewrite, thread, usage};
 
 /// The slot of this process.
 static SLOT: AtomicUsize = AtomicUsize::new(0);
@@ -396,6 +397,7 @@ fn open(slot: usize, process: u32) -> Result<HANDLE, Errno> {
 /// Windows that was waiting, at the same addresses, and that one goes on as the child.
 pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     const SHARE_THREAD: u64 = 0x1_0000;
+    const HANDLE: u64 = 0x1000;
     const VFORK: u64 = 0x4000;
     const SHARE_MEMORY: u64 = 0x100;
     const SET_POINTER: u64 = 0x8_0000;
@@ -412,7 +414,8 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     }
     if number == 58 || flags & (VFORK | SHARE_MEMORY) == VFORK | SHARE_MEMORY {
         let pointer = (flags & SET_POINTER != 0).then_some(a[4]);
-        return Ok(lend(block, stack, pointer));
+        let handle = (flags & HANDLE != 0).then_some(a[2]);
+        return Ok(lend(block, stack, pointer, handle));
     }
     let slot = take_worker()?;
     let process = kernel(|k| k.slots[slot].process);
@@ -488,6 +491,7 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             ended: None,
             stopped: None,
             news: None,
+            handle: None,
             borrowed: false,
         });
         k.processes.insert(child, new);
@@ -505,6 +509,9 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     });
     if flags & PARENT_NUMBER != 0 {
         kernel(|k| me(k, |p| p.memory.put(a[2], &child.to_le_bytes())))?;
+    }
+    if flags & HANDLE != 0 {
+        kernel(|k| tell_handle(k, child, a[2]))?;
     }
     shared::wake(slot);
     Ok(u64::from(child))
@@ -541,7 +548,7 @@ fn take_worker() -> Result<usize, Errno> {
 
 /// `vfork`: this thread goes on as the child, in the memory of its parent, until it runs another
 /// program or ends. Nothing has to be copied.
-fn lend(block: &mut Block, stack: u64, pointer: Option<u64>) -> u64 {
+fn lend(block: &mut Block, stack: u64, pointer: Option<u64>, to: Option<u64>) -> u64 {
     let (parent, thread) = (current(), THREAD.get());
     let handle = handle();
     let place = block as *mut Block as u64;
@@ -575,10 +582,15 @@ fn lend(block: &mut Block, stack: u64, pointer: Option<u64>) -> u64 {
                 ended: None,
                 stopped: None,
                 news: None,
+                handle: None,
                 borrowed: true,
             }
         });
         k.processes.insert(child, new);
+        if let Some(to) = to {
+            // It has already been made: if there is no room for it, there is none.
+            let _ = tell_handle(k, child, to);
+        }
         child
     });
     let mut state = block.state();
@@ -601,6 +613,39 @@ fn lend(block: &mut Block, stack: u64, pointer: Option<u64>) -> u64 {
         block.set_pointer(pointer);
     }
     0
+}
+
+/// Opens a process for this one, to know when it ends: `pidfd_open`.
+fn open_process(k: &mut Kernel, number: u32, flags: u32) -> Answer {
+    let process = k.processes.get_mut(&number).ok_or(Errno::SRCH)?;
+    let ended = process.ended.is_some();
+    let handle = process.handle.get_or_insert_with(|| {
+        common(Handle {
+            process: number,
+            ended,
+        })
+    });
+    let what = files::What::Process(handle.clone());
+    let close = files::CLOSE_ON_EXEC;
+    me(k, |p| p.files.add(what, flags | files::READ_WRITE, close))
+}
+
+/// The same for a child that has just been made, with its descriptor where the program wants.
+fn tell_handle(k: &mut Kernel, child: u32, to: u64) -> Result<(), Errno> {
+    let number = open_process(k, child, 0)? as u32;
+    me(k, |p| p.memory.put(to, &number.to_le_bytes()))
+}
+
+/// The process that a descriptor is of.
+fn of_descriptor(k: &mut Kernel, number: u64) -> Result<u32, Errno> {
+    let files::What::Process(handle) = me(k, |p| p.files.what(number))? else {
+        return Err(Errno::BADF);
+    };
+    let handle = handle.borrow();
+    // Another may have its number by now.
+    let is_there = k.processes.get(&handle.process);
+    let is_there = is_there.is_some_and(|p| p.ended.is_some() == handle.ended);
+    is_there.then_some(handle.process).ok_or(Errno::SRCH)
 }
 
 /// Whether this thread runs a child in the memory of its parent.
@@ -852,7 +897,11 @@ fn resolve(
 
 /// Changes the program of this process. Returns the registers to start with.
 pub fn exec(path: &str, arguments: &[String], environment: &[String]) -> Result<Registers, Errno> {
-    settle(|k| k.retry(|k| exec_in(k, path, arguments, environment)))
+    settle(|k| {
+        let start = k.retry(|k| exec_in(k, path, arguments, environment));
+        k.tree.root = ROOT;
+        start
+    })
 }
 
 fn exec_in(
@@ -898,8 +947,9 @@ fn exec_in(
         process.signals.kill();
         return Err(Errno::NOMEM);
     };
+    let above = tree.path_under(tree.root, ROOT);
     process.info = Rc::new(proc::Info {
-        path,
+        path: above.trim_end_matches('/').to_owned() + &path,
         arguments,
         environment: environment.to_vec(),
         started: process.info.started,
@@ -930,6 +980,8 @@ pub fn set_user(k: &mut Kernel) {
     if user.is_some() || k.tree.user.is_some() {
         k.tree.user = user.cloned();
     }
+    let root = k.processes.get(&current()).map(|p| p.files.root);
+    k.tree.root = root.unwrap_or(ROOT);
 }
 
 /// `execve`.
@@ -1048,6 +1100,10 @@ fn wait_id([kind, which, to, options, usage, _]: [u64; 6]) -> Answer {
         1 => which as i32,
         2 if which == 0 => 0,
         2 => -(which as i32),
+        3 => match kernel(|k| of_descriptor(k, which)) {
+            Err(Errno::SRCH) => return Err(Errno::CHILD),
+            other => other?.cast_signed(),
+        },
         _ => return Err(Errno::INVAL),
     };
     if to != 0 {
@@ -1716,6 +1772,18 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
         110 => kernel(|k| me(k, |p| Ok(u64::from(p.parent)))),
         61 => wait_child(a[0] as i32, a[1], a[2], a[3]),
         247 => wait_id(a),
+        434 => {
+            const CAN: u64 = files::NO_WAIT as u64;
+            if a[0] as i32 <= 0 || a[1] & !CAN != 0 {
+                return Some(Err(Errno::INVAL));
+            }
+            kernel(|k| open_process(k, a[0] as u32, a[1] as u32))
+        }
+        // pidfd_send_signal
+        424 => {
+            let process = kernel(|k| of_descriptor(k, a[0]));
+            process.and_then(|p| kill(p.cast_signed(), a[1]))
+        }
         62 => kill(a[0] as i32, a[1]),
         200 => kill_thread(a[0] as u32, a[1]),
         129 => queue(a[0] as u32, None, a[1], a[2]),

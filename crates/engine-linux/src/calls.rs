@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
+use crate::counters::Counters;
 use crate::data::{Data, Pages};
 use crate::errno::Errno;
 use crate::files::{self, CLOSE_ON_EXEC, Files, HERE, What, random};
@@ -20,12 +21,13 @@ use crate::net::Net;
 use crate::pipe::{Pipe, common};
 use crate::poll::{List, Timer};
 use crate::processes::{self, me};
+use crate::queues::Queues;
 use crate::rewrite::Codes;
 use crate::shared::kernel;
 use crate::signals::{Mask, Signals};
 use crate::terminal;
 use crate::thread::Block;
-use crate::tree::{Device, Id, Kind, Node, Tree, now};
+use crate::tree::{Device, Id, Kind, Node, ROOT, Tree, now};
 use crate::usage::Usage;
 use crate::users::{RUN, User, WRITE};
 use crate::{Answer, gpu, notify, signals};
@@ -206,6 +208,14 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                     let time = Duration::from_millis(u64::from(a[3] as u32));
                     (Some(Instant::now() + time), Ok(0))
                 }
+                220 if a[3] != 0 => (Some(Instant::now() + time_at(a[3])?), Err(Errno::AGAIN)),
+                // Until a time of the clock.
+                242 | 243 if a[4] != 0 => {
+                    let (seconds, rest) = clock_time(0)?;
+                    let passed = Duration::new(seconds.cast_unsigned(), rest);
+                    let left = time_at(a[4])?.saturating_sub(passed);
+                    (Some(Instant::now() + left), Err(Errno::TIMEDOUT))
+                }
                 271 if a[2] != 0 => (Some(Instant::now() + time_at(a[2])?), Ok(0)),
                 441 if a[3] != 0 => (Some(Instant::now() + time_at(a[3])?), Ok(0)),
                 208 | 333 if a[4] != 0 => (Some(Instant::now() + time_at(a[4])?), Ok(0)),
@@ -241,6 +251,8 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                     tree: &mut k.tree,
                     net: &mut k.net,
                     segments: &mut k.segments,
+                    counters: &mut k.counters,
+                    queues: &mut k.queues,
                     codes: &mut k.codes,
                     signals: &mut process.signals,
                     mask: &mut thread.mask,
@@ -267,7 +279,9 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             };
             let call = |k: &mut Kernel, keep: bool| {
                 processes::set_user(k);
-                k.retry(|k| call(k, keep))
+                let answer = k.retry(|k| call(k, keep));
+                k.tree.root = ROOT;
+                answer
             };
             let mut answer = processes::wait(until, late, |k| call(k, true));
             if answer == Ok(0) && matches!(number, 23 | 270) {
@@ -557,6 +571,10 @@ pub struct Call<'a> {
     pub net: &'a mut Net,
     /// Memory shared by number.
     pub segments: &'a mut Segments,
+    /// Counters and messages by number.
+    pub counters: &'a mut Counters,
+    /// Messages by name.
+    pub queues: &'a mut Queues,
     codes: &'a mut Codes,
     /// What it does with signals.
     pub signals: &'a mut Signals,
@@ -1138,7 +1156,7 @@ impl Call<'_> {
     }
 
     #[allow(clippy::too_many_lines, reason = "a line or two for each call")]
-    fn serve(&mut self, number: u64, mut a: [u64; 6]) -> Answer {
+    pub fn serve(&mut self, number: u64, mut a: [u64; 6]) -> Answer {
         match number {
             0 => self.read(a[0], a[1], a[2], None),
             1 => self.write(a[0], a[1], a[2], None),
@@ -1365,6 +1383,16 @@ impl Call<'_> {
                 self.put(a[0], path.as_bytes())?;
                 Ok(path.len() as u64)
             }
+            // chroot
+            161 => {
+                let id = self.find(HERE, a[0], true)?;
+                self.tree.entries(id)?;
+                if self.user.effective.0 != 0 {
+                    return Err(Errno::PERM);
+                }
+                self.files.root = id;
+                Ok(0)
+            }
             80 | 81 => {
                 let id = match number {
                     80 => self.find(HERE, a[0], true)?,
@@ -1470,6 +1498,18 @@ impl Call<'_> {
                 self.put(a[1], &out)?;
                 Ok(out.len() as u64)
             }
+            // The old getdents: as long as the new one, with the type at the end of each.
+            78 => {
+                let mut out = self.files.list(self.tree, a[0], a[2] as u32 as usize)?;
+                let mut at = 0;
+                while at < out.len() {
+                    let end = at + usize::from(u16::from_le_bytes([out[at + 16], out[at + 17]]));
+                    out[at + 18..end].rotate_left(1);
+                    at = end;
+                }
+                self.put(a[1], &out)?;
+                Ok(out.len() as u64)
+            }
             // utimensat
             280 => {
                 let id = if a[1] == 0 {
@@ -1493,6 +1533,8 @@ impl Call<'_> {
                     .or_else(|| self.users(number, a))
                     .or_else(|| self.more(number, a))
                     .or_else(|| self.ipc(number, a))
+                    .or_else(|| self.count(number, a))
+                    .or_else(|| self.queues(number, a))
                     .or_else(|| self.aio(number, a));
                 found.unwrap_or(Err(Errno::NOSYS))
             }
