@@ -26,7 +26,7 @@ It runs two kinds of images, side by side:
 
 - **Images**: `pull`, `push`, `tag`, `images`, `history`, `rmi`, with downloads that resume; `login` for private
   registries, with the password kept by Windows; `save` and `load` for files that Docker reads too.
-- **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `ps`,
+- **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `create`, `ps`,
   `logs`, `exec`, `cp`, `stop`, `kill`, `start`, `restart`, `rename`, `wait`, `rm`, `inspect`, `stats`;
   restart policies, health checks, memory and CPU limits, labels. In Linux ones also `top`, `diff`, `export`,
   `commit` and `--tmpfs`. `inspect` gives the JSON that Docker does, and `--format` takes the same templates.

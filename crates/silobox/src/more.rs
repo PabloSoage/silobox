@@ -51,7 +51,7 @@ impl Home {
     }
 
     /// A pack with what a container has changed, if it has changed anything.
-    fn changes(&self, record: &Record, folder: &Temporary) -> Result<Option<PathBuf>, Failure> {
+    pub fn changes(&self, record: &Record, folder: &Temporary) -> Result<Option<PathBuf>, Failure> {
         let path = self.container(&record.id);
         if !is_attended(&path) {
             return Ok(linux::changes(&path).0);
@@ -78,13 +78,18 @@ impl Home {
         Ok(())
     }
 
+    /// The files of a container, to look at them.
+    pub fn files(&self, record: &Record, folder: &Temporary) -> Result<Image, Failure> {
+        let mut layers: Vec<_> = self.changes(record, folder)?.into_iter().collect();
+        layers.extend_from_slice(&record.layers);
+        Ok(Image::open(&layers)?)
+    }
+
     /// Writes all the files of a container as a tar.
     pub fn export(&self, record: &Record, to: Option<&str>) -> Result<(), Failure> {
         self.only_linux("export")?;
         let folder = Temporary::new(self)?;
-        let mut layers: Vec<_> = self.changes(record, &folder)?.into_iter().collect();
-        layers.extend_from_slice(&record.layers);
-        let image = Image::open(&layers)?;
+        let image = self.files(record, &folder)?;
         let out: Box<dyn Write> = match to {
             Some(path) => Box::new(File::create(path).map_err(|e| format!("{path}: {e}"))?),
             None => Box::new(crate::attach::raw(false)?),

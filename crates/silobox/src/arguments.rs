@@ -330,9 +330,6 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
     if request.settings.group.is_none() && !request.settings.aliases.is_empty() {
         return Err(UsageError("--network-alias needs --network NAME".into()));
     }
-    if !behind && request.settings.restart != Restart::No {
-        return Err(UsageError("--restart needs -d".into()));
-    }
     if behind && delete && request.settings.restart != Restart::No {
         return Err(UsageError("--restart does not go with --rm".into()));
     }
@@ -857,7 +854,6 @@ mod tests {
             "--network a --network none image",
             "--mount type=x,target=/a image",
             "--mount type=bind,target=/a image",
-            "--restart always image",
             "-d --rm --restart always image",
             "--name a/b image",
             "--add-host a:b image",

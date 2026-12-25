@@ -38,6 +38,19 @@ try {
     Test 'interfaces' 'eth0.*172\.30\.0\.' (sb run --rm alpine ip addr)
     Test 'ping' ' 0% packet loss' (sb run --rm alpine sh -c 'ping -c 1 -W 2 $(hostname)')
     Test 'host name' '^me 172\.30\.0\.\d+\s+me$' (sb run --rm --hostname me alpine sh -c 'echo $(hostname) $(grep me /etc/hosts | tail -n 1)')
+    # Files of one that does not run.
+    sb create --name test-made alpine cat /in/a /etc/b | Out-Null
+    New-Item -ItemType Directory "$folder\in" | Out-Null
+    'one' | Set-Content -NoNewline "$folder\in\a"
+    sb cp "$folder\in" test-made:/ | Out-Null
+    sb cp "$folder\in\a" test-made:/etc/b | Out-Null
+    sb start test-made | Out-Null
+    sb wait test-made | Out-Null
+    Test 'cp before starting' '^oneone$' (sb logs test-made)
+    sb cp test-made:/etc/b "$folder\back" | Out-Null
+    sb cp test-made:/in/. "$folder\back-in" | Out-Null
+    Test 'cp after ending' '^one one$' "$(Get-Content "$folder\back") $(Get-Content "$folder\back-in\a")"
+    sb rm test-made | Out-Null
     # What Docker calls the same.
     $run = '-dit', '--name', 'test-many', '-l', 'kind=test', '-p', '127.0.0.1:0:80', '--tmpfs', '/srv', '--network', 'test-net'
     sb run @run alpine sh | Out-Null

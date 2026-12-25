@@ -47,6 +47,7 @@ Usage: silobox <command>
 
 Containers:
   run      Run a command in a new container
+  create   Make a container without starting it, with the options of run
   ps       List running containers; -a, all; -q, only identifiers; --filter
            name=TEXT, only those whose name has it, status=running or
            label=NAME[=VALUE];
@@ -65,8 +66,8 @@ Containers:
   rm       Delete containers; -f, even if they are running; -v, also their
            volumes without a name
   rename   Give a container another name: rename NAME NEW
-  cp       Copy files: cp NAME:PATH HERE, or cp HERE NAME:PATH; - is a tar. The
-           container has to be running and to have tar
+  cp       Copy files: cp NAME:PATH HERE, or cp HERE NAME:PATH; - is a tar.
+           Those of Windows images have to be running
   inspect  Print everything about containers or images, as the JSON of Docker;
            -f '{{.State.Status}}', only that
   top      List the programs that run in a container (Linux)
@@ -92,6 +93,7 @@ Images and volumes:
   history  Print how an image was made; --no-trunc, with whole lines
   rmi      Delete images; their files go with the next prune
   volume   ls, create NAME, or rm NAME...
+  network  ls, create NAME, or rm NAME...: those of --network NAME
   prune    Delete the files that no image or container uses, and the network if
            there are no containers; --containers, first those that have ended
 
@@ -230,7 +232,7 @@ fn main() -> ExitCode {
 fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
     match command {
         // As Docker calls them too.
-        "container" | "image" => {
+        "container" | "image" | "system" => {
             let Some((what, rest)) = rest.split_first() else {
                 return Err(UsageError(format!("{command} needs a command")).into());
             };
@@ -238,20 +240,43 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 ("container", "ls" | "list") => "ps",
                 ("image", "ls" | "list") => "images",
                 ("image", "rm") => "rmi",
+                ("image", "prune") => "prune",
+                ("system", "info" | "df") => "info",
+                ("container", "prune") => {
+                    Options::parse(rest, &["-f", "--force"], &[])?.names(0..=0)?;
+                    for home in Home::all()? {
+                        home.remove_ended()?;
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+                ("system", "prune") => {
+                    return dispatch("prune", &[&["--containers".into()], rest].concat());
+                }
                 ("container", "run" | "exec" | "logs" | "stop" | "restart" | "start" | "wait")
                 | ("container", "rm" | "inspect" | "port" | "stats" | "kill" | "rename" | "cp")
-                | ("container", "top" | "diff" | "export" | "commit")
+                | ("container", "create" | "top" | "diff" | "export" | "commit")
                 | ("image", "pull" | "push" | "tag" | "save" | "load" | "build")
                 | ("image", "inspect" | "history") => what,
                 _ => return Err(UsageError(format!("unknown command: {command} {what}")).into()),
             };
             return dispatch(what, rest);
         }
+        "create" => {
+            let run = parse_run(rest)?;
+            if run.behind {
+                return Err(UsageError("create has no -d".into()).into());
+            }
+            let home = Home::for_image(&run.request.image.parse()?, run.os)?;
+            print_line(&home.create(&run.request)?);
+        }
         "run" => {
             let run = parse_run(rest)?;
             let reference = run.request.image.parse()?;
             let home = Home::for_image(&reference, run.os)?;
             if !run.behind {
+                if run.request.settings.restart != record::Restart::No {
+                    return Err(UsageError("--restart needs -d".into()).into());
+                }
                 return home.run(&run.request);
             }
             print_line(&home.run_behind(&run.request)?);
@@ -566,8 +591,38 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 }
             }
         }
+        "network" => {
+            let options = Options::parse(rest, &[], &["-d", "--driver"])?;
+            let mut used = std::collections::BTreeSet::new();
+            for home in Home::all()? {
+                for record in home.records()? {
+                    let group = record.settings.group.unwrap_or_default();
+                    used.extend(group.strip_prefix(container::NETWORK).map(String::from));
+                }
+            }
+            match options.names(1..=usize::MAX)? {
+                [list] if list == "ls" => {
+                    for name in ["nat", "none"].map(String::from).iter().chain(&used) {
+                        print_line(name);
+                    }
+                }
+                // There is nothing to make: it is there while a container has its name.
+                [create, name] if create == "create" && home::is_name(name) => print_line(name),
+                [remove, names @ ..] if remove == "rm" && !names.is_empty() => {
+                    each(names, |name| match used.contains(name) {
+                        true => Err(format!("{name} is of some container").into()),
+                        false => Ok(()),
+                    })?;
+                }
+                _ => {
+                    let why = "network needs ls, or create or rm and names";
+                    return Err(UsageError(why.into()).into());
+                }
+            }
+        }
         "prune" => {
-            let options = Options::parse(rest, &["--containers"], &[])?;
+            // It never asks.
+            let options = Options::parse(rest, &["--containers", "-f", "--force"], &[])?;
             options.names(0..=0)?;
             let mut freed = 0;
             for home in Home::all()? {

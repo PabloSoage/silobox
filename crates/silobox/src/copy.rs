@@ -1,21 +1,31 @@
-//! `cp`: files from this computer to a container and back. The `tar` of the container does its
-//! half.
+//! `cp`: files from this computer to a container and back. If the container is running, its `tar`
+//! does its half, as only its programs see its volumes. If not, or if it has none, the files are
+//! looked for in its layers.
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+
+use silobox_engine_linux::{Image, ImageKind, Layer};
 
 use crate::Failure;
 use crate::arguments::UsageError;
+use crate::attach::raw;
+use crate::build_linux::Temporary;
 use crate::container::new_id;
-use crate::home::{Home, Os};
+use crate::home::{Home, Os, lock_container};
+use crate::linux;
+use crate::record::Record;
 
 /// A path in a container.
 struct Inside {
-    id: String,
+    home: Home,
+    record: Record,
     os: Os,
     path: String,
+    /// Whether what follows can be done by the programs of the container.
+    runs: bool,
 }
 
 /// Splits `NAME:PATH`. A letter alone is a disk of this computer.
@@ -38,7 +48,8 @@ fn place(path: &str, separators: &[char]) -> (String, String) {
 impl Inside {
     fn new(name: &str, path: &str) -> Result<Self, Failure> {
         let (home, record) = Home::having(name)?;
-        if !home.is_running(&record) {
+        let runs = home.is_running(&record);
+        if !runs && home.os() == Os::Windows {
             return Err(format!("{name} is not running, and files are copied by it").into());
         }
         let path = match home.os() {
@@ -46,11 +57,30 @@ impl Inside {
             Os::Linux => format!("/{}", path.trim_start_matches('/')),
             Os::Windows => path.into(),
         };
-        Ok(Self {
-            id: record.id,
+        let mut inside = Self {
             os: home.os(),
+            runs,
+            home,
+            record,
             path,
-        })
+        };
+        // Some images have nothing but their program.
+        inside.runs = runs && inside.has_tar()?;
+        Ok(inside)
+    }
+
+    fn has_tar(&self) -> Result<bool, Failure> {
+        let mut exec = match self.os {
+            Os::Linux => self.exec(&["tar", "--help"])?,
+            Os::Windows => return Ok(true),
+        };
+        exec.stdin(Stdio::null()).stdout(Stdio::null());
+        Ok(exec.stderr(Stdio::null()).status()?.success())
+    }
+
+    /// Its files, for when its programs cannot be asked.
+    fn files(&self, folder: &Temporary) -> Result<Image, Failure> {
+        self.home.files(&self.record, folder)
     }
 
     fn separators(&self) -> &'static [char] {
@@ -69,11 +99,17 @@ impl Inside {
             Os::Windows => "ContainerAdministrator",
         };
         exec.args(["-u", user]);
-        exec.arg(&self.id).args(command);
+        exec.arg(&self.record.id).args(command);
         Ok(exec)
     }
 
     fn is_directory(&self) -> Result<bool, Failure> {
+        if !self.runs {
+            let folder = Temporary::new(&self.home)?;
+            let image = self.files(&folder)?;
+            let real = image.find(&self.path).and_then(|at| image.at(&at));
+            return Ok(matches!(real, Some((ImageKind::Directory, _))));
+        }
         let line = format!("if exist \"{}\\\" (exit 0) else (exit 1)", self.path);
         let mut exec = match self.os {
             Os::Linux => self.exec(&["test", "-d", &self.path])?,
@@ -87,7 +123,6 @@ impl Inside {
 fn check(status: ExitStatus) -> Result<(), Failure> {
     match status.code() {
         Some(0) => Ok(()),
-        Some(125..=127) => Err("the container has no tar, and files are copied with it".into()),
         _ => Err("the tar of the container failed".into()),
     }
 }
@@ -107,6 +142,12 @@ fn put(from: &str, to: &Inside) -> Result<(), Failure> {
         if !is_directory {
             return Err(format!("{}: not a directory of the container", to.path).into());
         }
+        if !to.runs {
+            return add(to, &to.path, |out| {
+                io::copy(&mut io::stdin(), out)?;
+                Ok(())
+            });
+        }
         let status = to.exec(&["tar", "-xf", "-", "-C", &to.path])?.status()?;
         return check(status);
     }
@@ -122,19 +163,51 @@ fn put(from: &str, to: &Inside) -> Result<(), Failure> {
     } else {
         place(&to.path, to.separators())
     };
+    let send = |out: &mut dyn Write| send(out, Path::new(from), &name, what.is_dir());
+    if !to.runs {
+        return add(to, &directory, send);
+    }
     let mut tar = to
         .exec(&["tar", "-xf", "-", "-C", &directory])?
         .stdin(Stdio::piped())
         .spawn()?;
-    let sent = send(&mut tar, Path::new(from), &name, what.is_dir());
+    let mut input = tar.stdin.take().ok_or("no way to write")?;
+    let sent = send(&mut input);
+    drop(input);
     let status = tar.wait()?;
     // If it ended before time, that is the reason, and not that nobody was reading.
     check(status)?;
     sent
 }
 
-fn send(tar: &mut Child, from: &Path, name: &str, is_directory: bool) -> Result<(), Failure> {
-    let input = tar.stdin.take().ok_or("no way to write")?;
+/// Puts a tar in the files of a container that does not run.
+fn add(
+    to: &Inside,
+    directory: &str,
+    write: impl FnOnce(&mut dyn Write) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let path = to.home.container(&to.record.id);
+    let name = to.record.title();
+    let _lock = lock_container(&path)
+        .map_err(|_| format!("{name} has no tar, and cannot be changed while it runs"))?;
+    let folder = Temporary::new(&to.home)?;
+    let tar = folder.0.join("tar");
+    let mut out = File::create(&tar)?;
+    write(&mut out)?;
+    let (last, next) = linux::changes(&path);
+    fs::create_dir_all(&path)?;
+    let mut layers: Vec<_> = last.iter().cloned().collect();
+    layers.extend_from_slice(&to.record.layers);
+    let mut layer = Layer::new(Image::open(&layers)?, &folder.0.join("layer"))?;
+    if let Some(last) = &last {
+        layer.repeat(last)?;
+    }
+    layer.archive(directory, Some((0, 0)), File::open(&tar)?)?;
+    layer.finish()?;
+    Ok(fs::rename(folder.0.join("layer"), next)?)
+}
+
+fn send(input: &mut dyn Write, from: &Path, name: &str, is_directory: bool) -> Result<(), Failure> {
     let mut archive = tar::Builder::new(io::BufWriter::with_capacity(256 << 10, input));
     archive.follow_symlinks(false);
     if is_directory {
@@ -148,10 +221,12 @@ fn send(tar: &mut Child, from: &Path, name: &str, is_directory: bool) -> Result<
 
 fn take(from: &Inside, to: &str) -> Result<(), Failure> {
     let (directory, name) = place(&from.path, from.separators());
-    let mut tar = from.exec(&["tar", "-cf", "-", "-C", &directory, &name])?;
-    tar.stdin(Stdio::null());
     if to == "-" {
-        return check(tar.status()?);
+        if !from.runs {
+            return read(from, &name, raw(false)?);
+        }
+        let mut tar = from.exec(&["tar", "-cf", "-", "-C", &directory, &name])?;
+        return check(tar.stdin(Stdio::null()).status()?);
     }
     let to = Path::new(to);
     let target = if to.is_dir() && name != "." {
@@ -165,9 +240,19 @@ fn take(from: &Inside, to: &str) -> Result<(), Failure> {
     // Put together beside its place, so that nothing is left half done there.
     let partial = above.join(format!(".silobox-{}", new_id()));
     fs::create_dir(&partial)?;
-    let mut tar = tar.stdout(Stdio::piped()).spawn()?;
-    let received = receive(&mut tar, &partial);
-    let result = check(tar.wait()?).and(received).and_then(|()| {
+    let received = || -> Result<(), Failure> {
+        if !from.runs {
+            let folder = Temporary::new(&from.home)?;
+            let all = folder.0.join("tar");
+            read(from, &name, File::create(&all)?)?;
+            return receive(File::open(&all)?, &partial);
+        }
+        let mut tar = from.exec(&["tar", "-cf", "-", "-C", &directory, &name])?;
+        let mut tar = tar.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+        let received = receive(tar.stdout.take().ok_or("no way to read")?, &partial);
+        check(tar.wait()?).and(received)
+    };
+    let result = received().and_then(|()| {
         let whole = if name == "." {
             partial.clone()
         } else {
@@ -179,8 +264,25 @@ fn take(from: &Inside, to: &str) -> Result<(), Failure> {
     result
 }
 
-fn receive(tar: &mut Child, to: &Path) -> Result<(), Failure> {
-    let output = tar.stdout.take().ok_or("no way to read")?;
+/// Writes a tar with something of a container, without asking its programs.
+fn read(from: &Inside, name: &str, to: File) -> Result<(), Failure> {
+    let folder = Temporary::new(&from.home)?;
+    let image = from.files(&folder)?;
+    // Only a link at the end is copied as it is.
+    let mut clean = from.path.as_str();
+    while let Some(rest) = clean.strip_suffix('/').or(clean.strip_suffix("/.")) {
+        clean = rest;
+    }
+    let (above, last) = clean.rsplit_once('/').unwrap_or_default();
+    let real = image.find(above).map(|above| format!("{above}/{last}"));
+    let real = real.as_deref().map(|r| r.trim_matches('/'));
+    let real = real.filter(|r| r.is_empty() || image.at(r).is_some());
+    let real = real.ok_or_else(|| format!("{}: not in the container", from.path))?;
+    let name = if name == "." { "" } else { name };
+    Ok(image.write_part(real, name, io::BufWriter::with_capacity(1 << 20, to))?)
+}
+
+fn receive(output: impl Read, to: &Path) -> Result<(), Failure> {
     let mut archive = tar::Archive::new(io::BufReader::with_capacity(256 << 10, output));
     for entry in archive.entries()? {
         let mut entry = entry?;

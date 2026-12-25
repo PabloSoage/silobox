@@ -479,6 +479,7 @@ pub fn status(record: &Record, attended: bool, now: u64) -> String {
             state.exit_code.unwrap_or_default(),
             since(state.finished)
         ),
+        Status::Created => "created".into(),
         // Windows stops a container when its silobox goes, whatever it was doing.
         _ => "cut off".into(),
     }

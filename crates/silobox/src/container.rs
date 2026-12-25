@@ -162,6 +162,18 @@ impl Home {
         Ok(record.id)
     }
 
+    /// Makes a container without starting it, and returns its identifier.
+    pub fn create(&self, request: &Request) -> Result<String, Failure> {
+        let _using = self.using()?;
+        if self.os == Os::Windows && (request.interactive || request.terminal) {
+            return Err("in Windows images, create does not go with -i or -t".into());
+        }
+        let mut record = self.prepare(request)?;
+        record.keep = true;
+        self.register(&record)?;
+        Ok(record.id)
+    }
+
     /// Starts again a container that has ended.
     pub fn start(&self, record: &Record) -> Result<(), Failure> {
         let path = self.container(&record.id);

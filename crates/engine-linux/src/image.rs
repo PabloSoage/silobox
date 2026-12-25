@@ -148,10 +148,28 @@ impl Image {
 
     /// Writes all that there is as a tar.
     pub fn write_tar(&self, to: impl Write) -> std::io::Result<()> {
+        self.write_part("", "", to)
+    }
+
+    /// The same with only what there is at a path, called `name` in the tar. Without one, only
+    /// what is inside.
+    pub fn write_part(&self, path: &str, name: &str, to: impl Write) -> std::io::Result<()> {
         let mut tar = tar::Builder::new(to);
-        for (path, item) in &self.below {
+        for (at, item) in &self.below {
+            let rest = match path {
+                "" => at,
+                _ => match at.strip_prefix(path) {
+                    Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
+                    _ => continue,
+                },
+            };
+            let place = format!("{name}{rest}");
+            let place = place.trim_start_matches('/');
+            if place.is_empty() {
+                continue;
+            }
             let mut item = item.clone();
-            item.path.clone_from(path);
+            item.path = place.into();
             write_item(&mut tar, &item, |at, size| {
                 let pack = self.packs.get((at >> LAYER) as usize);
                 let pack = pack.ok_or(std::io::ErrorKind::NotFound)?;
@@ -228,6 +246,18 @@ impl Layer {
             image,
             writer: Writer::new(File::create(path)?)?,
         })
+    }
+
+    /// Has all that a pack does to the image, that already counts with it.
+    pub fn repeat(&mut self, pack: &Path) -> std::io::Result<()> {
+        let mut file = File::open(pack)?;
+        for mut item in pack::read_list(&mut file)? {
+            if let Piece::File(at, size) = &mut item.what {
+                *at = self.writer.contents(&mut part(&file, *at, *size)?, *size)?;
+            }
+            self.writer.add(item);
+        }
+        Ok(())
     }
 
     fn add(&mut self, path: String, tag: Tag, what: Piece) {
