@@ -108,9 +108,11 @@ many milliseconds each step takes.
 
 ## Speed
 
-Programs run on the kernel and the CPU of the computer, with nothing in between. Starting Nano Server,
+Programs run on the kernel and the CPU of the computer, with nothing in between. On a Ryzen 9
+9950X3D, `silobox run --rm alpine true` gives the prompt back in 0.07 s, with network (median of 40), and Redis
+answers 220,000 `SET` a second to `redis-benchmark` in its container. Starting Nano Server,
 running `cmd /c exit 0` and getting the prompt back takes 0.6 s without network and 0.7 s with it
-(medians of 5 on a Ryzen 9 9950X3D). The first start of an image also unpacks it, which for Server Core
+(medians of 5). The first start of an image also unpacks it, which for Server Core
 (2.4 GB to download) takes about two minutes.
 
 ## Safety
