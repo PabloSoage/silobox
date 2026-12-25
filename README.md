@@ -29,8 +29,9 @@ It runs two kinds of images, side by side:
 - **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `create`, `ps`,
   `logs`, `exec`, `cp`, `stop`, `kill`, `start`, `restart`, `rename`, `wait`, `rm`, `inspect`, `stats`;
   restart policies, health checks, memory and CPU limits, labels, and `events` to follow what happens to them.
-  `attach` sees what one in the background writes. In Linux ones it also writes to it, and there are `pause`,
-  `top`, `diff`, `export`, `import`, `commit` and `--tmpfs`. `inspect` gives the JSON that Docker does, and `--format` takes the same templates.
+  `attach` sees what one in the background writes. `top`, `diff` and `commit`
+  look inside and keep the result; with Windows images, the last two once it has ended. In Linux ones `attach` also
+  writes, and there are `pause`, `export`, `import` and `--tmpfs`. `inspect` gives the JSON that Docker does, and `--format` takes the same templates.
 - **Network**: published ports, TCP and UDP, also ranges and any free one (`-P`, `port`), or no network at all.
   Containers run with the same `--network NAME` find each other by theirs.
   In Linux containers `ping` works too.
