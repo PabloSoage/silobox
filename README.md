@@ -27,8 +27,8 @@ It runs two kinds of images, side by side:
 - **Images**: `pull`, `push`, `tag`, `images`, `rmi`, with downloads that resume; `login` for private
   registries, with the password kept by Windows; `save` and `load` for files that Docker reads too.
 - **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `ps`,
-  `logs`, `exec`, `stop`, `start`, `restart`, `wait`, `rm`, `inspect`, `stats`; restart policies,
-  health checks, memory and CPU limits.
+  `logs`, `exec`, `cp`, `stop`, `kill`, `start`, `restart`, `rename`, `wait`, `rm`, `inspect`, `stats`;
+  restart policies, health checks, memory and CPU limits.
 - **Network**: published ports, TCP and UDP, also ranges and any free one (`-P`, `port`), or no network at all.
   In Linux containers `ping` works too.
 - **Packets**: `capture` saves the ones of a container, or the IPv4 ones of the computer, in a file for Wireshark,

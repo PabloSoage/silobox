@@ -13,7 +13,7 @@ use crate::Failure;
 use crate::attach::{Output, attend, raw};
 use crate::container::exit_code;
 use crate::control;
-use crate::home::{Home, Os, is_attended, lock_container, registry};
+use crate::home::{Home, Os, is_attended, is_name, lock_container, registry};
 use crate::linux;
 use crate::log;
 use crate::quote;
@@ -63,7 +63,9 @@ impl Home {
 
     /// Lists the containers of a group.
     pub fn ps_of(&self, group: Option<&str>) -> Result<(), Failure> {
-        Self::list(std::slice::from_ref(self), true, false, group)
+        Self::list(std::slice::from_ref(self), true, false, |record, _| {
+            group.is_none() || record.settings.group.as_deref() == group
+        })
     }
 
     /// Lists the containers of these homes: the running ones, or `all`.
@@ -71,7 +73,7 @@ impl Home {
         homes: &[Self],
         all: bool,
         quiet: bool,
-        group: Option<&str>,
+        wanted: impl Fn(&Record, Status) -> bool,
     ) -> Result<(), Failure> {
         let mut rows =
             vec![["CONTAINER", "IMAGE", "COMMAND", "STATUS", "PORTS", "NAME"].map(String::from)];
@@ -81,10 +83,15 @@ impl Home {
         }
         records.sort_by_key(|(_, r)| r.created);
         for (home, record) in records {
-            if group.is_some() && record.settings.group.as_deref() != group {
+            let attended = is_attended(&home.container(&record.id));
+            let now_is = match record.state.status {
+                // Its silobox was killed.
+                Status::Running | Status::Restarting if !attended => Status::Exited,
+                status => status,
+            };
+            if !wanted(&record, now_is) {
                 continue;
             }
-            let attended = is_attended(&home.container(&record.id));
             // One that is being deleted is as good as gone.
             if record.is_leaving() || !attended && !(all && record.keep) {
                 continue;
@@ -115,12 +122,19 @@ impl Home {
     }
 
     /// Prints what a container has written, and with `follow` what it goes on writing.
-    pub fn logs(&self, name: &str, follow: bool, timestamps: bool) -> Result<(), Failure> {
+    pub fn logs(
+        &self,
+        name: &str,
+        part: log::Part,
+        follow: bool,
+        timestamps: bool,
+    ) -> Result<(), Failure> {
         let path = self.container(&self.find(name)?.id);
         catch_interrupts()?;
         let follow = || follow && !interrupted() && is_attended(&path);
         Ok(log::print(
             &path.with_extension("log"),
+            part,
             timestamps,
             &mut raw(false)?,
             &mut raw(true)?,
@@ -211,6 +225,55 @@ impl Home {
         Err(format!("{} does not stop", record.title()).into())
     }
 
+    /// Sends a signal to the program of a container. The one that cannot be refused ends all.
+    pub fn kill(&self, record: &Record, signal: &str) -> Result<(), Failure> {
+        const KILL: u32 = 9;
+        let number = linux::signal_number(signal);
+        let number = number.ok_or_else(|| format!("no such signal: {signal}"))?;
+        if !self.is_running(record) {
+            return Err(format!("{} is not running", record.title()).into());
+        }
+        match self.os {
+            _ if number == KILL => self.stop(record, Some(0)),
+            Os::Linux => control::signal(&record.id, number),
+            Os::Windows => Err("there are no signals in Windows, other than KILL".into()),
+        }
+    }
+
+    /// Gives a container another name.
+    pub fn rename(&self, record: &Record, name: &str) -> Result<(), Failure> {
+        if !is_name(name) {
+            return Err(format!("not a name for a container: {name}").into());
+        }
+        let _lock = self.lock()?;
+        let mut all = self.records()?.into_iter();
+        if all.any(|r| r.name.as_deref() == Some(name) && !r.is_leaving()) {
+            return Err(format!("there is already a container called {name}").into());
+        }
+        let path = self.container(&record.id);
+        let request = path.with_extension("name");
+        // Whoever looks after it has the record, and would write the old name again.
+        for _ in 0..500 {
+            if let Ok(_mine) = lock_container(&path) {
+                let _ = std::fs::remove_file(&request);
+                let mut record = Record::load(&path)?.ok_or("no such container")?;
+                record.name = Some(name.into());
+                return record.save(&path);
+            }
+            if !request.exists() {
+                if self.find(&record.id)?.name.is_some_and(|now| now == name) {
+                    return Ok(());
+                }
+                let partial = path.with_extension("name.partial");
+                std::fs::write(&partial, name)?;
+                std::fs::rename(&partial, &request)?;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_file(&request);
+        Err(format!("{} does not answer", record.title()).into())
+    }
+
     /// Deletes a container, and with `force` even one that is running.
     pub fn remove(&self, record: &Record, force: bool) -> Result<(), Failure> {
         let path = self.container(&record.id);
@@ -241,13 +304,13 @@ impl Home {
             .ok_or_else(|| format!("{} did not say how it ended", record.title()).into())
     }
 
-    /// Prints what the running containers of these homes use.
-    pub fn stats(homes: &[Self]) -> Result<(), Failure> {
+    /// Prints what the running containers of these homes use, or only those with these names.
+    pub fn stats(homes: &[Self], names: &[String]) -> Result<(), Failure> {
         const SAMPLE: Duration = Duration::from_millis(500);
         let mut running = Vec::new();
         for home in homes {
             for record in home.records()? {
-                if home.is_running(&record) {
+                if home.is_running(&record) && (names.is_empty() || record.is_one_of(names)) {
                     let system = match home.os {
                         Os::Linux => None,
                         Os::Windows => Some(System::open(&record.id)?),

@@ -9,6 +9,7 @@ mod compose;
 mod container;
 mod context;
 mod control;
+mod copy;
 mod dockerfile;
 mod gzip;
 mod home;
@@ -28,7 +29,7 @@ use silobox_host::{Credentials, Host, Verdict, ask, checks};
 use silobox_oci::Registry;
 
 use crate::arguments::{
-    Options, UsageError, parse_build, parse_exec, parse_os, parse_run, parse_seconds,
+    Options, UsageError, parse_build, parse_exec, parse_os, parse_run, parse_seconds, parse_time,
 };
 use crate::home::{Home, Os, lock_container};
 use crate::manage::{print_line, size};
@@ -42,10 +43,13 @@ Usage: silobox <command>
 
 Containers:
   run      Run a command in a new container
-  ps       List running containers; -a, all; -q, only identifiers
-  logs     Print what a container has written; -f, go on; -t, with times
+  ps       List running containers; -a, all; -q, only identifiers; --filter
+           name=TEXT, only those whose name has it, or status=running...
+  logs     Print what a container has written; -f, go on; -t, with times;
+           --tail N, only the last lines; --since 10m, only the last minutes
   exec     Run one more command in a container
   stop     End containers; -t SECONDS, how long to wait before forcing (10)
+  kill     End containers at once; -s SIGNAL, send that one instead (Linux)
   start    Start containers that have ended
   restart  Stop and start containers
   startup  on, off: whether the containers with --restart always start with
@@ -54,8 +58,11 @@ Containers:
   wait     Wait for a container to end and print its exit code
   rm       Delete containers; -f, even if they are running; -v, also their
            volumes without a name
+  rename   Give a container another name: rename NAME NEW
+  cp       Copy files: cp NAME:PATH HERE, or cp HERE NAME:PATH; - is a tar. The
+           container has to be running and to have tar
   inspect  Print everything about a container, as JSON
-  stats    Print the processor and memory that containers use
+  stats    Print the processor and memory that containers use, once
   port     Tell where the ports of a container are published: port NAME [PORT]
   capture  Save the packets of a container for Wireshark: capture -w FILE NAME;
            also those of this computer, with one of its addresses as NAME
@@ -72,7 +79,7 @@ Images and volumes:
   logout   Forget the password of a registry
   images   List images; -q, only names
   rmi      Delete images; their files go with the next prune
-  volume   ls, or rm NAME...
+  volume   ls, create NAME, or rm NAME...
   prune    Delete the files that no image or container uses, and the network if
            there are no containers; --containers, first those that have ended
 
@@ -201,6 +208,22 @@ fn main() -> ExitCode {
 
 fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
     match command {
+        // As Docker calls them too.
+        "container" | "image" => {
+            let Some((what, rest)) = rest.split_first() else {
+                return Err(UsageError(format!("{command} needs a command")).into());
+            };
+            let what = match (command, what.as_str()) {
+                ("container", "ls" | "list") => "ps",
+                ("image", "ls" | "list") => "images",
+                ("image", "rm") => "rmi",
+                ("container", "run" | "exec" | "logs" | "stop" | "restart" | "start" | "wait")
+                | ("container", "rm" | "inspect" | "port" | "stats" | "kill" | "rename" | "cp")
+                | ("image", "pull" | "push" | "tag" | "save" | "load" | "build") => what,
+                _ => return Err(UsageError(format!("unknown command: {command} {what}")).into()),
+            };
+            return dispatch(what, rest);
+        }
         "run" => {
             let run = parse_run(rest)?;
             let reference = run.request.image.parse()?;
@@ -215,15 +238,40 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             return Home::having(&exec.container)?.0.exec(&exec);
         }
         "ps" => {
-            let options = Options::parse(rest, &["-a", "-q"], &[])?;
+            let options = Options::parse(rest, &["-a", "-q"], &["--filter"])?;
             options.names(0..=0)?;
-            Home::list(&Home::all()?, options.has("-a"), options.has("-q"), None)?;
+            let filter = options.value("--filter").map(parse_filter).transpose()?;
+            // Those that have ended are looked for among all.
+            let all = options.has("-a") || matches!(filter, Some(("status", _)));
+            Home::list(
+                &Home::all()?,
+                all,
+                options.has("-q"),
+                |record, status| match filter {
+                    Some(("name", text)) => record.name.as_ref().is_some_and(|n| n.contains(text)),
+                    Some((_, text)) => status.name() == text,
+                    None => true,
+                },
+            )?;
         }
         "logs" => {
-            let options = Options::parse(rest, &["-f", "-t"], &[])?;
+            let options = Options::parse(rest, &["-f", "-t"], &["--tail", "-n", "--since"])?;
+            let last = options.value("--tail").or(options.value("-n"));
+            let last = last.filter(|&text| text != "all").map(|text| {
+                let bad = |_| UsageError(format!("not a number of lines: {text}"));
+                text.parse::<usize>().map_err(bad)
+            });
+            let since = options.value("--since").map(parse_time).transpose()?;
+            let since = since.map(std::time::Duration::from_nanos);
+            let part = log::Part {
+                last: last.transpose()?,
+                since: since.map_or(0, |time| {
+                    (record::now() * 1000).saturating_sub(time.as_millis() as u64)
+                }),
+            };
             let names = options.names(1..=1)?;
             let (home, record) = Home::having(&names[0])?;
-            home.logs(&record.id, options.has("-f"), options.has("-t"))?;
+            home.logs(&record.id, part, options.has("-f"), options.has("-t"))?;
         }
         "stop" | "restart" => {
             let options = Options::parse(rest, &[], &["-t"])?;
@@ -258,6 +306,27 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 Some(other) => return Err(UsageError(format!("not expected: {other}")).into()),
             }
         }
+        "kill" => {
+            let options = Options::parse(rest, &[], &["-s", "--signal"])?;
+            let signal = options.value("-s").or(options.value("--signal"));
+            each(options.names(1..=usize::MAX)?, |name| {
+                let (home, record) = Home::having(name)?;
+                home.kill(&record, signal.unwrap_or("KILL"))
+            })?;
+        }
+        "rename" => {
+            let options = Options::parse(rest, &[], &[])?;
+            let names = options.names(2..=2)?;
+            let (home, record) = Home::having(&names[0])?;
+            home.rename(&record, &names[1])?;
+        }
+        "cp" => {
+            // A `-` alone is a file here, and not an option.
+            let [from, to] = rest else {
+                return Err(UsageError("cp needs two paths".into()).into());
+            };
+            copy::copy(from, to)?;
+        }
         "wait" => {
             let options = Options::parse(rest, &[], &[])?;
             let names = options.names(1..=1)?;
@@ -291,8 +360,11 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             }
         }
         "stats" => {
-            Options::parse(rest, &[], &[])?.names(0..=0)?;
-            Home::stats(&Home::all()?)?;
+            // It is always so, but those who come from Docker write it.
+            let options = Options::parse(rest, &["--no-stream"], &[])?;
+            let names = options.names(0..=usize::MAX)?;
+            names.iter().try_for_each(|n| Home::having(n).map(drop))?;
+            Home::stats(&Home::all()?, names)?;
         }
         "capture" => {
             let options = Options::parse(rest, &[], &["-w"])?;
@@ -392,6 +464,10 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                         }
                     }
                 }
+                [create, name] if create == "create" => {
+                    Home::linux()?.volume(name)?;
+                    print_line(name);
+                }
                 [remove, names @ ..] if remove == "rm" && !names.is_empty() => {
                     let homes = Home::all()?;
                     let has = |home: &&Home, name: &str| {
@@ -403,7 +479,11 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                         home.unwrap_or(&homes[0]).remove_volume(name)
                     })?;
                 }
-                _ => return Err(UsageError("volume needs ls, or rm and names".into()).into()),
+                _ => {
+                    return Err(
+                        UsageError("volume needs ls, or create or rm and names".into()).into(),
+                    );
+                }
             }
         }
         "prune" => {
@@ -466,6 +546,13 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         _ => return Err(UsageError(format!("unknown command: {command}")).into()),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Which containers to list: `name=TEXT` or `status=TEXT`.
+fn parse_filter(text: &str) -> Result<(&str, &str), UsageError> {
+    text.split_once('=')
+        .filter(|(what, _)| matches!(*what, "name" | "status"))
+        .ok_or_else(|| UsageError(format!("not a filter such as name=web: {text}")))
 }
 
 /// Does the same for each name and prints those that went well. One that fails does not stop

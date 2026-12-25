@@ -525,7 +525,9 @@ impl Project {
                     let [output, errors] = &mut lines;
                     let follow = || follow && !interrupted() && is_attended(&path);
                     let log = path.with_extension("log");
-                    if let Err(e) = log::print(&log, false, output, errors, follow) {
+                    if let Err(e) =
+                        log::print(&log, log::Part::default(), false, output, errors, follow)
+                    {
                         eprintln!("silobox: {name}: {e}");
                     }
                 });

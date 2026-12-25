@@ -22,7 +22,7 @@ use crate::record::{Record, now};
 use crate::unzip;
 
 /// Files beside a container's directory.
-const BESIDE: [&str; 4] = ["json", "log", "log.old", "stop"];
+const BESIDE: [&str; 5] = ["json", "log", "log.old", "stop", "name"];
 
 /// What images are for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,6 +288,11 @@ impl Home {
     /// A directory for something being built.
     pub fn build(&self, name: &str) -> PathBuf {
         self.root.join("build").join(name)
+    }
+
+    /// What its images are for.
+    pub fn os(&self) -> Os {
+        self.os
     }
 
     /// The directory of the volume `name`, made if it is not there.

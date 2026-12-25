@@ -225,6 +225,25 @@ print(seen > 25, good)
     $busy | Set-Content "$folder\busy.py" -Encoding utf8NoBOM
     Test 'signals while it calculates' '(^| )True True$' ((sb run --rm -v "${folder}:/s" python:3.12-alpine timeout 20 python /s/busy.py) -join ' ')
 
+    # The commands about one that runs.
+    sb rm -f test-one test-two | Out-Null
+    sb run -d --name test-one alpine sh -c 'trap "echo told" USR1; seq 5; while :; do sleep 0.1; done' | Out-Null
+    Wait-For '5' { sb logs test-one } | Out-Null
+    Test 'last lines' '^4 5$' ((sb logs --tail 2 test-one) -join ' ')
+    sb kill -s USR1 test-one | Out-Null
+    Test 'a signal' 'told$' (Wait-For 'told' { sb logs test-one })
+    sb rename test-one test-two
+    Test 'another name' '^test-two$' (sb ps --filter name=test- | Select-Object -Last 1 | ForEach-Object { ($_ -split ' ')[-1] })
+    New-Item -ItemType Directory "$folder\copy\sub" -Force | Out-Null
+    [IO.File]::WriteAllBytes("$folder\copy\sub\data", [byte[]](0..255 * 9000))
+    sb cp "$folder\copy" test-two:/new
+    sb cp test-two:/new/. "$folder\back"
+    $hashes = 'copy', 'back' | ForEach-Object { (Get-FileHash "$folder\$_\sub\data").Hash }
+    Test 'files there and back' '^True$' ($hashes[0] -and $hashes[0] -eq $hashes[1])
+    sb kill test-two | Out-Null
+    Test 'killed' '^test-two$' (sb ps -a --filter status=exited | Select-String 'exited \(137\).* (test-two)$' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+    sb rm test-two | Out-Null
+
     # Names of the same file, and a volume that a second container begins to use.
     $two = 'cd /v; mkdir c; echo one > c/x; ln c/x b/y; ln c/x z; mv z c/w; echo two >> b/y; rm c/x; stat -c %h c/w'
     Test 'several names' '^2$' (sb run --rm -v test-names:/v alpine sh -c $two)

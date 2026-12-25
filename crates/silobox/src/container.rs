@@ -426,8 +426,18 @@ impl<'a> Session<'a> {
         record.save(&self.path)
     }
 
-    /// Whether somebody wants it to end.
+    /// Whether somebody wants it to end. This is looked at all the time, so if what somebody
+    /// wants is to give it another name, it gets it here.
     pub fn stop_asked(&self) -> bool {
+        let asked = self.path.with_extension("name");
+        if let Ok(name) = fs::read_to_string(&asked) {
+            let mut record = self.record();
+            record.name = Some(name);
+            // If it could not be written down, whoever asks sees that the file is still there.
+            if record.save(&self.path).is_ok() {
+                let _ = fs::remove_file(&asked);
+            }
+        }
         interrupted() || self.path.with_extension("stop").exists()
     }
 

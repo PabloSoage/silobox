@@ -70,6 +70,13 @@ jobs:
             Get-Process silobox -ErrorAction Ignore
           }
           if ((sb exec on cmd /c 'echo again') -notmatch 'again') { throw 'startup now' }
+          'here' | Set-Content here.txt
+          sb cp here.txt on:C:\there.txt
+          sb cp on:C:\there.txt back.txt
+          if ((Get-Content back.txt) -ne 'here') { throw 'cp' }
+          sb rename on other
+          if (-not ((sb ps) -match ' other\s*$')) { throw 'rename' }
+          sb rename other on
           sb startup off --platform windows
           if ((sb startup --platform windows) -ne 'off') { throw 'startup off' }
           sb rm -f on

@@ -36,6 +36,8 @@ enum Question {
     Share { answer: String },
     /// The packets that go through its network.
     Capture { answer: String },
+    /// To send a signal to its program.
+    Signal { answer: String, signal: u32 },
 }
 
 /// A program to run.
@@ -169,6 +171,10 @@ fn answer(from: File) -> Result<(), Failure> {
             let done = silobox_engine_linux::share_volumes().is_ok();
             send(&mut to, if done { END } else { FAILED }, &[])?;
         }
+        Question::Signal { answer, signal } => {
+            silobox_engine_linux::signal(1, signal);
+            send(&mut write_to(&answer)?, END, &[])?;
+        }
         Question::Capture { answer } => {
             let mut to = write_to(&answer)?;
             // To say that it has started.
@@ -266,6 +272,18 @@ pub fn share_volumes(id: &str) -> bool {
     };
     let answer = mailbox.accept().and_then(|mut from| receive(&mut from));
     answer.is_ok_and(|(kind, _)| kind == END)
+}
+
+/// Sends a signal to the program of a container.
+pub fn signal(id: &str, signal: u32) -> Result<(), Failure> {
+    let answer = new_id();
+    let question = Question::Signal {
+        answer: answer.clone(),
+        signal,
+    };
+    let (_to, mut mailbox) = ask(id, &question, &answer)?;
+    receive(&mut mailbox.accept()?)?;
+    Ok(())
 }
 
 /// Something seen in the network: when, and the packet from the header of the network on.

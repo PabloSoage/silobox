@@ -2,7 +2,8 @@
 //!
 //! A container called `ID` is the directory `containers/ID`, its writable layer, and beside it:
 //! `ID.json`, this record; `ID.lock`, there while a silobox looks after it; `ID.log`, its
-//! output if it runs in the background; and `ID.stop`, a request to stop it.
+//! output if it runs in the background; `ID.stop`, a request to stop it; and `ID.name`,
+//! another one to call it something else.
 
 use std::fs;
 use std::io;
@@ -70,6 +71,18 @@ pub enum Status {
     Restarting,
     /// Its program ended.
     Exited,
+}
+
+impl Status {
+    /// The word for people.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Running => "running",
+            Self::Restarting => "restarting",
+            Self::Exited => "exited",
+        }
+    }
 }
 
 /// What the health checks say.
@@ -157,6 +170,13 @@ impl Record {
     /// Its name, or the start of its identifier.
     pub fn title(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.id[..12])
+    }
+
+    /// Whether one of these is its name, or how its identifier starts.
+    pub fn is_one_of(&self, names: &[String]) -> bool {
+        names.iter().any(|name| {
+            self.name.as_ref() == Some(name) || !name.is_empty() && self.id.starts_with(name)
+        })
     }
 
     /// Whether it has ended and is about to be deleted, so its name and volumes are free.
