@@ -321,6 +321,12 @@ pub fn serve(
     let operation = a[1] & 0x7f;
     let (count, value) = (a[2] as u32, a[3] as u32);
     let shared = place_of(a[0], a[1])?;
+    if matches!(operation, 3 | 4) {
+        if (count | value) >> 31 != 0 {
+            return Err(Errno::INVAL);
+        }
+        word(a[4])?;
+    }
     match operation {
         0 | 9 => {
             let until = if a[3] == 0 {

@@ -84,6 +84,8 @@ pub enum Subject {
     Unix,
     Interfaces,
     Sockets,
+    /// What programs share by number: messages, counters or memory.
+    Numbered(u8),
     /// One of the counts of the interface: whether of what comes, and whether in bytes.
     Passed(bool, bool),
 }
@@ -144,6 +146,9 @@ const SYSTEM: &[(&str, Subject)] = &[
     ("net/udp", Subject::Udp(false)),
     ("net/udp6", Subject::Udp(true)),
     ("net/unix", Subject::Unix),
+    ("sysvipc/msg", Subject::Numbered(0)),
+    ("sysvipc/sem", Subject::Numbered(1)),
+    ("sysvipc/shm", Subject::Numbered(2)),
     ("net/dev", Subject::Interfaces),
     ("net/sockstat", Subject::Sockets),
     ("sys/kernel/random/uuid", Subject::Uuid),
@@ -570,7 +575,10 @@ impl Kernel {
         let ended = process.ended.is_some();
         let named = process.threads.get(&thread).and_then(|t| t.name.as_deref());
         let name = named.unwrap_or_else(|| info.name());
-        let waits = process.threads.values().all(|t| !t.waits.is_empty());
+        let waits = |t: &crate::kernel::Thread| {
+            crate::shared::asleep(t.event).load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let waits = process.threads.get(&thread).is_none_or(waits);
         let state = match (ended, waits) {
             (true, _) => 'Z',
             _ if process.stopped.is_some() => 'T',
@@ -961,6 +969,14 @@ impl Kernel {
                 let way = if comes { received } else { sent };
                 writeln!(out, "{}", way[usize::from(!bytes)])
             }
+            Subject::Numbered(which) => {
+                out = match which {
+                    0 => self.counters.rows_table(),
+                    1 => self.counters.sets_table(),
+                    _ => self.segments.table(),
+                };
+                Ok(())
+            }
             Subject::Unix => {
                 out = self.net.names_table();
                 Ok(())
@@ -1021,7 +1037,9 @@ pub fn number(of: Key) -> usize {
 
 fn name_of(what: &What) -> String {
     match what {
-        What::Reader(pipe) | What::Writer(pipe) => format!("pipe:[{}]", number(key(pipe))),
+        What::Reader(pipe) | What::Writer(pipe) | What::Both(pipe) => {
+            format!("pipe:[{}]", number(key(pipe)))
+        }
         What::Socket(socket) => format!("socket:[{}]", number(key(socket))),
         What::Terminal(terminal) => format!("/dev/pts/{}", terminal.borrow().number),
         What::Master(_) => "/dev/ptmx".into(),

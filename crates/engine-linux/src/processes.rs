@@ -32,6 +32,7 @@ use crate::timers::Timers;
 use crate::tree::{Kind, ROOT, Tree};
 use crate::usage::{Spent, Usage};
 use crate::users::RUN;
+use crate::users::User;
 use crate::{Answer, elf, files, filters, futex, proc, rewrite, thread, usage};
 
 /// The slot of this process.
@@ -136,6 +137,7 @@ fn handle() -> usize {
 /// Says that this thread starts running a program. `false` if the process has already ended.
 pub fn begin(block: u64) -> bool {
     let handle = handle();
+    shared::asleep(EVENT.get()).store(false, Ordering::Relaxed);
     kernel(|k| {
         let thread = k
             .processes
@@ -270,7 +272,13 @@ pub fn pause(until: Option<Instant>) {
 
 /// The same with another event.
 pub fn pause_for(event: usize, until: Option<Instant>) {
-    let event = shared::event(event);
+    let asleep = shared::asleep(event);
+    asleep.store(true, Ordering::Relaxed);
+    sleep_until(shared::event(event), until);
+    asleep.store(false, Ordering::Relaxed);
+}
+
+fn sleep_until(event: HANDLE, until: Option<Instant>) {
     let Some(until) = until else {
         // SAFETY: the handle is never closed.
         unsafe { WaitForSingleObject(event, INFINITE) };
@@ -318,6 +326,11 @@ pub fn wait(
             for (group, number) in sent {
                 signal_group(k, group, number);
             }
+            let told = me(k, |p| std::mem::take(&mut p.files.told));
+            for (process, info) in told {
+                explain(k, process, info);
+                signal(k, process, None, info.signal);
+            }
             let (wakes, signals) = me(k, |p| {
                 let stopped = p.stopped.is_some();
                 let (thread, signals, _) = split(p);
@@ -334,6 +347,7 @@ pub fn wait(
             }
             LOOK.set(signals);
             if answer == Err(Errno::WAIT) && signals {
+                k.counters.gives_up(THREAD.get());
                 return Err(Errno::INTR);
             }
             answer
@@ -351,7 +365,10 @@ pub fn wait(
             (until, late) = (Some(Instant::now() + limit), Err(Errno::AGAIN));
         }
         if until.is_some_and(|until| until <= Instant::now()) {
-            kernel(|k| set_waits(k, Vec::new()));
+            kernel(|k| {
+                set_waits(k, Vec::new());
+                k.counters.gives_up(THREAD.get());
+            });
             // One may have come since it looked.
             LOOK.set(true);
             return late;
@@ -383,6 +400,13 @@ fn copy_between(writes: bool, a: [u64; 6]) -> Answer {
             })
         };
         let (here, there) = (list(k, a[1], a[2])?, list(k, a[3], a[4])?);
+        let sizes = here
+            .iter()
+            .chain(&there)
+            .try_fold(0_u64, |n, p| n.checked_add(p.1));
+        if sizes.is_none_or(|n| n > i64::MAX as u64) {
+            return Err(Errno::INVAL);
+        }
         let user = me(k, |p| p.user.effective.0);
         let other = k.processes.get(&number).filter(|p| p.ended.is_none());
         let other = other.ok_or(Errno::SRCH)?;
@@ -488,6 +512,8 @@ fn open(slot: usize, process: u32) -> Result<HANDLE, Errno> {
 /// Windows that was waiting, at the same addresses, and that one goes on as the child.
 pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     const SHARE_THREAD: u64 = 0x1_0000;
+    const SHARE_SIGNALS: u64 = 0x800;
+    const NEW_SPACES: u64 = 0x7e02_0000;
     const HANDLE: u64 = 0x1000;
     const VFORK: u64 = 0x4000;
     const SHARE_MEMORY: u64 = 0x100;
@@ -495,18 +521,30 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     const PARENT_NUMBER: u64 = 0x10_0000;
     const CLEAR: u64 = 0x20_0000;
     const CHILD_NUMBER: u64 = 0x100_0000;
+    const SAME_PARENT: u64 = 0x8000;
     let (flags, stack) = match number {
         56 => (a[0], a[1]),
         58 => (VFORK, 0),
         _ => (0, 0),
     };
+    // Threads share their signals, and with them the memory.
+    if flags & (SHARE_THREAD | SHARE_SIGNALS) == SHARE_THREAD
+        || flags & (SHARE_SIGNALS | SHARE_MEMORY) == SHARE_SIGNALS
+    {
+        return Err(Errno::INVAL);
+    }
+    // To see another container inside this one is not for a container.
+    if flags & NEW_SPACES != 0 {
+        return Err(Errno::PERM);
+    }
     if flags & SHARE_THREAD != 0 {
         return add_thread(block, flags, a);
     }
     if number == 58 || flags & (VFORK | SHARE_MEMORY) == VFORK | SHARE_MEMORY {
         let pointer = (flags & SET_POINTER != 0).then_some(a[4]);
         let handle = (flags & HANDLE != 0).then_some(a[2]);
-        return Ok(lend(block, stack, pointer, handle));
+        let number = (flags & PARENT_NUMBER != 0).then_some(a[2]);
+        return Ok(lend(block, stack, pointer, [handle, number]));
     }
     kernel(|k| {
         let (user, most) = me(k, |p| (p.user.real.0, p.files.limits[files::PROCESSES][0]));
@@ -570,7 +608,11 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                 started: proc::ticks(),
                 ..(*p.info).clone()
             }),
-            parent: current(),
+            parent: if flags & SAME_PARENT == 0 {
+                current()
+            } else {
+                p.parent
+            },
             group: p.group,
             session: p.session,
             slot,
@@ -621,6 +663,7 @@ fn take_worker() -> Result<usize, Errno> {
     loop {
         let slot = wait(None, Ok(0), |k| match k.take_idle() {
             Some(slot) => Ok(slot as u64),
+            None if k.slots.iter().skip(1).all(|s| s.taken) => Err(Errno::AGAIN),
             None => {
                 set_waits(k, vec![Key::Worker]);
                 Err(Errno::WAIT)
@@ -647,7 +690,12 @@ fn take_worker() -> Result<usize, Errno> {
 
 /// `vfork`: this thread goes on as the child, in the memory of its parent, until it runs another
 /// program or ends. Nothing has to be copied.
-fn lend(block: &mut Block, stack: u64, pointer: Option<u64>, to: Option<u64>) -> u64 {
+fn lend(
+    block: &mut Block,
+    stack: u64,
+    pointer: Option<u64>,
+    [to, number]: [Option<u64>; 2],
+) -> u64 {
     let (parent, thread) = (current(), THREAD.get());
     let handle = handle();
     let place = block as *mut Block as u64;
@@ -689,6 +737,9 @@ fn lend(block: &mut Block, stack: u64, pointer: Option<u64>, to: Option<u64>) ->
         if let Some(to) = to {
             // It has already been made: if there is no room for it, there is none.
             let _ = tell_handle(k, child, to);
+        }
+        if let Some(to) = number {
+            let _ = me(k, |p| p.memory.put(to, &child.to_le_bytes()));
         }
         child
     });
@@ -1090,10 +1141,14 @@ fn exec_in(
 /// Says who makes the current call, for the files to know.
 pub fn set_user(k: &mut Kernel) {
     let user = k.processes.get(&current()).map(|p| &p.user);
-    k.tree.group = Some(user.map_or(0, |u| u.effective.1));
-    let user = user.filter(|u| u.effective.0 != 0);
+    let files = user.map_or((0, 0), User::for_files);
+    k.tree.group = Some(files.1);
+    let user = user.filter(|_| files.0 != 0);
     if user.is_some() || k.tree.user.is_some() {
-        k.tree.user = user.cloned();
+        k.tree.user = user.map(|u| User {
+            effective: files,
+            ..u.clone()
+        });
     }
     let root = k.processes.get(&current()).map(|p| p.files.root);
     k.tree.root = root.unwrap_or(ROOT);
@@ -1281,34 +1336,51 @@ fn wait_id([kind, which, to, options, usage, _]: [u64; 6]) -> Answer {
     if options as u32 & !0xe100_000f != 0 || options & 0xe == 0 {
         return Err(Errno::INVAL);
     }
+    let mut only_looks = false;
     let which = match kind {
         0 => -1,
         1 | 2 if (which as i32) < 0 || kind == 1 && which as i32 == 0 => return Err(Errno::INVAL),
         1 => which as i32,
         2 if which == 0 => 0,
         2 => -(which as i32),
-        3 => match kernel(|k| of_descriptor(k, which)) {
-            Err(Errno::SRCH) => return Err(Errno::CHILD),
-            other => other?.cast_signed(),
-        },
+        3 => {
+            let flags = kernel(|k| me(k, |p| p.files.flags(which)))?;
+            only_looks = flags & files::NO_WAIT != 0 && options & 1 == 0;
+            match kernel(|k| of_descriptor(k, which)) {
+                Err(Errno::SRCH) => return Err(Errno::CHILD),
+                other => other?.cast_signed(),
+            }
+        }
         _ => return Err(Errno::INVAL),
     };
     if to != 0 {
         kernel(|k| me(k, |p| p.memory.put(to, &[0; 128])))?;
     }
-    wait_for(which, options, usage, |p, number, state| {
-        let (code, status) = match state {
-            Change::Ended(End::Code(code)) => (1, u32::from(code)),
-            Change::Ended(End::Signal(signal)) => (2, signal),
-            Change::Alive(News::Stopped(signal)) => (5, signal),
-            Change::Alive(News::Continued) => (6, CONTINUE),
-        };
-        if to != 0 {
-            let words = [CHILD, 0, code, 0, number, 0, status];
-            p.memory.put(to, &words.map(u32::to_le_bytes).concat())?;
-        }
-        Ok(0)
-    })
+    let found = Cell::new(false);
+    let answer = wait_for(
+        which,
+        options | u64::from(only_looks),
+        usage,
+        |p, number, state| {
+            found.set(true);
+            let (code, status) = match state {
+                Change::Ended(End::Code(code)) => (1, u32::from(code)),
+                Change::Ended(End::Signal(signal)) => (2, signal),
+                Change::Alive(News::Stopped(signal)) => (5, signal),
+                Change::Alive(News::Continued) => (6, CONTINUE),
+            };
+            if to != 0 {
+                let words = [CHILD, 0, code, 0, number, 0, status];
+                p.memory.put(to, &words.map(u32::to_le_bytes).concat())?;
+            }
+            Ok(0)
+        },
+    )?;
+    // Of a descriptor that does not wait.
+    if only_looks && !found.get() {
+        return Err(Errno::AGAIN);
+    }
+    Ok(answer)
 }
 
 /// How a child is.
@@ -1592,6 +1664,16 @@ fn queue(process: u32, thread: Option<u32>, number: u64, at: u64) -> Answer {
             address: get(16)?,
             value: get(24)?,
         };
+        // A thread stands for its process.
+        let has = |p: &Process| p.threads.contains_key(&process);
+        let process = match k.processes.contains_key(&process) {
+            true => process,
+            false => k
+                .processes
+                .iter()
+                .find(|(_, p)| has(p))
+                .map_or(process, |(&n, _)| n),
+        };
         // Nobody can say that it comes from the system, or from `kill`.
         if (info.code >= 0 || info.code == -6) && process != current() {
             return Err(Errno::PERM);
@@ -1679,6 +1761,7 @@ enum Outcome {
 
 /// Deals with the signals that have come.
 fn next_signal(state: &mut State, call: Option<u64>) -> Outcome {
+    const WRONG: u32 = 11;
     loop {
         let outcome = kernel(|k| {
             let mut stops = None;
@@ -1702,8 +1785,25 @@ fn next_signal(state: &mut State, call: Option<u64>) -> Outcome {
                         let info = signals.cause(signal);
                         match signals.enter(&mut thread.mask, memory, state, info, call) {
                             Ok(()) => Outcome::Handler,
-                            // Without a stack for the handler, it ends as with a bad access.
-                            Err(_) => Outcome::End(11),
+                            // Without a stack for the handler, it is a bad access, that may have a
+                            // handler with another stack.
+                            Err(_) if signal != WRONG => {
+                                let info = Info {
+                                    signal: WRONG,
+                                    code: 128,
+                                    ..Info::default()
+                                };
+                                let handled = signals.handles(&thread.mask, WRONG)
+                                    && signals
+                                        .enter(&mut thread.mask, memory, state, info, call)
+                                        .is_ok();
+                                if handled {
+                                    Outcome::Handler
+                                } else {
+                                    Outcome::End(WRONG)
+                                }
+                            }
+                            Err(_) => Outcome::End(WRONG),
                         }
                     }
                 }
@@ -2034,6 +2134,15 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
         302 if a[0] != 0 && !kernel(|k| k.processes.contains_key(&(a[0] as u32))) => {
             Err(Errno::SRCH)
         }
+        // capget, of one that is not there
+        125 if crate::calls::number_at(a[0])
+            .is_ok_and(|n| (n >> 32) as i32 > 0 && !has_thread(n >> 32)) =>
+        {
+            Err(Errno::SRCH)
+        }
+        // unshare, of what a process with one thread does not share, or the counters
+        272 if a[0] & !0x7e07_1f80 != 0 => Err(Errno::INVAL),
+        272 if a[0] & !0x0005_1f00 == 0 && kernel(|k| me(k, |p| p.threads.len() == 1)) => Ok(0),
         62 => kill(a[0] as i32, a[1]),
         200 => kill_thread(None, a[0] as u32, a[1]),
         129 => queue(a[0] as u32, None, a[1], a[2]),

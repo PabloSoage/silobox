@@ -40,7 +40,7 @@ const SIZE: usize = 4 << 30;
 /// Memory is taken from Windows in pieces of this size at least.
 const STEP: usize = 1 << 20;
 /// Most processes of Windows in a container. The first is the one that starts the others.
-pub const SLOTS: usize = 256;
+pub const SLOTS: usize = 1024;
 /// Most threads that can wait at once. The first events are the ones of the slots.
 pub const EVENTS: usize = 4096;
 
@@ -65,6 +65,8 @@ struct Shared {
     /// The section of the files.
     pages: HANDLE,
     events: [HANDLE; EVENTS],
+    /// Whether the thread of each event waits.
+    asleep: [AtomicBool; EVENTS],
     /// Where memory never used starts, and the part of it that Windows has given.
     next: usize,
     given: usize,
@@ -484,6 +486,12 @@ pub fn event(slot: usize) -> HANDLE {
     unsafe { (&raw const (*shared()).events[slot]).read() }
 }
 
+/// Whether the thread of an event waits. Only to tell it.
+pub fn asleep(slot: usize) -> &'static AtomicBool {
+    // SAFETY: the memory lasts as long as the process, and this part is only changed as atomics.
+    unsafe { &(*shared()).asleep[slot] }
+}
+
 /// Wakes the thread of an event.
 pub fn wake(slot: usize) {
     // SAFETY: the handle is never closed.
@@ -803,6 +811,7 @@ pub fn start(handles: &Handles) -> Result<(), String> {
             port: handles.port as HANDLE,
             pages: handles.pages as HANDLE,
             events,
+            asleep: [const { AtomicBool::new(false) }; EVENTS],
             next: BASE + size_of::<Shared>(),
             given: BASE + STEP,
             free: [0; 256],

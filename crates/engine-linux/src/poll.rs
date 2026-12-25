@@ -10,7 +10,7 @@ use crate::calls::{Call, Structure};
 use crate::errno::Errno;
 use crate::files::{NO_WAIT, Open, What};
 use crate::kernel::Key;
-use crate::pipe::{common, key};
+use crate::pipe::{Common, common, key};
 use crate::{Answer, files};
 
 /// There is something to read.
@@ -146,7 +146,16 @@ pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
             }
             Ready {
                 events,
-                changes: p.changes,
+                changes: p.freed,
+            }
+        }
+        What::Both(pipe) => {
+            waits.keys.push(key(pipe));
+            let p = pipe.borrow();
+            let some = if p.size() > 0 { IN } else { 0 };
+            Ready {
+                events: some | if p.can_write() { OUT } else { 0 },
+                changes: p.changes + p.freed,
             }
         }
         What::Socket(socket) => {
@@ -301,6 +310,9 @@ impl Call<'_> {
         match &open.borrow().what {
             What::Node(_) | What::Text(..) => return Err(Errno::PERM),
             What::List(other) if std::rc::Rc::ptr_eq(other, &list) => return Err(Errno::INVAL),
+            What::List(other) if what == 1 && depth(other, &list)? >= DEEPEST => {
+                return Err(Errno::INVAL);
+            }
             _ => {}
         }
         let place = (descriptor as u32, std::rc::Rc::as_ptr(&open) as usize);
@@ -436,6 +448,25 @@ impl Call<'_> {
         }
         self.memory.put(to, &out.0).map(|()| 0)
     }
+}
+
+/// How many lists there can be one in another.
+const DEEPEST: usize = 5;
+
+/// How many lists there are one in another, starting with this one. Fails if `looked` is there.
+fn depth(list: &Common<List>, looked: &Common<List>) -> Result<usize, Errno> {
+    if std::rc::Rc::ptr_eq(list, looked) {
+        return Err(Errno::LOOP);
+    }
+    let mut most = 0;
+    for item in list.borrow().items.values() {
+        if let Some(open) = item.open.upgrade()
+            && let What::List(other) = &open.borrow().what
+        {
+            most = most.max(depth(other, looked)?);
+        }
+    }
+    Ok(most + 1)
 }
 
 /// Adds an item to what `epoll_wait` tells, if there is something to tell.

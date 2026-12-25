@@ -26,6 +26,8 @@ pub struct User {
     pub effective: Pair,
     /// Who it can go back to.
     pub saved: Pair,
+    /// Who it is for the files, if it is somebody else.
+    pub files: (Option<u32>, Option<u32>),
     /// More groups.
     pub groups: Rc<Vec<u32>>,
     /// It can still change who it is, though it is not root any more: what `PR_SET_KEEPCAPS` is
@@ -56,6 +58,15 @@ impl User {
     /// Whether it can be anyone.
     fn changes_who(&self) -> bool {
         self.effective.0 == 0 || self.able
+    }
+
+    /// Who it is for the files.
+    pub fn for_files(&self) -> Pair {
+        let (user, group) = self.files;
+        (
+            user.unwrap_or(self.effective.0),
+            group.unwrap_or(self.effective.1),
+        )
     }
 
     /// What a child has.
@@ -262,8 +273,18 @@ impl Call<'_> {
                 0
             }),
             // setfsuid, setfsgid: they tell the old one.
-            122 => Ok(u.effective.0.into()),
-            123 => Ok(u.effective.1.into()),
+            122 | 123 => {
+                let (user, group) = u.for_files();
+                let pick = |p: Pair| if number == 122 { p.0 } else { p.1 };
+                let known = [u.real, u.effective, u.saved, (user, group)].map(pick);
+                if x != SAME && (u.changes_who() || known.contains(&x)) {
+                    match number {
+                        122 => self.user.files.0 = Some(x),
+                        _ => self.user.files.1 = Some(x),
+                    }
+                }
+                Ok(pick((user, group)).into())
+            }
             // capget, capset
             125 => {
                 let can = u.changes_who();
@@ -298,7 +319,8 @@ impl Call<'_> {
                     let words = bytes.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b));
                     let words: Vec<_> = words.collect();
                     // It cannot use what it does not have.
-                    if words.chunks(3).any(|set| set[0] & !set[1] != 0) {
+                    let gains = !self.user.changes_who() && words.chunks(3).any(|set| set[1] != 0);
+                    if gains || words.chunks(3).any(|set| set[0] & !set[1] != 0) {
                         return Err(Errno::PERM);
                     }
                     self.user.able &= words[0] & CHANGES_WHO == CHANGES_WHO;
@@ -339,6 +361,11 @@ impl Call<'_> {
             return Err(Errno::PERM);
         }
         let was_root = old.contains(&0) && users;
+        *(if users {
+            &mut user.files.0
+        } else {
+            &mut user.files.1
+        }) = None;
         let places = [&mut user.real, &mut user.effective, &mut user.saved];
         for (place, value) in places.into_iter().zip(new) {
             if value != u32::MAX {

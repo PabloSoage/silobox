@@ -25,4 +25,14 @@ first 0 1
 closed EPIPE
 not yet ('EINPROGRESS', True, 0)
 told [(0, 1, b'\x08'), (0, 2, b'\t\x00\x00\x00'), (0, 8, b'\x01\x00\x00\x00\x7f\x00\x00\x01')]
+both ends [3, b'abc', True, 'empty']
+tee (4, b'hell', b'hello')
+from memory (5, b'hello')
+encrypted by the system ENOENT
+wrong level ENOPROTOOPT
+wrong size EINVAL
+a queue that tells ([0, 'EBUSY', 0, 0], [1])
+rights of queues ("['EACCES', 'EPERM', 'EACCES', 'EPERM']", (0, 0, 0), 'EINVAL')
+no room for a handler 11
+another container inside True
 sctp EPROTONOSUPPORT

@@ -413,6 +413,9 @@ impl Kernel {
             keys.push(key(handle));
         }
         keys.extend(self.counters.end(number));
+        for queue in self.queues.values() {
+            queue.borrow_mut().forget(number);
+        }
         keys.extend(self.unlock(released));
         let (mut orphans, mut told) = (Vec::new(), Vec::new());
         let mut heir = parent;

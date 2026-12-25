@@ -20,7 +20,7 @@ use crate::poll::{self, Counter, List, Timer, Waits};
 use crate::proc::{Live, Text};
 use crate::processes;
 use crate::queues::Queue;
-use crate::signals::HANG_UP;
+use crate::signals::{HANG_UP, Info};
 use crate::terminal::Terminal;
 use crate::tree::{Device, Id, Kind, ROOT, Tree, now};
 use crate::users::{READ, RUN, WRITE};
@@ -103,6 +103,8 @@ pub enum What {
     Reader(Common<Pipe>),
     /// The end of a pipe to write.
     Writer(Common<Pipe>),
+    /// A pipe with a name, opened for both things.
+    Both(Common<Pipe>),
     /// A socket.
     Socket(Common<Socket>),
     /// `eventfd`.
@@ -162,6 +164,8 @@ pub struct Files {
     pub place: (u32, u32),
     /// Signals to send, and to which group.
     pub signals: Vec<(u32, u32)>,
+    /// Signals to send to a process, with their cause.
+    pub told: Vec<(u32, Info)>,
     /// Locks that go away with what the last call has closed.
     pub released: Vec<(Owner, Option<Id>)>,
     /// What the disk has to have before the current call ends.
@@ -212,6 +216,7 @@ impl Files {
             must_last: None,
             place: (0, 0),
             signals: Vec::new(),
+            told: Vec::new(),
             has_locks: false,
             opening: Vec::new(),
             opened_before: 0,
@@ -441,6 +446,9 @@ impl Files {
                 let owner = Owner::Process(processes::current());
                 self.released.push((owner, Some(id)));
             }
+            if let What::Queue(queue) = &descriptor.open.borrow().what {
+                queue.borrow_mut().forget(processes::current());
+            }
             self.drop_descriptor(tree, descriptor);
         }
         Ok(())
@@ -514,7 +522,10 @@ impl Files {
     fn open_again(&mut self, tree: &Tree, what: What, flags: u32) -> Result<u64, Errno> {
         let writes = flags & 3 != 0;
         let what = match what {
-            What::Reader(pipe) | What::Writer(pipe) => {
+            What::Reader(pipe) | What::Writer(pipe) | What::Both(pipe) => {
+                if flags & 3 == READ_WRITE {
+                    return self.open_both(&pipe, flags);
+                }
                 let mut p = pipe.borrow_mut();
                 if writes {
                     p.writers += 1;
@@ -539,8 +550,23 @@ impl Files {
         self.add(what, how, flags)
     }
 
+    /// Opens a pipe to read and write, which never waits.
+    fn open_both(&mut self, pipe: &Common<Pipe>, flags: u32) -> Result<u64, Errno> {
+        let mut p = pipe.borrow_mut();
+        p.readers += 1;
+        p.writers += 1;
+        p.opened = p.opened.map(|n| n + 1);
+        p.changes += 1;
+        drop(p);
+        self.wakes.push(key(pipe));
+        self.add(What::Both(pipe.clone()), flags & (3 | NO_WAIT), flags)
+    }
+
     /// Opens a pipe with a name, which waits until somebody has the other end.
     fn open_fifo(&mut self, pipe: &Common<Pipe>, flags: u32) -> Result<u64, Errno> {
+        if flags & 3 == READ_WRITE {
+            return self.open_both(pipe, flags);
+        }
         let thread = processes::thread();
         let writes = flags & 3 == WRITE_ONLY;
         let is_mine = |o: &(u32, Common<Pipe>, bool)| o.0 == thread && Rc::ptr_eq(&o.1, pipe);
@@ -564,8 +590,7 @@ impl Files {
         let others = if writes { p.readers } else { p.writers };
         // Somebody may have come and gone.
         let came = p.opened[usize::from(!writes)] != self.opened_before;
-        let both = flags & 3 == READ_WRITE;
-        if others == 0 && !came && !both && flags & NO_WAIT == 0 {
+        if others == 0 && !came && flags & NO_WAIT == 0 {
             self.waits.keys.push(key(pipe));
             return Err(Errno::WAIT);
         }
@@ -625,13 +650,21 @@ impl Files {
                 What::Reader(pipe) => {
                     let mut p = pipe.borrow_mut();
                     p.readers -= 1;
-                    p.changes += 1;
+                    p.freed += 1;
                     self.wakes.push(key(&pipe));
                 }
                 What::Writer(pipe) => {
                     let mut p = pipe.borrow_mut();
                     p.writers -= 1;
                     p.changes += 1;
+                    self.wakes.push(key(&pipe));
+                }
+                What::Both(pipe) => {
+                    let mut p = pipe.borrow_mut();
+                    p.readers -= 1;
+                    p.writers -= 1;
+                    p.changes += 1;
+                    p.freed += 1;
                     self.wakes.push(key(&pipe));
                 }
                 What::Terminal(terminal) => {
@@ -708,6 +741,7 @@ impl Files {
             must_last: None,
             place: self.place,
             signals: Vec::new(),
+            told: Vec::new(),
             has_locks: false,
             opening: Vec::new(),
             opened_before: 0,
@@ -834,7 +868,7 @@ impl Files {
                 return Self::or_again(&open, answer);
             }
             What::Writer(_) => return Err(Errno::BADF),
-            What::Reader(pipe) => {
+            What::Reader(pipe) | What::Both(pipe) => {
                 let taken = pipe.borrow_mut().take(buffer, false);
                 let answer = match taken {
                     _ if buffer.is_empty() => Ok(0),
@@ -912,7 +946,7 @@ impl Files {
                 return Self::or_again(&open, answer);
             }
             What::Reader(_) => return Err(Errno::BADF),
-            What::Writer(pipe) => {
+            What::Writer(pipe) | What::Both(pipe) => {
                 let size = pipe.borrow().room(bytes.len());
                 let part = &bytes[..size];
                 let given = pipe.borrow_mut().give(part, Address::None, Vec::new());

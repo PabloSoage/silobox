@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use crate::Answer;
 use crate::calls::{Call, Structure};
 use crate::errno::Errno;
+use crate::files::What;
 use crate::memory::{PAGE, Rights};
 use crate::pipe::{common, key};
 
@@ -21,8 +22,14 @@ impl Call<'_> {
     /// `io_setup`. The number of a context is an address, where Linux leaves the answers too.
     /// Libraries see, by what is there, that here they have to ask for them.
     fn set_up_ring(&mut self, most: u64, to: u64) -> Answer {
-        if most == 0 || self.memory.number(to)? != 0 {
+        const LARGEST: u64 = 0x1000_0000 / 32;
+        const MOST: u64 = 65_536;
+        let most = u64::from(most as u32);
+        if most == 0 || most > LARGEST || self.memory.number(to)? != 0 {
             return Err(Errno::INVAL);
+        }
+        if most > MOST {
+            return Err(Errno::AGAIN);
         }
         let at = self.memory.map(None, PAGE, Rights::WRITE)?;
         let ring = Ring {
@@ -35,6 +42,9 @@ impl Call<'_> {
 
     fn submit(&mut self, context: u64, count: u64, list: u64) -> Answer {
         let ring = self.files.rings.get(&context).ok_or(Errno::INVAL)?.clone();
+        if count > i64::MAX as u64 {
+            return Err(Errno::INVAL);
+        }
         let mut done = 0;
         while done < count {
             let result = self.memory.number(list + done * 8).and_then(|asked| {
@@ -63,23 +73,30 @@ impl Call<'_> {
         let (data, what, buffer, size, at) = (word(0)?, word(2)?, word(3)?, word(4)?, word(5)?);
         let end = word(7)?;
         let file = what >> 32;
-        self.files.what(file)?;
+        if word(6)? != 0 || size > i64::MAX as u64 {
+            return Err(Errno::INVAL);
+        }
+        // What has no positions does not look at the one that comes.
+        let is_node = matches!(self.files.what(file)?, What::Node(_) | What::Text(..));
+        let at = is_node.then_some(at);
         let answer = match what as u16 {
-            0 => self.read(file, buffer, size, Some(at)),
-            1 => self.write(file, buffer, size, Some(at)),
+            0 => self.read(file, buffer, size, at),
+            1 => self.write(file, buffer, size, at),
             2 | 3 => self.sync(file),
             code @ (7 | 8) => {
                 let mut at = at;
                 if code == 7 {
-                    self.ready_for(file, buffer, size, Some(at))?;
+                    self.ready_for(file, buffer, size, at)?;
                 }
                 self.vector(buffer, size, |p, address, size| {
                     let done = if code == 7 {
-                        p.read(file, address, size, Some(at))
+                        p.read(file, address, size, at)
                     } else {
-                        p.write(file, address, size, Some(at))
+                        p.write(file, address, size, at)
                     }?;
-                    at += done;
+                    if let Some(at) = &mut at {
+                        *at += done;
+                    }
                     Ok(done)
                 })
             }
@@ -111,7 +128,7 @@ impl Call<'_> {
     fn take_answers(&mut self, context: u64, least: u64, most: u64, to: u64) -> Answer {
         let ring = self.files.rings.get(&context).ok_or(Errno::INVAL)?.clone();
         let mut ring_now = ring.borrow_mut();
-        if least > most {
+        if least > most || most > i64::MAX as u64 {
             return Err(Errno::INVAL);
         }
         let there = ring_now.done.len() as u64;
@@ -143,6 +160,7 @@ impl Call<'_> {
             208 | 333 => self.take_answers(a[0], a[1], a[2], a[3]),
             209 => self.submit(a[0], a[1], a[2]),
             // io_cancel: it is always too late.
+            210 if self.memory.read(a[1], 64).is_err() => Err(Errno::FAULT),
             210 => Err(Errno::INVAL),
             _ => return None,
         })

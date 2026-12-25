@@ -57,7 +57,7 @@ impl Timer {
         if !self.every.is_zero() {
             let passed = (now - at).as_nanos() / self.every.as_nanos();
             let passed = u32::try_from(passed).unwrap_or(u32::MAX);
-            self.late = passed;
+            self.late = passed.min(i32::MAX as u32);
             // Counting from when it had to be, for the period to be the right one.
             self.next = Some(at + self.every * passed.saturating_add(1));
         }
@@ -214,6 +214,12 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
         // timer_create
         222 => mine(|p| {
             let new = p.timers.others.keys().last().map_or(0, |n| n + 1);
+            // The two of `COARSE` are only to be read.
+            match a[0] {
+                0..=3 | 7..=9 | 11 => {}
+                5 | 6 => return Err(Errno::OPNOTSUPP),
+                _ => return Err(Errno::INVAL),
+            }
             let mut timer = Timer {
                 signal: Some(ALARM),
                 value: new.into(),
@@ -226,7 +232,7 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
                 let signal = how as u32;
                 match how >> 32 {
                     _ if !(1..=64).contains(&signal) && how >> 32 != 1 => return Err(Errno::INVAL),
-                    0 => timer.signal = Some(signal),
+                    0 | 2 => timer.signal = Some(signal),
                     1 => timer.signal = None,
                     // To one thread. The C library uses it also to run a function in another.
                     4 => {
@@ -244,6 +250,7 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
             Ok(0)
         }),
         // timer_settime
+        223 if a[2] == 0 => Err(Errno::INVAL),
         223 => {
             let clock = mine(|p| find(p, a[0]).map(|t| t.clock));
             let now = clock.and_then(crate::calls::clock_time);

@@ -727,7 +727,7 @@ impl Call<'_> {
                     number: crate::proc::number(crate::pipe::key(&socket)) as u64,
                     ..Facts::standard()
                 },
-                What::Reader(pipe) | What::Writer(pipe) => {
+                What::Reader(pipe) | What::Writer(pipe) | What::Both(pipe) => {
                     let is_it = |id: &Id| match &self.tree.node(*id).kind {
                         Kind::Fifo(there) => Rc::ptr_eq(there, &pipe),
                         _ => false,
@@ -936,7 +936,9 @@ impl Call<'_> {
             // FIONREAD
             0x541b => {
                 let size = match what {
-                    What::Reader(pipe) | What::Writer(pipe) => pipe.borrow().next_size(),
+                    What::Reader(pipe) | What::Writer(pipe) | What::Both(pipe) => {
+                        pipe.borrow().next_size()
+                    }
                     What::Socket(socket) => socket.borrow().next_size(),
                     What::Notifier(notifier) => notifier.borrow().size(),
                     other => return self.control_terminal(&other, 0x541b, a[2]),
@@ -1035,7 +1037,7 @@ impl Call<'_> {
             what => self.before_writing(&what)?,
         }
         let bytes = self.memory.read(from, size)?;
-        if let What::Writer(pipe) = self.files.what(descriptor)?
+        if let What::Writer(pipe) | What::Both(pipe) = self.files.what(descriptor)?
             && at.is_none()
         {
             let all = [bytes].into_iter();
@@ -1047,7 +1049,7 @@ impl Call<'_> {
     /// `writev`. For what is not a file all goes at once, as it may be one packet.
     fn write_vector(&mut self, descriptor: u64, list: u64, count: u64) -> Answer {
         let what = self.files.what(descriptor)?;
-        if !matches!(what, What::Writer(_) | What::Socket(_)) {
+        if !matches!(what, What::Writer(_) | What::Both(_) | What::Socket(_)) {
             return self.vector(list, count, |p, at, size| {
                 p.write(descriptor, at, size, None)
             });
@@ -1060,7 +1062,7 @@ impl Call<'_> {
             let at = list + i * 16;
             parts.push((self.memory.number(at)?, self.memory.number(at + 8)?));
         }
-        let What::Writer(pipe) = what else {
+        let (What::Writer(pipe) | What::Both(pipe)) = what else {
             return self.write_parts(descriptor, parts);
         };
         let all = parts
@@ -1073,6 +1075,24 @@ impl Call<'_> {
 
     fn map(&mut self, mut a: [u64; 6]) -> Answer {
         const ANONYMOUS: u64 = 0x20;
+        const PRIVATE: u64 = 2;
+        // The last kind is as the first one, but fails with the flags that are not known.
+        let kind = a[3] & 0xf;
+        if a[3] & ANONYMOUS == 0 {
+            self.files.what(a[4])?;
+        }
+        if a[1] == 0 || !(1..=3).contains(&kind) {
+            return Err(Errno::INVAL);
+        }
+        if kind == 3 && a[3] & 0x8_0000 != 0 {
+            return Err(Errno::OPNOTSUPP);
+        }
+        if a[3] & ANONYMOUS == 0 {
+            let how = self.files.flags(a[4])? & 3;
+            if how == 1 || kind != PRIVATE && a[2] & 2 != 0 && how == 0 {
+                return Err(Errno::ACCES);
+            }
+        }
         let asked = a[0];
         a[0] = crate::memory::real(asked);
         let at = self.map_any(a)?;
@@ -1284,6 +1304,16 @@ impl Call<'_> {
             5..=7 | 36..=38 => self.lock_part(a[0], a[1], a[2]),
             // F_SETOWN, F_GETOWN
             8 | 9 => self.files.what(a[0]).map(|_| 0),
+            // F_SETOWN_EX, F_GETOWN_EX
+            15 => {
+                self.files.what(a[0])?;
+                let kind = self.memory.number(a[2])? as u32;
+                (kind <= 2).then_some(0).ok_or(Errno::INVAL)
+            }
+            16 => {
+                self.files.what(a[0])?;
+                self.memory.put(a[2], &[0; 8]).map(|()| 0)
+            }
             // F_ADD_SEALS, F_GET_SEALS
             1033 | 1034 => {
                 let id = self.files.node(a[0])?;
@@ -1305,7 +1335,9 @@ impl Call<'_> {
             }
             // F_SETPIPE_SZ, F_GETPIPE_SZ
             1031 | 1032 => {
-                let (What::Reader(pipe) | What::Writer(pipe)) = self.files.what(a[0])? else {
+                let (What::Reader(pipe) | What::Writer(pipe) | What::Both(pipe)) =
+                    self.files.what(a[0])?
+                else {
                     return Err(Errno::BADF);
                 };
                 if a[1] == 1032 {
@@ -1409,9 +1441,6 @@ impl Call<'_> {
             257 => self.open(a[0], a[1], a[2], a[3]),
             // creat: to write, from nothing.
             85 => self.open(HERE, a[0], 0o1101, a[1]),
-            // tee and vmsplice. This is what Linux says of files that cannot do it, and
-            // then programs copy by themselves.
-            276 | 278 => Err(Errno::INVAL),
             3 => self.files.close(self.tree, a[0]).map(|()| 0),
             // stat, fstat, lstat, newfstatat
             4 => self
@@ -1534,6 +1563,11 @@ impl Call<'_> {
                 23 => Ok(1),
                 // PR_CAP_AMBIENT: none, and only PR_CAP_AMBIENT_CLEAR_ALL has no number.
                 47 if a[1] != 4 && a[2] > LAST_CAPABILITY => Err(Errno::INVAL),
+                47 if !(1..=4).contains(&a[1]) || a[3] | a[4] != 0 => Err(Errno::INVAL),
+                47 if a[1] == 4 && a[2] != 0 => Err(Errno::INVAL),
+                // PR_CAP_AMBIENT_RAISE: only of those that go to other programs, and none does.
+                47 if a[1] == 2 => Err(Errno::PERM),
+                41 if a[2] | a[3] | a[4] != 0 => Err(Errno::INVAL),
                 24 | 41 | 47 => Ok(0),
                 // PR_SET_PDEATHSIG, PR_GET_PDEATHSIG
                 1 if a[1] > 64 => Err(Errno::INVAL),
@@ -1559,6 +1593,7 @@ impl Call<'_> {
                 25 => self.put(a[1], &1_u32.to_le_bytes()),
                 26 if a[1] == 1 => Ok(0),
                 // PR_GET_THP_DISABLE
+                42 if a[1] | a[2] | a[3] | a[4] != 0 => Err(Errno::INVAL),
                 42 => Ok(0),
                 // PR_SET_DUMPABLE
                 4 if a[1] < 2 => {
@@ -1592,6 +1627,7 @@ impl Call<'_> {
             // sched_setparam, sched_setscheduler, sched_getparam, sched_getscheduler
             142 => self.schedule(a[0], 0, a[1]),
             144 => self.schedule(a[0], a[1], a[2]),
+            143 if a[1] == 0 => Err(Errno::INVAL),
             143 => self.scheduled(a[0]).and_then(|()| self.put(a[1], &[0; 4])),
             145 => self.scheduled(a[0]).map(|()| 0),
             // sched_get_priority_max, sched_get_priority_min
@@ -1602,6 +1638,7 @@ impl Call<'_> {
             },
             // getpriority, setpriority: Windows shares the processor in its own way.
             140 | 141 if a[0] > 2 => Err(Errno::INVAL),
+            140 | 141 if (a[1] as i32) < 0 => Err(Errno::SRCH),
             140 => Ok((20 - self.user.nice).cast_unsigned().into()),
             141 => {
                 let new = (a[2] as i32).clamp(-20, 19);
@@ -1693,7 +1730,11 @@ impl Call<'_> {
             }
             77 => self.files.resize(self.tree, a[0], a[1]).map(|()| 0),
             79 => {
-                let path = self.tree.path(self.files.current) + "\0";
+                let current = self.files.current;
+                if current != crate::tree::ROOT && self.tree.node(current).names == 0 {
+                    return Err(Errno::NOENT);
+                }
+                let path = self.tree.path(current) + "\0";
                 let path = crate::text::encode(&path);
                 if path.len() as u64 > a[1] {
                     return Err(Errno::RANGE);
@@ -1705,6 +1746,7 @@ impl Call<'_> {
             161 => {
                 let id = self.find(HERE, a[0], true)?;
                 self.tree.entries(id)?;
+                self.tree.allow(id, RUN)?;
                 if self.user.effective.0 != 0 {
                     return Err(Errno::PERM);
                 }
@@ -1745,14 +1787,22 @@ impl Call<'_> {
             }
             // mknod, mknodat
             133 | 259 => {
-                let (from, path, mode) = match number {
-                    133 => (HERE, a[0], a[1]),
-                    _ => (a[0], a[1], a[2]),
+                let (from, path, mode, device) = match number {
+                    133 => (HERE, a[0], a[1], a[2]),
+                    _ => (a[0], a[1], a[2], a[3]),
                 };
+                let major = (device >> 8) as u32 & 0xfff;
+                let minor = device as u32 & 0xff | (device >> 12) as u32 & 0xf_ff00;
                 let kind = match mode & 0o170_000 {
                     0o010_000 => Kind::Fifo(common(Pipe::unopened())),
                     0 | 0o100_000 => Kind::File(Data::default()),
                     0o140_000 => Kind::Socket,
+                    0o170_000 => return Err(Errno::INVAL),
+                    // Only the ones that every container has.
+                    0o020_000 if self.user.effective.0 == 0 => {
+                        let device = crate::tree::Device::of(major, minor);
+                        Kind::Device(device.ok_or(Errno::PERM)?)
+                    }
                     _ => return Err(Errno::PERM),
                 };
                 self.make(from, path, Some(kind), mode)
@@ -1802,6 +1852,9 @@ impl Call<'_> {
             }
             96 => {
                 let (seconds, nanoseconds) = now();
+                if a[1] != 0 {
+                    self.put(a[1], &[0; 8])?;
+                }
                 if a[0] == 0 {
                     return Ok(0);
                 }

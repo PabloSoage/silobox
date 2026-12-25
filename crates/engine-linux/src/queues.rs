@@ -6,8 +6,9 @@ use crate::Answer;
 use crate::calls::{Call, Structure};
 use crate::errno::Errno;
 use crate::files::{CLOSE_ON_EXEC, CREATE, EXCLUSIVE, NO_WAIT, WRITE_ONLY, What};
-use crate::pipe::{Common, common, key};
+use crate::pipe::{Address, Common, Pipe, common, key};
 use crate::poll::{IN, OUT, Ready};
+use crate::signals::Info;
 
 /// The highest importance, and one more.
 const LEVELS: u32 = 32_768;
@@ -23,6 +24,18 @@ pub struct Queue {
     user: u32,
     mode: u32,
     changes: u64,
+    /// Who wants to know when something comes and there was nothing.
+    tells: Option<Notice>,
+}
+
+/// How a process wants to know that something has come: `mq_notify`.
+#[derive(Debug)]
+struct Notice {
+    process: u32,
+    signal: Option<u32>,
+    value: u64,
+    /// Where the C library waits for it, to run a function, and what it wants to get there.
+    socket: Option<(Common<Pipe>, [u8; 32])>,
 }
 
 impl Queue {
@@ -30,6 +43,11 @@ impl Queue {
         let at = self.all.partition_point(|(l, _)| *l >= level);
         self.all.insert(at, (level, bytes));
         self.changes += 1;
+    }
+
+    /// A process does not want to know any more.
+    pub fn forget(&mut self, process: u32) {
+        self.tells.take_if(|t| t.process == process);
     }
 
     /// What can be done with it.
@@ -53,6 +71,9 @@ pub type Queues = BTreeMap<String, Common<Queue>>;
 impl Call<'_> {
     fn open_queue(&mut self, name: u64, flags: u64, mode: u64, how: u64) -> Answer {
         let (name, flags) = (self.memory.text(name)?, flags as u32);
+        if name.len() > 255 {
+            return Err(Errno::NAMETOOLONG);
+        }
         if name.is_empty() || name.contains('/') {
             return Err(if name.is_empty() {
                 Errno::INVAL
@@ -88,6 +109,7 @@ impl Call<'_> {
                     user: self.user.effective.0,
                     mode: mode as u32 & 0o777 & !self.files.mask,
                     changes: 0,
+                    tells: None,
                 });
                 self.queues.insert(name, queue.clone());
                 queue
@@ -126,8 +148,79 @@ impl Call<'_> {
         if q.all.len() as u64 >= q.most {
             return self.wait_for_queue(&queue, waits);
         }
+        let was_empty = q.all.is_empty();
         q.add(level as u32, self.memory.read(from, size)?.to_vec());
+        if was_empty && let Some(notice) = q.tells.take() {
+            self.tell_queue(notice, 1);
+        }
         self.files.wakes.push(key(&queue));
+        Ok(0)
+    }
+
+    /// Tells who wanted to know. 1 is that something has come, and 2 that it will not be told.
+    fn tell_queue(&mut self, notice: Notice, what: u8) {
+        if let Some((pipe, mut cookie)) = notice.socket {
+            cookie[31] = what;
+            // Who is not there any more does not have to know.
+            let _ = pipe.borrow_mut().give(&cookie, Address::None, Vec::new());
+            self.files.wakes.push(key(&pipe));
+        } else if let Some(signal) = notice.signal.filter(|_| what == 1) {
+            let from = u64::from(crate::processes::current());
+            let info = Info {
+                signal,
+                error: 0,
+                // SI_MESGQ
+                code: -3,
+                address: from | u64::from(self.user.real.0) << 32,
+                value: notice.value,
+            };
+            self.files.told.push((notice.process, info));
+        }
+    }
+
+    /// `mq_notify`.
+    fn notify_queue(&mut self, number: u64, how: u64) -> Answer {
+        let process = crate::processes::current();
+        let new = if how == 0 {
+            None
+        } else {
+            let (value, kind) = (self.memory.number(how)?, self.memory.number(how + 8)?);
+            let (signal, kind) = (kind as u32, kind >> 32);
+            let mut new = Notice {
+                process,
+                signal: None,
+                value,
+                socket: None,
+            };
+            match kind {
+                0 if signal > 64 => return Err(Errno::INVAL),
+                0 => new.signal = Some(signal).filter(|&s| s != 0),
+                1 => {}
+                2 => {
+                    let cookie = self.memory.read(value, 32)?.first_chunk().copied();
+                    let What::Socket(socket) = self.files.what(signal.into())? else {
+                        return Err(Errno::NOTSOCK);
+                    };
+                    let input = socket.borrow().system_input().ok_or(Errno::INVAL)?;
+                    new.socket = Some((input, cookie.ok_or(Errno::FAULT)?));
+                }
+                _ => return Err(Errno::INVAL),
+            }
+            Some(new)
+        };
+        let (queue, _) = self.queue(number, u32::MAX)?;
+        let mut q = queue.borrow_mut();
+        match new {
+            None => {
+                let old = q.tells.take_if(|t| t.process == process);
+                drop(q);
+                if let Some(old) = old {
+                    self.tell_queue(old, 2);
+                }
+            }
+            Some(_) if q.tells.is_some() => return Err(Errno::BUSY),
+            Some(new) => q.tells = Some(new),
+        }
         Ok(0)
     }
 
@@ -176,6 +269,9 @@ impl Call<'_> {
         Some(match number {
             240 => self.open_queue(a[0], a[1], a[2], a[3]),
             241 => self.memory.text(a[0]).and_then(|name| {
+                if name.len() > 255 {
+                    return Err(Errno::NAMETOOLONG);
+                }
                 let queue = self.queues.get(&name).ok_or(Errno::NOENT)?;
                 let mine = self.user.effective.0;
                 if mine != 0 && mine != queue.borrow().user {
@@ -187,6 +283,7 @@ impl Call<'_> {
             }),
             242 => self.put_in_queue(a[0], a[1], a[2], a[3]),
             243 => self.take_from_queue(a[0], a[1], a[2], a[3]),
+            244 => self.notify_queue(a[0], a[1]),
             245 => self.control_queue(a[0], a[1], a[2]),
             _ => return None,
         })
@@ -206,6 +303,7 @@ mod tests {
             user: 0,
             mode: 0o600,
             changes: 0,
+            tells: None,
         };
         assert_eq!(queue.ready().events, OUT);
         for (level, name) in [(1, b"a"), (5, b"b"), (1, b"c")] {

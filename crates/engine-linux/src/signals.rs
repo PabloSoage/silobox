@@ -253,9 +253,11 @@ impl Mask {
                 return Err(Errno::PERM);
             }
             let size = memory.number(new + 16)?;
-            self.stack = if memory.number(new + 8)? & DISABLED != 0 {
+            // Leaving the alternative stack by itself can go with any.
+            let how = memory.number(new + 8)? as u32 & !(1 << 31);
+            self.stack = if u64::from(how) == DISABLED {
                 (0, 0)
-            } else if memory.number(new + 8)? as u32 & !(1 | 1 << 31) != 0 {
+            } else if how > 1 {
                 return Err(Errno::INVAL);
             } else if size < 2048 {
                 return Err(Errno::NOMEM);

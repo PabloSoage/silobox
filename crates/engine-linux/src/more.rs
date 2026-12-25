@@ -90,6 +90,14 @@ impl Call<'_> {
     fn splice(&mut self, a: [u64; 6]) -> Answer {
         const DO_NOT_WAIT: u64 = 2;
         let (from, to) = (self.files.what(a[0])?, self.files.what(a[2])?);
+        // Opened to read, and to write.
+        let can = [
+            self.files.flags(a[0])? & 3 != 1,
+            self.files.flags(a[2])? & 3 != 0,
+        ];
+        if can.contains(&false) {
+            return Err(Errno::BADF);
+        }
         let waits = |p: &Self, number: u64| {
             let flags = p.files.flags(number)?;
             Ok::<_, Errno>(a[5] & DO_NOT_WAIT == 0 && flags & files::NO_WAIT == 0)
@@ -115,7 +123,7 @@ impl Call<'_> {
             return Ok(0);
         }
         match (&from, &to) {
-            (_, What::Writer(pipe)) => {
+            (_, What::Writer(pipe) | What::Both(pipe)) => {
                 let p = pipe.borrow();
                 if p.readers == 0 {
                     return Err(Errno::PIPE);
@@ -126,13 +134,18 @@ impl Call<'_> {
                 }
                 size = p.room(size);
             }
-            (What::Reader(_), What::Node(id)) => self.tree.ready_to_write(*id)?,
-            (What::Reader(_), What::Socket(_)) => {}
+            (What::Reader(_) | What::Both(_), What::Node(id)) => {
+                if self.files.flags(a[2])? & files::APPEND != 0 {
+                    return Err(Errno::INVAL);
+                }
+                self.tree.ready_to_write(*id)?;
+            }
+            (What::Reader(_) | What::Both(_), What::Socket(_)) => {}
             _ => return Err(Errno::INVAL),
         }
         let mut buffer = vec![0; size];
         let start = match &from {
-            What::Reader(pipe) => {
+            What::Reader(pipe) | What::Both(pipe) => {
                 let taken = pipe.borrow_mut().take(&mut buffer, true);
                 match taken {
                     Ok(taken) => buffer.truncate(taken.size),
@@ -141,7 +154,10 @@ impl Call<'_> {
                 }
                 0
             }
-            What::Node(_) => {
+            What::Node(id) => {
+                if matches!(self.tree.node(*id).kind, Kind::Directory(..)) {
+                    return Err(Errno::INVAL);
+                }
                 let start = self.files.place(self.tree, a[0], 1)?;
                 let size = self.files.read(self.tree, a[0], &mut buffer, offsets[0])?;
                 buffer.truncate(size as usize);
@@ -160,7 +176,7 @@ impl Call<'_> {
         };
         // What has not gone is still there.
         let gone = *sent.as_ref().unwrap_or(&0);
-        if let What::Reader(pipe) = &from {
+        if let What::Reader(pipe) | What::Both(pipe) = &from {
             let taken = pipe
                 .borrow_mut()
                 .take(&mut buffer[..gone as usize], false)?;
@@ -176,6 +192,98 @@ impl Call<'_> {
             }
         }
         sent
+    }
+
+    /// Copies what a pipe has to another one, and leaves it there too.
+    fn tee(&mut self, a: [u64; 6]) -> Answer {
+        const DO_NOT_WAIT: u64 = 2;
+        let (What::Reader(from) | What::Both(from)) = self.files.what(a[0])? else {
+            return Err(Errno::INVAL);
+        };
+        let (What::Writer(to) | What::Both(to)) = self.files.what(a[1])? else {
+            return Err(Errno::INVAL);
+        };
+        if std::rc::Rc::ptr_eq(&from, &to) || a[3] > 0xf {
+            return Err(Errno::INVAL);
+        }
+        if a[2] == 0 {
+            return Ok(0);
+        }
+        if to.borrow().readers == 0 {
+            return Err(Errno::PIPE);
+        }
+        let is_full = !to.borrow().can_write();
+        let mut buffer = vec![0; to.borrow().room((a[2] as usize).min(crate::pipe::SIZE))];
+        let taken = match is_full {
+            true => Err(Errno::WAIT),
+            false => from.borrow_mut().take(&mut buffer, true),
+        };
+        let size = match taken {
+            Ok(taken) => taken.size,
+            Err(Errno::WAIT) if a[3] & DO_NOT_WAIT != 0 => return Err(Errno::AGAIN),
+            Err(error) => {
+                self.files
+                    .waits
+                    .keys
+                    .push(key(if is_full { &to } else { &from }));
+                return Err(error);
+            }
+        };
+        if size > 0 {
+            let none = crate::pipe::Address::None;
+            to.borrow_mut().give(&buffer[..size], none, Vec::new())?;
+            self.files.wakes.push(key(&to));
+        }
+        Ok(size as u64)
+    }
+
+    /// `vmsplice`: from memory to a pipe, or the other way.
+    fn splice_memory(&mut self, a: [u64; 6]) -> Answer {
+        const DO_NOT_WAIT: u64 = 2;
+        if a[3] > 0xf {
+            return Err(Errno::INVAL);
+        }
+        match self.files.what(a[0])? {
+            What::Writer(pipe) => {
+                if a[2] == 0 {
+                    return Ok(0);
+                }
+                if a[2] > 1024 {
+                    return Err(Errno::INVAL);
+                }
+                if pipe.borrow().readers == 0 {
+                    return Err(Errno::PIPE);
+                }
+                if !pipe.borrow().can_write() {
+                    if a[3] & DO_NOT_WAIT != 0 {
+                        return Err(Errno::AGAIN);
+                    }
+                    self.files.waits.keys.push(key(&pipe));
+                    return Err(Errno::WAIT);
+                }
+                // Only what fits, without waiting for more room.
+                let room = pipe.borrow().room(crate::pipe::SIZE);
+                let mut bytes = Vec::new();
+                for at in (0..a[2]).map(|i| a[1] + i * 16) {
+                    let (start, size) = (self.memory.number(at)?, self.memory.number(at + 8)?);
+                    let size = size.min((room - bytes.len()) as u64);
+                    bytes.extend_from_slice(self.memory.read(start, size)?);
+                }
+                if !bytes.is_empty() {
+                    let none = crate::pipe::Address::None;
+                    pipe.borrow_mut().give(&bytes, none, Vec::new())?;
+                    self.files.wakes.push(key(&pipe));
+                }
+                Ok(bytes.len() as u64)
+            }
+            What::Reader(pipe) => {
+                if a[3] & DO_NOT_WAIT != 0 && !pipe.borrow().can_read() {
+                    return Err(Errno::AGAIN);
+                }
+                self.serve(19, a)
+            }
+            _ => Err(Errno::BADF),
+        }
     }
 
     fn copy_range(&mut self, a: [u64; 6]) -> Answer {
@@ -297,8 +405,14 @@ impl Call<'_> {
             162 => self.tree.sync_all(),
             // sync_file_range, readahead, fadvise64: Windows reads and writes when it wants.
             277 | 187 | 221 => self.files.what(a[0]).and_then(|what| {
-                let is_node = matches!(what, What::Node(_) | What::Text(..));
+                let kind = match what {
+                    What::Node(id) | What::Text(id, _) => Some(&self.tree.node(id).kind),
+                    _ => None,
+                };
+                let is_node = kind.is_some_and(|k| !matches!(k, Kind::Device(_)));
+                let is_directory = matches!(kind, Some(Kind::Directory(..)));
                 match number {
+                    187 if is_directory => Err(Errno::INVAL),
                     187 if self.files.flags(a[0])? & 3 == 1 => Err(Errno::BADF),
                     187 if !is_node => Err(Errno::INVAL),
                     _ if !is_node => Err(Errno::SPIPE),
@@ -340,6 +454,8 @@ impl Call<'_> {
             40 => self.send_file(a[0], a[1], a[2], a[3]),
             326 => self.copy_range(a),
             275 => self.splice(a),
+            276 => self.tee(a),
+            278 => self.splice_memory(a),
             285 => self.allocate(a[0], a[1], a[2], a[3]),
             // preadv, pwritev, and the second ones
             327 | 328 if a[5] & !0x7f != 0 => Err(Errno::OPNOTSUPP),
@@ -347,6 +463,13 @@ impl Call<'_> {
             295 | 296 | 327 | 328 => {
                 let mut at = (a[3] != u64::MAX).then_some(a[3]);
                 let reads = matches!(number, 295 | 327);
+                let what = match self.files.what(a[0]) {
+                    Ok(what) => what,
+                    Err(error) => return Some(Err(error)),
+                };
+                if at.is_some() && !matches!(what, What::Node(_) | What::Text(..)) {
+                    return Some(Err(Errno::SPIPE));
+                }
                 if reads && let Err(error) = self.ready_for(a[0], a[1], a[2], at) {
                     return Some(Err(error));
                 }
@@ -401,6 +524,7 @@ impl Call<'_> {
             // setrlimit
             160 => self.limits(a[0], a[1], 0),
             // membarrier: what it can do, being registered, and doing it
+            324 if a[1] != 0 => Err(Errno::INVAL),
             324 => match a[0] {
                 0 => Ok(1 | 2 | 8 | 16 | 32 | 64),
                 2 | 16 | 64 | 4 => Ok(0),
@@ -446,12 +570,14 @@ impl Call<'_> {
                 self.memory.put(a[1], &time.0).map(|()| 0)
             }
             // sched_setattr: any that does not go before the others.
+            314 if a[1] == 0 || a[2] != 0 => Err(Errno::INVAL),
             314 => self.memory.number(a[1]).and_then(|start| {
                 matches!(start >> 32, 0 | 3 | 5)
                     .then_some(0)
                     .ok_or(Errno::PERM)
             }),
             // sched_getattr
+            315 if a[1] == 0 || a[3] != 0 => Err(Errno::INVAL),
             315 => {
                 let size = (a[2] as usize).min(56);
                 if size < 48 {

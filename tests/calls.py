@@ -214,6 +214,94 @@ def told():
         return sorted((a, b, d[:4] + d[8:]) for a, b, d in s.recvmsg(9, 200)[1])
 
 
+def both_ends():
+    os.mkfifo("both")
+    f = os.open("both", os.O_RDWR | os.O_NONBLOCK)
+    out = [os.write(f, b"abc"), os.read(f, 9), select.select([f], [f], [], 0) == ([], [f], [])]
+    try:
+        os.read(f, 1)
+    except BlockingIOError:
+        out.append("empty")
+    os.close(f)
+    return out
+
+
+def libc_call(name, *a):
+    answer = getattr(LIBC, name)(*a)
+    return answer if answer >= 0 else errno.errorcode[ctypes.get_errno()]
+
+
+def tee():
+    (a, b), (c, d) = os.pipe(), os.pipe()
+    os.write(b, b"hello")
+    count = libc_call("syscall", 276, a, d, 4, 0)
+    return count, os.read(c, 9), os.read(a, 9)
+
+
+def from_memory():
+    a, b = os.pipe()
+    text = ctypes.create_string_buffer(b"hello")
+    part = (ctypes.c_uint64 * 2)(ctypes.addressof(text), 5)
+    count = libc_call("syscall", 278, b, part, ctypes.c_ulong(1), 0)
+    return count, os.read(a, 9)
+
+
+def option(kind, *a):
+    with socket.socket(type=kind) as s:
+        s.setsockopt(*a)
+
+
+def queue_tells():
+    came = []
+    signal.signal(signal.SIGUSR1, lambda *_: came.append(1))
+    attributes = (ctypes.c_long * 8)(0, 4, 16)
+    q = libc_call("syscall", 240, b"tells", os.O_CREAT | os.O_RDWR, 0o600, attributes)
+    event = struct.pack("Pii48x", 7, signal.SIGUSR1, 0)
+    out = [libc_call("syscall", 244, q, event), libc_call("syscall", 244, q, event)]
+    out += [libc_call("syscall", 242, q, b"x", ctypes.c_ulong(1), 0, None) for _ in range(2)]
+    time.sleep(0.05)
+    libc_call("syscall", 241, b"tells")
+    os.close(q)
+    return out, came
+
+
+def rights_of_queues():
+    """What another user can do with a queue, a set of counters and shared memory of root."""
+    ids = [libc_call("msgget", 0, 0o1600), libc_call("semget", 0, 1, 0o1600), libc_call("shmget", 0, 4096, 0o1600)]
+    r, w = os.pipe()
+    if os.fork() == 0:
+        os.setuid(1000)
+        operation = struct.pack("Hhh", 0, 1, 0)
+        out = [
+            libc_call("msgsnd", ids[0], ctypes.create_string_buffer(b"\1" + bytes(15)), ctypes.c_size_t(1), 0),
+            libc_call("msgctl", ids[0], 0, None),
+            libc_call("semop", ids[1], operation, ctypes.c_size_t(1)),
+            libc_call("shmctl", ids[2], 0, None),
+        ]
+        os.write(w, repr(out).encode())
+        os._exit(0)
+    os.wait()
+    ends = libc_call("msgctl", ids[0], 0, None), libc_call("semctl", ids[1], 0, 0), libc_call("shmctl", ids[2], 0, None)
+    return os.read(r, 999).decode(), ends, libc_call("msgctl", ids[0], 0, None)
+
+
+def no_room_for_handler():
+    """The other stack cannot be written: SIGSEGV comes instead."""
+    if os.fork() == 0:
+        libc = ctypes.CDLL(None)
+        libc.mmap.restype = ctypes.c_void_p
+        at = libc.mmap(None, ctypes.c_size_t(65536), 0, 0x22, -1, ctypes.c_long(0))
+        libc.sigaltstack(struct.pack("Pi4xP", at, 0, 65536), None)
+        kind = ctypes.CFUNCTYPE(None, ctypes.c_int)
+        ends = kind(lambda number: os._exit(number))
+        handler = ctypes.cast(ends, ctypes.c_void_p).value
+        libc.sigaction(signal.SIGSEGV, struct.pack("P128xi4xP", handler, 0, 0), None)
+        libc.sigaction(signal.SIGUSR1, struct.pack("P128xi4xP", handler, 0x08000000, 0), None)
+        os.kill(os.getpid(), signal.SIGUSR1)
+        os._exit(0)
+    return os.waitstatus_to_exitcode(os.wait()[1])
+
+
 def tests():
     tell("pause", lambda: pause(0))
     tell("pause with others", lambda: pause(3))
@@ -239,6 +327,16 @@ def tests():
     tell("closed", closed)
     tell("not yet", not_yet)
     tell("told", told)
+    tell("both ends", both_ends)
+    tell("tee", tee)
+    tell("from memory", from_memory)
+    tell("encrypted by the system", lambda: option(socket.SOCK_STREAM, 6, 31, b"nothing"))
+    tell("wrong level", lambda: option(socket.SOCK_STREAM, 500, 1, 1))
+    tell("wrong size", lambda: option(socket.SOCK_STREAM, 1, 2, b"x"))
+    tell("a queue that tells", queue_tells)
+    tell("rights of queues", rights_of_queues)
+    tell("no room for a handler", no_room_for_handler)
+    tell("another container inside", lambda: libc_call("unshare", 0x10000000 | 0x100) in (0, "EPERM"))
     tell("sctp", lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM, 250))
 
 

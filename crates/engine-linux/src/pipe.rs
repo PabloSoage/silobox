@@ -71,8 +71,10 @@ pub struct Pipe {
     pub readers: usize,
     /// Who can write.
     pub writers: usize,
-    /// Goes up each time that something happens.
+    /// Goes up each time that something comes, or nobody else is going to write.
     pub changes: u64,
+    /// Goes up each time that there is room again, or nobody else is going to read.
+    pub freed: u64,
     /// How many times it has been opened to read and to write, if it has a name.
     pub opened: [u64; 2],
     /// The connections to the outside whose data this has: one, or two for packets.
@@ -123,6 +125,7 @@ impl Pipe {
             readers: 1,
             writers: 1,
             changes: 0,
+            freed: 0,
             opened: [0; 2],
             bridges: [None; 2],
             host_writes: false,
@@ -218,7 +221,7 @@ impl Pipe {
             packets.pop_front();
         }
         if out.was_full {
-            self.changes += 1;
+            self.freed += 1;
         }
         Ok(out)
     }
@@ -251,7 +254,7 @@ impl Pipe {
             return Err(Errno::BUSY);
         }
         self.limit = new;
-        self.changes += 1;
+        self.freed += 1;
         Ok(new)
     }
 

@@ -188,9 +188,10 @@ impl Call<'_> {
         } else {
             Owner::Process(processes::current())
         };
-        let file = self.files.node(number).map_err(|_| Errno::BADF)?;
+        self.files.what(number)?;
         let words = [self.memory.number(at)?, self.memory.number(at + 8)?];
         let length = self.memory.number(at + 16)?.cast_signed();
+        let file = self.files.node(number).map_err(|_| Errno::BADF)?;
         let (kind, whence) = (words[0] as u16, words[0] >> 16 & 0xffff);
         let base = self.files.place(self.tree, number, whence)?;
         let mut start = base

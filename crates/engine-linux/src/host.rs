@@ -479,6 +479,7 @@ fn close(k: &mut Kernel, end: u32) {
                 p.readers -= 1;
             }
             p.changes += 1;
+            p.freed += 1;
             drop(p);
             (key(&pipe), None)
         }

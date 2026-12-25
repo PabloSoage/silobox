@@ -8,6 +8,7 @@ use crate::errno::Errno;
 use crate::kernel::Key;
 use crate::processes::current;
 use crate::tree::now;
+use crate::users::User;
 
 const CREATE: u64 = 0o1000;
 const EXCLUSIVE: u64 = 0o2000;
@@ -22,17 +23,58 @@ const LONGEST: u64 = 8192;
 const ROOM: u64 = 16_384;
 
 /// Whose something is, and who may use it.
-#[derive(Debug, Default)]
-struct Owner {
-    key: u32,
+#[derive(Debug, Default, Clone)]
+pub struct Owner {
+    /// Its key. 0 if it has none.
+    pub key: u32,
     user: (u32, u32),
     creator: (u32, u32),
-    mode: u32,
-    changed: i64,
+    /// What it lets do.
+    pub mode: u32,
+    /// When it was changed.
+    pub changed: i64,
 }
 
 impl Owner {
-    fn tell(&self) -> Structure {
+    /// Whether somebody may use it: 4 to read, 2 to change it. `flags` may ask for more.
+    pub fn allows(&self, user: &User, wanted: u64) -> Result<(), Errno> {
+        let (mine, group) = user.effective;
+        let is_in = |g: u32| g == group || user.groups.contains(&g);
+        let shift = if mine == self.user.0 || mine == self.creator.0 {
+            6
+        } else if is_in(self.user.1) || is_in(self.creator.1) {
+            3
+        } else {
+            0
+        };
+        let wanted = (wanted >> 6 | wanted >> 3 | wanted) as u32 & 7;
+        let can = mine == 0 || wanted & !(self.mode >> shift) == 0;
+        can.then_some(()).ok_or(Errno::ACCES)
+    }
+
+    /// Whether somebody may change whose it is, or take it away.
+    pub fn is_of(&self, user: &User) -> Result<(), Errno> {
+        let mine = user.effective.0;
+        let can = mine == 0 || mine == self.user.0 || mine == self.creator.0;
+        can.then_some(()).ok_or(Errno::PERM)
+    }
+
+    /// The four numbers of who it is, as the tables of `/proc` have them.
+    pub fn who(&self) -> String {
+        let (user, creator) = (self.user, self.creator);
+        format!("{:5} {:5} {:5} {:5}", user.0, user.1, creator.0, creator.1)
+    }
+
+    /// Its key and its mode, in the same tables.
+    pub fn name(&self, number: u32) -> String {
+        format!(
+            "{:10} {number:10}  {:4o}",
+            self.key.cast_signed(),
+            self.mode
+        )
+    }
+
+    pub fn tell(&self) -> Structure {
         let out = Structure::default().u32(self.key);
         let out = out.u32(self.user.0).u32(self.user.1);
         let out = out.u32(self.creator.0).u32(self.creator.1);
@@ -54,6 +96,8 @@ struct Set {
     all: Vec<Counter>,
     /// What to add when each process ends, by counter.
     undo: BTreeMap<u32, BTreeMap<usize, i32>>,
+    /// The threads that wait, with their process, for which counter, and whether for a zero.
+    waiting: BTreeMap<u32, (u32, usize, bool)>,
     used: i64,
 }
 
@@ -91,6 +135,16 @@ impl<T> Default for Numbered<T> {
 }
 
 impl<T> Numbered<T> {
+    /// The same, for those that cannot have been waiting for it.
+    fn known(&mut self, number: u64) -> Result<&mut T, Errno> {
+        self.get(number).map_err(|_| Errno::INVAL)
+    }
+
+    /// The highest number. 0 if there are none.
+    fn highest(&self) -> u64 {
+        self.all.keys().last().copied().unwrap_or(0).into()
+    }
+
     /// The one with this number. Those that have been taken away are told from those that have
     /// never been.
     fn get(&mut self, number: u64) -> Result<&mut T, Errno> {
@@ -127,10 +181,47 @@ pub struct Counters {
 }
 
 impl Counters {
+    /// A thread does not wait any more.
+    pub fn gives_up(&mut self, thread: u32) {
+        for set in self.sets.all.values_mut() {
+            set.waiting.remove(&thread);
+        }
+    }
+
+    /// What `/proc/sysvipc/sem` says.
+    pub fn sets_table(&self) -> String {
+        let mut out = String::from(
+            "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n",
+        );
+        for (&number, set) in &self.sets.all {
+            let (name, who) = (set.owner.name(number), set.owner.who());
+            let (count, changed) = (set.all.len(), set.owner.changed);
+            out += &format!("{name} {count:10} {who} {:10} {changed:10}\n", set.used);
+        }
+        out
+    }
+
+    /// What `/proc/sysvipc/msg` says.
+    pub fn rows_table(&self) -> String {
+        let mut out = String::from(
+            "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n",
+        );
+        for (&number, row) in &self.rows.all {
+            let (name, who) = (row.owner.name(number), row.owner.who());
+            let (size, count, [sent, taken]) = (row.size, row.all.len(), row.last);
+            out += &format!(
+                "{name}  {size:10} {count:10} {:5} {:5} {who} {:10} {:10} {:10}\n",
+                sent.0, taken.0, sent.1, taken.1, row.owner.changed
+            );
+        }
+        out
+    }
+
     /// A process has ended: what it wanted to be undone is undone. Returns whom to wake.
     pub fn end(&mut self, process: u32) -> Vec<Key> {
         let mut keys = Vec::new();
         for (&number, set) in &mut self.sets.all {
+            set.waiting.retain(|_, w| w.0 != process);
             let Some(undo) = set.undo.remove(&process) else {
                 continue;
             };
@@ -154,6 +245,22 @@ struct Step {
 }
 
 impl Set {
+    /// Which of the steps cannot be now.
+    fn first<'a>(&self, steps: &'a [Step]) -> &'a Step {
+        let mut values: Vec<i32> = self.all.iter().map(|c| c.value).collect();
+        let cannot = steps.iter().find(|step| {
+            let value = &mut values[step.at];
+            let before = *value;
+            *value += step.change;
+            if step.change == 0 {
+                before != 0
+            } else {
+                *value < 0
+            }
+        });
+        cannot.unwrap_or(&steps[0])
+    }
+
     /// Does everything or nothing. Fails with `WAIT` or `AGAIN` if one of them cannot be now.
     fn operate(&mut self, steps: &[Step], process: u32) -> Result<(), Errno> {
         const UNDO: u64 = 0x1000;
@@ -210,7 +317,8 @@ impl Row {
 }
 
 impl Call<'_> {
-    fn new_owner(&self, key: u64, flags: u64) -> Owner {
+    /// Something made now by this process.
+    pub fn new_owner(&self, key: u64, flags: u64) -> Owner {
         Owner {
             key: key as u32,
             user: self.user.effective,
@@ -220,16 +328,9 @@ impl Call<'_> {
         }
     }
 
-    /// Whether this process may change or take away something of this owner.
-    fn owns(&self, user: u32, creator: u32) -> Result<(), Errno> {
-        let mine = self.user.effective.0;
-        let can = mine == 0 || mine == user || mine == creator;
-        can.then_some(()).ok_or(Errno::PERM)
-    }
-
     /// What `IPC_SET` changes, the same in all: the owner and the mode.
-    fn set_owner(&self, owner: &Owner, from: u64) -> Result<Owner, Errno> {
-        self.owns(owner.user.0, owner.creator.0)?;
+    pub fn set_owner(&self, owner: &Owner, from: u64) -> Result<Owner, Errno> {
+        owner.is_of(self.user)?;
         let word = |at| self.memory.number(from + at).map(|n| n as u32);
         Ok(Owner {
             key: owner.key,
@@ -245,7 +346,9 @@ impl Call<'_> {
             return Err(Errno::INVAL);
         }
         if let Some(number) = self.counters.sets.find(key, flags, |s| &s.owner)? {
-            let has = self.counters.sets.get(number.into())?.all.len();
+            let set = self.counters.sets.get(number.into())?;
+            set.owner.allows(self.user, flags)?;
+            let has = set.all.len();
             let enough = count as usize <= has;
             return enough.then_some(number.into()).ok_or(Errno::INVAL);
         }
@@ -276,6 +379,10 @@ impl Call<'_> {
         let steps: Vec<_> = steps.collect();
         let key = Key::Counters(number as u32);
         let set = self.counters.sets.get(number)?;
+        let changes = steps.iter().any(|s| s.change != 0);
+        set.owner.allows(self.user, if changes { 2 } else { 4 })?;
+        let thread = crate::processes::thread();
+        set.waiting.remove(&thread);
         match set.operate(&steps, current()) {
             Ok(()) => {
                 if steps.iter().any(|s| s.change != 0) {
@@ -285,6 +392,9 @@ impl Call<'_> {
             }
             Err(error) => {
                 if error == Errno::WAIT {
+                    let step = set.first(&steps);
+                    set.waiting
+                        .insert(thread, (current(), step.at, step.change == 0));
                     self.files.waits.keys.push(key);
                 }
                 Err(error)
@@ -293,16 +403,41 @@ impl Call<'_> {
     }
 
     fn control_set(&mut self, number: u64, at: u64, what: u64, value: u64) -> Answer {
+        let what = what & 0xff;
+        // IPC_INFO, SEM_INFO
+        if matches!(what, 3 | 19) {
+            let sets = &self.counters.sets;
+            let (used, all) = match what {
+                3 => (20, HIGHEST as u32),
+                _ => {
+                    let all: usize = sets.all.values().map(|s| s.all.len()).sum();
+                    (sets.all.len() as u32, all as u32)
+                }
+            };
+            let most = MOST as u32;
+            let out = Structure::default().u32(0).u32(most).u32(most * most);
+            let out = out.u32(most * most).u32(most).u32(MOST_AT_ONCE as u32);
+            let out = out.u32(MOST_AT_ONCE as u32).u32(used);
+            let highest = sets.highest();
+            self.memory
+                .put(value, &out.u32(HIGHEST as u32).u32(all).0)?;
+            return Ok(highest);
+        }
         let key = Key::Counters(number as u32);
-        let set = self.counters.sets.get(number)?;
-        let owner = (set.owner.user.0, set.owner.creator.0);
+        let set = self.counters.sets.known(number)?;
+        match what {
+            0 | 1 => set.owner.is_of(self.user)?,
+            // SEM_STAT_ANY
+            20 => {}
+            16 | 17 => set.owner.allows(self.user, 2)?,
+            _ => set.owner.allows(self.user, 4)?,
+        }
         let count = set.all.len();
         let one = set.all.get_mut(at as u32 as usize).ok_or(Errno::INVAL);
         let good = |value: i32| (0..=HIGHEST).contains(&value);
-        match what & 0xff {
+        match what {
             // IPC_RMID
             0 => {
-                self.owns(owner.0, owner.1)?;
                 self.counters.sets.all.remove(&(number as u32));
                 self.files.wakes.push(key);
             }
@@ -319,12 +454,13 @@ impl Call<'_> {
                     }
                 }
             }
-            // IPC_STAT
-            2 => {
+            // IPC_STAT, SEM_STAT and SEM_STAT_ANY
+            2 | 18 | 20 => {
                 let out = set.owner.tell().u64(set.used.cast_unsigned()).u64(0);
                 let out = out.u64(set.owner.changed.cast_unsigned()).u64(0);
                 let out = out.u64(count as u64).u64(0).u64(0);
                 self.memory.put(value, &out.0)?;
+                return Ok(if what == 2 { 0 } else { number });
             }
             // GETPID, GETVAL
             11 => return Ok(one?.process.into()),
@@ -335,8 +471,14 @@ impl Call<'_> {
                 let all: Vec<[u8; 2]> = all.collect();
                 self.memory.put(value, &all.concat())?;
             }
-            // GETNCNT, GETZCNT: who waits is not told.
-            14 | 15 => return one.map(|_| 0),
+            // GETNCNT, GETZCNT
+            14 | 15 => {
+                one?;
+                let (at, zero) = (at as u32 as usize, what == 15);
+                let waiting = set.waiting.values();
+                let waiting = waiting.filter(|w| (w.1, w.2) == (at, zero));
+                return Ok(waiting.count() as u64);
+            }
             // SETVAL
             16 => {
                 let (one, value) = (one?, value as i32);
@@ -373,6 +515,8 @@ impl Call<'_> {
 
     fn row(&mut self, key: u64, flags: u64) -> Answer {
         if let Some(number) = self.counters.rows.find(key, flags, |r| &r.owner)? {
+            let row = self.counters.rows.get(number.into())?;
+            row.owner.allows(self.user, flags)?;
             return Ok(number.into());
         }
         let new = Row {
@@ -393,6 +537,7 @@ impl Call<'_> {
         }
         let key = Key::Messages(number as u32);
         let row = self.counters.rows.get(number)?;
+        row.owner.allows(self.user, 2)?;
         // Empty ones count too, for there not to be too many.
         if row.size + size > row.room || row.all.len() as u64 >= row.room {
             if flags & NO_WAIT != 0 {
@@ -412,12 +557,21 @@ impl Call<'_> {
     fn take_message(&mut self, a: [u64; 6]) -> Answer {
         const CUT: u64 = 0o10_000;
         let [number, to, room, kind, flags, _] = a;
-        if room > i64::MAX as u64 {
+        const EXCEPT: u64 = 0o20_000;
+        const COPY: u64 = 0o40_000;
+        let copies = flags & COPY != 0;
+        if room > i64::MAX as u64 || copies && (flags & EXCEPT != 0 || flags & NO_WAIT == 0) {
             return Err(Errno::INVAL);
         }
         let key = Key::Messages(number as u32);
         let row = self.counters.rows.get(number)?;
-        let Some(at) = row.look(kind.cast_signed(), flags) else {
+        row.owner.allows(self.user, 4)?;
+        let found = match copies {
+            // The kind is then its place.
+            true => Some(kind as usize).filter(|&at| at < row.all.len()),
+            false => row.look(kind.cast_signed(), flags),
+        };
+        let Some(at) = found else {
             if flags & NO_WAIT != 0 {
                 return Err(Errno::NOMSG);
             }
@@ -431,6 +585,9 @@ impl Call<'_> {
         let size = message.bytes.len().min(room as usize);
         self.memory.put(to, &message.kind.to_le_bytes())?;
         self.memory.put(to + 8, &message.bytes[..size])?;
+        if copies {
+            return Ok(size as u64);
+        }
         row.size -= message.bytes.len() as u64;
         row.all.remove(at);
         row.last[1] = (current(), now().0);
@@ -439,13 +596,35 @@ impl Call<'_> {
     }
 
     fn control_row(&mut self, number: u64, what: u64, to: u64) -> Answer {
+        let what = what & 0xff;
+        // IPC_INFO, MSG_INFO
+        if matches!(what, 3 | 12) {
+            let rows = &self.counters.rows;
+            let [count, messages, bytes] = match what {
+                3 => [0; 3],
+                _ => {
+                    let messages = rows.all.values().map(|r| r.all.len()).sum::<usize>();
+                    let bytes = rows.all.values().map(|r| r.size).sum::<u64>();
+                    [rows.all.len() as u32, messages as u32, bytes as u32]
+                }
+            };
+            let out = Structure::default().u32(count).u32(messages);
+            let out = out.u32(LONGEST as u32).u32(ROOM as u32).u32(MOST as u32);
+            let highest = rows.highest();
+            self.memory.put(to, &out.u32(16).u32(bytes).u32(0xffff).0)?;
+            return Ok(highest);
+        }
         let key = Key::Messages(number as u32);
-        let row = self.counters.rows.get(number)?;
-        let owner = (row.owner.user.0, row.owner.creator.0);
-        match what & 0xff {
+        let row = self.counters.rows.known(number)?;
+        match what {
+            0 | 1 => row.owner.is_of(self.user)?,
+            // MSG_STAT_ANY
+            13 => {}
+            _ => row.owner.allows(self.user, 4)?,
+        }
+        match what {
             // IPC_RMID
             0 => {
-                self.owns(owner.0, owner.1)?;
                 self.counters.rows.all.remove(&(number as u32));
                 self.files.wakes.push(key);
             }
@@ -464,8 +643,8 @@ impl Call<'_> {
                 }
                 self.files.wakes.push(key);
             }
-            // IPC_STAT
-            2 => {
+            // IPC_STAT, MSG_STAT and MSG_STAT_ANY
+            2 | 11 | 13 => {
                 let [sent, taken] = row.last;
                 let out = row.owner.tell();
                 let out = out.u64(sent.1.cast_unsigned()).u64(taken.1.cast_unsigned());
@@ -473,6 +652,7 @@ impl Call<'_> {
                 let out = out.u64(row.all.len() as u64).u64(row.room);
                 let out = out.u32(sent.0).u32(taken.0).u64(0).u64(0);
                 self.memory.put(to, &out.0)?;
+                return Ok(if what == 2 { 0 } else { number });
             }
             _ => return Err(Errno::INVAL),
         }

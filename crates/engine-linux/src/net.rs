@@ -15,6 +15,7 @@ use crate::echo::{self, Echo};
 use crate::errno::Errno;
 use crate::files::{Descriptor, NO_WAIT, What};
 use crate::kernel::Key;
+use crate::memory::PAGE;
 use crate::packets::{Flow, LINK, Numbers, Tap};
 use crate::pipe::{Address, Common, Extra, LARGE, Pipe, common, key};
 use crate::poll::{CLOSED, ERROR, IN, OUT, READ_CLOSED, Ready, Waits};
@@ -36,10 +37,12 @@ const PACKETS: u32 = 2;
 /// The options of the sockets that see packets.
 const PACKET: u64 = 263;
 
+const URGENT: u64 = 1;
 const PEEK: u64 = 2;
 const TRUNCATED: u32 = 0x20;
 const DO_NOT_WAIT: u64 = 0x40;
 const WAIT_ALL: u64 = 0x100;
+const MISTAKES: u64 = 0x2000;
 const NO_SIGNAL: u64 = 0x4000;
 const CLOSE_RIGHTS: u64 = 0x4000_0000;
 
@@ -893,7 +896,7 @@ impl Socket {
             Some(output) => {
                 waits.keys.push(key(output));
                 let p = output.borrow();
-                out.changes += p.changes;
+                out.changes += p.freed;
                 if p.can_write() || self.write_shut {
                     out.events |= OUT;
                 }
@@ -948,6 +951,11 @@ impl Socket {
         self.error = Some(Errno::CONNRESET);
     }
 
+    /// Where the answers of the system come to it, if it is one to ask it.
+    pub fn system_input(&self) -> Option<Common<Pipe>> {
+        self.input.clone().filter(|_| self.family == NETLINK)
+    }
+
     fn shut(&mut self, read: bool, write: bool, wakes: &mut Vec<Key>) {
         if read && !self.read_shut {
             self.read_shut = true;
@@ -955,6 +963,7 @@ impl Socket {
                 let mut p = input.borrow_mut();
                 p.readers = p.readers.saturating_sub(1);
                 p.changes += 1;
+                p.freed += 1;
                 wakes.push(key(input));
                 wakes.extend(p.bridge_keys());
             }
@@ -1105,14 +1114,21 @@ impl Call<'_> {
                 .first_chunk()
                 .ok_or(Errno::FAULT)?,
         );
+        if room >> 31 != 0 {
+            return Err(Errno::INVAL);
+        }
         let part = &bytes[..bytes.len().min(room as usize)];
         self.memory.put(at, part)?;
         self.memory.put(size, &(bytes.len() as u32).to_le_bytes())
     }
 
     fn new_socket(&mut self, family: u64, kind: u64, protocol: u64) -> Result<Socket, Errno> {
-        let family = u16::try_from(family).map_err(|_| Errno::AFNOSUPPORT)?;
+        const FLAGS: u32 = NO_WAIT | crate::files::CLOSE_ON_EXEC;
         let mut base = kind as u32 & 0xf;
+        if kind as u32 & !(0xf | FLAGS) != 0 || base > 10 {
+            return Err(Errno::INVAL);
+        }
+        let family = u16::try_from(family).map_err(|_| Errno::AFNOSUPPORT)?;
         if family == NETLINK {
             // Only about the network and its sockets. The others that can be asked are not there.
             if !matches!(protocol, ROUTES | SOCKETS) {
@@ -1151,7 +1167,10 @@ impl Call<'_> {
         }
         // TCP and UDP. Programs that prefer another one then use these.
         if matches!(family, INET | INET6)
-            && !matches!((base, protocol), (_, 0) | (1, 6) | (2, 17 | 136) | (3.., _))
+            && !matches!(
+                (base, protocol),
+                (1 | 2, 0) | (1, 6) | (2, 17 | 136) | (3, 1..) | (4.., _)
+            )
         {
             return Err(Errno::PROTONOSUPPORT);
         }
@@ -1178,6 +1197,7 @@ impl Call<'_> {
         }
         let path = crate::text::decode(path);
         let id = self.tree.find(self.files.current, &path, true)?;
+        self.tree.allow(id, crate::users::WRITE)?;
         Ok(Name::Node(self.tree.node(id).number))
     }
 
@@ -1240,7 +1260,7 @@ impl Call<'_> {
             }
             Address::Unix(mut path) => {
                 if family != UNIX {
-                    return Err(Errno::INVAL);
+                    return Err(Errno::AFNOSUPPORT);
                 }
                 let name = if path.first().is_none_or(|&b| b == 0) {
                     if path.is_empty() {
@@ -1385,7 +1405,9 @@ impl Call<'_> {
             let mut s = socket.borrow_mut();
             if let Address::Unix(path) = &address {
                 drop(s);
-                self.named(path)?;
+                if self.named(path)?.borrow().kind != PACKETS {
+                    return Err(Errno::PROTOTYPE);
+                }
                 s = socket.borrow_mut();
             }
             s.remote = match address {
@@ -1445,6 +1467,9 @@ impl Call<'_> {
             Address::Unix(path) => self.named(path)?,
             _ => return Err(Errno::AFNOSUPPORT),
         };
+        if listener.borrow().kind != socket.borrow().kind {
+            return Err(Errno::PROTOTYPE);
+        }
         self.bind_any(&socket, &address)?;
         let mut l = listener.borrow_mut();
         let (family, kind, process) = (l.family, l.kind, l.process);
@@ -1495,6 +1520,9 @@ impl Call<'_> {
         let socket = self.socket(number)?;
         let mut s = socket.borrow_mut();
         let family = s.family;
+        if s.kind == PACKETS {
+            return Err(Errno::OPNOTSUPP);
+        }
         let State::Listening(queue, most) = &mut s.state else {
             return Err(Errno::INVAL);
         };
@@ -1531,6 +1559,9 @@ impl Call<'_> {
         let (list, count) = (get(16)?, get(24)?);
         if count > 1024 {
             return Err(Errno::MSGSIZE);
+        }
+        if get(0)? != 0 && get(8)? >> 31 & 1 != 0 {
+            return Err(Errno::INVAL);
         }
         let parts = (0..count)
             .map(|i| {
@@ -1690,6 +1721,9 @@ impl Call<'_> {
     fn send(&mut self, number: u64, message: &Message, flags: u64, given: Option<&[u8]>) -> Answer {
         let socket = self.socket(number)?;
         self.files.waits.limit = socket.borrow().limits[1];
+        if flags & URGENT != 0 && socket.borrow().kind == PACKETS {
+            return Err(Errno::OPNOTSUPP);
+        }
         let mut bytes = Vec::new();
         // The usual case does not need a copy.
         let one = match message.parts[..] {
@@ -1763,6 +1797,7 @@ impl Call<'_> {
                     drop(s);
                     return self.not_now(number, flags, &[key(&socket)]);
                 }
+                (_, State::New) if s.family != UNIX => return self.no_pipe(flags),
                 _ => return Err(Errno::NOTCONN),
             }
         };
@@ -1946,6 +1981,13 @@ impl Call<'_> {
         flags: u64,
     ) -> Result<(u64, Address, Vec<Descriptor>, u32, Extra), Errno> {
         let socket = self.socket(number)?;
+        // There is never anything urgent, nor mistakes told apart.
+        if flags & URGENT != 0 {
+            return Err(Errno::INVAL);
+        }
+        if flags & MISTAKES != 0 {
+            return Err(Errno::AGAIN);
+        }
         let mut s = socket.borrow_mut();
         self.files.waits.limit = s.limits[0];
         let input = match (&s.input, &s.state) {
@@ -2125,6 +2167,12 @@ impl Call<'_> {
         {
             return answer;
         }
+        if let Some(error) = refused(socket.borrow().family, &a) {
+            return Err(error);
+        }
+        if a[4] <= PAGE {
+            self.memory.read(a[3], a[4])?;
+        }
         // IP_TTL and IP_RECVTTL
         if a[1] == 0
             && matches!(a[2], 2 | 12)
@@ -2259,6 +2307,22 @@ impl Call<'_> {
             return self.tap_option(&mut tap.borrow_mut(), a);
         }
         let mut s = socket.borrow_mut();
+        let room = u32::from_le_bytes(
+            *self
+                .memory
+                .read(a[4], 4)?
+                .first_chunk()
+                .ok_or(Errno::FAULT)?,
+        );
+        if room >> 31 != 0 {
+            return Err(Errno::INVAL);
+        }
+        if a[1] != SOCKET && s.family == UNIX || !is_level(a[1]) {
+            return Err(Errno::OPNOTSUPP);
+        }
+        if a[2] >> 31 & 1 != 0 {
+            return Err(Errno::NOPROTOOPT);
+        }
         let value = match (a[1], a[2]) {
             (SOCKET, 3) if s.tap.as_ref().is_some_and(|t| !t.borrow().bare) => 3,
             (SOCKET, 3) => s.kind,
@@ -2298,7 +2362,7 @@ impl Call<'_> {
             // TCP_MAXSEG
             (6, 2) => 1460,
             // TCP_INFO and TCP_CONGESTION
-            (6, 11 | 13) => return Err(Errno::NOPROTOOPT),
+            (6, 11 | 13 | 31) | (17, 103) => return Err(Errno::NOPROTOOPT),
             (level, number) => s.option(level, number).unwrap_or(match (level, number) {
                 (SOCKET, 7 | 8) => 212_992,
                 // The hops of the packets, and those for many
@@ -2312,7 +2376,6 @@ impl Call<'_> {
             }),
         };
         drop(s);
-        let room = self.memory.number(a[4]).map(|n| n as u32).unwrap_or(4);
         let size = room.min(4);
         self.memory
             .put(a[3], &value.to_le_bytes()[..size as usize])?;
@@ -2377,6 +2440,14 @@ impl Call<'_> {
             47 => self.receive_message(a[0], a[1], a[2]),
             // sendmmsg, recvmmsg
             307 | 299 => {
+                if number == 299 && a[4] != 0 {
+                    let time = [a[4], a[4] + 8].map(|at| self.memory.number(at));
+                    match time {
+                        [Ok(seconds), Ok(rest)] if seconds >> 63 == 0 && rest < 1_000_000_000 => {}
+                        [Ok(_), Ok(_)] => return Some(Err(Errno::INVAL)),
+                        _ => return Some(Err(Errno::FAULT)),
+                    }
+                }
                 let mut done = 0;
                 for i in 0..a[2].min(1024) {
                     let at = a[1] + i * 64;
@@ -2401,6 +2472,9 @@ impl Call<'_> {
                 Ok(done)
             }
             48 => self.socket(a[0]).and_then(|socket| {
+                if a[1] > 2 {
+                    return Err(Errno::INVAL);
+                }
                 let mut s = socket.borrow_mut();
                 if let State::Listening(queue, _) = &mut s.state {
                     if a[1] != 1 {
@@ -2430,6 +2504,9 @@ impl Call<'_> {
             }),
             50 => self.listen(a[0], a[1]),
             51 | 52 => self.socket(a[0]).and_then(|socket| {
+                if a[1] == 0 || a[2] == 0 {
+                    return Err(Errno::FAULT);
+                }
                 let s = socket.borrow();
                 if s.family == NETLINK {
                     let own = if number == 51 { s.process } else { 0 };
@@ -2503,10 +2580,11 @@ impl Call<'_> {
     }
 
     fn pair(&mut self, a: [u64; 6]) -> Answer {
+        self.memory.write(a[3], 8)?;
+        let mut one = self.new_socket(a[0], a[1], a[2])?;
         if a[0] != u64::from(UNIX) {
             return Err(Errno::OPNOTSUPP);
         }
-        let mut one = self.new_socket(a[0], a[1], a[2])?;
         let mut other = self.new_socket(a[0], a[1], a[2])?;
         join(&mut one, &mut other);
         let first = self.add_socket(common(one), a[1])?;
@@ -2515,6 +2593,34 @@ impl Call<'_> {
             .put(a[3], &(first | second << 32).to_le_bytes())?;
         Ok(0)
     }
+}
+
+/// Whether something is known about this level of options: those of all the sockets, IP, TCP, UDP,
+/// IPv6, ICMP, and of the sockets that see packets or ask the system.
+fn is_level(level: u64) -> bool {
+    matches!(level as u32, 0 | 1 | 6 | 17 | 41 | 58 | 255 | 263 | 270)
+}
+
+/// Why an option cannot be set, if it cannot. Programs go on without those that have to say no.
+fn refused(family: u16, a: &[u64; 6]) -> Option<Errno> {
+    /// SO_BINDTODEVICE, which may be empty.
+    const INTERFACE: u64 = 25;
+    let [_, level, name, _, size, _] = *a;
+    Some(match (level, name) {
+        _ if size >> 31 & 1 != 0 => Errno::INVAL,
+        _ if name >> 31 & 1 != 0 => Errno::NOPROTOOPT,
+        (1, name) if size < 4 && name != INTERFACE => Errno::INVAL,
+        // SO_ZEROCOPY: nobody would tell when the memory can be used again.
+        (1, 60) => Errno::OPNOTSUPP,
+        (1, _) => return None,
+        _ if family == UNIX => Errno::OPNOTSUPP,
+        // TCP_ULP: that the system encrypts what is sent.
+        (6, 31) => Errno::NOENT,
+        // UDP_SEGMENT: that the system cuts what is sent.
+        (17, 103) => Errno::NOPROTOOPT,
+        _ if is_level(level) => return None,
+        _ => Errno::NOPROTOOPT,
+    })
 }
 
 /// Connects two sockets.
