@@ -869,7 +869,7 @@ fn insist(f: impl Fn() -> Result<(), Errno>) -> Result<(), Errno> {
     let mut wait = Duration::from_micros(500);
     loop {
         match f() {
-            Err(Errno::ACCES | Errno::BUSY) if wait < Duration::from_millis(500) => {
+            Err(Errno::ACCES | Errno::BUSY) if wait < Duration::from_secs(2) => {
                 std::thread::sleep(wait);
                 wait *= 2;
             }
