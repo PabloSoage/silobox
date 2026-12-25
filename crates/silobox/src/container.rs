@@ -662,7 +662,14 @@ impl<'a> Session<'a> {
 
     /// Keeps the addresses of the group up to date in the container.
     fn follow_group(&self, system: &System, mut known: Vec<(String, String)>, over: &AtomicBool) {
-        while !pause(Duration::from_secs(1), over) {
+        // The records are files of this folder, and each change is another file.
+        let changed = || fs::metadata(self.path.parent()?).ok()?.modified().ok();
+        let mut last = None;
+        while !pause(Duration::from_millis(100), over) {
+            let now = changed();
+            if std::mem::replace(&mut last, now) == now {
+                continue;
+            }
             if let Ok(hosts) = self.hosts()
                 && hosts != known
                 && write_hosts(system, &hosts).is_ok()

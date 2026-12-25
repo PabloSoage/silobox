@@ -9,7 +9,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -46,6 +46,8 @@ enum Question {
         answer: String,
         path: std::path::PathBuf,
     },
+    /// To look at the names of its group again, as there is a new one.
+    Names { answer: String },
     /// To send a signal to its program.
     Signal { answer: String, signal: u32 },
     /// To stop its programs where they are, or to let them go on.
@@ -169,6 +171,34 @@ pub fn pause_here(paused: bool) -> Result<(), String> {
     silobox_engine_linux::pause(paused)?;
     PAUSED.store(paused, Ordering::Relaxed);
     Ok(())
+}
+
+/// How many times somebody has asked for the names to be looked at, and up to which it is done.
+static NAMES: (Mutex<(u64, u64)>, Condvar) = (Mutex::new((0, 0)), Condvar::new());
+
+/// Asks for the names to be looked at. Returns the number of the request.
+pub fn ask_for_names() -> u64 {
+    let mut state = NAMES.0.lock().unwrap_or_else(PoisonError::into_inner);
+    state.0 += 1;
+    NAMES.1.notify_all();
+    state.0
+}
+
+/// Waits for a request about the names, but not more than `time`, and returns it.
+pub fn wait_for_names(time: Duration) -> Option<u64> {
+    let state = NAMES.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let (state, _) = NAMES
+        .1
+        .wait_timeout_while(state, time, |s| s.0 == s.1)
+        .unwrap_or_else(PoisonError::into_inner);
+    (state.0 != state.1).then_some(state.0)
+}
+
+/// Says that the requests until this one are done.
+pub fn names_are_done(request: u64) {
+    let mut state = NAMES.0.lock().unwrap_or_else(PoisonError::into_inner);
+    state.1 = request;
+    NAMES.1.notify_all();
 }
 
 /// Who sees what the program of this container writes, besides where it goes.
@@ -298,6 +328,14 @@ fn answer(from: File) -> Result<(), Failure> {
             let done = silobox_engine_linux::share_volumes().is_ok();
             send(&mut to, if done { END } else { FAILED }, &[])?;
         }
+        Question::Names { answer } => {
+            let request = ask_for_names();
+            let state = NAMES.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let limit = Duration::from_secs(2);
+            let state = NAMES.1.wait_timeout_while(state, limit, |s| s.1 < request);
+            drop(state);
+            send(&mut write_to(&answer)?, END, &[])?;
+        }
         Question::Signal { answer, signal } => {
             silobox_engine_linux::signal(1, signal);
             send(&mut write_to(&answer)?, END, &[])?;
@@ -425,6 +463,18 @@ pub fn share_volumes(id: &str) -> bool {
     };
     let answer = mailbox.accept().and_then(|mut from| receive(&mut from));
     answer.is_ok_and(|(kind, _)| kind == END)
+}
+
+/// Tells a container that there is a new name in its group, and waits until its programs can use
+/// it. If it is still starting, it sees it by itself.
+pub fn tell_names(id: &str) {
+    let answer = new_id();
+    let question = Question::Names {
+        answer: answer.clone(),
+    };
+    if let Ok((_to, mut mailbox)) = ask(id, &question, &answer) {
+        let _ = mailbox.accept().and_then(|mut from| receive(&mut from));
+    }
 }
 
 /// Sends a signal to the program of a container.

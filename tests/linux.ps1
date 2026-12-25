@@ -57,6 +57,9 @@ try {
     Test 'a shell alone goes on' '^running true kind=test$' (sb inspect -f '{{.State.Status}} {{.Config.Tty}} kind={{.Config.Labels.kind}}' test-many)
     Test 'ps by label' '^test-many 127\.0\.0\.1:\d+:80/tcp$' (sb ps --filter label=kind=test --format '{{.Names}} {{.Ports}}')
     Test 'top' 'PID.* 1 +0 +0 .*sh' (sb top test-many)
+    sb run -d --name test-late --network test-net alpine sleep 100 | Out-Null
+    Test 'a new name is known at once' '^1$' (sb exec test-many grep -c test-late /etc/hosts)
+    sb rm -f test-late | Out-Null
     Test 'a network with a name' ' 0% packet loss' (sb run --rm --network test-net alpine ping -c 1 -W 2 test-many)
     sb exec test-many sh -c 'echo a > /new; rm /etc/motd; echo x >> /etc/issue; ln /new /same; ln -s /new /link' | Out-Null
     $changes = '^C /etc C /etc/issue D /etc/motd A /link A /new A /same$'

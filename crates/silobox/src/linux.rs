@@ -292,6 +292,8 @@ impl Session<'_> {
             folders,
         };
         let hosts = self.hosts()?;
+        // The others know this one before anybody is told that it runs.
+        let telling = self.tell_group();
         let fill = |setup: &mut Setup| {
             for layer in record.layers.iter().rev() {
                 setup.add_layer(layer)?;
@@ -331,7 +333,13 @@ impl Session<'_> {
                 // Taken in, for the other end not to wait for ever if this never runs.
                 let sender = sender;
                 let _ = sender.send(started.resizer());
-                failure = control::listen(&record.id)
+                let listens = control::listen(&record.id);
+                // For those that have not found this one listening.
+                control::ask_for_names();
+                for one in telling {
+                    let _ = one.join();
+                }
+                failure = listens
                     .map_err(Failure::from)
                     .and_then(|()| {
                         self.change(|state| {
@@ -430,6 +438,28 @@ impl Session<'_> {
         Ok(free)
     }
 
+    /// Tells the other containers of its group that there is a new one, each in its own thread.
+    fn tell_group(&self) -> Vec<thread::JoinHandle<()>> {
+        let (id, group) = {
+            let record = self.record();
+            (record.id.clone(), record.settings.group.clone())
+        };
+        let Some(group) = group else {
+            return Vec::new();
+        };
+        let mut others = self.home.records().unwrap_or_default();
+        others.retain(|r| {
+            let is_running = r.state.status == Status::Running && !r.state.paused;
+            r.id != id
+                && is_running
+                && r.settings.group.as_ref() == Some(&group)
+                && is_attended(&self.home.container(&r.id))
+        });
+        let ids = others.into_iter().map(|r| r.id);
+        ids.map(|id| thread::spawn(move || control::tell_names(&id)))
+            .collect()
+    }
+
     /// Keeps the names of its group up to date in the container.
     fn follow_names(&self, name: &str, over: &AtomicBool) {
         // The records are files of this folder, and each change is another file.
@@ -437,8 +467,9 @@ impl Session<'_> {
         let mut last = None;
         let mut known = Vec::new();
         while !over.load(Ordering::Relaxed) {
+            let asked = control::wait_for_names(Duration::from_millis(100));
             let now = changed();
-            if now != last
+            if (now != last || asked.is_some())
                 && let Ok(hosts) = self.hosts()
             {
                 last = now;
@@ -446,7 +477,9 @@ impl Session<'_> {
                     known = hosts;
                 }
             }
-            thread::park_timeout(Duration::from_millis(100));
+            if let Some(asked) = asked {
+                control::names_are_done(asked);
+            }
         }
     }
 
