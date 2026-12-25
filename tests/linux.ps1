@@ -76,6 +76,24 @@ try {
     Set-Content "$folder\shared\new" 'x'
     Test 'changes from Windows are told' 'n\s+/data\s+new' (Wait-For 'new' { sb logs test-watch })
     sb rm -f test-watch | Out-Null
+    # As when Windows starts: one was running, and somebody had stopped the other.
+    sb run -d --name test-on --restart always alpine sleep 1000 | Out-Null
+    sb run -d --name test-off --restart always alpine sleep 1000 | Out-Null
+    sb stop -t 0 test-off | Out-Null
+    $on = (sb inspect test-on | ConvertFrom-Json).id
+    Get-CimInstance Win32_Process -Filter "name='silobox.exe'" | Where-Object CommandLine -Match "supervise linux $on" |
+        ForEach-Object { Stop-Process -Force $_.ProcessId }
+    $before = $env:APPDATA
+    $env:APPDATA = "$folder\roaming"
+    $startup = New-Item -ItemType Directory "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup"
+    sb startup on
+    Test 'startup on' '^on$' (sb startup)
+    Start-Process "$startup\silobox.lnk"
+    Test 'startup now' '^test-on$' (Wait-For 'test' { sb ps | Select-String -NoEmphasis -Raw 'test-o\w+' | ForEach-Object { [regex]::Match($_, 'test-o\w+').Value } })
+    sb startup off
+    Test 'startup off' '^off$' (sb startup)
+    $env:APPDATA = $before
+    sb rm -f test-on test-off | Out-Null
     sb run -d --name test-ports -P -p 81 alpine sleep 100 | Out-Null
     Test 'free ports' '^0\.0\.0\.0:\d+$' (sb port test-ports 81)
     sb rm -f test-ports | Out-Null

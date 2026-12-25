@@ -53,6 +53,16 @@ jobs:
           sb prune
           sb load images.tar
           if (((sb run --network none other:1) -join ' ') -notmatch 'made') { throw 'load' }
+          sb run -d --name on --restart always $image cmd /c 'ping -t 127.0.0.1 >nul'
+          Get-Process silobox | Stop-Process -Force
+          sb startup on --platform windows
+          if ((sb startup --platform windows) -ne 'on') { throw 'startup' }
+          schtasks /run /tn silobox
+          foreach ($i in 1..100) { if (sb ps -q) { break }; Start-Sleep -Milliseconds 200 }
+          if ((sb exec on cmd /c 'echo again') -notmatch 'again') { throw 'startup now' }
+          sb startup off --platform windows
+          if ((sb startup --platform windows) -ne 'off') { throw 'startup off' }
+          sb rm -f on
           if (sb ps -a -q) { throw 'something is left' }
       - name: Docker reads what silobox writes, and the other way round
         run: |

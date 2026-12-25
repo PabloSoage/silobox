@@ -47,8 +47,7 @@ It runs two kinds of images, side by side:
 - **`compose`**: services that find each other by name, dependencies with conditions, volumes and
   builds. What a file asks for and silobox cannot do is refused, or reported and left out.
 
-Not there yet: choosing one graphics card for Windows images, and starting containers with
-Windows.
+Not there yet: choosing one graphics card for Windows images.
 
 ## Install
 
@@ -76,7 +75,10 @@ For Windows images, which only administrators can run:
 options. Some things differ from Docker:
 
 - **There is no service.** Each container in the background is looked after by a small hidden
-  `silobox` process. After Windows restarts, containers stay stopped until `silobox start`.
+  `silobox` process. After Windows restarts, containers stay stopped until `silobox start`, unless
+  you run `silobox startup on` once: then those with `--restart always` start when you sign in. It is
+  only a shortcut in your Startup folder. For those of Windows images it is a scheduled task, with
+  `--platform windows`.
 - **Linux or Windows.** If an image exists for both, silobox takes the Linux one, unless told
   `--platform windows`.
 - **What a Linux container changes in its files** is saved when it ends. If its `silobox` process is

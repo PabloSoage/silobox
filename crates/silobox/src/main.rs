@@ -19,6 +19,7 @@ mod pcap;
 mod ports;
 mod quote;
 mod record;
+mod startup;
 mod unzip;
 
 use std::process::ExitCode;
@@ -27,7 +28,7 @@ use silobox_host::{Credentials, Host, Verdict, ask, checks};
 use silobox_oci::Registry;
 
 use crate::arguments::{Options, UsageError, parse_build, parse_exec, parse_os, parse_run};
-use crate::home::{Home, lock_container};
+use crate::home::{Home, Os, lock_container};
 use crate::manage::{GRACE, print_line, size};
 
 type Failure = Box<dyn std::error::Error>;
@@ -45,6 +46,9 @@ Containers:
   stop     End containers; -t SECONDS, how long to wait before forcing (10)
   start    Start containers that have ended
   restart  Stop and start containers
+  startup  on, off: whether the containers with --restart always start with
+           Windows; now, start them; with nothing, tell. Those of Linux images
+           start when you sign in; for the others, --platform windows
   wait     Wait for a container to end and print its exit code
   rm       Delete containers; -f, even if they are running
   inspect  Print everything about a container, as JSON
@@ -240,6 +244,18 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 let (home, record) = Home::having(name)?;
                 home.start(&record)
             })?;
+        }
+        "startup" => {
+            let options = Options::parse(rest, &[], &["--platform"])?;
+            let os = options.value("--platform").map(parse_os).transpose()?;
+            let os = os.unwrap_or(Os::Linux);
+            match options.names(0..=1)?.first().map(String::as_str) {
+                None => print_line(if startup::is_on(os)? { "on" } else { "off" }),
+                Some("on") => startup::turn_on(os)?,
+                Some("off") => startup::turn_off(os)?,
+                Some("now") => Home::of(os)?.start_all()?,
+                Some(other) => return Err(UsageError(format!("not expected: {other}")).into()),
+            }
         }
         "wait" => {
             let options = Options::parse(rest, &[], &[])?;
