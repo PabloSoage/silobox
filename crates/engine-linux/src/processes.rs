@@ -139,12 +139,16 @@ pub fn begin(block: u64) -> bool {
     let handle = handle();
     shared::asleep(EVENT.get()).store(false, Ordering::Relaxed);
     kernel(|k| {
-        let thread = k
-            .processes
-            .get_mut(&current())
-            .and_then(|p| p.threads.get_mut(&THREAD.get()));
+        let process = k.processes.get_mut(&current());
+        let (memory, threads) = process.map(|p| (&p.memory, &mut p.threads)).unzip();
+        let thread = threads.and_then(|t| t.get_mut(&THREAD.get()));
         thread
             .map(|t| {
+                if let Some(memory) = memory
+                    && t.mask.has_stack()
+                {
+                    memory.watch_stack();
+                }
                 (t.handle, t.block) = (handle, block);
                 use_processors(t.processors);
                 filters::begin(&t.rules);
@@ -1859,6 +1863,11 @@ pub fn fault(state: &mut State, mut info: Info) -> bool {
         let from = state.words[crate::signals::RIP];
         let (done, there) = kernel(|k| {
             me(k, |p| {
+                if p.memory.is_under_stack(at) {
+                    // For the next time, as it has just been opened.
+                    p.memory.watch_stack();
+                    return Ok((false, true));
+                }
                 let done = p.memory.turn(at, how, from)?;
                 Ok::<_, Errno>((done, p.memory.is_given(at)))
             })

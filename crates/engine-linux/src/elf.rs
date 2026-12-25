@@ -8,7 +8,7 @@ use crate::calls::MAP_FROM;
 use crate::data::Data;
 use crate::errno::Errno;
 use crate::files::random;
-use crate::memory::{Mapped, Memory, PAGE, Rights};
+use crate::memory::{Mapped, Memory, PAGE, Rights, UNDER_STACK};
 use crate::rewrite::Codes;
 use crate::tree::{Kind, ROOT, Tree};
 use crate::users::User;
@@ -406,7 +406,10 @@ pub fn load(
         entry = interpreter_base.wrapping_add(interpreter.entry);
     }
 
-    let bottom = memory.map(None, STACK, Rights::WRITE)?;
+    // What is below, as in Linux, is of nobody.
+    let below = memory.map(None, UNDER_STACK + STACK, Rights::WRITE)?;
+    let bottom = below + UNDER_STACK;
+    memory.protect(below..bottom, Rights::NONE, codes)?;
     memory.set_stack(bottom..bottom + STACK);
     // The end is left free: Windows reads a bit past the stack when there is an exception.
     let mut top = bottom + STACK - 256;

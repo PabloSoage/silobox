@@ -188,7 +188,11 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             me(k, |p| {
                 let (thread, _, memory) = processes::split(p);
                 let stack = block.registers.rsp;
-                thread.mask.change_stack(memory, a[0], a[1], stack)
+                thread.mask.change_stack(memory, a[0], a[1], stack)?;
+                if a[0] != 0 && thread.mask.has_stack() {
+                    memory.watch_stack();
+                }
+                Ok(())
             })
         })
         .map(|()| 0),

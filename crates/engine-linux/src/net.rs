@@ -43,6 +43,7 @@ const TRUNCATED: u32 = 0x20;
 const DO_NOT_WAIT: u64 = 0x40;
 const WAIT_ALL: u64 = 0x100;
 const MISTAKES: u64 = 0x2000;
+const MORE: u64 = 0x8000;
 const NO_SIGNAL: u64 = 0x4000;
 const CLOSE_RIGHTS: u64 = 0x4000_0000;
 
@@ -115,6 +116,8 @@ pub struct Socket {
     chosen: [bool; 2],
     /// Whether it knows that nobody gets what it sends.
     knows: bool,
+    /// The start of a packet, whose end comes later.
+    held: Vec<u8>,
 }
 
 /// What a name of a local socket is.
@@ -759,6 +762,7 @@ impl Socket {
             options: Vec::new(),
             chosen: [false; 2],
             knows: false,
+            held: Vec::new(),
         }
     }
 
@@ -1719,6 +1723,47 @@ impl Call<'_> {
     }
 
     fn send(&mut self, number: u64, message: &Message, flags: u64, given: Option<&[u8]>) -> Answer {
+        let socket = self.socket(number)?;
+        let is_part = {
+            let s = socket.borrow();
+            let is_packet = s.kind == PACKETS && matches!(s.family, INET | INET6);
+            is_packet && s.echo.is_none() && (flags & MORE != 0 || !s.held.is_empty())
+        };
+        if !is_part {
+            return self.send_all(number, message, flags, given);
+        }
+        let mut all = socket.borrow().held.clone();
+        let before = all.len();
+        match given {
+            Some(given) => all.extend(given),
+            None => {
+                for &(at, size) in &message.parts {
+                    all.extend(self.memory.read(at, size)?);
+                }
+            }
+        }
+        let size = (all.len() - before) as u64;
+        if all.len() > 0xffff {
+            return Err(Errno::MSGSIZE);
+        }
+        if flags & MORE != 0 {
+            socket.borrow_mut().held = all;
+            return Ok(size);
+        }
+        let answer = self.send_all(number, message, flags, Some(&all));
+        if answer != Err(Errno::WAIT) {
+            socket.borrow_mut().held.clear();
+        }
+        answer.map(|_| size)
+    }
+
+    fn send_all(
+        &mut self,
+        number: u64,
+        message: &Message,
+        flags: u64,
+        given: Option<&[u8]>,
+    ) -> Answer {
         let socket = self.socket(number)?;
         self.files.waits.limit = socket.borrow().limits[1];
         if flags & URGENT != 0 && socket.borrow().kind == PACKETS {

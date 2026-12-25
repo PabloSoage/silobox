@@ -859,6 +859,9 @@ const EXECUTE: usize = 8;
 /// What Windows makes of `int 0x2c`, which on Linux is as any other that is not allowed.
 const ASSERTION: i32 = 0xc000_0420_u32 as i32;
 
+/// What Windows tells of the page [under the stack](crate::memory::Memory::watch_stack).
+const OVERFLOW: i32 = 0x8000_0001_u32 as i32;
+
 /// The signal of an exception. `kind` and `address` are what Windows tells of a wrong address.
 fn explain(code: i32, kind: u64, address: u64, state: &mut State) -> Option<Info> {
     // What Windows tells when the processor does not say which address it was, as with those that
@@ -866,6 +869,8 @@ fn explain(code: i32, kind: u64, address: u64, state: &mut State) -> Option<Info
     let is_unknown = code == EXCEPTION_ACCESS_VIOLATION && address == u64::MAX;
     let code = if is_unknown {
         EXCEPTION_PRIV_INSTRUCTION
+    } else if code == OVERFLOW {
+        EXCEPTION_ACCESS_VIOLATION
     } else {
         code
     };

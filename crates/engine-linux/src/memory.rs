@@ -32,6 +32,9 @@ use crate::shared;
 
 /// Size of a page.
 pub const PAGE: u64 = 4096;
+/// What is kept under the first stack: a page that tells that it has overflowed, and room for what
+/// Windows writes then.
+pub const UNDER_STACK: u64 = 64 << 10;
 /// The large range. Always the same, for the processes of a container to agree. As in Linux, what
 /// nobody has given a place to is high: SQL Server refuses to start if there is something below
 /// `0x4000_0000_0000`, which it wants for itself.
@@ -950,9 +953,40 @@ impl Memory {
         })
     }
 
-    /// Says where the first stack is.
+    /// Says where the first stack is. There have to be [`UNDER_STACK`] bytes below, for nothing else.
     pub fn set_stack(&mut self, stack: Range<u64>) {
         self.stack = stack;
+    }
+
+    /// Makes the first stack tell when it overflows. Windows writes every exception where the
+    /// stack of the thread is, and ends the process if it cannot. So there is some room under the
+    /// stack, and before it a page that Windows opens as it tells that it was used.
+    ///
+    /// Only for programs that have another stack to be told in, and in their own process.
+    pub fn watch_stack(&self) {
+        let below = self.stack.start.wrapping_sub(UNDER_STACK)..self.stack.start;
+        let is_ours = |(start, region): (u64, Region)| {
+            start <= below.start && region.end >= below.end && region.rights == Rights::NONE
+        };
+        if self.stack.is_empty() || !self.overlapping(&below).any(is_ours) {
+            return;
+        }
+        let guard = (below.end - PAGE) as *mut c_void;
+        let mut old = 0;
+        // SAFETY: it is memory of the program where it has nothing. If it fails, the process ends
+        // when its stack overflows, as without all this.
+        unsafe {
+            let size = UNDER_STACK as usize;
+            if !VirtualAlloc(below.start as *const _, size, MEM_COMMIT, PAGE_READWRITE).is_null() {
+                let how = PAGE_READWRITE | PAGE_GUARD;
+                VirtualProtectEx(own_process(), guard, PAGE as usize, how, &mut old);
+            }
+        }
+    }
+
+    /// Whether an address is in the page that tells that the first stack has overflowed.
+    pub fn is_under_stack(&self, address: u64) -> bool {
+        (self.stack.start.wrapping_sub(PAGE)..self.stack.start).contains(&address)
     }
 
     /// What a child needs. What is under `stack`, where the program is in its stack, does not

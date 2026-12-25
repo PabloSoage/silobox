@@ -31,6 +31,7 @@ from memory (5, b'hello')
 encrypted by the system ENOENT
 wrong level ENOPROTOOPT
 wrong size EINVAL
+a packet in parts ((4, 4, 5, 4), b'one two three', b'four')
 a queue that tells ([0, 'EBUSY', 0, 0], [1])
 rights of queues ("['EACCES', 'EPERM', 'EACCES', 'EPERM']", (0, 0, 0), 'EINVAL')
 no room for a handler 11

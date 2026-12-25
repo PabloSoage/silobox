@@ -234,6 +234,11 @@ impl Mask {
         stack.wrapping_sub(self.stack.0) <= self.stack.1 && self.stack.1 != 0
     }
 
+    /// Whether its handlers can have another stack.
+    pub fn has_stack(&self) -> bool {
+        self.stack.1 != 0
+    }
+
     /// `sigaltstack`. `at` is where the thread is in its stack.
     pub fn change_stack(
         &mut self,

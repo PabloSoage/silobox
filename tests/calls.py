@@ -251,6 +251,14 @@ def option(kind, *a):
         s.setsockopt(*a)
 
 
+def packet_in_parts():
+    with socket.socket(type=socket.SOCK_DGRAM) as s, socket.socket(type=socket.SOCK_DGRAM) as c:
+        s.bind(("127.0.0.1", 0))
+        c.connect(s.getsockname())
+        sent = c.send(b"one ", socket.MSG_MORE), c.send(b"two ", socket.MSG_MORE), c.send(b"three"), c.send(b"four")
+        return sent, s.recv(99), s.recv(99)
+
+
 def queue_tells():
     came = []
     signal.signal(signal.SIGUSR1, lambda *_: came.append(1))
@@ -333,6 +341,7 @@ def tests():
     tell("encrypted by the system", lambda: option(socket.SOCK_STREAM, 6, 31, b"nothing"))
     tell("wrong level", lambda: option(socket.SOCK_STREAM, 500, 1, 1))
     tell("wrong size", lambda: option(socket.SOCK_STREAM, 1, 2, b"x"))
+    tell("a packet in parts", packet_in_parts)
     tell("a queue that tells", queue_tells)
     tell("rights of queues", rights_of_queues)
     tell("no room for a handler", no_room_for_handler)
