@@ -867,6 +867,15 @@ impl Call<'_> {
         } else {
             self.tree.ready(id, offset, offset.saturating_add(size))?;
         }
+        if rights.executes() {
+            // What tells the code from the rest is at the end of the file.
+            self.tree.ready(id, 0, crate::elf::HEADER)?;
+            if let Kind::File(contents) = &self.tree.node(id).kind
+                && let Some(table) = crate::elf::sections(contents)
+            {
+                self.tree.ready(id, table.start, table.end)?;
+            }
+        }
         let Kind::File(contents) = &mut self.tree.node_mut(id).kind else {
             return Err(Errno::NODEV);
         };

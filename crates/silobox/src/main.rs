@@ -106,7 +106,7 @@ with the same exit code.
   --network nat|none   Connect it through this computer (default) or not at all
   -m, --memory SIZE    The most memory it may use, such as 512m or 2g
   --cpus NUMBER        The most processors it may use, such as 1.5
-  --gpus all           Share the graphics cards
+  --gpus all           Share the graphics cards; for Linux images, also device=0
   --restart POLICY     When its program ends: no (default), always, on-failure,
                        or on-failure:TIMES
   --health-cmd LINE    Check that it is well with this command

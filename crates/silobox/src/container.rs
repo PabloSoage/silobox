@@ -446,6 +446,9 @@ impl<'a> Session<'a> {
         if settings.ports.iter().any(|p| p.address.is_some()) {
             return Err("Windows publishes the ports of its containers on every address".into());
         }
+        if !settings.resources.only_gpus.is_empty() {
+            return Err("Windows shares all the graphics cards with its containers".into());
+        }
         let connection = if settings.network {
             // The network is shared, and created by the first that needs it.
             let _lock = self.home.lock()?;

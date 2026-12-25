@@ -121,6 +121,9 @@ pub struct Resources {
     pub folders: Vec<Folder>,
     /// Share the graphics cards with it.
     pub gpus: bool,
+    /// Only these ones, as `nvidia-smi` numbers them. Only for Linux images.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub only_gpus: Vec<u32>,
     /// The most memory it may commit, in MB; no limit if none.
     pub memory_mb: Option<u64>,
     /// The most processor time it may use, in hundredths of a percent of the whole computer.
@@ -579,6 +582,7 @@ mod tests {
         let resources = Resources {
             folders: vec![folder],
             gpus: true,
+            only_gpus: Vec::new(),
             memory_mb: Some(512),
             processor: Some(2500),
         };

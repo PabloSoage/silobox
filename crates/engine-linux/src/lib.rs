@@ -109,6 +109,8 @@ pub struct Program {
     pub save: Option<PathBuf>,
     /// Whether it can use the graphics cards.
     pub graphics: bool,
+    /// Only these ones, as `nvidia-smi` numbers them. Nothing for all.
+    pub cards: Vec<u32>,
     /// Folders and files of Windows that it uses.
     pub folders: Vec<Folder>,
 }
@@ -407,6 +409,7 @@ pub fn run(
         k.net.alone = program.alone;
         k.net.address = program.address;
         k.graphics = program.graphics;
+        k.cards.clone_from(&program.cards);
         fill(&mut Setup(k))?;
         if program.graphics {
             gpu::install(&mut k.tree)?;

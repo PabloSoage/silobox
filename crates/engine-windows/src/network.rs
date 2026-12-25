@@ -32,6 +32,9 @@ const NETWORK: GUID = GUID::from_u128(0x51_10_b0_c5_7d_2e_4f_0a_9c_61_3b_8a_d4_e
 /// What the service answers for a namespace that is not there: `ERROR_NOT_FOUND`.
 const NOT_FOUND: i32 = 0x8007_0490_u32 as i32;
 
+/// The connection is already in a namespace.
+const ALREADY: i32 = 0x803b_002b_u32 as i32;
+
 /// Protocol of a published port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -305,7 +308,8 @@ impl Connection {
         let request = wide(request.to_string());
         // While the service is still deleting the connection of another container, it may not find
         // one that has just been made.
-        let mut left = 20;
+        const TIMES: u32 = 20;
+        let mut left = TIMES;
         loop {
             // SAFETY: the namespace is open, the text NUL-terminated and `record` valid.
             let added = call("HcnModifyNamespace", |record| unsafe {
@@ -313,6 +317,8 @@ impl Connection {
             });
             match added {
                 Err((NOT_FOUND, _)) if left > 0 => left -= 1,
+                // The one before did it, although it said that it had not.
+                Err((ALREADY, _)) if left < TIMES => return Ok(()),
                 other => return other.map_err(|(_, e)| e),
             }
             std::thread::sleep(std::time::Duration::from_millis(100));

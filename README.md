@@ -32,16 +32,18 @@ It runs two kinds of images, side by side:
 - **Network**: published ports, TCP and UDP, or no network at all. `capture` saves the IPv4 packets
   of a Windows container, or of the computer, in a file for Wireshark, with no driver to install.
 - **Files**: shared folders and volumes, also read-only.
-- **Graphics cards**: `--gpus all`, for Windows images. CUDA has been tried in Server Core with two NVIDIA cards, using
-  the driver of the computer; the image needs none. It does not work in Nano Server.
+- **Graphics cards**: `--gpus all`, with the driver of the computer; the image needs none. CUDA has been tried
+  with two NVIDIA cards. Linux images need glibc, such as `debian` or `python:slim`: `nvidia-smi` and PyTorch,
+  with `DataLoader` and several processes, work in them, and `--gpus device=1` chooses the card. Windows images share
+  all the cards; it works in Server Core and not in Nano Server.
 - **`build`**: Dockerfiles with stages, cache, `.dockerignore`, `ARG`, `SHELL` and `HEALTHCHECK`. For
   Linux images also `RUN --mount`, here-documents, `ONBUILD`, `ADD` of addresses and `.tar.gz`, and
   `FROM scratch`.
 - **`compose`**: services that find each other by name, dependencies with conditions, volumes and
   builds. What a file asks for and silobox cannot do is refused, or reported and left out.
 
-Not there yet: graphics cards and `capture` for Linux images, choosing one graphics card, and starting
-containers with Windows.
+Not there yet: `capture` for Linux images, choosing one graphics card for Windows images, and starting containers with
+Windows.
 
 ## Install
 

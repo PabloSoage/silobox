@@ -19,8 +19,8 @@ use silobox_oci::{Digest, Healthcheck, Reference};
 
 use crate::Failure;
 use crate::arguments::{
-    Options, UsageError, add_variable, add_variables, parse_folder, parse_memory, parse_os,
-    parse_port, parse_processors, parse_restart, parse_time,
+    Options, UsageError, add_variable, add_variables, parse_cards, parse_folder, parse_memory,
+    parse_os, parse_port, parse_processors, parse_restart, parse_time,
 };
 use crate::attach::raw;
 use crate::builder::Build;
@@ -856,8 +856,10 @@ fn read_service(
     let mut processors = fields.text("cpus")?;
     match fields.text("gpus")?.as_deref() {
         None => {}
-        Some("all") => settings.resources.gpus = true,
-        Some(_) => return Err("gpus only takes all".into()),
+        Some(which) => {
+            settings.resources.only_gpus = parse_cards(which)?;
+            settings.resources.gpus = true;
+        }
     }
     if let Some(deploy) = fields.take("deploy") {
         let mut deploy = Fields::new("deploy", deploy)?;
@@ -871,12 +873,24 @@ fn read_service(
             }
             if let Some(reserved) = resources.take("reservations") {
                 let mut reserved = Fields::new("reservations", reserved)?;
-                // As Docker's own guide asks for graphics cards. All of them are shared.
-                settings.resources.gpus |= list(reserved.take("devices")).iter().any(|device| {
-                    list(device.get("capabilities"))
-                        .iter()
-                        .any(|c| c.as_str() == Some("gpu"))
-                });
+                // As Docker's own guide asks for graphics cards.
+                for device in list(reserved.take("devices")) {
+                    let all = list(device.get("capabilities"));
+                    if !all.iter().any(|c| c.as_str() == Some("gpu")) {
+                        continue;
+                    }
+                    let ids = list(device.get("device_ids")).iter();
+                    let ids: Vec<_> = ids
+                        .map(|id| scalar("device_ids", id))
+                        .collect::<Result<_, _>>()?;
+                    let which = match device.get("count") {
+                        _ if !ids.is_empty() => format!("device={}", ids.join(",")),
+                        Some(count) => scalar("count", count)?,
+                        None => "all".into(),
+                    };
+                    settings.resources.only_gpus = parse_cards(&which)?;
+                    settings.resources.gpus = true;
+                }
                 reserved.finish(&["cpus", "memory"]);
             }
             resources.finish(&[]);

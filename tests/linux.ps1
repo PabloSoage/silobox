@@ -39,6 +39,12 @@ try {
     Test 'host name' '^me 172\.30\.0\.\d+\s+me$' (sb run --rm --hostname me alpine sh -c 'echo $(hostname) $(grep me /etc/hosts | tail -n 1)')
     Test 'packages' 'curl \d' (sb run --rm alpine sh -c 'apk add -q curl && curl --version')
 
+    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+        $cards = @(nvidia-smi -L).Count
+        Test 'graphics cards' "^$cards$" (sb run --rm --gpus all debian sh -c 'nvidia-smi -L | grep -c UUID')
+        Test 'one graphics card' '^1$' (sb run --rm --gpus device=0 debian sh -c 'nvidia-smi -L | grep -c UUID')
+    }
+
     sb run -d --name test-web -p 127.0.0.1:18080:80 nginx:alpine | Out-Null
     $get = { curl.exe -s -m 2 http://127.0.0.1:18080/ }
     Test 'published port' 'Welcome to nginx' (Wait-For 'Welcome' $get)

@@ -284,6 +284,7 @@ impl Session<'_> {
             terminal: terminal.then(terminal_size),
             save: record.keep.then_some(next),
             graphics: settings.resources.gpus,
+            cards: settings.resources.only_gpus.clone(),
             folders,
         };
         let hosts = self.hosts()?;

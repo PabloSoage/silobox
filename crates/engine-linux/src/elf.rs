@@ -114,6 +114,19 @@ fn read(file: &[u8]) -> Result<Elf, Errno> {
     Ok(elf)
 }
 
+/// Size of the start of a file, that says where everything is.
+pub const HEADER: u64 = 64;
+
+/// Where the table of its sections is in a file.
+pub fn sections(file: &[u8]) -> Option<Range<u64>> {
+    if file.get(..6)? != b"\x7fELF\x02\x01" {
+        return None;
+    }
+    let get = |at, size| number(file, at, size).ok();
+    let (table, size, count) = (get(40, 8)?, get(58, 2)?, get(60, 2)?);
+    Some(table..table.checked_add(size * count)?)
+}
+
 /// Where there is code in a file, by what its sections say. Nothing if it does not say.
 pub fn code(file: &[u8]) -> Option<Vec<Range<u64>>> {
     const SECTION: usize = 64;

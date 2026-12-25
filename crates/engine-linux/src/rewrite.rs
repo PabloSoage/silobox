@@ -24,7 +24,7 @@ const JUMP: usize = 5;
 /// How many instructions at each side of a call may be needed for a jump to fit.
 const AROUND: usize = 4;
 /// To be changed each time that this file makes code in another way.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// The most a detour can take: a few instructions, larger when they move, and the way out.
 const DETOUR: usize = 160;
 
@@ -567,18 +567,26 @@ impl Plan {
         let mut out = Vec::with_capacity(self.room());
         for site in &self.sites {
             let start = detours + out.len() as u64;
-            out.extend(moved(&site.before, start)?);
-            if site.call.code() == Code::Syscall {
-                thread::write_call(&mut out);
-            } else {
-                let here = detours + out.len() as u64;
-                out.extend(without_segment(&site.call, here)?);
+            let is_call = site.call.code() == Code::Syscall;
+            let mut site = site;
+            let alone;
+            let mut detour = site.detour(start);
+            if detour.is_none() && is_call {
+                // What is around it cannot be moved: it is not code, or not what it seems.
+                alone = Site {
+                    before: Vec::new(),
+                    call: site.call,
+                    after: Vec::new(),
+                };
+                site = &alone;
+                detour = site.detour(start);
             }
-            let after = detours + out.len() as u64;
-            out.extend(moved(&site.after, after)?);
-            let here = detours + out.len() as u64;
-            out.push(0xe9);
-            out.extend(distance(here + 5, site.end())?);
+            match detour {
+                Some(detour) => out.extend(detour),
+                None if is_call => return None,
+                // The processor does it, as long as Windows does not forget.
+                None => continue,
+            }
 
             let offset = (site.start() - self.base) as usize;
             let size = (site.end() - site.start()) as usize;
@@ -600,6 +608,23 @@ impl Plan {
             code[offset] = 0x65;
             code[offset + 5..offset + 9].copy_from_slice(&thread::pointer_slot().to_le_bytes());
         }
+        Some(out)
+    }
+}
+
+impl Site {
+    /// The code to run instead of it, from `start`. `None` if some of it cannot be there.
+    fn detour(&self, start: u64) -> Option<Vec<u8>> {
+        let mut out = moved(&self.before, start)?;
+        if self.call.code() == Code::Syscall {
+            thread::write_call(&mut out);
+        } else {
+            out.extend(without_segment(&self.call, start + out.len() as u64)?);
+        }
+        out.extend(moved(&self.after, start + out.len() as u64)?);
+        let end = start + out.len() as u64 + JUMP as u64;
+        out.push(0xe9);
+        out.extend(distance(end, self.end())?);
         Some(out)
     }
 }

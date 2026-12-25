@@ -13,6 +13,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 use crate::calls::TRACE;
 use crate::errno::Errno;
 use crate::folders::Folder;
+use crate::shared::kernel;
 use crate::tree::{Device, Kind, Node, ROOT, Tree};
 use crate::{Answer, elf, processes};
 
@@ -329,6 +330,9 @@ const OF_SCREENS: u32 = 1 << 1 | 1 << 3 | 1 << 8 | 1 << 9;
 /// That it is reached through another system, as this one is for the libraries.
 const REMOTE: u32 = 1 << 7;
 
+/// Where the cards that the container has are, if it does not have all of them.
+static BUSES: OnceLock<Vec<u32>> = OnceLock::new();
+
 /// Sends something to the driver, in a format of its own.
 unsafe fn tell(function: Function, structure: u64) -> i32 {
     /// The start of what is for the driver of NVIDIA.
@@ -338,18 +342,37 @@ unsafe fn tell(function: Function, structure: u64) -> i32 {
     const PROGRAMS: (usize, u32) = (16, 0x0700_0208);
     /// Where the list starts.
     const LIST: usize = 56;
+    /// The one that lists the cards, whatever Windows has said, as two numbers in the message.
+    const CARDS: [(usize, u32); 2] = [(16, 0x0500_002b), (56, 0x214)];
+    /// The most cards, where they start, and what there is in the place of none.
+    const NUMBERS: (usize, usize, u32) = (96, 68, u32::MAX);
     // SAFETY: the caller says that Windows can check it. If it goes well, it has read and written
     // the message, which is at 16 and has its size at 24.
     unsafe {
         let status = function(structure);
         let message = *((structure + 16) as *const *mut u8);
         let size = *((structure + 24) as *const u32) as usize;
-        if status >= 0
-            && size > LIST
-            && message.cast::<u32>().read_unaligned() == NVIDIA
-            && message.add(PROGRAMS.0).cast::<u32>().read_unaligned() == PROGRAMS.1
-        {
+        let is = |(at, value): (usize, u32)| {
+            size >= at + 4 && message.add(at).cast::<u32>().read_unaligned() == value
+        };
+        if status < 0 || !is((0, NVIDIA)) {
+            return status;
+        }
+        let (most, first, none) = NUMBERS;
+        if is(PROGRAMS) && size > LIST {
             message.add(LIST).write_bytes(0, size - LIST);
+        } else if let Some(buses) = BUSES.get()
+            && CARDS.into_iter().all(is)
+            && size >= first + most * 4
+        {
+            let numbers = message.add(first).cast::<[u32; 96]>();
+            let mut all = numbers.read_unaligned().to_vec();
+            // The bus is in the second byte.
+            all.retain(|&n| n != none && buses.contains(&(n >> 8 & 0xff)));
+            all.resize(most, none);
+            for (i, n) in all.into_iter().enumerate() {
+                numbers.cast::<u32>().add(i).write_unaligned(n);
+            }
         }
         status
     }
@@ -379,18 +402,50 @@ unsafe fn list(list: Function, structure: u64) -> i32 {
     }
     // SAFETY: Windows has just written that many.
     let cards = unsafe { std::slice::from_raw_parts_mut(cards, *count as usize) };
-    let mut kept = 0;
-    for i in 0..cards.len() {
-        let mut kind = 0_u32;
+    /// Its place in the computer: bus, device and function.
+    const PLACE: u32 = 6;
+    /// Its number, and its maker, model and the like.
+    const MAKER: u32 = 31;
+    const NVIDIA: u32 = 0x10de;
+    fn ask<const N: usize>(query: Function, card: &Card, kind: u32) -> [u32; N] {
+        let mut out = [0; N];
         let question = Query {
-            adapter: cards[i].adapter,
-            kind: KINDS[0],
-            data: (&raw mut kind) as u64,
-            size: 4,
+            adapter: card.adapter,
+            kind,
+            data: out.as_mut_ptr() as u64,
+            size: size_of_val(&out) as u32,
         };
         // SAFETY: the structures last, and have the sizes that they say.
         unsafe { query((&raw const question) as u64) };
-        if kind & RENDERS != 0 && kind & SOFTWARE == 0 {
+        out
+    }
+    let kinds: Vec<_> = cards
+        .iter()
+        .map(|c| ask::<1>(query, c, KINDS[0])[0])
+        .map(|kind| kind & RENDERS != 0 && kind & SOFTWARE == 0)
+        .collect();
+    let only = kernel(|k| k.cards.clone());
+    // `nvidia-smi` numbers them by their place.
+    let mut places: Vec<_> = std::iter::zip(&*cards, &kinds)
+        .filter(|&(c, &good)| good && ask::<7>(query, c, MAKER)[1] == NVIDIA)
+        .map(|(c, _)| (ask::<3>(query, c, PLACE), c.adapter))
+        .collect();
+    places.sort_unstable();
+    let chosen = |card: &Card| {
+        only.is_empty()
+            || places
+                .iter()
+                .position(|p| p.1 == card.adapter)
+                .is_some_and(|i| only.contains(&(i as u32)))
+    };
+    if !only.is_empty() {
+        let buses = places.iter().enumerate();
+        let buses = buses.filter(|(i, _)| only.contains(&(*i as u32)));
+        let _ = BUSES.set(buses.map(|(_, p)| p.0[0]).collect());
+    }
+    let mut kept = 0;
+    for i in 0..cards.len() {
+        if kinds[i] && chosen(&cards[i]) {
             cards[kept] = cards[i];
             kept += 1;
         } else {

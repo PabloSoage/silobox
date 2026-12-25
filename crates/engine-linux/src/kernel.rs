@@ -213,6 +213,8 @@ pub struct Kernel {
     pub asked: BTreeMap<u32, Option<End>>,
     /// Whether programs can use the graphics cards.
     pub graphics: bool,
+    /// Which ones, or nothing for all.
+    pub cards: Vec<u32>,
     /// Last number given to a process.
     pub last: u32,
 }

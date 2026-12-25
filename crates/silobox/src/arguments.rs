@@ -247,12 +247,10 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 settings.resources.memory_mb = Some(parse_memory(reader.value()?)?);
             }
             "--cpus" => settings.resources.processor = Some(parse_processors(reader.value()?)?),
-            "--gpus" => match reader.value()? {
-                "all" => settings.resources.gpus = true,
-                other => {
-                    return Err(UsageError(format!("--gpus only takes all, not {other}")));
-                }
-            },
+            "--gpus" => {
+                settings.resources.only_gpus = parse_cards(reader.value()?)?;
+                settings.resources.gpus = true;
+            }
             "--restart" => settings.restart = parse_restart(reader.value()?)?,
             "--health-cmd" => health.test = vec!["CMD-SHELL".into(), reader.value()?.into()],
             "--health-interval" => health.interval = parse_time(reader.value()?)?,
@@ -565,6 +563,31 @@ pub fn parse_time(text: &str) -> Result<u64, UsageError> {
     u64::try_from(total.as_nanos()).map_err(|_| wrong())
 }
 
+/// Which graphics cards: `all`, how many, or `device=0,1`. Nothing for all of them.
+pub fn parse_cards(text: &str) -> Result<Vec<u32>, UsageError> {
+    let bad = || {
+        UsageError(format!(
+            "--gpus takes all, how many, or device=0,1, not {text}"
+        ))
+    };
+    // Docker needs quotes in it when there is a comma.
+    let text = text.trim_matches('"');
+    if text == "all" {
+        return Ok(Vec::new());
+    }
+    let cards: Vec<u32> = match text.strip_prefix("device=") {
+        Some(list) => list
+            .split(',')
+            .map(|n| n.parse().map_err(|_| bad()))
+            .collect::<Result<_, _>>()?,
+        None => (0..text.parse().map_err(|_| bad())?).collect(),
+    };
+    if cards.is_empty() {
+        return Err(bad());
+    }
+    Ok(cards)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,6 +729,14 @@ mod tests {
     }
 
     #[test]
+    fn graphics_cards_are_chosen() {
+        assert!(parse_cards("all").unwrap().is_empty());
+        assert_eq!(parse_cards("2").unwrap(), [0, 1]);
+        assert_eq!(parse_cards("device=1").unwrap(), [1]);
+        assert_eq!(parse_cards("\"device=0,2\"").unwrap(), [0, 2]);
+    }
+
+    #[test]
     fn wrong_options_are_refused() {
         for bad in [
             "-i",
@@ -716,7 +747,8 @@ mod tests {
             "-p 1:70000 image",
             "-p 1:1/x image",
             "--network lan image",
-            "--gpus 1 image",
+            "--gpus 0 image",
+            "--gpus device=GPU-1 image",
             "--network none -p 1:1 image",
             "-dt image",
             "--restart always image",
