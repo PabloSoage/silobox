@@ -1128,6 +1128,12 @@ impl Memory {
         self.find_in(&HIGH, size)
     }
 
+    /// The same below 2 GB; `None` if Windows has not left those addresses to the program.
+    pub fn find_low(&self, size: u64) -> Result<Option<u64>, Errno> {
+        let size = pages(size)?;
+        self.low.then(|| self.find_in(&LOW, size)).transpose()
+    }
+
     fn find_in(&self, all: &Range<u64>, size: u64) -> Result<u64, Errno> {
         let mut top = all.end;
         for (&start, region) in self.regions.range(all.clone()).rev() {

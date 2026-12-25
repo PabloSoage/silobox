@@ -14,13 +14,13 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
-use silobox_engine_windows::{catch_interrupts, interrupted};
+use silobox_engine_windows::{Folder, catch_interrupts, interrupted};
 use silobox_oci::{Digest, Healthcheck, Reference};
 
 use crate::Failure;
 use crate::arguments::{
     Options, UsageError, add_variable, add_variables, parse_cards, parse_folder, parse_memory,
-    parse_os, parse_processors, parse_restart, parse_time,
+    parse_os, parse_processors, parse_restart, parse_seconds, parse_time,
 };
 use crate::attach::raw;
 use crate::builder::Build;
@@ -28,7 +28,7 @@ use crate::container::Request;
 use crate::dockerfile::expand;
 use crate::home::{Home, Os, is_attended, is_name};
 use crate::log;
-use crate::manage::{Exec, GRACE, print_line};
+use crate::manage::{Exec, print_line};
 use crate::ports::parse_ports;
 use crate::record::{Health, Record, Status};
 
@@ -90,12 +90,7 @@ pub fn compose(arguments: &[String]) -> Result<ExitCode, Failure> {
     };
     let options = Options::parse(rest, flags, values)?;
     let chosen = project.choose(options.names(0..=usize::MAX)?)?;
-    let seconds = match options.value("-t") {
-        Some(text) => text
-            .parse()
-            .map_err(|_| UsageError(format!("not a number of seconds: {text}")))?,
-        None => GRACE,
-    };
+    let seconds = options.value("-t").map(parse_seconds).transpose()?;
     if command == "config" {
         for name in &chosen {
             print_line(&format!("{name}: {:#?}", project.services[name]));
@@ -122,14 +117,18 @@ pub fn compose(arguments: &[String]) -> Result<ExitCode, Failure> {
             }
         }
         "down" => {
+            let with_volumes = options.has("-v") || options.has("--volumes");
             let all: BTreeSet<_> = project.services.keys().cloned().collect();
             project.stop(&home, &all, seconds)?;
             // Also those of services that are no longer in the file.
             for record in project.containers(&home)? {
                 home.remove(&record, true)?;
                 eprintln!("{} deleted", record.title());
+                if with_volumes {
+                    home.discard_volumes(&record)?;
+                }
             }
-            if options.has("-v") || options.has("--volumes") {
+            if with_volumes {
                 let existing = home.volumes()?;
                 for volume in project.volumes.iter().filter(|v| existing.contains(v)) {
                     home.remove_volume(volume)?;
@@ -229,13 +228,29 @@ impl Project {
             settings.finish(&["driver", "labels"]);
             volumes.insert(volume.clone(), (full, external));
         }
+        let mut files = Files::new();
+        for kind in ["secrets", "configs"] {
+            for (name, settings) in entries(kind, top.take(kind))? {
+                let mut settings = Fields::new(name, settings)?;
+                let file = settings.text("file")?.map(|file| folder.join(file));
+                settings.finish(&["labels"]);
+                files.insert((kind, name.clone()), file);
+            }
+        }
         let mut services = BTreeMap::new();
         for (service, settings) in entries("services", top.take("services"))? {
             if !is_name(service) {
                 return Err(format!("not a name for a service: {service}").into());
             }
-            let read = read_service(&name, service, settings, folder, &volumes, variable)
-                .map_err(|e| format!("{service}: {e}"))?;
+            let read = read_service(
+                &name,
+                service,
+                settings,
+                folder,
+                (&volumes, &files),
+                variable,
+            )
+            .map_err(|e| format!("{service}: {e}"))?;
             services.insert(service.clone(), read);
         }
         if services.is_empty() {
@@ -404,8 +419,26 @@ impl Project {
                 }
                 return Ok(());
             }
-            home.stop(&record, GRACE)?;
+            home.stop(&record, None)?;
             home.remove(&record, true)?;
+            // The new one goes on with the volumes without a name of the old one.
+            for path in home.own_volumes(&record) {
+                let mut old = record.settings.resources.folders.iter();
+                let old = old.find(|f| Path::new(&f.host_path) == path);
+                for new in &mut request.settings.resources.folders {
+                    if new.host_path.is_empty()
+                        && old.is_some_and(|o| o.container_path == new.container_path)
+                    {
+                        new.host_path = path.to_string_lossy().into_owned();
+                    }
+                }
+            }
+        }
+        for folder in &request.settings.resources.folders {
+            let path = Path::new(&folder.host_path);
+            if path.is_absolute() && !path.exists() {
+                fs::create_dir_all(path)?;
+            }
         }
         request.recipe = Some(recipe);
         home.run_behind(&request)?;
@@ -445,7 +478,12 @@ impl Project {
     }
 
     /// Stops services, the ones that need others first.
-    fn stop(&self, home: &Home, chosen: &BTreeSet<String>, seconds: u64) -> Result<(), Failure> {
+    fn stop(
+        &self,
+        home: &Home,
+        chosen: &BTreeSet<String>,
+        seconds: Option<u64>,
+    ) -> Result<(), Failure> {
         for wave in self.waves(chosen)?.into_iter().rev() {
             thread::scope(|scope| {
                 let stopped: Vec<_> = wave
@@ -695,12 +733,44 @@ fn replace_variables(
 
 type Volumes = BTreeMap<String, (String, bool)>;
 
+/// The secrets and the configurations, by kind and name, with their files.
+type Files = BTreeMap<(&'static str, String), Option<PathBuf>>;
+
+/// What a service, or a build, asks for of them: where it goes, and the file.
+fn read_files(
+    kind: &'static str,
+    value: Option<&Value>,
+    files: &Files,
+) -> Result<Vec<(String, PathBuf)>, Failure> {
+    let mut all = Vec::new();
+    for one in list(value) {
+        let (name, target) = match one {
+            Value::Object(_) => {
+                let mut one = Fields::new(kind, one)?;
+                let name = one.text("source")?.unwrap_or_default();
+                let target = one.text("target")?;
+                one.finish(&["uid", "gid", "mode"]);
+                (name, target)
+            }
+            simple => (scalar(kind, simple)?, None),
+        };
+        let file = files
+            .get(&(kind, name.clone()))
+            .ok_or_else(|| format!("{kind}: {name} is not declared"))?;
+        let file = file.as_ref().ok_or_else(|| {
+            format!("{kind}: {name} is not from a file, and only those are supported")
+        })?;
+        all.push((target.unwrap_or(name), std::path::absolute(file)?));
+    }
+    Ok(all)
+}
+
 fn read_service(
     project: &str,
     service: &str,
     settings: &Value,
     folder: &Path,
-    volumes: &Volumes,
+    (volumes, files): (&Volumes, &Files),
     variable: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Service, Failure> {
     let mut fields = Fields::new(service, settings)?;
@@ -724,7 +794,7 @@ fn read_service(
         .take("build")
         .map(|build| {
             let name = image.clone().unwrap_or(format!("{project}-{service}"));
-            read_build(build, folder, name, variable)
+            read_build(build, folder, name, files, variable)
         })
         .transpose()?;
     request.image = match (&build, image) {
@@ -801,6 +871,7 @@ fn read_service(
                 let read_only = volume.take("read_only") == Some(&Value::Bool(true));
                 volume.finish(&["bind", "volume"]);
                 let text = match kind.as_str() {
+                    "volume" if source.is_empty() => target,
                     // Only a path tells a folder from a volume.
                     "bind" if is_name(&source) => format!(".\\{source}:{target}"),
                     "bind" | "volume" => format!("{source}:{target}"),
@@ -818,6 +889,25 @@ fn read_service(
             shared.host_path.clone_from(full);
         }
         settings.resources.folders.push(shared);
+    }
+    for (kind, root) in [("secrets", "/run/secrets/"), ("configs", "/")] {
+        for (target, file) in read_files(kind, fields.take(kind), files)? {
+            if !file.is_file() {
+                return Err(format!("{kind}: {}: not a file", file.display()).into());
+            }
+            settings.resources.folders.push(Folder {
+                host_path: file.to_string_lossy().into_owned(),
+                container_path: match target.starts_with('/') {
+                    true => target,
+                    false => format!("{root}{target}"),
+                },
+                read_only: true,
+            });
+        }
+    }
+    settings.stop_signal = fields.text("stop_signal")?;
+    if let Some(time) = fields.text("stop_grace_period")? {
+        settings.stop_seconds = Some(parse_time(&time)?.div_ceil(1_000_000_000));
     }
     if let Some(text) = fields.text("restart")? {
         settings.restart = parse_restart(&text)?;
@@ -954,7 +1044,6 @@ fn read_service(
         "isolation",
         "networks",
         "pull_policy",
-        "stop_signal",
     ]);
     Ok(Service {
         request,
@@ -968,6 +1057,7 @@ fn read_build(
     value: &Value,
     folder: &Path,
     name: String,
+    files: &Files,
     variable: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Build, Failure> {
     let mut build = Build {
@@ -995,6 +1085,9 @@ fn read_build(
             }
         }
     }
+    build.secrets = read_files("secrets", fields.take("secrets"), files)?
+        .into_iter()
+        .collect();
     fields.finish(&["labels"]);
     Ok(build)
 }
@@ -1028,6 +1121,9 @@ services:
       db: {condition: service_healthy}
     restart: unless-stopped
     environment: ["COST=5$$"]
+    secrets: [key, {source: key, target: other}]
+    configs: [{source: conf, target: /etc/conf}]
+    stop_grace_period: 1m30s
     networks: {front: {aliases: [www]}}
     deploy:
       resources:
@@ -1035,6 +1131,10 @@ services:
           devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
 volumes:
   data:
+secrets:
+  key: {file: win.ini}
+configs:
+  conf: {file: ./win.ini}
 networks:
   front:
 "#;
@@ -1065,6 +1165,18 @@ networks:
         assert_eq!(web.request.settings.restart, Restart::Always);
         assert_eq!(web.request.settings.aliases, ["web", "shop-web-1", "www"]);
         assert!(web.request.settings.resources.gpus);
+        let folders = web.request.settings.resources.folders.iter();
+        assert!(
+            folders
+                .clone()
+                .all(|f| f.host_path.ends_with("win.ini") && f.read_only)
+        );
+        let targets: Vec<_> = folders.map(|f| &f.container_path[..]).collect();
+        assert_eq!(
+            targets,
+            ["/run/secrets/key", "/run/secrets/other", "/etc/conf"]
+        );
+        assert_eq!(web.request.settings.stop_seconds, Some(90));
         let build = web.build.as_ref().unwrap();
         assert_eq!(build.context, Path::new(r"C:\Windows\app"));
         assert_eq!(build.arguments["V"], "2");

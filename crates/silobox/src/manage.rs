@@ -193,8 +193,9 @@ impl Home {
         Ok(exit_code(exit))
     }
 
-    /// Ends a container, giving it `seconds` to do so by itself.
-    pub fn stop(&self, record: &Record, seconds: u64) -> Result<(), Failure> {
+    /// Ends a container, giving it `seconds` to do so by itself, or what it was made with.
+    pub fn stop(&self, record: &Record, seconds: Option<u64>) -> Result<(), Failure> {
+        let seconds = seconds.or(record.settings.stop_seconds).unwrap_or(GRACE);
         let path = self.container(&record.id);
         if !is_attended(&path) {
             return Ok(());
@@ -217,7 +218,7 @@ impl Home {
             if !force {
                 return Err(format!("{} is running; stop it, or use -f", record.title()).into());
             }
-            self.stop(record, 0)?;
+            self.stop(record, Some(0))?;
         }
         let _lock = lock_container(&path)?;
         self.discard(&record.id)

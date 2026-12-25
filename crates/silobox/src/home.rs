@@ -295,6 +295,16 @@ impl Home {
         Ok(path)
     }
 
+    /// The volumes that only this container has, which nobody gave a name.
+    pub fn own_volumes<'a>(&self, record: &'a Record) -> impl Iterator<Item = &'a Path> {
+        let folders = record.settings.resources.folders.iter();
+        folders.map(|f| Path::new(&f.host_path)).filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let id = name.split('-').next().unwrap_or_default();
+            self.is_volume(path) && id.len() == 32 && number(id).is_ok()
+        })
+    }
+
     /// Whether a folder is a volume.
     pub fn is_volume(&self, path: &Path) -> bool {
         path.parent() == Some(&self.root.join("volumes"))
@@ -369,6 +379,7 @@ impl Home {
     /// Deletes a container that nobody is looking after, whose lock the caller holds.
     pub fn discard(&self, id: &str) -> Result<(), Failure> {
         let path = self.container(id);
+        let record = Record::load(&path).ok().flatten();
         if path.is_dir() {
             // It may still be stopping, and then it cannot be deleted yet.
             insist(|| {
@@ -383,6 +394,19 @@ impl Home {
             match fs::remove_file(path.with_extension(extension)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
+            }
+        }
+        if let Some(record) = record.filter(|r| !r.keep) {
+            self.discard_volumes(&record)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the volumes that only this container had.
+    pub fn discard_volumes(&self, record: &Record) -> Result<(), Failure> {
+        for path in self.own_volumes(record) {
+            if path.is_dir() {
+                insist(|| Ok(fs::remove_dir_all(path)?))?;
             }
         }
         Ok(())

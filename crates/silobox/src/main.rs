@@ -27,9 +27,11 @@ use std::process::ExitCode;
 use silobox_host::{Credentials, Host, Verdict, ask, checks};
 use silobox_oci::Registry;
 
-use crate::arguments::{Options, UsageError, parse_build, parse_exec, parse_os, parse_run};
+use crate::arguments::{
+    Options, UsageError, parse_build, parse_exec, parse_os, parse_run, parse_seconds,
+};
 use crate::home::{Home, Os, lock_container};
-use crate::manage::{GRACE, print_line, size};
+use crate::manage::{print_line, size};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -50,7 +52,8 @@ Containers:
            Windows; now, start them; with nothing, tell. Those of Linux images
            start when you sign in; for the others, --platform windows
   wait     Wait for a container to end and print its exit code
-  rm       Delete containers; -f, even if they are running
+  rm       Delete containers; -f, even if they are running; -v, also their
+           volumes without a name
   inspect  Print everything about a container, as JSON
   stats    Print the processor and memory that containers use
   port     Tell where the ports of a container are published: port NAME [PORT]
@@ -106,6 +109,7 @@ with the same exit code.
                        the image has both
   -v FOLDER:PATH[:ro]  Share a folder, seen as PATH inside; :ro, only to read
   -v NAME:PATH[:ro]    The same with a volume kept by silobox
+  -v PATH              The same with one only for this container (Linux)
   -p HOST:CONTAINER    Publish a port on every address of this computer; add
                        /udp for UDP
   -p ADDRESS:HOST:CONTAINER
@@ -119,6 +123,8 @@ with the same exit code.
   --gpus all           Share the graphics cards; for Linux images, also device=0
   --restart POLICY     When its program ends: no (default), always, on-failure,
                        or on-failure:TIMES
+  --stop-signal NAME   The signal that asks its program to end (Linux)
+  --stop-timeout N     Seconds that it has then, instead of 10
   --health-cmd LINE    Check that it is well with this command
   --health-interval, --health-timeout, --health-start-period TIME
                        Such as 30s or 1m
@@ -222,12 +228,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         "stop" | "restart" => {
             let options = Options::parse(rest, &[], &["-t"])?;
             let names = options.names(1..=usize::MAX)?;
-            let seconds = match options.value("-t") {
-                Some(text) => text
-                    .parse()
-                    .map_err(|_| UsageError(format!("not a number of seconds: {text}")))?,
-                None => GRACE,
-            };
+            let seconds = options.value("-t").map(parse_seconds).transpose()?;
             each(names, |name| {
                 let (home, record) = Home::having(name)?;
                 home.stop(&record, seconds)?;
@@ -264,11 +265,15 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             print_line(&home.wait(&record.id)?.to_string());
         }
         "rm" => {
-            let options = Options::parse(rest, &["-f"], &[])?;
+            let options = Options::parse(rest, &["-f", "-v"], &[])?;
             let names = options.names(1..=usize::MAX)?;
             each(names, |name| {
                 let (home, record) = Home::having(name)?;
-                home.remove(&record, options.has("-f"))
+                home.remove(&record, options.has("-f"))?;
+                if options.has("-v") {
+                    home.discard_volumes(&record)?;
+                }
+                Ok(())
             })?;
         }
         "inspect" => {

@@ -334,7 +334,11 @@ impl Home {
                 return Err(format!("{path}: not a path of the system of the image").into());
             }
         }
-        for folder in &mut record.settings.resources.folders {
+        let folders = record.settings.resources.folders.iter_mut();
+        for (i, folder) in folders.enumerate() {
+            if folder.host_path.is_empty() {
+                folder.host_path = format!("{}-{i}", record.id);
+            }
             if !Path::new(&folder.host_path).is_absolute() {
                 folder.host_path = self
                     .volume(&folder.host_path)?

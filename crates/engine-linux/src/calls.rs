@@ -828,9 +828,15 @@ impl Call<'_> {
         const SHARED: u64 = 1;
         const FIXED: u64 = 0x10;
         const ANONYMOUS: u64 = 0x20;
+        const BELOW_2_GB: u64 = 0x40;
+        const HUGE_PAGES: u64 = 0x4_0000;
         const NO_REPLACE: u64 = 0x10_0000;
         let [address, size, rights, flags, descriptor, offset] = a;
         let rights = Rights(rights as u32 & 7);
+        // There are none, as in any Linux where nobody has put them aside. Programs ask to see.
+        if flags & HUGE_PAGES != 0 && flags & ANONYMOUS != 0 {
+            return Err(Errno::NOMEM);
+        }
         let end = crate::memory::pages(size)?
             .checked_add(address)
             .ok_or(Errno::NOMEM)?;
@@ -843,7 +849,11 @@ impl Call<'_> {
             // Without `MAP_FIXED` it is where the program would like it to be.
             let place = address..end;
             let good = address.is_multiple_of(PAGE) && self.memory.is_free(&place);
-            (flags & FIXED != 0 || good).then_some(address)
+            match flags & FIXED != 0 || good && address != 0 {
+                true => Some(address),
+                false if flags & BELOW_2_GB != 0 => self.memory.find_low(size)?,
+                false => None,
+            }
         };
         if at.is_some_and(|at| at % PAGE != 0) || offset % PAGE != 0 {
             return Err(Errno::INVAL);

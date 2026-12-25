@@ -111,6 +111,12 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Reads the time that a container has to end.
+pub fn parse_seconds(text: &str) -> Result<u64, UsageError> {
+    text.parse()
+        .map_err(|_| UsageError(format!("not a number of seconds: {text}")))
+}
+
 /// The options of the simpler commands, which may also come after the names.
 pub struct Options {
     flags: HashSet<String>,
@@ -254,6 +260,8 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 settings.resources.only_gpus = parse_cards(reader.value()?)?;
                 settings.resources.gpus = true;
             }
+            "--stop-signal" => settings.stop_signal = Some(reader.value()?.into()),
+            "--stop-timeout" => settings.stop_seconds = Some(parse_seconds(reader.value()?)?),
             "--restart" => settings.restart = parse_restart(reader.value()?)?,
             "--health-cmd" => health.test = vec!["CMD-SHELL".into(), reader.value()?.into()],
             "--health-interval" => health.interval = parse_time(reader.value()?)?,
@@ -412,8 +420,8 @@ fn parse_host(text: &str) -> Result<String, UsageError> {
 fn split_paths(paths: &str) -> Option<(&str, &str)> {
     // The one of a container of Linux starts with a slash.
     if let Some((host, _)) = paths.rsplit_once(":/")
-        && host.len() > 1
-        && !matches!(host.as_bytes(), [.., b':', letter] if letter.is_ascii_alphabetic())
+        && !matches!(host.as_bytes(), [] | [.., b':', b'a'..=b'z' | b'A'..=b'Z'])
+        && !matches!(host.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z'])
     {
         return Some((host, &paths[host.len() + 1..])).filter(|(_, container)| container.len() > 1);
     }
@@ -430,22 +438,39 @@ fn split_paths(paths: &str) -> Option<(&str, &str)> {
 }
 
 /// Reads `FOLDER:PATH` or `VOLUME:PATH`, with `:ro` after it to make it read-only. A relative
-/// folder starts at `base`, or at the current directory. A volume keeps its bare name.
+/// folder starts at `base`, or at the current directory. A volume keeps its bare name. A path of
+/// Linux alone is for a volume of this container only, with no name. In what a compose file says,
+/// which has a `base`, the folder may still have to be made.
 pub fn parse_folder(text: &str, base: Option<&Path>) -> Result<Folder, UsageError> {
     let (paths, read_only) = match text.strip_suffix(":ro") {
         Some(paths) => (paths, true),
         None => (text.strip_suffix(":rw").unwrap_or(text), false),
     };
+    if paths.len() > 1 && paths.starts_with('/') && !paths.contains(':') {
+        return Ok(Folder {
+            host_path: String::new(),
+            container_path: paths.into(),
+            read_only,
+        });
+    }
     let (host, container) =
         split_paths(paths).ok_or_else(|| format!(r"not FOLDER:C:\PATH or FOLDER:/PATH: {text}"))?;
     let is_linux = container.starts_with('/');
     let host_path = if is_name(host) {
         host.into()
     } else {
-        let joined = base.unwrap_or(Path::new("")).join(host);
+        // One such as `/var/run/x` is of a computer with Linux, and is not to be made here.
+        let may_make = base.is_some() && !host.starts_with(['/', '\\']);
+        let own = std::env::var("USERPROFILE").unwrap_or_default();
+        let joined = match (host.strip_prefix('~'), base) {
+            (Some(rest), Some(_)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+                (own + rest).into()
+            }
+            _ => base.unwrap_or(Path::new("")).join(host),
+        };
         let host = std::path::absolute(&joined).map_err(|e| format!("{host}: {e}"))?;
         // Linux can also have a single file.
-        if !(host.is_dir() || is_linux && host.is_file()) {
+        if !(host.is_dir() || is_linux && host.is_file() || may_make && !host.exists()) {
             return Err(UsageError(format!("{}: not a folder", host.display())));
         }
         host.to_str()
@@ -641,6 +666,7 @@ mod tests {
             ("data:/var/lib/x", "data", "/var/lib/x"),
             (r"C:\Windows:/app", r"C:\Windows", "/app"),
             ("C:/Windows:/app", r"C:\Windows", "/app"),
+            ("/app/data", "", "/app/data"),
             (
                 r"C:\Windows\win.ini:/etc/w",
                 r"C:\Windows\win.ini",
@@ -651,8 +677,14 @@ mod tests {
             assert_eq!(folder.host_path, host);
             assert_eq!(folder.container_path, container);
         }
+        let here = parse_folder(".:/app", Some(base)).unwrap();
+        assert_eq!(here.host_path, r"C:\Windows");
+        assert!(parse_folder("./not yet:/app", Some(base)).is_ok());
+        assert!(parse_folder("/var/run/docker.sock:/app", Some(base)).is_err());
         for bad in [
             "C:/Windows",
+            "/",
+            "a:/app",
             "data:/",
             r"C:\Windows",
             r"C:\Windows:data",

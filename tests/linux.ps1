@@ -76,6 +76,34 @@ try {
     Set-Content "$folder\shared\new" 'x'
     Test 'changes from Windows are told' 'n\s+/data\s+new' (Wait-For 'new' { sb logs test-watch })
     sb rm -f test-watch | Out-Null
+    # Its cache asks for memory below 2 GB, and for huge pages.
+    Test 'PHP with its cache' '^kept$' (sb run php:8.3-cli sh -c 'docker-php-ext-enable opcache; echo "<?php echo opcache_is_script_cached(__FILE__) ? \"kept\" : 0;" > /a.php; php -d opcache.enable_cli=1 -d opcache.file_update_protection=0 /a.php')
+
+    New-Item -ItemType Directory "$folder\project" | Out-Null
+    'hidden' | Set-Content "$folder\project\key.txt"
+    @"
+services:
+  one:
+    image: alpine
+    command: sh -c 'cat /run/secrets/key /etc/conf; ls /code/more; ls /etc/apk | head -1; trap "echo asked; exit" INT; while :; do sleep 0.1; done'
+    secrets: [key]
+    configs: [{source: conf, target: /etc/conf}]
+    volumes: [".:/code", "./made:/code/more", /etc/apk]
+    stop_signal: SIGINT
+secrets:
+  key: {file: key.txt}
+configs:
+  conf: {file: ./key.txt}
+"@ | Set-Content "$folder\project\compose.yaml"
+    $compose = "$folder\project\compose.yaml"
+    sb compose -f $compose up -d 2>$null
+    $volumes = @(sb volume ls).Count
+    Wait-For 'arch' { sb compose -f $compose logs 2>$null } | Out-Null
+    sb compose -f $compose stop 2>$null
+    Test 'secrets, configs, and a signal' 'hidden[\s\S]*hidden[\s\S]*arch[\s\S]*asked' ((sb compose -f $compose logs 2>$null) -join "`n")
+    sb compose -f $compose down -v 2>$null
+    Test 'volumes with no name' '^1$' ($volumes - @(sb volume ls).Count)
+
     # As when Windows starts: one was running, and somebody had stopped the other.
     sb run -d --name test-on --restart always alpine sleep 1000 | Out-Null
     sb run -d --name test-off --restart always alpine sleep 1000 | Out-Null

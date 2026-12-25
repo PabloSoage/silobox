@@ -97,7 +97,8 @@ pub fn fill(record: &mut Record, request: &Request, image: &Image) -> Result<(),
     for pair in config.env.iter().flatten().cloned().chain(own) {
         set(&mut environment, pair);
     }
-    let stop_signal = match &config.stop_signal {
+    let own = record.settings.stop_signal.as_ref();
+    let stop_signal = match own.or(config.stop_signal.as_ref()) {
         None => 15,
         Some(text) => signal_number(text).ok_or_else(|| format!("no such signal: {text}"))?,
     };

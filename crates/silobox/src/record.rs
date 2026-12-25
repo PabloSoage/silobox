@@ -51,6 +51,10 @@ pub struct Settings {
     pub aliases: Vec<String>,
     /// More names, with their addresses.
     pub hosts: Vec<(String, String)>,
+    /// The signal that asks its program to end, instead of the one of the image.
+    pub stop_signal: Option<String>,
+    /// Seconds that it has to end by itself, if they are not the usual ones.
+    pub stop_seconds: Option<u64>,
 }
 
 /// Where a container is in its life.
