@@ -308,12 +308,16 @@ impl Drop for Prisoner {
     }
 }
 
-/// What all of them can do: to know about themselves, and to end each other.
+/// What all of them can do: to know about themselves, and to end each other. Of the other processes
+/// of the computer they cannot even know that they are there.
 const COMMON: &str = "(version 1)(deny default)\
     (allow process-fork)\
     (allow signal (target pgrp))\
-    (allow process-info*)\
+    (allow process-info* (target self))\
+    (allow process-info* (target pgrp))\
+    (deny process-info-listpids)\
     (allow sysctl-read)\
+    (deny sysctl-read (sysctl-name-prefix \"kern.proc\"))\
     (allow system-info)\
     (allow mach-per-user-lookup)";
 
