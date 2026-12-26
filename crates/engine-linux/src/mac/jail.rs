@@ -5,11 +5,10 @@
 use std::ffi::{CStr, CString, c_char};
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Child, Command, Stdio};
+use std::os::unix::ffi::OsStrExt;
 use std::ptr::null_mut;
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use crate::errno::Errno;
 use crate::wire::{self, CHANNEL, HANDLE, Want};
@@ -61,20 +60,6 @@ impl Cell {
     }
 }
 
-static STARTING: Mutex<()> = Mutex::new(());
-
-/// Makes the processes that this one starts have some files, or not.
-fn keep_open(files: &[RawFd], open: bool) -> std::io::Result<()> {
-    let flags = if open { 0 } else { libc::FD_CLOEXEC };
-    for &file in files {
-        // SAFETY: takes no pointers.
-        if unsafe { libc::fcntl(file, libc::F_SETFD, flags) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
 fn failed(error: &std::io::Error) -> String {
     format!("a process of the container cannot be started: {error}")
 }
@@ -94,46 +79,117 @@ impl Jail {
             (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1]))
         };
         let program = std::env::current_exe().map_err(failed)?;
-        let errors = match &self.errors {
-            Some(errors) => errors.try_clone().map_err(failed)?.into(),
-            None => Stdio::inherit(),
-        };
-        let leads = self.errors.is_some();
-        let group = limits::GROUP.load(Ordering::Relaxed);
+        let text = |t: &[u8]| CString::new(t).map_err(|e| failed(e.into()));
+        let mut words = vec![text(program.as_os_str().as_bytes())?];
+        for argument in arguments {
+            words.push(text(argument.as_bytes())?);
+        }
+        let mut variables = vec![text(
+            format!("{CHANNEL}={}", theirs.as_raw_fd()).as_bytes(),
+        )?];
+        for (name, value) in std::env::vars_os() {
+            // What the user has there is not for programs.
+            if self.errors.is_some() || name == "SILOBOX_TRACE" {
+                let both = [name.as_bytes(), b"=", value.as_bytes()].concat();
+                variables.push(text(&both)?);
+            }
+        }
         let mut given: Vec<RawFd> = self.handles.iter().map(|&h| h as RawFd).collect();
         given.push(theirs.as_raw_fd());
-        let mut command = Command::new(program);
-        command
-            .args(arguments)
-            .env(CHANNEL, theirs.as_raw_fd().to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(errors)
-            // Away from the terminal: `Ctrl+C` is for whoever looks after it. The group is of the
-            // supervisor.
-            .process_group(if leads { 0 } else { group.cast_signed() });
-        if !leads {
-            // What the user has there is not for programs.
-            command.env_clear();
-            command.envs(std::env::vars_os().filter(|(name, _)| name == "SILOBOX_TRACE"));
-        }
-        // Not with `pre_exec`: that would need `fork`, and after it the child does not have the
-        // ports. Nobody else starts processes here meanwhile.
-        let one = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
-        let child = keep_open(&given, true).and_then(|()| command.spawn());
-        let closed = keep_open(&given, false);
-        drop(one);
-        let child = child.map_err(failed)?;
-        closed.map_err(failed)?;
+        let errors = self.errors.as_ref().map(AsRawFd::as_raw_fd);
+        // Away from the terminal: `Ctrl+C` is for whoever looks after it. The group is of the
+        // supervisor.
+        let group = match errors {
+            Some(_) => 0,
+            None => limits::GROUP.load(Ordering::Relaxed),
+        };
+        let process = spawn(&words, &variables, &given, errors, group).map_err(failed)?;
+        let leads = errors.is_some();
         if leads {
-            limits::GROUP.store(child.id(), Ordering::Relaxed);
+            limits::GROUP.store(process, Ordering::Relaxed);
         }
         Ok(Prisoner {
-            process: child.id(),
+            process,
             leads,
             channel: Some(own),
-            child: Some(Mutex::new(child)),
+            ended: Some(Mutex::new(None)),
         })
+    }
+}
+
+/// Starts a process with nothing open but some files, and where to tell mistakes.
+fn spawn(
+    words: &[CString],
+    variables: &[CString],
+    given: &[RawFd],
+    errors: Option<RawFd>,
+    group: u32,
+) -> std::io::Result<u32> {
+    /// `_POSIX_SPAWN_DISABLE_ASLR`: the state of the container has addresses of this program, so
+    /// it has to be at the same ones in all its processes.
+    const SAME_PLACE: i32 = 0x100;
+    const FLAGS: i32 = SAME_PLACE
+        | libc::POSIX_SPAWN_CLOEXEC_DEFAULT
+        | libc::POSIX_SPAWN_SETPGROUP
+        | libc::POSIX_SPAWN_SETSIGDEF;
+    unsafe extern "C" {
+        fn posix_spawn_file_actions_addinherit_np(
+            actions: *mut libc::posix_spawn_file_actions_t,
+            file: RawFd,
+        ) -> i32;
+    }
+    let list = |all: &[CString]| {
+        let all = all.iter().map(|t| t.as_ptr().cast_mut());
+        all.chain([null_mut()]).collect::<Vec<_>>()
+    };
+    let (words, variables) = (list(words), list(variables));
+    let good = |result: i32| match result {
+        0 => Ok(()),
+        error => Err(std::io::Error::from_raw_os_error(error)),
+    };
+    let nothing = c"/dev/null".as_ptr();
+    // SAFETY: both structures are made before they are used and taken back later, and the lists end
+    // with a null and last until then.
+    unsafe {
+        let (mut actions, mut how) = (null_mut(), null_mut());
+        good(libc::posix_spawn_file_actions_init(&mut actions))?;
+        good(libc::posix_spawnattr_init(&mut how))?;
+        let mut process = 0;
+        let result = (|| {
+            for (file, rights) in [(0, libc::O_RDONLY), (1, libc::O_WRONLY)] {
+                let to = &mut actions;
+                good(libc::posix_spawn_file_actions_addopen(
+                    to, file, nothing, rights, 0,
+                ))?;
+            }
+            good(match errors {
+                Some(errors) => libc::posix_spawn_file_actions_adddup2(&mut actions, errors, 2),
+                None => posix_spawn_file_actions_addinherit_np(&mut actions, 2),
+            })?;
+            for &file in given {
+                good(posix_spawn_file_actions_addinherit_np(&mut actions, file))?;
+            }
+            let mut all = 0;
+            libc::sigfillset(&mut all);
+            good(libc::posix_spawnattr_setsigdefault(&mut how, &all))?;
+            good(libc::posix_spawnattr_setpgroup(
+                &mut how,
+                group.cast_signed(),
+            ))?;
+            good(libc::posix_spawnattr_setflags(&mut how, FLAGS as i16))?;
+            let (actions, how) = (&actions, &how);
+            good(libc::posix_spawn(
+                &mut process,
+                words[0],
+                actions,
+                how,
+                words.as_ptr(),
+                variables.as_ptr(),
+            ))
+        })();
+        libc::posix_spawn_file_actions_destroy(&mut actions);
+        libc::posix_spawnattr_destroy(&mut how);
+        result.map(|()| process.cast_unsigned())
     }
 }
 
@@ -144,8 +200,8 @@ pub struct Prisoner {
     leads: bool,
     /// Where the guard gives it files.
     channel: Option<OwnedFd>,
-    /// What the guard has of it, which is who started it.
-    child: Option<Mutex<Child>>,
+    /// How it ended, for the guard, which is who started it.
+    ended: Option<Mutex<Option<i32>>>,
 }
 
 impl AsRawFd for Prisoner {
@@ -162,7 +218,7 @@ impl Prisoner {
             process: process as u32,
             leads: false,
             channel: None,
-            child: None,
+            ended: None,
         })
     }
 
@@ -179,18 +235,24 @@ impl Prisoner {
         self.as_raw_fd() as HANDLE
     }
 
-    fn child(&self) -> Option<MutexGuard<'_, Child>> {
-        let child = self.child.as_ref()?;
-        Some(child.lock().unwrap_or_else(PoisonError::into_inner))
+    /// Sees whether it has ended, or waits for it.
+    fn look(&self, ended: &Mutex<Option<i32>>, how: i32) -> Option<i32> {
+        let mut ended = ended.lock().unwrap_or_else(PoisonError::into_inner);
+        if ended.is_none() {
+            let mut status = 0;
+            // SAFETY: there is room for it, and it is a child that nobody has waited for.
+            let found = unsafe { libc::waitpid(self.process.cast_signed(), &mut status, how) };
+            if found != 0 {
+                *ended = Some(status);
+            }
+        }
+        *ended
     }
 
     /// How it ended, if it has. Only the guard knows how.
     pub fn status(&self) -> Option<u32> {
-        match self.child() {
-            Some(mut child) => {
-                let status = child.try_wait().ok()??;
-                Some(status.into_raw().cast_unsigned())
-            }
+        match &self.ended {
+            Some(ended) => self.look(ended, libc::WNOHANG).map(i32::cast_unsigned),
             None => shared::is_over(self.process).then_some(0),
         }
     }
@@ -208,15 +270,17 @@ impl Prisoner {
 
     /// Ends it, and all its group if it leads it.
     pub fn kill(&self) {
-        let child = self.child();
+        if self.ended.is_some() && self.status().is_some() {
+            return;
+        }
         if self.leads {
             // SAFETY: as in `send`.
             unsafe { libc::killpg(self.process.cast_signed(), libc::SIGKILL) };
         } else {
             self.send(libc::SIGKILL);
         }
-        if let Some(mut child) = child {
-            let _ = child.wait();
+        if let Some(ended) = &self.ended {
+            self.look(ended, 0);
         }
     }
 
@@ -230,8 +294,7 @@ impl Prisoner {
 
 impl Drop for Prisoner {
     fn drop(&mut self) {
-        // The guard ends all of them with the first.
-        if self.leads {
+        if self.ended.is_some() {
             self.kill();
         }
     }

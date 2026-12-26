@@ -6,10 +6,14 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(cd "$(mktemp -d)" && pwd -P); trap 'rm -rf "$work"' EXIT
 result() { # name, wanted, got
     if [[ "$3" == $2 ]]; then good=$((good+1)); echo "ok   $1"
-    else bad=$((bad+1)); echo "FAIL $1: wanted [$2], got [$(tail -c 2000 <<< "$3")]"; fi
+    else bad=$((bad+1)); echo "FAIL $1: wanted [$2], got [$(tail -c 2000 <<< "$3")]"
+        # The rest would only take time.
+        if [ "$bad" -ge "${MOST:-1000}" ]; then exit 1; fi
+    fi
 }
 # macOS has no `timeout`.
-limit() { local n=$1; shift; perl -e 'alarm shift; exec @ARGV' "$n" "$@"; }
+limit() { local n=$1; shift; perl -e '$t = shift; $p = fork; if (!$p) { setpgrp; exec @ARGV }
+    $SIG{ALRM} = sub { kill 9, -$p }; alarm $t; waitpid $p, 0; exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$n" "$@"; }
 check() { # name, wanted, command
     [[ "$1" == *"$only"* ]] || return
     export -f limit; export s work here

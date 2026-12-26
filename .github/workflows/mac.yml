@@ -3,6 +3,7 @@ on:
   push:
     branches: [macos]
     paths-ignore: [tests/try.sh, .github/workflows/try.yml]
+concurrency: { group: "mac", cancel-in-progress: true }
 permissions:
   contents: read
 env:

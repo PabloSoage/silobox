@@ -692,6 +692,8 @@ pub fn run(
     }
     // It has nothing else to do, and this is faster than waiting for it.
     guard.inner.kill();
+    // Nor may any of the others stay, not even one that was only starting.
+    hold(&guard.children).clear();
     let _ = errors.join();
     end
 }
