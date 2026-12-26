@@ -4,6 +4,7 @@ cat > /tmp/p.c <<'E'
 #include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
+#include <signal.h>
 #include <libproc.h>
 #include <sys/sysctl.h>
 int sandbox_init(const char*,uint64_t,char**);
@@ -27,3 +28,4 @@ for r in '(allow process-info*)(allow sysctl-read)' '(allow sysctl-read)' '(allo
 echo "$r"; /tmp/p "$c$r" $o; done
 kill $o
 # 1798326865
+# 1798327077
