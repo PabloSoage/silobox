@@ -17,7 +17,9 @@ E
 node --version && node /tmp/b.js
 one $s run -v /tmp/b.js:/b.js:ro node:22-alpine node /b.js
 one $s run -v /tmp/b.js:/b.js:ro node:22-slim node /b.js
+SILOBOX_TRACE=faults SIZE=6000 one $s run node:22-alpine node -e "console.log(6*7)"
 time $s run node:22-alpine node -e 0
 time $s run --cpus 0.5 alpine sh -c 'i=0; while [ $i -lt 2000000 ]; do i=$((i+1)); done; times'
 LIMIT=30 MOST=30 tests/mac.sh $s
 # 1798312068
+# 1798312081
