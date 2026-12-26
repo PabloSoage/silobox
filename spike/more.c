@@ -33,7 +33,7 @@ static kern_return_t view(uint64_t to, uint64_t from, size_t size, int copy) {
     mach_vm_address_t at = to;
     vm_prot_t cur, max;
     kern_return_t r = mach_vm_remap(mach_task_self(), &at, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                                    mach_task_self(), from, copy, &cur, &max, VM_INHERIT_DEFAULT);
+                                    mach_task_self(), from, copy, &cur, &max, copy ? VM_INHERIT_COPY : VM_INHERIT_SHARE);
     printf("  remap copy=%d: %d, cur %x max %x\n", copy, r, cur, max);
     return r;
 }

@@ -11,12 +11,18 @@
 //! rights of the user, and the [inner] one, which works with what is shared and has none.
 
 mod aio;
+#[cfg_attr(windows, path = "windows/bridge.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/bridge.rs")]
 mod bridge;
 mod calls;
 mod changes;
 mod counters;
 mod data;
+#[cfg_attr(windows, path = "windows/deep.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/deep.rs")]
 mod deep;
+#[cfg_attr(windows, path = "windows/disk.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/disk.rs")]
 mod disk;
 mod echo;
 mod elf;
@@ -25,38 +31,58 @@ mod files;
 mod filters;
 mod folders;
 mod futex;
+#[cfg_attr(windows, path = "windows/gpu.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/gpu.rs")]
 mod gpu;
 mod guard;
 mod host;
 mod inner;
 mod ipc;
+#[cfg_attr(windows, path = "windows/jail.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/jail.rs")]
 mod jail;
 mod kernel;
+#[cfg_attr(windows, path = "windows/limits.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/limits.rs")]
 mod limits;
 mod links;
 mod locks;
+#[cfg_attr(windows, path = "windows/memory.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/memory.rs")]
 mod memory;
 mod more;
 mod net;
 mod notify;
 mod pack;
 mod packets;
+#[cfg_attr(windows, path = "windows/pe.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/pe.rs")]
 mod pe;
 mod pipe;
 mod poll;
 mod proc;
 mod processes;
 mod queues;
+#[cfg_attr(windows, path = "windows/rewrite.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/rewrite.rs")]
 mod rewrite;
+#[cfg_attr(windows, path = "windows/screen.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/screen.rs")]
 mod screen;
 mod shared;
 mod signals;
 mod terminal;
+#[cfg_attr(windows, path = "windows/thread.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/thread.rs")]
 mod thread;
 mod timers;
 mod tree;
+#[cfg_attr(windows, path = "windows/usage.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/usage.rs")]
 mod usage;
 mod users;
+#[cfg_attr(windows, path = "windows/vulkan.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/vulkan.rs")]
 mod vulkan;
 mod wire;
 
