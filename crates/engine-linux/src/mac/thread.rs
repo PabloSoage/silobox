@@ -219,17 +219,33 @@ fn keys() -> (libc::pthread_key_t, libc::pthread_key_t) {
     }
 }
 
+/// The first of the two.
+const WANTED: libc::pthread_key_t = 700;
+
 /// Takes the keys, if nobody has done it.
 pub fn take_slots() -> Result<(), String> {
     if KEYS.get().is_some() {
         return Ok(());
     }
-    let mut keys = [0; 2];
-    for key in &mut keys {
+    // The same in all the processes, whatever each has used before: macOS gives the first that is
+    // free, from 256 to 767.
+    let keys = [WANTED, WANTED + 1];
+    let mut others = Vec::new();
+    loop {
+        let mut key = 0;
         // SAFETY: there is room for it.
-        if unsafe { libc::pthread_key_create(key, None) } != 0 {
+        let result = unsafe { libc::pthread_key_create(&mut key, None) };
+        if result != 0 || key > keys[1] {
             return Err("macOS has no room for the state of the threads".into());
         }
+        if key == keys[1] {
+            break;
+        }
+        others.push(key);
+    }
+    for key in others.into_iter().filter(|&k| k != keys[0]) {
+        // SAFETY: nobody has used it.
+        unsafe { libc::pthread_key_delete(key) };
     }
     // SAFETY: as above, and the register points to where the values are.
     let is_there = unsafe {

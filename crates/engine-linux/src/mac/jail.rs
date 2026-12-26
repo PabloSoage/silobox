@@ -117,8 +117,8 @@ impl Jail {
             command.env_clear();
             command.envs(std::env::vars_os().filter(|(name, _)| name == "SILOBOX_TRACE"));
         }
-        // Nobody else starts processes here meanwhile. In the child, between `fork` and `exec`, it
-        // would have to be `fork`, and then macOS does not give it the ports.
+        // Not with `pre_exec`: that would need `fork`, and after it the child does not have the
+        // ports. Nobody else starts processes here meanwhile.
         let one = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
         let child = keep_open(&given, true).and_then(|()| command.spawn());
         let closed = keep_open(&given, false);
