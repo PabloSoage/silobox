@@ -5,6 +5,7 @@
 //! what comes to its published ports to the container. Nobody has to be root for any of it, and
 //! nothing changes in the network of the computer.
 
+use std::ffi::CString;
 use std::fs::{self, File};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -325,11 +326,16 @@ fn start_pasta(
         .args(["--dns-forward", &NAMES.to_string()])
         // Nothing of the container is seen in the ports of this computer unless it is asked for.
         .args(["-T", "none", "-U", "none"])
-        .args(["--netns", network])
         .arg("--pid")
         .arg(&note)
         .stdin(Stdio::null())
         .current_dir("/");
+    let door = folder.join("net");
+    if silobox_host::is_root() {
+        lend_network(&mut pasta, network, &door)?;
+    } else {
+        pasta.args(["--netns", network]);
+    }
     for (option, all) in [("-t", &program.ports), ("-u", &program.packets)] {
         let all = ports(all);
         if all.is_empty() {
@@ -359,6 +365,33 @@ fn start_pasta(
     let number = number.and_then(|n| n.trim().parse().ok());
     let number = number.ok_or("pasta has not said its number")?;
     sys::open_process(number).map_err(|e| format!("pasta has ended: {e}"))
+}
+
+/// Lets the `pasta` of root into a network. It leaves most of its rights before it looks for it, and
+/// then it cannot see what is of another process, but it can open a file. So the network is
+/// put at `door`, where only this `pasta` sees it. The file has to stay: it ends without it.
+fn lend_network(pasta: &mut Command, network: &str, door: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+    let bad = |e: io::Error| format!("the network of the container: {}: {e}", door.display());
+    File::create(door).map_err(bad)?;
+    let text = |bytes: &[u8]| CString::new(bytes).map_err(|e| bad(e.into()));
+    let (from, to) = (
+        text(network.as_bytes())?,
+        text(door.as_os_str().as_bytes())?,
+    );
+    // Not as `nobody`, who could not open it.
+    pasta.args(["--runas", "0:0", "--netns"]).arg(door);
+    // SAFETY: only makes calls that are good between `fork` and `exec`, with texts made before.
+    unsafe {
+        pasta.pre_exec(move || {
+            sys::unshare(libc::CLONE_NEWNS)?;
+            let private = libc::MS_REC | libc::MS_PRIVATE;
+            sys::mount(None, c"/", None, private, None)?;
+            sys::mount(Some(&from), &to, None, libc::MS_BIND, None)
+        });
+    }
+    Ok(())
 }
 
 /// The text of `/etc/resolv.conf`: who knows the names, and how this computer looks for them.

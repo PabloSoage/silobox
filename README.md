@@ -109,7 +109,8 @@ options. Some things differ from Docker:
   On Linux it is a unit of systemd, of your user.
 - **On Linux**, `run` also takes `--cap-add`, `--cap-drop`, `--privileged`, `--read-only`, `--init`, `--device`,
   `--ulimit`, `--pids-limit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
-  and it is said. The graphics cards have not been tried on Linux yet, nor being root.
+  and it is said. As root it also works, with its files in `/var/lib/silobox`. `--gpus` has only been tried in WSL so
+  far, with NVIDIA.
 - **Linux or Windows.** If an image exists for both, silobox takes the Linux one, unless told
   `--platform windows`.
 - **What a Linux container changes in its files** is saved when it ends. If its `silobox` process is
@@ -140,6 +141,18 @@ answers 220,000 `SET` a second to `redis-benchmark` in its container. Starting N
 running `cmd /c exit 0` and getting the prompt back takes 0.6 s without network and 0.7 s with it
 (medians of 5). The first start of an image also unpacks it, which for Server Core
 (2.4 GB to download) takes about two minutes.
+
+On Linux, next to Docker in the same machine of GitHub (Ubuntu 24.04, medians of 20):
+
+| | silobox | Docker |
+|---|---:|---:|
+| `run --rm alpine true`, with network | 34 ms | 251 ms |
+| The same, without network | 27 ms | 172 ms |
+| `exec` | 14 ms | 50 ms |
+| `iperf3` to a published port | 42 Gbit/s | 33 Gbit/s |
+| 20,000 small files | 1.51 s | 1.53 s |
+
+[`tests/speed.sh`](tests/speed.sh) measures it at every change.
 
 ## Safety
 
