@@ -131,7 +131,7 @@ fn library(cards: &Cards) -> Result<Vec<u8>, Failure> {
     Ok(library)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

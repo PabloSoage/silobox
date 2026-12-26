@@ -645,8 +645,18 @@ impl<'a> Builder<'a> {
         let digest = |file: &crate::context::Copy| -> Result<Digest, String> {
             let path = self.context.join(&file.from);
             let bad = |e: std::io::Error| format!("{}: {e}", path.display());
+            if file.link {
+                let to = std::fs::read_link(&path).map_err(bad)?;
+                return Ok(Digest::of(to.as_os_str().as_encoded_bytes()));
+            }
             let mut hash = Hashing::new(std::io::sink());
             let mut file = File::open(&path).map_err(bad)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = file.metadata().map_err(bad)?.permissions().mode();
+                std::io::Write::write_all(&mut hash, &mode.to_le_bytes()).map_err(bad)?;
+            }
             std::io::copy(&mut file, &mut hash).map_err(bad)?;
             Ok(hash.finish().1)
         };

@@ -85,6 +85,9 @@ pub fn write_to(name: &str) -> io::Result<File> {
     File::options().write(true).open(&path)
 }
 
+/// Cleans what a silobox that was killed may have left of the pipe `name`: nothing, in Windows.
+pub fn forget(_: &str) {}
+
 /// Leaves a file open for the processes that this one starts from now on, and for as long as
 /// this one lives.
 pub fn hand_down(file: File) -> io::Result<()> {

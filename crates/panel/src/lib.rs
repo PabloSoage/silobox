@@ -427,7 +427,8 @@ pub fn plain(line: &[u8]) -> String {
             '\x1b' => match chars.next() {
                 Some('[') => drop(chars.find(|c| ('@'..='~').contains(c))),
                 Some(']') => {
-                    if chars.find(|c| matches!(c, '\x07' | '\x1b')) == Some('\x1b') {
+                    let end = chars.find(|c| matches!(c, '\x07' | '\x1b'));
+                    if end == Some('\x1b') {
                         chars.next();
                     }
                 }

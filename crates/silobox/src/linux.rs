@@ -172,7 +172,7 @@ impl Home {
         open: impl Fn(&Descriptor) -> Result<Box<dyn Read>, Failure> + Sync,
     ) -> Result<Vec<PathBuf>, Failure> {
         let path = |layer: &Descriptor| self.layer(&layer.digest).with_extension("pack");
-        let missing = |layer: &&Descriptor| !path(layer).is_file();
+        let missing = |layer: &&Descriptor| !path(layer).exists();
         if layers.iter().any(|l| missing(&l)) {
             let _lock = self.lock()?;
             thread::scope(|scope| {
@@ -224,7 +224,7 @@ pub fn changes(container: &Path) -> (Option<PathBuf>, PathBuf) {
     let last = all.pop();
     // Those of before cannot be deleted while the container that has them runs.
     for old in all {
-        let _ = fs::remove_file(old);
+        let _ = silobox_engine_linux::discard(&old);
     }
     let next = last.as_ref().and_then(number).unwrap_or(0) + 1;
     (last, container.join(format!("{next}.pack")))
@@ -238,7 +238,9 @@ impl Session<'_> {
         let settings = &record.settings;
         let terminal = record.process.emulate_console;
         let (last, next) = changes(&self.path);
-        if record.keep {
+        // In Linux it is there where it is all the time.
+        let is_saved = record.keep || cfg!(target_os = "linux");
+        if is_saved {
             fs::create_dir_all(&self.path)?;
         }
         let mut ports = Vec::new();
@@ -286,7 +288,7 @@ impl Session<'_> {
             processor: settings.resources.processor,
             terminal: terminal.then(terminal_size),
             empty: settings.empty.clone(),
-            save: record.keep.then_some(next),
+            save: is_saved.then_some(next),
             graphics: settings.resources.gpus,
             cards: settings.resources.only_gpus.clone(),
             folders,

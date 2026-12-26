@@ -1,7 +1,7 @@
 //! Compiles the library that hides graphics cards, to carry it inside, and says how to link:
 //! the Host Compute Service is loaded on first use, so that `silobox doctor` still starts,
 //! and can say what is missing, on a Windows without it. So is what only the terminal interface
-//! uses: uild runs silobox inside Nano Server, which does not have it.
+//! uses: `silobox build` runs silobox inside Nano Server, which does not have it.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -20,6 +20,12 @@ fn main() {
 }
 
 fn cards() {
+    if std::env::var("CARGO_CFG_WINDOWS").is_err() {
+        // Nobody else has them so.
+        let folder = std::env::var("OUT_DIR").expect("cargo sets it");
+        std::fs::write(std::path::Path::new(&folder).join("cards.dll"), "").expect("it is ours");
+        return;
+    }
     const SOURCE: &str = "../cards/src/lib.rs";
     println!("cargo:rerun-if-changed={SOURCE}");
     let variable = |name| std::env::var(name).expect("cargo sets it");

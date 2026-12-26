@@ -437,11 +437,31 @@ pub fn reopen(path: &Path) -> io::Result<()> {
 
 /// Leaves what a container has changed as any other layer.
 pub fn close(path: &Path) -> io::Result<()> {
-    if path.join(WORK).is_dir() {
-        fs::remove_dir_all(path.join(WORK))?;
+    for entry in fs::read_dir(path)? {
+        // What only a container needs.
+        let entry = entry?;
+        if entry.file_name() != FILES && entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        }
     }
     let (list, _) = Pack::open(path)?;
     write_list(path, &list)
+}
+
+/// Makes at `to` a layer with what there is now in `from`, without some paths.
+pub fn copy(from: &Path, to: &Path, without: &[String]) -> io::Result<()> {
+    let (items, pack) = Pack::open(from)?;
+    let mut writer = Writer::create(to)?;
+    for item in items {
+        if without.contains(&item.path) {
+            continue;
+        }
+        match item.what {
+            Piece::File(at, size) => writer.put(item, &mut pack.part(at, size)?)?,
+            _ => writer.put(item, &mut io::empty())?,
+        };
+    }
+    writer.finish()
 }
 
 /// Deletes one.

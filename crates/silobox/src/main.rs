@@ -1,5 +1,9 @@
 //! Command line of silobox.
 
+// In Linux it is its kernel who runs them, and this offers the same.
+#[cfg(target_os = "linux")]
+extern crate silobox_engine_native as silobox_engine_linux;
+
 mod archive;
 mod arguments;
 mod attach;
@@ -46,7 +50,7 @@ use crate::manage::{Attach, print_line, size};
 type Failure = Box<dyn std::error::Error>;
 
 const USAGE: &str = "\
-Containers on Windows without a virtual machine
+Containers without a virtual machine
 
 Usage: silobox <command>
 

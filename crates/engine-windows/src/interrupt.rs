@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 
-use crate::win::{Error, last_error};
+use crate::types::Error;
+use crate::win::last_error;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 

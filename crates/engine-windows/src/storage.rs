@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 
 use windows_sys::core::GUID;
 
-use crate::export::{Change, list_changes, write_tar};
+use crate::export::{list_changes, write_tar};
 use crate::timing::mark;
-use crate::win::{Error, check, wide};
+use crate::types::{Change, Error};
+use crate::win::{check, wide};
 
 #[repr(C)]
 struct DriverInfo {

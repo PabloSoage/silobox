@@ -211,10 +211,17 @@ impl Home {
                 made.note(note, Some(self.keep_changes(scratch, &record.id)?));
             }
         } else if let Some(changes) = self.changes(record, &folder)? {
-            // The container goes on from its own one.
-            let copy = folder.0.join("layer");
-            fs::copy(&changes, &copy)?;
-            let layer = self.keep(&copy)?;
+            let mut own = changes;
+            if !own.starts_with(&folder.0) {
+                // The container goes on from its own one.
+                let copy = folder.0.join("layer");
+                #[cfg(windows)]
+                fs::copy(&own, &copy)?;
+                #[cfg(target_os = "linux")]
+                silobox_engine_linux::copy(&own, &copy, &[])?;
+                own = copy;
+            }
+            let layer = self.keep(&own)?;
             made.note(note, Some(layer));
         }
         self.configure(&mut made, changes)?;

@@ -1,0 +1,768 @@
+//! Looks after the container of this process: starts its programs, carries what they read and write,
+//! and knows what they use.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
+use std::net::Ipv4Addr;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use silobox_common::{FILES, ProcessInfo, Program, Streams, Usage, WORK};
+
+use crate::groups::Group;
+use crate::wire::{Order, Reply, Start, receive, send};
+use crate::{WORKER, gpu, inside, net, sys};
+
+/// The files of a container, before it starts.
+#[derive(Default)]
+pub struct Setup {
+    /// From the one of the base on.
+    layers: Vec<PathBuf>,
+    changes: Option<PathBuf>,
+    name: String,
+    hosts: Vec<(String, String)>,
+    /// The ones that are only for this time.
+    own: Vec<PathBuf>,
+}
+
+impl Setup {
+    /// The files in a tar, over the ones there are.
+    pub fn add_tar(&mut self, tar: impl Read) -> io::Result<()> {
+        let name = format!("silobox-{}-{}", std::process::id(), self.own.len());
+        let path = std::env::temp_dir().join(name);
+        self.own.push(path.clone());
+        silobox_common::pack(tar, &path)?;
+        self.layers.push(path);
+        Ok(())
+    }
+
+    /// The files in a pack, over the ones there are.
+    pub fn add_layer(&mut self, path: &Path) -> Result<(), String> {
+        if !path.join(FILES).is_dir() {
+            return Err(format!("{} is not a layer", path.display()));
+        }
+        self.layers.push(path.to_owned());
+        Ok(())
+    }
+
+    /// What this same container had changed when it ended, over all its layers. It goes on in
+    /// there: from now on it is what [`Program::save`] says.
+    pub fn add_changes(&mut self, path: &Path) -> Result<(), String> {
+        self.changes = Some(path.to_owned());
+        Ok(())
+    }
+
+    /// Who it is. `hosts` are more names, with their addresses.
+    pub fn add_system(&mut self, name: &str, hosts: &[(String, String)]) -> Result<(), String> {
+        name.clone_into(&mut self.name);
+        self.hosts = hosts.to_vec();
+        Ok(())
+    }
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        for path in &self.own {
+            let _ = silobox_common::discard(path);
+        }
+    }
+}
+
+/// The container of this process.
+struct Running {
+    /// The number of its first process, and the process.
+    first: i32,
+    process: OwnedFd,
+    group: Option<Group>,
+    since: Instant,
+    /// The terminals of its programs, by their number.
+    terminals: Mutex<HashMap<u32, OwnedFd>>,
+    /// The programs that were started from outside.
+    programs: Mutex<HashMap<u32, OwnedFd>>,
+    changes: PathBuf,
+    made: Vec<String>,
+    address: Ipv4Addr,
+}
+
+static RUNNING: OnceLock<Running> = OnceLock::new();
+
+fn running() -> Result<&'static Running, String> {
+    RUNNING
+        .get()
+        .ok_or_else(|| "there is no container".to_owned())
+}
+
+fn hold<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The number for others of the first program.
+const FIRST: u32 = 1;
+
+/// Copies until there is no more, or nobody wants it.
+fn copy(from: &mut impl Read, to: &mut impl Write) {
+    let mut buffer = vec![0; 64 << 10];
+    loop {
+        match from.read(&mut buffer) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // A terminal ends with an error.
+            Ok(0) | Err(_) => return,
+            Ok(size) => {
+                let done = to.write_all(&buffer[..size]).and_then(|()| to.flush());
+                if done.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// What carries the input and output of a program, before it is known where to.
+struct Carriers {
+    streams: Streams,
+    /// Our ends of its pipes, if it has no terminal.
+    input: Option<PipeWriter>,
+    output: Option<(PipeReader, PipeReader)>,
+}
+
+impl Carriers {
+    /// Makes the pipes, and gives their other ends to the process that is going to start.
+    fn new(streams: Streams, terminal: bool, process: &mut Command) -> io::Result<Self> {
+        let mut out = Self {
+            streams,
+            input: None,
+            output: None,
+        };
+        process.stdin(Stdio::null());
+        if terminal {
+            process.stdout(Stdio::null()).stderr(Stdio::inherit());
+            return Ok(out);
+        }
+        if out.streams.input.is_some() {
+            let (theirs, ours) = io::pipe()?;
+            process.stdin(theirs);
+            out.input = Some(ours);
+        }
+        let (output, theirs) = io::pipe()?;
+        process.stdout(theirs);
+        let (errors, theirs) = io::pipe()?;
+        process.stderr(theirs);
+        out.output = Some((output, errors));
+        Ok(out)
+    }
+
+    /// Starts to carry. Returns the ones to wait for.
+    fn start(self, terminal: Option<&OwnedFd>) -> io::Result<Vec<JoinHandle<()>>> {
+        let Streams {
+            input,
+            mut output,
+            mut errors,
+        } = self.streams;
+        if let Some(terminal) = terminal {
+            let mut from = File::from(terminal.try_clone()?);
+            let mut to = File::from(terminal.try_clone()?);
+            if let Some(mut input) = input {
+                thread::spawn(move || {
+                    copy(&mut input, &mut to);
+                    // What tells a program that there is no more, in a terminal.
+                    let _ = to.write_all(&[4]);
+                });
+            }
+            return Ok(vec![thread::spawn(move || copy(&mut from, &mut output))]);
+        }
+        if let (Some(mut input), Some(mut to)) = (input, self.input) {
+            // Nobody waits for this one: it may be reading something that never ends.
+            thread::spawn(move || copy(&mut input, &mut to));
+        }
+        let Some((mut from, mut from_errors)) = self.output else {
+            return Ok(Vec::new());
+        };
+        Ok(vec![
+            thread::spawn(move || copy(&mut from, &mut output)),
+            thread::spawn(move || copy(&mut from_errors, &mut errors)),
+        ])
+    }
+}
+
+/// A process that is about to be a program.
+struct Coming {
+    line: UnixStream,
+    number: i32,
+    carriers: Carriers,
+}
+
+/// How a program could not start: a matter of the engine, or of the program, with its code.
+enum Problem {
+    Ours(String),
+    Its(i32),
+}
+
+impl From<String> for Problem {
+    fn from(why: String) -> Self {
+        Self::Ours(why)
+    }
+}
+
+impl Coming {
+    /// Starts one, up to where it can be found.
+    fn new(order: &Order, terminal: bool, streams: Streams) -> Result<Self, String> {
+        static PROGRAM: OnceLock<OwnedFd> = OnceLock::new();
+        let bad = |e: io::Error| format!("the program cannot be started: {e}");
+        let program = match PROGRAM.get() {
+            Some(program) => program,
+            None => {
+                let made = sys::own_program().map_err(bad)?;
+                PROGRAM.get_or_init(|| made)
+            }
+        };
+        let (line, theirs) = UnixStream::pair().map_err(bad)?;
+        let path = format!("/proc/self/fd/{}", program.as_raw_fd());
+        let mut process = Command::new(path);
+        process
+            .arg0("silobox")
+            .args([WORKER, inside::NAME])
+            .env_clear()
+            .current_dir("/");
+        let carriers = Carriers::new(streams, terminal, &mut process).map_err(bad)?;
+        let number = theirs.as_raw_fd();
+        // SAFETY: only copies a file to where the other one looks for it, with calls that are
+        // good between `fork` and `exec`.
+        unsafe {
+            process.pre_exec(move || {
+                if number == inside::LINE {
+                    sys::check(libc::fcntl(number, libc::F_SETFD, 0))?;
+                } else {
+                    sys::check(libc::dup2(number, inside::LINE))?;
+                }
+                Ok(())
+            });
+        }
+        let mut child = process.spawn().map_err(bad)?;
+        // With it go our copies of its ends of the pipes.
+        drop(process);
+        drop(theirs);
+        send(&line, order, None).map_err(bad)?;
+        let reply = receive::<Reply>(&line);
+        let _ = child.wait();
+        match reply.map_err(bad)? {
+            Some((Reply::Process(number), _)) => Ok(Self {
+                line,
+                number,
+                carriers,
+            }),
+            Some((Reply::Failed(why, _), _)) => Err(why),
+            _ => Err("the program cannot be started".into()),
+        }
+    }
+
+    /// Waits until it is ready, which is with its terminal if it has one.
+    fn ready(&self) -> Result<(Vec<String>, Option<OwnedFd>), String> {
+        match receive::<Reply>(&self.line).map_err(|e| e.to_string())? {
+            Some((Reply::Ready(made), terminal)) => Ok((made, terminal)),
+            Some((Reply::Failed(why, _), _)) => Err(why),
+            _ => Err("the container has ended before it started".into()),
+        }
+    }
+
+    /// Lets it be the program.
+    fn go(mut self, terminal: Option<&OwnedFd>) -> Result<Vec<JoinHandle<()>>, Problem> {
+        let bad = |e: io::Error| e.to_string();
+        send(&self.line, &(), None).map_err(bad)?;
+        // It closes the line when it is the program.
+        match receive::<Reply>(&self.line).map_err(bad)? {
+            None => Ok(self.carriers.start(terminal).map_err(bad)?),
+            Some((Reply::Failed(why, Some(code)), _)) => {
+                let text = format!("silobox: {why}\n");
+                let _ = self.carriers.streams.errors.write_all(text.as_bytes());
+                Err(Problem::Its(code))
+            }
+            Some((Reply::Failed(why, None), _)) => Err(Problem::Ours(why)),
+            _ => Err(Problem::Ours("the program cannot be started".into())),
+        }
+    }
+
+    /// Ends it, as it is not going to be anything.
+    fn give_up(number: i32) {
+        // SAFETY: takes numbers. It is a child that nobody has waited for.
+        unsafe { libc::kill(number, libc::SIGKILL) };
+        let _ = sys::wait_for(number);
+    }
+}
+
+/// A program that has been started in the container.
+pub struct Started {
+    /// Its number.
+    pub number: u32,
+    /// Its process, or how it ended if it never was the program.
+    process: Result<i32, i32>,
+    carriers: Vec<JoinHandle<()>>,
+}
+
+impl Started {
+    /// Waits for it to end and for all its output to be out.
+    pub fn wait(self) -> i32 {
+        let code = match self.process {
+            Ok(process) => sys::wait_for(process).unwrap_or(128 + 9),
+            Err(code) => code,
+        };
+        if let Ok(running) = running() {
+            hold(&running.programs).remove(&self.number);
+        }
+        for carrier in self.carriers {
+            let _ = carrier.join();
+        }
+        if let Ok(running) = running() {
+            hold(&running.terminals).remove(&self.number);
+        }
+        code
+    }
+
+    /// What changes the size of its terminal, to be used from anywhere.
+    pub fn resizer(&self) -> impl Fn((u16, u16)) + Send + use<> {
+        let number = self.number;
+        move |size| resize(number, size)
+    }
+}
+
+/// Starts another program in the container that this process runs.
+pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
+    let running = running()?;
+    let order = Order::Join(running.first, Box::new(program.clone()));
+    let coming = Coming::new(&order, program.terminal.is_some(), streams)?;
+    let process = coming.number;
+    let number = process as u32;
+    let start = || {
+        if let Some(group) = &running.group {
+            group.add(process).map_err(|e| e.to_string())?;
+        }
+        let (_, terminal) = coming.ready()?;
+        let handle = sys::open_process(process).map_err(|e| e.to_string())?;
+        hold(&running.programs).insert(number, handle);
+        let carriers = coming.go(terminal.as_ref());
+        if let (Ok(_), Some(terminal)) = (&carriers, terminal) {
+            hold(&running.terminals).insert(number, terminal);
+        }
+        carriers
+    };
+    match start() {
+        Ok(carriers) => Ok(Started {
+            number,
+            process: Ok(process),
+            carriers,
+        }),
+        Err(problem) => {
+            Coming::give_up(process);
+            hold(&running.programs).remove(&number);
+            match problem {
+                Problem::Ours(why) => Err(why),
+                Problem::Its(code) => Ok(Started {
+                    number,
+                    process: Err(code),
+                    carriers: Vec::new(),
+                }),
+            }
+        }
+    }
+}
+
+/// Whether a program does something of its own with a signal.
+fn handles(process: i32, signal: u32) -> bool {
+    let text = fs::read_to_string(format!("/proc/{process}/status")).unwrap_or_default();
+    // Also if it is waiting for it, for which it has to be blocked.
+    ["SigCgt:", "SigBlk:"].iter().any(|name| {
+        let line = text.lines().find_map(|l| l.strip_prefix(name));
+        let set = line.and_then(|l| u64::from_str_radix(l.trim(), 16).ok());
+        set.unwrap_or(0) >> (signal - 1) & 1 == 1
+    })
+}
+
+/// Asks the program of the container to end with a signal. Without a handler for it, Linux would
+/// do nothing, as it is the first process of its own, and there would be nothing to wait for: it
+/// ends now.
+pub fn stop(signal: u32) {
+    if let Ok(running) = running() {
+        let signal = if (1..=64).contains(&signal) && handles(running.first, signal) {
+            signal
+        } else {
+            9
+        };
+        let _ = sys::send_signal(&running.process, signal);
+    }
+}
+
+/// Sends a signal to a program that was started from outside.
+pub fn signal(number: u32, signal: u32) {
+    let Ok(running) = running() else { return };
+    if number == FIRST {
+        let _ = sys::send_signal(&running.process, signal);
+    } else if let Some(process) = hold(&running.programs).get(&number) {
+        let _ = sys::send_signal(process, signal);
+    }
+}
+
+/// The text of `/etc/hosts`.
+fn hosts(own: Ipv4Addr, name: &str, more: &[(String, String)]) -> String {
+    let mut hosts = format!(
+        "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{own}\t{name}\n{}\t\
+         host.docker.internal\n",
+        net::HOST
+    );
+    for (name, address) in more {
+        hosts += &format!("{address}\t{name}\n");
+    }
+    hosts
+}
+
+/// Where the files that are only of a container are, beside the ones that it changes.
+fn own_files(changes: &Path) -> PathBuf {
+    changes.join("own")
+}
+
+/// Writes `/etc/hosts` again: the name of the container, and the ones that it has to know with
+/// their addresses.
+pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
+    let running = running()?;
+    let text = hosts(running.address, name, more);
+    // The same file, which is the one that the container has, and never without the first names.
+    let path = own_files(&running.changes).join("hosts");
+    let write = || {
+        let mut file = File::options().write(true).open(path)?;
+        file.write_all(text.as_bytes())?;
+        file.set_len(text.len() as u64)
+    };
+    write().map_err(|e: io::Error| e.to_string())
+}
+
+/// Tells the container that another one is going to use its volumes. Here all of them have the
+/// same files, and there is nothing to do.
+pub fn share_volumes() -> Result<(), String> {
+    Ok(())
+}
+
+/// Stops all the programs of the container where they are, or lets them go on.
+pub fn pause(paused: bool) -> Result<(), String> {
+    let running = running()?;
+    if let Some(group) = &running.group {
+        return group.freeze(paused).map_err(|e| e.to_string());
+    }
+    let signal = if paused { libc::SIGSTOP } else { libc::SIGCONT };
+    for (process, _) in members(running)? {
+        // SAFETY: takes numbers.
+        unsafe { libc::kill(process, signal) };
+    }
+    Ok(())
+}
+
+/// Changes the size of the terminal of a program that was started from outside: its columns and
+/// its rows.
+pub fn resize(number: u32, size: (u16, u16)) {
+    let Ok(running) = running() else { return };
+    if let Some(terminal) = hold(&running.terminals).get(&number) {
+        let size = libc::winsize {
+            ws_row: size.1,
+            ws_col: size.0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: the structure is the one of this call.
+        unsafe { libc::ioctl(terminal.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+    }
+}
+
+/// The processes of the container, by the numbers that they have here, with what Linux says of
+/// each.
+fn members(running: &Running) -> Result<Vec<(i32, String)>, String> {
+    let bad = |e: io::Error| format!("the programs of the container: {e}");
+    let space = |process: i32| fs::read_link(format!("/proc/{process}/ns/pid"));
+    let own = space(running.first).map_err(bad)?;
+    let mut all = Vec::new();
+    for entry in fs::read_dir("/proc").map_err(bad)?.flatten() {
+        let Some(number) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        // Those of others cannot even be looked at.
+        if space(number).is_ok_and(|s| s == own)
+            && let Ok(status) = fs::read_to_string(format!("/proc/{number}/status"))
+        {
+            all.push((number, status));
+        }
+    }
+    Ok(all)
+}
+
+/// The time of the processors that a process has used.
+fn time_of(process: i32) -> Duration {
+    let text = fs::read_to_string(format!("/proc/{process}/stat")).unwrap_or_default();
+    // Its name goes in brackets, and can have anything.
+    let rest = text.rsplit_once(')').map_or("", |t| t.1);
+    let numbers = rest.split_whitespace().skip(11).take(2);
+    let ticks: u64 = numbers.filter_map(|n| n.parse::<u64>().ok()).sum();
+    // SAFETY: takes a number.
+    let second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+    Duration::from_millis(ticks * 1000 / second)
+}
+
+/// The programs that run in the container.
+pub fn processes() -> Result<Vec<ProcessInfo>, String> {
+    let all = members(running()?)?;
+    let field = |status: &str, name: &str| -> Vec<u32> {
+        let line = status.lines().find_map(|l| l.strip_prefix(name));
+        let numbers = line.unwrap_or_default().split_whitespace();
+        numbers.filter_map(|n| n.parse().ok()).collect()
+    };
+    // The last one is the one that it has inside.
+    let number = |status: &str| field(status, "NSpid:").last().copied().unwrap_or(0);
+    let numbers: HashMap<_, _> = all
+        .iter()
+        .map(|(process, status)| (*process as u32, number(status)))
+        .collect();
+    let mut out: Vec<_> = all
+        .iter()
+        .map(|(process, status)| {
+            let above = field(status, "PPid:").first().copied().unwrap_or(0);
+            let line = fs::read(format!("/proc/{process}/cmdline")).unwrap_or_default();
+            let line = line.strip_suffix(&[0]).unwrap_or(&line);
+            let arguments = line.split(|b| *b == 0);
+            ProcessInfo {
+                number: number(status),
+                parent: numbers.get(&above).copied().unwrap_or(0),
+                user: field(status, "Uid:").first().copied().unwrap_or(0),
+                time: time_of(*process),
+                arguments: arguments
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect(),
+            }
+        })
+        .collect();
+    out.sort_by_key(|p| p.number);
+    Ok(out)
+}
+
+/// Writes a pack at `path` with what the container has changed until now in its files.
+pub fn copy_changes(path: &Path) -> Result<(), String> {
+    let running = running()?;
+    // For what is copied to be of one moment. If somebody else had it so, it stays.
+    let group = running.group.as_ref().filter(|g| g.freeze(true).is_ok());
+    let done = silobox_common::copy(&running.changes, path, &running.made);
+    if let Some(group) = group {
+        let _ = group.freeze(false);
+    }
+    done.map_err(|e| e.to_string())
+}
+
+/// Gives each packet that comes to the container or goes from it to `to`, from the header of the
+/// network on and with its time, until it says that it is enough.
+pub fn capture(to: impl FnMut(Duration, &[u8]) -> bool) {
+    if let Ok(running) = running() {
+        let _ = net::capture(running.first, to);
+    }
+}
+
+/// What the container that this process runs has used.
+pub fn usage() -> Usage {
+    let Ok(running) = running() else {
+        return Usage::default();
+    };
+    let uptime = running.since.elapsed();
+    let known = running.group.as_ref().and_then(|g| g.usage().ok());
+    let (processor, memory) = known.unwrap_or_else(|| {
+        let all = members(running).unwrap_or_default();
+        let memory = all.iter().map(|(_, status)| {
+            let line = status.lines().find_map(|l| l.strip_prefix("RssAnon:"));
+            let size = line.and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok());
+            size.unwrap_or(0) * 1024
+        });
+        (all.iter().map(|(p, _)| time_of(*p)).sum(), memory.sum())
+    });
+    Usage {
+        uptime,
+        processor,
+        memory,
+    }
+}
+
+/// Gets ready the folder where a container leaves what it changes, going on from the last time.
+fn open_changes(last: Option<&Path>, path: &Path) -> io::Result<()> {
+    if let Some(last) = last.filter(|last| *last != path) {
+        if path.exists() {
+            silobox_common::discard(path)?;
+        }
+        fs::rename(last, path)?;
+    }
+    fs::create_dir_all(path)?;
+    // Of a time that did not end well.
+    let work = path.join(WORK);
+    if work.exists() {
+        fs::remove_dir_all(work)?;
+    }
+    silobox_common::reopen(path)
+}
+
+/// Takes away what was only there for something to be mounted on it, if nobody has used it.
+fn clean(changes: &Path, made: &[String]) {
+    let Ok(root) = File::open(changes.join(FILES)) else {
+        return;
+    };
+    for path in made.iter().rev() {
+        let (above, name) = path.rsplit_once('/').unwrap_or((".", path));
+        let encoded = |text: &str| sys::text(&*silobox_common::encode(text));
+        let (Ok(above), Ok(name)) = (encoded(above), encoded(name)) else {
+            continue;
+        };
+        // What the container has changed can lead anywhere, but not out of it.
+        let Ok(above) = sys::open_in(&root, &above, libc::O_RDONLY | libc::O_DIRECTORY) else {
+            continue;
+        };
+        let how = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let Ok(found) = sys::open_at(above.as_raw_fd(), &name, how, 0) else {
+            continue;
+        };
+        let Ok(found) = File::from(found).metadata() else {
+            continue;
+        };
+        let how = match (found.is_dir(), found.len()) {
+            (true, _) => libc::AT_REMOVEDIR,
+            (false, 0) => 0,
+            _ => continue,
+        };
+        // SAFETY: the text ends in NUL. A folder that has something stays.
+        unsafe { libc::unlinkat(above.as_raw_fd(), name.as_ptr(), how) };
+    }
+}
+
+/// Runs a program and the ones that it starts, and returns its exit code. `fill` puts the files.
+/// `started` is called when it has started: from then on, [`exec`] and [`signal`] can be used.
+/// Only once per process.
+pub fn run(
+    fill: impl FnOnce(&mut Setup) -> Result<(), String>,
+    program: &Program,
+    streams: Streams,
+    started: impl FnOnce(&Started),
+) -> Result<i32, String> {
+    let bad = |e: io::Error| format!("the files of the container: {e}");
+    let mut setup = Setup::default();
+    fill(&mut setup)?;
+    let mut program = program.clone();
+    let changes = match &program.save {
+        Some(path) => path.clone(),
+        None => {
+            let name = format!("silobox-{}-changes", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            setup.own.push(path.clone());
+            path
+        }
+    };
+    open_changes(setup.changes.as_deref(), &changes).map_err(bad)?;
+    let graphics = if program.graphics {
+        gpu::files(&mut program)?
+    } else {
+        Vec::new()
+    };
+    let address = match program.address {
+        _ if program.alone => Ipv4Addr::LOCALHOST,
+        Some(address) => address,
+        None => net::NOBODY,
+    };
+    let own = own_files(&changes);
+    fs::create_dir_all(&own).map_err(bad)?;
+    let mut mounts = Vec::new();
+    for (name, text) in [
+        ("hosts", hosts(address, &setup.name, &setup.hosts)),
+        ("hostname", format!("{}\n", setup.name)),
+        ("resolv.conf", net::names()),
+    ] {
+        fs::write(own.join(name), text).map_err(bad)?;
+        mounts.push((own.join(name), format!("etc/{name}")));
+    }
+    let order = Order::Start(Box::new(Start {
+        program: program.clone(),
+        name: setup.name.clone(),
+        layers: setup.layers.iter().rev().cloned().collect(),
+        changes: changes.clone(),
+        own: mounts,
+        graphics,
+    }));
+    let coming = Coming::new(&order, program.terminal.is_some(), streams)?;
+    let first = coming.number;
+    let folder = changes.parent().unwrap_or(&changes);
+    let unit = format!("{}-{}", std::process::id(), setup.name);
+    let start = || {
+        // While it mounts its files, it gets its network and its group.
+        let (group, network) = thread::scope(|scope| {
+            let network = scope.spawn(|| net::connect(first, &program, folder));
+            let group = Group::new(first, &unit, &program);
+            (group, network.join())
+        });
+        // First what the container itself says, as without it nothing else goes well.
+        let (made, terminal) = coming.ready()?;
+        let network = network.map_err(|_| "a thread has ended".to_owned())??;
+        let limited = program.memory.is_some() || program.processor.is_some();
+        let group = match group {
+            Err(why) if limited => return Err(Problem::Ours(why)),
+            group => group.ok(),
+        };
+        let running = Running {
+            first,
+            process: sys::open_process(first).map_err(|e| e.to_string())?,
+            group,
+            since: Instant::now(),
+            terminals: Mutex::default(),
+            programs: Mutex::default(),
+            changes: changes.clone(),
+            made,
+            address,
+        };
+        let copy = terminal.as_ref().map(OwnedFd::try_clone).transpose();
+        if let Some(copy) = copy.map_err(|e| e.to_string())? {
+            hold(&running.terminals).insert(FIRST, copy);
+        }
+        RUNNING
+            .set(running)
+            .map_err(|_| "only once per process".to_owned())?;
+        Ok((coming.go(terminal.as_ref())?, network))
+    };
+    let result = start();
+    let code = match result {
+        Ok((carriers, network)) => {
+            let first = Started {
+                number: FIRST,
+                process: Ok(first),
+                carriers,
+            };
+            started(&first);
+            let code = first.wait();
+            drop(network);
+            Ok(code)
+        }
+        Err(problem) => {
+            Coming::give_up(first);
+            match problem {
+                Problem::Ours(why) => Err(why),
+                Problem::Its(code) => {
+                    // For whoever waits for it to start.
+                    started(&Started {
+                        number: FIRST,
+                        process: Err(code),
+                        carriers: Vec::new(),
+                    });
+                    Ok(code)
+                }
+            }
+        }
+    };
+    if let Ok(running) = running() {
+        clean(&changes, &running.made);
+        if running.group.as_ref().is_some_and(Group::was_full) {
+            eprintln!("silobox: the container used more memory than it could");
+        }
+    }
+    let _ = fs::remove_dir_all(changes.join(WORK));
+    code
+}

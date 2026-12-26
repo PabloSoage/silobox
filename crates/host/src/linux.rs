@@ -1,0 +1,272 @@
+//! What there is to know of a computer with Linux.
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use rustix::process::getuid;
+
+use crate::{Check, Verdict};
+
+/// Where silobox leaves what is only for while the computer is on. Nobody else can enter.
+pub fn runtime() -> io::Result<PathBuf> {
+    let user = outer_user();
+    let folder = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(base) if user != 0 && Path::new(&base).is_dir() => Path::new(&base).join("silobox"),
+        _ if user == 0 => "/run/silobox".into(),
+        _ => format!("/tmp/silobox-{user}").into(),
+    };
+    match fs::DirBuilder::new().mode(0o700).create(&folder) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let found = fs::symlink_metadata(&folder)?;
+    if !found.is_dir()
+        || found.uid() != getuid().as_raw()
+        || found.permissions().mode() & 0o077 != 0
+    {
+        let why = format!("{} is not only of this user", folder.display());
+        return Err(io::Error::other(why));
+    }
+    Ok(folder)
+}
+
+/// The number of the user for the computer, as the engine may have made this process root of its
+/// own users.
+fn outer_user() -> u32 {
+    let own = getuid().as_raw();
+    let map = fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
+    let ranges = map.lines().filter_map(|line| {
+        let mut numbers = line
+            .split_whitespace()
+            .filter_map(|n| n.parse::<u32>().ok());
+        Some((numbers.next()?, numbers.next()?, numbers.next()?))
+    });
+    ranges
+        .filter(|&(inside, _, count)| own >= inside && own - inside < count)
+        .map(|(inside, outside, _)| outside + (own - inside))
+        .next()
+        .unwrap_or(own)
+}
+
+/// Whether it is the root of the computer who runs silobox.
+pub fn is_root() -> bool {
+    outer_user() == 0
+}
+
+/// A snapshot of the host.
+#[derive(Debug, Clone)]
+pub struct Host {
+    /// The version of Linux.
+    pub kernel: String,
+    /// Whether it is root who runs silobox.
+    pub root: bool,
+    /// Whether anybody can make namespaces of users, if Linux says so.
+    pub user_namespaces: bool,
+    /// Whether AppArmor takes from them all that they are for.
+    pub apparmor: bool,
+    /// Whether AppArmor knows silobox.
+    pub known: bool,
+    /// Whether the version of control groups is the second one.
+    pub groups: bool,
+    /// Whether the user has more numbers for the users of the containers.
+    pub numbers: bool,
+    /// The programs that are missing.
+    pub missing: Vec<&'static str>,
+    /// Where silobox is.
+    pub program: PathBuf,
+}
+
+impl Host {
+    /// Reads the machine.
+    pub fn probe() -> Self {
+        let read = |path: &str| {
+            fs::read_to_string(path)
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        let user = outer_user();
+        let name = std::env::var("USER").unwrap_or_default();
+        let has = |path: &str| {
+            let is_mine = |line: &str| {
+                let owner = line.split(':').next().unwrap_or_default();
+                owner == name || owner == user.to_string()
+            };
+            read(path).lines().any(is_mine)
+        };
+        let is_there = |program: &str| {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut all = std::env::split_paths(&path).chain(["/usr/sbin".into(), "/sbin".into()]);
+            all.any(|folder| folder.join(program).is_file())
+        };
+        let root = user == 0;
+        let mut needed = vec!["pasta"];
+        if !root {
+            needed.extend(["newuidmap", "newgidmap"]);
+        }
+        needed.retain(|program| !is_there(program));
+        Self {
+            kernel: read("/proc/sys/kernel/osrelease"),
+            root,
+            user_namespaces: read("/proc/sys/user/max_user_namespaces") != "0"
+                && read("/proc/sys/kernel/unprivileged_userns_clone") != "0",
+            apparmor: read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") == "1",
+            known: Path::new("/etc/apparmor.d/silobox").exists(),
+            groups: Path::new("/sys/fs/cgroup/cgroup.controllers").exists(),
+            numbers: root || has("/etc/subuid") && has("/etc/subgid"),
+            missing: needed,
+            program: std::env::current_exe().unwrap_or_else(|_| "silobox".into()),
+        }
+    }
+
+    /// Only the build number of Windows: there is none.
+    pub fn build_number() -> u32 {
+        0
+    }
+
+    /// The version of Linux as two numbers.
+    fn version(&self) -> (u32, u32) {
+        let mut numbers = self.kernel.split(['.', '-']).map_while(|n| n.parse().ok());
+        (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0))
+    }
+}
+
+/// The memory of the computer, in bytes, or 0 if Linux does not tell.
+pub fn memory() -> u64 {
+    let text = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let line = text.lines().find_map(|l| l.strip_prefix("MemTotal:"));
+    let number = line.and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok());
+    number.unwrap_or(0) * 1024
+}
+
+/// Judges whether `host` can run containers.
+pub fn checks(host: &Host) -> Vec<Check> {
+    let mut out = Vec::new();
+    let mut add = |name, verdict, detail: String| {
+        out.push(Check {
+            name,
+            verdict,
+            detail,
+        });
+    };
+    if host.version() >= (5, 13) {
+        add("linux", Verdict::Ok, host.kernel.clone());
+    } else {
+        let why = format!("{}: 5.13 or newer is required", host.kernel);
+        add("linux", Verdict::Fail, why);
+    }
+    if host.root {
+        add("user", Verdict::Ok, "root".into());
+    } else if !host.user_namespaces {
+        add(
+            "user namespaces",
+            Verdict::Fail,
+            "not for everybody; as root: sysctl user.max_user_namespaces=65536 \
+             kernel.unprivileged_userns_clone=1"
+                .into(),
+        );
+    } else if host.apparmor && !host.known {
+        add(
+            "user namespaces",
+            Verdict::Fail,
+            format!(
+                "AppArmor stops them. As root, write this in /etc/apparmor.d/silobox and run \
+                 apparmor_parser -r on it:\n\
+                 abi <abi/4.0>,\n\
+                 include <tunables/global>\n\
+                 profile silobox {} flags=(unconfined) {{\n  userns,\n}}",
+                host.program.display()
+            ),
+        );
+    } else {
+        add("user namespaces", Verdict::Ok, "for everybody".into());
+    }
+    if host.numbers {
+        add("users of containers", Verdict::Ok, "available".into());
+    } else {
+        add(
+            "users of containers",
+            Verdict::Warn,
+            "only root, as /etc/subuid and /etc/subgid do not have this user; as root: \
+             usermod --add-subuids 100000-165535 --add-subgids 100000-165535 USER"
+                .into(),
+        );
+    }
+    if host.groups {
+        add("control groups", Verdict::Ok, "version 2".into());
+    } else {
+        add(
+            "control groups",
+            Verdict::Warn,
+            "version 1: there are no limits".into(),
+        );
+    }
+    for program in &host.missing {
+        let (what, package) = match *program {
+            "pasta" => ("the network of containers", "passt"),
+            _ => ("the users of containers", "uidmap"),
+        };
+        add(
+            program,
+            Verdict::Fail,
+            format!("missing, for {what}; in Debian and Ubuntu: apt install {package}"),
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ready() -> Host {
+        Host {
+            kernel: "6.18.58-generic".into(),
+            root: false,
+            user_namespaces: true,
+            apparmor: true,
+            known: true,
+            groups: true,
+            numbers: true,
+            missing: Vec::new(),
+            program: "/usr/bin/silobox".into(),
+        }
+    }
+
+    fn fails(host: &Host) -> bool {
+        checks(host).iter().any(|c| c.verdict == Verdict::Fail)
+    }
+
+    #[test]
+    fn what_is_missing_is_told() {
+        assert!(checks(&ready()).iter().all(|c| c.verdict == Verdict::Ok));
+        for wrong in [
+            Host {
+                kernel: "5.4.0".into(),
+                ..ready()
+            },
+            Host {
+                known: false,
+                ..ready()
+            },
+            Host {
+                user_namespaces: false,
+                ..ready()
+            },
+            Host {
+                missing: vec!["pasta"],
+                ..ready()
+            },
+        ] {
+            assert!(fails(&wrong));
+        }
+        // Root needs nothing from AppArmor.
+        assert!(!fails(&Host {
+            root: true,
+            known: false,
+            ..ready()
+        }));
+    }
+}

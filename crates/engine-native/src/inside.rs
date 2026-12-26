@@ -1,0 +1,315 @@
+//! What a process does to start a program in a container.
+//!
+//! It is another one because Linux only lets those with a single thread do it. It gets what to do
+//! through its first file after the usual ones, makes the namespaces or goes in those of the
+//! container, and leaves there a process that takes away from itself all the rights that a container
+//! does not have, and becomes the program.
+
+use std::ffi::{CString, c_int};
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+
+use silobox_common::{Account, Program, account, encode};
+
+use crate::files::{self, Root};
+use crate::wire::{Order, Reply, Start, receive, send};
+use crate::{seccomp, sys};
+
+/// What these processes are called.
+pub const NAME: &str = "inside";
+/// Where they find the other end.
+pub const LINE: c_int = 3;
+
+/// The rights that the root of a container has, which are those of Docker: `CHOWN`, `DAC_OVERRIDE`,
+/// `FOWNER`, `FSETID`, `KILL`, `SETGID`, `SETUID`, `SETPCAP`, `NET_BIND_SERVICE`, `NET_RAW`,
+/// `SYS_CHROOT`, `MKNOD`, `AUDIT_WRITE` and `SETFCAP`.
+const RIGHTS: [u32; 14] = [0, 1, 3, 4, 5, 6, 7, 8, 10, 13, 18, 27, 29, 31];
+
+type Failure = (String, Option<i32>);
+
+/// What a failure is about.
+fn about(what: impl std::fmt::Display) -> impl FnOnce(io::Error) -> Failure {
+    move |e| (format!("{what}: {e}"), None)
+}
+
+/// Does what it is asked for. Only comes back if it could not.
+pub fn run() -> Result<(), String> {
+    // SAFETY: who starts this process leaves it there, for it alone.
+    let line = unsafe { UnixStream::from_raw_fd(LINE) };
+    // SAFETY: takes numbers.
+    unsafe { libc::fcntl(LINE, libc::F_SETFD, libc::FD_CLOEXEC) };
+    let order = receive::<Order>(&line).map_err(|e| e.to_string())?;
+    let Some((order, _)) = order else {
+        return Ok(());
+    };
+    let done = match &order {
+        Order::Start(start) => begin(&line, start),
+        Order::Join(first, program) => join(&line, *first, program),
+    };
+    if let Err((why, code)) = done {
+        let _ = send(&line, &Reply::Failed(why, code), None);
+    }
+    Ok(())
+}
+
+/// Leaves this process as it was, and goes on in a new one.
+fn go_on(line: &UnixStream, namespaces: c_int) -> Result<(), Failure> {
+    let process = sys::fork_beside(namespaces).map_err(about("a new process"))?;
+    if let Some(process) = process {
+        let _ = send(line, &Reply::Process(process), None);
+        std::process::exit(0);
+    }
+    Ok(())
+}
+
+fn begin(line: &UnixStream, start: &Start) -> Result<(), Failure> {
+    let program = &start.program;
+    go_on(
+        line,
+        libc::CLONE_NEWNS
+            | libc::CLONE_NEWPID
+            | libc::CLONE_NEWNET
+            | libc::CLONE_NEWUTS
+            | libc::CLONE_NEWIPC,
+    )?;
+    // What is mounted here from now on is only for here. What the computer mounts can still come.
+    sys::mount(None, c"/", None, libc::MS_REC | libc::MS_SLAVE, None)
+        .map_err(about("the files"))?;
+    // SAFETY: takes a number.
+    unsafe { libc::umask(0) };
+    let mut root = Root::new(start).map_err(about("the files of the image"))?;
+    root.add_system(program)?;
+    for (from, to) in start.own.iter().chain(&start.graphics) {
+        root.bind(from, to, false).map_err(about(to))?;
+    }
+    for path in &program.empty {
+        root.add_empty(path).map_err(about(path))?;
+    }
+    for folder in &program.folders {
+        root.add_folder(folder)
+            .map_err(about(folder.path.display()))?;
+    }
+    let made = std::mem::take(&mut root.made);
+    root.enter().map_err(about("the files of the container"))?;
+    files::set_network();
+    let name = &start.name;
+    // SAFETY: the name has the length that is said.
+    sys::check(unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) })
+        .map_err(about("its name"))?;
+    let terminal = program
+        .terminal
+        .map(|size| open_terminal(size, true))
+        .transpose()
+        .map_err(about("its terminal"))?;
+    files::hide().map_err(about("what is not for it"))?;
+    let master = terminal.as_ref().map(|t| &t.0);
+    send(line, &Reply::Ready(made), master).map_err(about("what looks after it"))?;
+    wait_for_the_word(line);
+    // Now that it is in its group.
+    files::see_groups();
+    become_program(program, terminal, true)
+}
+
+fn join(line: &UnixStream, first: i32, program: &Program) -> Result<(), Failure> {
+    let gone = |_| ("the container has ended".to_owned(), None);
+    let container = sys::open_process(first).map_err(gone)?;
+    let all = libc::CLONE_NEWNS
+        | libc::CLONE_NEWPID
+        | libc::CLONE_NEWNET
+        | libc::CLONE_NEWUTS
+        | libc::CLONE_NEWIPC
+        | libc::CLONE_NEWCGROUP;
+    sys::setns(&container, all).map_err(gone)?;
+    go_on(line, 0)?;
+    let terminal = program
+        .terminal
+        .map(|size| open_terminal(size, false))
+        .transpose()
+        .map_err(about("its terminal"))?;
+    let master = terminal.as_ref().map(|t| &t.0);
+    send(line, &Reply::Ready(Vec::new()), master).map_err(about("what looks after it"))?;
+    wait_for_the_word(line);
+    become_program(program, terminal, false)
+}
+
+/// Waits until all that others do for this process is done. If they have gone, it goes too.
+fn wait_for_the_word(line: &UnixStream) {
+    if !matches!(receive::<()>(line), Ok(Some(_))) {
+        std::process::exit(1);
+    }
+}
+
+/// Makes a terminal of the container: the end for the one that looks after it, and the one for the
+/// program.
+fn open_terminal(size: (u16, u16), is_first: bool) -> io::Result<(OwnedFd, OwnedFd)> {
+    let how = libc::O_RDWR | libc::O_NOCTTY;
+    let master = sys::open_at(libc::AT_FDCWD, c"/dev/ptmx", how, 0)?;
+    let size = libc::winsize {
+        ws_row: size.1,
+        ws_col: size.0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let unlock: c_int = 0;
+    // SAFETY: each call takes what is given, which lives until it ends.
+    let slave = unsafe {
+        sys::check(libc::ioctl(master.as_raw_fd(), libc::TIOCSPTLCK, &unlock))?;
+        sys::check(libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size))?;
+        sys::check(libc::ioctl(
+            master.as_raw_fd(),
+            libc::TIOCGPTPEER,
+            how | libc::O_CLOEXEC,
+        ))?
+    };
+    // SAFETY: just made for this process.
+    let slave = unsafe { OwnedFd::from_raw_fd(slave as i32) };
+    if is_first {
+        files::put_console(&slave)?;
+    }
+    Ok((master, slave))
+}
+
+fn read(path: &str) -> String {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = File::options();
+    // It could be anything.
+    let file = options.read(true).custom_flags(libc::O_NONBLOCK).open(path);
+    let file = file
+        .ok()
+        .filter(|f| f.metadata().is_ok_and(|m| m.is_file()));
+    let text = file.and_then(|mut f| {
+        let mut bytes = Vec::new();
+        io::Read::read_to_end(&mut f, &mut bytes).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    });
+    text.unwrap_or_default()
+}
+
+fn text(text: &str) -> Result<CString, Failure> {
+    sys::text(&*encode(text)).map_err(about("a text with a NUL"))
+}
+
+fn become_program(
+    program: &Program,
+    terminal: Option<(OwnedFd, OwnedFd)>,
+    is_first: bool,
+) -> Result<(), Failure> {
+    let who = account(&read("/etc/passwd"), &read("/etc/group"), &program.user);
+    let Account { user, groups, home } = who.map_err(|e| (e, None))?;
+    let mut environment = program.environment.clone();
+    if !environment.iter().any(|v| v.starts_with("HOME=")) {
+        environment.push(format!("HOME={home}"));
+    }
+    // SAFETY: takes no arguments. If it already is the first of its session, nothing changes.
+    unsafe { libc::setsid() };
+    if let Some((master, slave)) = terminal {
+        drop(master);
+        // SAFETY: take numbers.
+        unsafe {
+            sys::check(libc::ioctl(slave.as_raw_fd(), libc::TIOCSCTTY, 0))
+                .map_err(about("its terminal"))?;
+            for number in 0..3 {
+                libc::dup2(slave.as_raw_fd(), number);
+            }
+        }
+    }
+    for number in 0..3 {
+        // Whoever it becomes can open again what it has, as `/dev/stdout`.
+        // SAFETY: takes numbers. It does not matter for what has no owner.
+        unsafe { libc::fchown(number, user.0, u32::MAX) };
+    }
+
+    let directory = match program.directory.as_str() {
+        "" => "/",
+        directory => directory,
+    };
+    if is_first {
+        let _ = fs::create_dir_all(directory);
+    }
+
+    // Not even root can get others back.
+    for right in 0..64 {
+        if !RIGHTS.contains(&right)
+            && sys::process_control(libc::PR_CAPBSET_READ, right.into()).is_ok_and(|v| v == 1)
+        {
+            sys::process_control(libc::PR_CAPBSET_DROP, right.into()).map_err(about("rights"))?;
+        }
+    }
+    match sys::set_groups(&groups) {
+        // Where root is the only user, Linux does not let them be changed.
+        Err(e) if groups.is_empty() && e.raw_os_error() == Some(libc::EPERM) => {}
+        other => other.map_err(about("its groups"))?,
+    }
+    let rights = RIGHTS.iter().fold(0, |all, right| all | 1 << right);
+    // It has to be now, while it still can. What is left to do is allowed.
+    seccomp::apply(rights).map_err(about("what it can ask for"))?;
+    sys::become_user(user.0, user.1).map_err(about(format!("user {}:{}", user.0, user.1)))?;
+    if user.0 == 0 {
+        sys::keep_rights(rights).map_err(about("rights"))?;
+    }
+    if is_first {
+        // If the one that looks after it is killed, it goes too, and all the others with it.
+        sys::process_control(libc::PR_SET_PDEATHSIG, libc::SIGKILL as _)
+            .map_err(about("its end"))?;
+    }
+
+    // As its user, for what only others can see not to be a way in.
+    std::env::set_current_dir(directory).map_err(about(directory))?;
+    // SAFETY: takes a number.
+    unsafe { libc::umask(0o022) };
+    execute(&program.arguments, &environment)
+}
+
+/// Becomes the program.
+fn execute(arguments: &[String], environment: &[String]) -> Result<(), Failure> {
+    let texts = |all: &[String]| all.iter().map(|a| text(a)).collect::<Result<Vec<_>, _>>();
+    let pointers = |all: &[CString]| -> Vec<_> {
+        let all = all.iter().map(|a| a.as_ptr());
+        all.chain([std::ptr::null()]).collect()
+    };
+    let name = arguments
+        .first()
+        .ok_or(("nothing to run".to_owned(), None))?;
+    let path = environment.iter().find_map(|v| v.strip_prefix("PATH="));
+    let paths: Vec<String> = if name.contains('/') {
+        vec![name.clone()]
+    } else {
+        let folders = path.unwrap_or("/bin:/usr/bin").split(':');
+        let folders = folders.map(|f| if f.is_empty() { "." } else { f });
+        folders.map(|f| format!("{f}/{name}")).collect()
+    };
+    let (arguments, environment) = (texts(arguments)?, texts(environment)?);
+    let (arguments, environment) = (pointers(&arguments), pointers(&environment));
+    sys::reset_signals();
+    // What this process still has open goes away with it.
+    // SAFETY: takes numbers.
+    unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            LINE,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    let mut error = io::Error::from_raw_os_error(libc::ENOENT);
+    for path in paths {
+        let path = text(&path)?;
+        // SAFETY: the texts end in NUL and the lists in a null, and they live until the end.
+        unsafe { libc::execve(path.as_ptr(), arguments.as_ptr(), environment.as_ptr()) };
+        let found = io::Error::last_os_error();
+        if !matches!(found.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) {
+            error = found;
+            if error.raw_os_error() != Some(libc::EACCES) {
+                break;
+            }
+        }
+    }
+    let (code, why) = match error.raw_os_error() {
+        Some(libc::ENOENT) => (127, "not found".to_owned()),
+        Some(libc::EACCES) => (126, "it cannot be run".to_owned()),
+        _ => (126, error.to_string()),
+    };
+    Err((format!("{name}: {why}"), Some(code)))
+}

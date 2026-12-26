@@ -25,7 +25,7 @@ pub use below::{Below, below, direct, remove};
 #[cfg(windows)]
 pub use file::{MAP_FROM, list, read_list};
 #[cfg(unix)]
-pub use folder::{FILES, WORK, close, reopen};
+pub use folder::{FILES, WORK, close, copy, reopen};
 pub use image::{Change, Image, Kind as ImageKind, Layer, Tag, unpack};
 pub use item::{Device, Item, Piece};
 pub use program::{Folder, ProcessInfo, Program, Streams, Usage};

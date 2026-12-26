@@ -3,10 +3,9 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::ptr::null_mut;
 
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use windows_sys::Win32::Foundation::{HCN_E_ENDPOINT_NOT_FOUND, HCN_E_NETWORK_NOT_FOUND};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -24,7 +23,8 @@ use windows_sys::core::{GUID, PWSTR};
 
 use crate::storage::format_guid;
 use crate::timing::mark;
-use crate::win::{Error, wide};
+use crate::types::{Error, Port, Protocol};
+use crate::win::wide;
 
 /// Identifier of silobox's network, always the same.
 const NETWORK: GUID = GUID::from_u128(0x51_10_b0_c5_7d_2e_4f_0a_9c_61_3b_8a_d4_e7_92_16);
@@ -34,46 +34,6 @@ const NOT_FOUND: i32 = 0x8007_0490_u32 as i32;
 
 /// The connection is already in a namespace.
 const ALREADY: i32 = 0x803b_002b_u32 as i32;
-
-/// Protocol of a published port.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Protocol {
-    /// TCP.
-    Tcp,
-    /// UDP.
-    Udp,
-}
-
-/// A port of the host that leads to one of the container.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Port {
-    /// The only address of the host where it is, if not all of them. Windows cannot do that for
-    /// its containers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub address: Option<IpAddr>,
-    /// Port of the host.
-    pub host: u16,
-    /// Port of the container.
-    pub container: u16,
-    /// Its protocol.
-    pub protocol: Protocol,
-}
-
-impl std::fmt::Display for Port {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let protocol = match self.protocol {
-            Protocol::Tcp => "tcp",
-            Protocol::Udp => "udp",
-        };
-        match self.address {
-            Some(IpAddr::V6(address)) => write!(f, "[{address}]:")?,
-            Some(address) => write!(f, "{address}:")?,
-            None => {}
-        }
-        write!(f, "{}:{}/{protocol}", self.host, self.container)
-    }
-}
 
 /// Copies a string of the COM allocator and frees it.
 ///

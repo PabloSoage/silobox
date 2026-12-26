@@ -1,0 +1,58 @@
+//! Runs containers of Linux images in Linux, with what its kernel has for that: namespaces, for
+//! them to see only what is theirs; `overlayfs`, for their files; control groups, for what they
+//! use; and `seccomp`, for what they can ask for.
+//!
+//! It offers the same as the engine that runs them in Windows, so that the rest of silobox does
+//! not have to know which one it uses.
+//!
+//! Nobody has to be root. The first silobox makes a namespace of users where the user is, and all
+//! the others [go in](hub). There is where the network of the containers is too.
+//!
+//! Who uses this crate [looks after](guard) one container. To start a program in it, another
+//! process that has only one thread [goes in](inside), as Linux wants.
+
+#![cfg(target_os = "linux")]
+
+mod bus;
+mod files;
+mod gpu;
+mod groups;
+mod guard;
+mod hub;
+mod inside;
+mod net;
+mod seccomp;
+mod sys;
+mod wire;
+
+pub use guard::{
+    Setup, Started, capture, copy_changes, exec, pause, processes, resize, run, set_hosts,
+    share_volumes, signal, stop, usage,
+};
+pub use silobox_common::{
+    Change, Folder, Image, ImageKind, Layer, ProcessInfo, Program, Streams, Tag, Usage, close,
+    copy, discard, pack, unpack,
+};
+
+/// First argument of the processes that start programs. Who uses this engine has to call
+/// [`worker`] with the others when it gets it.
+pub const WORKER: &str = "linux-worker";
+
+/// To be called first of all by any program that uses this crate, before it has more threads. From
+/// then on, it is root for the containers and their files, and only for them.
+pub fn prepare() -> Result<(), String> {
+    if std::env::args().nth(1).is_some_and(|a| a == WORKER) {
+        return Ok(());
+    }
+    hub::enter()
+}
+
+/// Does what a process that was started by this crate is for. The arguments are the ones after
+/// [`WORKER`].
+pub fn worker(arguments: &[String]) -> Result<(), String> {
+    match arguments {
+        [what] if what == hub::NAME => hub::run(),
+        [what] if what == inside::NAME => inside::run(),
+        _ => Err("wrong arguments".into()),
+    }
+}

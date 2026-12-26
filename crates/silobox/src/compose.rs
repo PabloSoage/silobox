@@ -1117,7 +1117,25 @@ mod tests {
 
     fn read(text: &str) -> Result<Project, Failure> {
         let variable = |name: &str| (name == "PORT").then(|| "8080".to_owned());
-        Project::read(text, Path::new(r"C:\Windows"), None, &variable)
+        Project::read(text, Path::new(BASE), None, &variable)
+    }
+
+    /// A folder that there is, one in it, and a file.
+    #[cfg(windows)]
+    const BASE: &str = r"C:\Windows";
+    #[cfg(windows)]
+    const INSIDE: [&str; 2] = ["System32", "win.ini"];
+    #[cfg(not(windows))]
+    const BASE: &str = "/etc";
+    #[cfg(not(windows))]
+    const INSIDE: [&str; 2] = ["ssl", "passwd"];
+
+    fn sample() -> Result<Project, Failure> {
+        read(
+            &SAMPLE
+                .replace("FOLDER", INSIDE[0])
+                .replace("FILE", INSIDE[1]),
+        )
     }
 
     const SAMPLE: &str = r#"
@@ -1128,7 +1146,7 @@ services:
     environment: {A: 1, B: "x y", PORT: }
     volumes:
       - data:C:\data
-      - .\System32:C:\host:ro
+      - ./FOLDER:C:\host:ro
     healthcheck: {test: exit 0, interval: 5s, retries: 2}
     mem_limit: 256m
   web:
@@ -1150,16 +1168,16 @@ services:
 volumes:
   data:
 secrets:
-  key: {file: win.ini}
+  key: {file: FILE}
 configs:
-  conf: {file: ./win.ini}
+  conf: {file: ./FILE}
 networks:
   front:
 "#;
 
     #[test]
     fn a_whole_file_is_understood() {
-        let project = read(SAMPLE).unwrap();
+        let project = sample().unwrap();
         assert_eq!(project.name, "shop");
         assert_eq!(project.volumes, ["shop_data"]);
         let db = &project.services["db"].request;
@@ -1168,7 +1186,10 @@ networks:
         assert_eq!(db.environment["PORT"], "8080");
         let folders = &db.settings.resources.folders;
         assert_eq!(folders[0].host_path, "shop_data");
-        assert_eq!(folders[1].host_path, r"C:\Windows\System32");
+        assert_eq!(
+            Path::new(&folders[1].host_path),
+            Path::new(BASE).join(INSIDE[0])
+        );
         assert!(folders[1].read_only);
         assert_eq!(db.settings.resources.memory_mb, Some(256));
         let health = db.settings.health.as_ref().unwrap();
@@ -1187,7 +1208,7 @@ networks:
         assert!(
             folders
                 .clone()
-                .all(|f| f.host_path.ends_with("win.ini") && f.read_only)
+                .all(|f| f.host_path.ends_with(INSIDE[1]) && f.read_only)
         );
         let targets: Vec<_> = folders.map(|f| &f.container_path[..]).collect();
         assert_eq!(
@@ -1196,13 +1217,13 @@ networks:
         );
         assert_eq!(web.request.settings.stop_seconds, Some(90));
         let build = web.build.as_ref().unwrap();
-        assert_eq!(build.context, Path::new(r"C:\Windows\app"));
+        assert_eq!(build.context, Path::new(BASE).join("app"));
         assert_eq!(build.arguments["V"], "2");
     }
 
     #[test]
     fn services_start_after_those_they_need() {
-        let project = read(SAMPLE).unwrap();
+        let project = sample().unwrap();
         let web = project.choose(&["web".into()]).unwrap();
         let all = project.with_needed(&web);
         assert_eq!(project.waves(&all).unwrap(), [["db"], ["web"]]);

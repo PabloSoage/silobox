@@ -34,7 +34,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use crate::backup::BackupWriter;
 use crate::storage::{Parents, import_layer};
-use crate::win::{Error, check, last_error, verbatim, wide};
+use crate::types::Error;
+use crate::win::{check, last_error, verbatim, wide};
 
 const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
 const WRITE_EVERYTHING: u32 =

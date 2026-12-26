@@ -1,0 +1,273 @@
+//! What Linux is asked for and the standard library does not have.
+
+use std::ffi::{CStr, CString, c_int, c_ulong};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::ptr::{null, null_mut};
+
+pub type Result<T = ()> = io::Result<T>;
+
+pub fn text(text: impl Into<Vec<u8>>) -> Result<CString> {
+    CString::new(text).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+}
+
+/// What a call gives, or its error.
+pub fn check(value: impl Into<i64>) -> Result<i64> {
+    match value.into() {
+        -1 => Err(io::Error::last_os_error()),
+        value => Ok(value),
+    }
+}
+
+fn owned(value: impl Into<i64>) -> Result<OwnedFd> {
+    let number = check(value)? as RawFd;
+    // SAFETY: Linux has just made it for this process.
+    Ok(unsafe { OwnedFd::from_raw_fd(number) })
+}
+
+/// Where Linux finds a file that is open, for the calls that only take paths.
+pub fn path_of(file: &impl AsRawFd) -> CString {
+    let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    CString::new(path).unwrap_or_default()
+}
+
+pub fn unshare(what: c_int) -> Result {
+    // SAFETY: takes a number.
+    check(unsafe { libc::unshare(what) }).map(drop)
+}
+
+pub fn setns(file: &impl AsRawFd, what: c_int) -> Result {
+    // SAFETY: takes numbers.
+    check(unsafe { libc::setns(file.as_raw_fd(), what) }).map(drop)
+}
+
+/// Makes a process that goes on from here, in new namespaces, and whose parent is the one of this
+/// process. Returns its number, and nothing in the new one.
+///
+/// Only for processes with one thread: the others would not be in the new one.
+pub fn fork_beside(namespaces: c_int) -> Result<Option<i32>> {
+    let flags = libc::CLONE_PARENT | namespaces | libc::SIGCHLD;
+    // SAFETY: without a stack, it goes on with a copy of this one, as `fork` does. The rest of
+    // the arguments are not used with these flags.
+    let number = unsafe { libc::syscall(libc::SYS_clone, flags as c_ulong, 0, 0, 0, 0) };
+    Ok(match check(number)? as i32 {
+        0 => None,
+        number => Some(number),
+    })
+}
+
+pub fn mount(
+    source: Option<&CStr>,
+    target: &CStr,
+    kind: Option<&CStr>,
+    flags: c_ulong,
+    options: Option<&CStr>,
+) -> Result {
+    let of = |text: Option<&CStr>| text.map_or(null(), CStr::as_ptr);
+    // SAFETY: all the texts end in NUL, or are null, which these calls take.
+    check(unsafe {
+        libc::mount(
+            of(source),
+            target.as_ptr(),
+            of(kind),
+            flags,
+            of(options).cast(),
+        )
+    })
+    .map(drop)
+}
+
+/// A copy of what there is in a path, with all that is mounted below it, to be put elsewhere.
+pub fn copy_tree(at: &impl AsRawFd, path: &CStr, whole: bool) -> Result<OwnedFd> {
+    let mut flags = libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC;
+    if whole {
+        flags |= libc::AT_RECURSIVE as u32;
+    }
+    if path.is_empty() {
+        flags |= libc::AT_EMPTY_PATH as u32;
+    }
+    // SAFETY: the text ends in NUL.
+    owned(unsafe { libc::syscall(libc::SYS_open_tree, at.as_raw_fd(), path.as_ptr(), flags) })
+}
+
+/// Takes from a copied tree what `flags` say: `MOUNT_ATTR_*`.
+pub fn restrict(tree: &OwnedFd, flags: u64) -> Result {
+    // SAFETY: zero is good for this structure.
+    let mut wanted: libc::mount_attr = unsafe { std::mem::zeroed() };
+    wanted.attr_set = flags;
+    // SAFETY: the structure has the size that is said, and the text ends in NUL.
+    check(unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_RECURSIVE,
+            &wanted,
+            size_of_val(&wanted),
+        )
+    })
+    .map(drop)
+}
+
+/// Puts a copied tree over a file or a directory that is open.
+pub fn put_tree(tree: &OwnedFd, over: &OwnedFd) -> Result {
+    /// The two empty texts are for the files themselves.
+    const EMPTY: u32 = 0x04 | 0x40;
+    // SAFETY: the texts end in NUL.
+    check(unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            over.as_raw_fd(),
+            c"".as_ptr(),
+            EMPTY,
+        )
+    })
+    .map(drop)
+}
+
+pub fn open_at(at: RawFd, path: &CStr, flags: c_int, mode: u32) -> Result<OwnedFd> {
+    // SAFETY: the text ends in NUL.
+    owned(unsafe { libc::openat(at, path.as_ptr(), flags | libc::O_CLOEXEC, mode) })
+}
+
+/// Opens what a path of the container is, seen from its root, whatever its links say.
+pub fn open_in(root: &impl AsRawFd, path: &CStr, flags: c_int) -> Result<OwnedFd> {
+    // SAFETY: zero is good for this structure.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (flags | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS;
+    // SAFETY: the text ends in NUL, and the structure has the size that is said.
+    owned(unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            path.as_ptr(),
+            &how,
+            size_of_val(&how),
+        )
+    })
+}
+
+/// Makes the root of this process the directory where it is, and forgets the one of before.
+pub fn stay_here() -> Result {
+    let here = c".".as_ptr();
+    // SAFETY: the texts end in NUL.
+    unsafe {
+        check(libc::syscall(libc::SYS_pivot_root, here, here))?;
+        check(libc::umount2(here, libc::MNT_DETACH))?;
+        check(libc::chdir(c"/".as_ptr()))?;
+    }
+    Ok(())
+}
+
+/// Becomes this user and this group for everything.
+pub fn become_user(user: u32, group: u32) -> Result {
+    // SAFETY: take numbers. The call of Linux and not of the library, which would tell the other
+    // threads: there are none.
+    unsafe {
+        check(libc::syscall(libc::SYS_setresgid, group, group, group))?;
+        check(libc::syscall(libc::SYS_setresuid, user, user, user))?;
+    }
+    Ok(())
+}
+
+pub fn set_groups(groups: &[u32]) -> Result {
+    // SAFETY: the list has the size that is said.
+    let done = unsafe { libc::syscall(libc::SYS_setgroups, groups.len(), groups.as_ptr()) };
+    check(done).map(drop)
+}
+
+pub fn process_control(what: c_int, value: c_ulong) -> Result<i64> {
+    // SAFETY: only used for what takes numbers.
+    check(unsafe { libc::prctl(what, value, 0, 0, 0) })
+}
+
+/// Leaves these rights as the only ones that the process has, and can have.
+pub fn keep_rights(rights: u64) -> Result {
+    /// `_LINUX_CAPABILITY_VERSION_3`, and which process: this one.
+    const HEADER: [u32; 2] = [0x2008_0522, 0];
+    let (low, high) = (rights as u32, (rights >> 32) as u32);
+    let sets = [low, low, 0, high, high, 0];
+    // SAFETY: the two parts have the sizes of that version.
+    check(unsafe { libc::syscall(libc::SYS_capset, HEADER.as_ptr(), sets.as_ptr()) }).map(drop)
+}
+
+/// A file for a process, that does not change if another one takes its number.
+pub fn open_process(number: i32) -> Result<OwnedFd> {
+    // SAFETY: takes numbers.
+    owned(unsafe { libc::syscall(libc::SYS_pidfd_open, number, 0) })
+}
+
+pub fn send_signal(process: &OwnedFd, signal: u32) -> Result {
+    let none = null::<libc::siginfo_t>();
+    // SAFETY: takes numbers, and the null is for the usual information.
+    check(unsafe {
+        let process = process.as_raw_fd();
+        libc::syscall(libc::SYS_pidfd_send_signal, process, signal, none, 0)
+    })
+    .map(drop)
+}
+
+/// Waits for a child to end, and returns how it did, as a shell says it.
+pub fn wait_for(number: i32) -> Result<i32> {
+    let mut status = 0;
+    loop {
+        // SAFETY: `status` can be written.
+        match check(unsafe { libc::waitpid(number, &mut status, 0) }) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+            Ok(_) if libc::WIFSIGNALED(status) => return Ok(128 + libc::WTERMSIG(status)),
+            Ok(_) => return Ok(libc::WEXITSTATUS(status)),
+        }
+    }
+}
+
+/// Locks a file, or lets it go, as `how` says.
+pub fn lock_shared(file: &impl AsRawFd, how: c_int) -> Result {
+    loop {
+        // SAFETY: takes numbers.
+        match check(unsafe { libc::flock(file.as_raw_fd(), how) }) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            other => return other.map(drop),
+        }
+    }
+}
+
+/// Leaves the signals as a program expects them when it starts.
+pub fn reset_signals() {
+    // SAFETY: zero is good for the structures, and what is not a signal is only refused.
+    unsafe {
+        let usual: libc::sigaction = std::mem::zeroed();
+        for signal in 1..=64 {
+            libc::sigaction(signal, &usual, null_mut());
+        }
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, null_mut());
+    }
+}
+
+/// A copy of this program that nobody can change, whatever happens in the container that a process
+/// that runs it goes in.
+pub fn own_program() -> Result<OwnedFd> {
+    /// `MFD_CLOEXEC | MFD_ALLOW_SEALING`, and that it is to be run, which the oldest ones do not
+    /// know.
+    const HOW: u32 = 0x1 | 0x2;
+    const RUNS: u32 = 0x10;
+    let make = |how: u32| {
+        // SAFETY: the text ends in NUL.
+        owned(unsafe { libc::syscall(libc::SYS_memfd_create, c"silobox".as_ptr(), how) })
+    };
+    let copy = make(HOW | RUNS).or_else(|_| make(HOW))?;
+    let mut to = std::fs::File::from(copy);
+    let mut from = std::fs::File::open("/proc/self/exe")?;
+    io::copy(&mut from, &mut to)?;
+    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    // SAFETY: takes numbers.
+    check(unsafe { libc::fcntl(to.as_raw_fd(), libc::F_ADD_SEALS, seals) })?;
+    // Linux does not run a file that somebody can write in.
+    let path = path_of(&to);
+    open_at(libc::AT_FDCWD, &path, libc::O_RDONLY, 0)
+}

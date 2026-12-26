@@ -2,7 +2,10 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::windows::io::AsHandle;
+#[cfg(unix)]
+use std::os::fd::AsFd as _;
+#[cfg(windows)]
+use std::os::windows::io::AsHandle as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -46,10 +49,17 @@ impl Output {
 /// Our output or errors as a file. The ones of the standard library refuse, on a terminal,
 /// text that is not UTF-8, and Windows programs write plenty of that.
 pub fn raw(errors: bool) -> io::Result<File> {
+    #[cfg(windows)]
     let handle = if errors {
         io::stderr().as_handle().try_clone_to_owned()?
     } else {
         io::stdout().as_handle().try_clone_to_owned()?
+    };
+    #[cfg(unix)]
+    let handle = if errors {
+        io::stderr().as_fd().try_clone_to_owned()?
+    } else {
+        io::stdout().as_fd().try_clone_to_owned()?
     };
     Ok(handle.into())
 }

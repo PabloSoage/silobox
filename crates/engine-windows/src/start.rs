@@ -13,7 +13,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::core::BOOL;
 
-use crate::win::{Error, last_error, wide};
+use crate::types::Error;
+use crate::win::{last_error, wide};
 
 /// Runs what follows the word `after` in the command line, and gives how it ended. If there is a
 /// `library`, it is loaded in this process, which makes the ones that it starts load it too.

@@ -2,35 +2,73 @@
 //!
 //! The call sequence and the layer format follow Microsoft's hcsshim and go-winio (MIT); no
 //! code is taken from them.
+//!
+//! In other systems there are only the types, and what silobox needs of the terminal: nothing here
+//! can be made there, and whoever tries is told so.
 
+#[cfg(windows)]
 mod backup;
+#[cfg(windows)]
 mod capture;
+#[cfg(windows)]
 mod compute;
+#[cfg(not(windows))]
+mod elsewhere;
+#[cfg(windows)]
 mod export;
+#[cfg(windows)]
 mod graphics;
+#[cfg(windows)]
 mod interrupt;
+#[cfg(windows)]
 mod layer;
+#[cfg(windows)]
 mod network;
+#[cfg(windows)]
 mod start;
+#[cfg(windows)]
 mod storage;
+#[cfg(windows)]
 mod terminal;
 mod timing;
+mod types;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
 mod win;
 
+#[cfg(windows)]
 pub use capture::Capture;
-pub use compute::{
-    Console, Exit, Folder, Killer, Process, ProcessSpec, RegistryValue, Resources, Running, System,
-    Usage,
+#[cfg(windows)]
+pub use compute::{Killer, Process, System};
+#[cfg(not(windows))]
+pub use elsewhere::{
+    Capture, Connection, Killer, Process, Scratch, Staged, System, create_private_dir,
+    create_volume_dir, delete_network, destroy_layer, discard_abandoned, discard_connection,
+    enable_layer_privileges, find_cards, import, start_with, unmount_abandoned,
 };
-pub use export::Change;
-pub use graphics::{Cards, find_cards};
+#[cfg(windows)]
+pub use graphics::find_cards;
+#[cfg(windows)]
 pub use interrupt::{catch_interrupts, interrupted};
+#[cfg(windows)]
 pub use layer::{Staged, import};
-pub use network::{Connection, Port, Protocol, delete_network, discard_connection};
+#[cfg(windows)]
+pub use network::{Connection, delete_network, discard_connection};
+#[cfg(windows)]
 pub use start::start_with;
+#[cfg(windows)]
 pub use storage::{Scratch, destroy_layer, discard_abandoned, unmount_abandoned};
+#[cfg(windows)]
 pub use terminal::{Keys, Terminal};
 pub use timing::mark;
+pub use types::{
+    Cards, Change, Console, Error, Exit, Folder, Port, ProcessSpec, Protocol, RegistryValue,
+    Resources, Running, Usage,
+};
+#[cfg(unix)]
+pub use unix::{Keys, Terminal, catch_interrupts, interrupted, keep_console_private};
+#[cfg(windows)]
 pub use win::{
-    Error, create_private_dir, create_volume_dir, enable_layer_privileges, keep_console_private,
+    create_private_dir, create_volume_dir, enable_layer_privileges, keep_console_private,
 };

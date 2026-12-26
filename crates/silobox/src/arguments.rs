@@ -500,9 +500,10 @@ pub fn parse_folder(text: &str, base: Option<&Path>) -> Result<Folder, UsageErro
     let host_path = if is_name(host) {
         host.into()
     } else {
-        // One such as `/var/run/x` is of a computer with Linux, and is not to be made here.
-        let may_make = base.is_some() && !host.starts_with(['/', '\\']);
-        let own = std::env::var("USERPROFILE").unwrap_or_default();
+        // One such as `/var/run/x` is of a computer with Linux, and is not to be made in Windows.
+        let may_make = base.is_some() && (cfg!(unix) || !host.starts_with(['/', '\\']));
+        let own = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let own = std::env::var(own).unwrap_or_default();
         let joined = match (host.strip_prefix('~'), base) {
             (Some(rest), Some(_)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
                 (own + rest).into()
@@ -511,7 +512,7 @@ pub fn parse_folder(text: &str, base: Option<&Path>) -> Result<Folder, UsageErro
         };
         let host = std::path::absolute(&joined).map_err(|e| format!("{host}: {e}"))?;
         // Linux can also have a single file.
-        if !(host.is_dir() || is_linux && host.is_file() || may_make && !host.exists()) {
+        if !(host.is_dir() || is_linux && host.exists() || may_make && !host.exists()) {
             return Err(UsageError(format!("{}: not a folder", host.display())));
         }
         host.to_str()
@@ -834,6 +835,28 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn folders_and_files_go_where_they_are_told() {
+        let base = Some(Path::new("/usr"));
+        for (text, host, read_only) in [
+            ("/usr/bin:/app", "/usr/bin", false),
+            ("/etc/passwd:/app:ro", "/etc/passwd", true),
+            ("./bin:/app", "/usr/bin", false),
+            ("/not/there/yet:/app", "/not/there/yet", false),
+            ("data:/app", "data", false),
+        ] {
+            let folder = parse_folder(text, base).unwrap();
+            assert_eq!((&*folder.host_path, folder.read_only), (host, read_only));
+            assert_eq!(folder.container_path, "/app");
+        }
+        for bad in ["/usr", "/usr:app", "/not/there:/app", ""] {
+            let read = parse_folder(bad, None);
+            assert!(read.is_err() || read.unwrap().host_path.is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn folders_are_split_at_the_right_colon() {
         let folder = parse_folder(r"C:\Windows:C:\data:ro", None).unwrap();
         assert_eq!(folder.host_path, r"C:\Windows");

@@ -11,7 +11,8 @@ use windows_sys::Win32::System::Console::{
     STD_OUTPUT_HANDLE, SetConsoleMode, SetConsoleOutputCP,
 };
 
-use crate::win::{Error, last_error};
+use crate::types::Error;
+use crate::win::last_error;
 
 const UTF8: u32 = 65001;
 

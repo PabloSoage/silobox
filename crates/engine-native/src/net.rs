@@ -1,0 +1,435 @@
+//! The network of the containers.
+//!
+//! Each has a cable to a bridge in the [hub](crate::hub), where the others are, and `pasta` for the
+//! rest: it takes what the container says to the outside to connections of this computer, and
+//! what comes to its published ports to the container. Nobody has to be root for any of it, and
+//! nothing changes in the network of the computer.
+
+use std::fs::{self, File};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use silobox_common::Program;
+
+use crate::sys;
+
+/// This computer, seen from the containers.
+pub const HOST: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 1);
+/// Who knows the names of the internet.
+const NAMES: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 2);
+/// The address of those that others do not have to find.
+pub const NOBODY: Ipv4Addr = Ipv4Addr::new(172, 30, 1, 2);
+const BRIDGE: &str = "silobox0";
+
+// Kinds of messages for Linux, and what they have.
+const NEW_LINK: u16 = 16;
+const NEW_ADDRESS: u16 = 20;
+const NEW_ROUTE: u16 = 24;
+const REQUEST: u16 = 1;
+const ACKNOWLEDGE: u16 = 4;
+const CREATE: u16 = 0x400 | 0x200;
+
+/// A message for Linux about the network.
+struct Message(Vec<u8>);
+
+impl Message {
+    fn new(kind: u16, flags: u16, body: &[u8]) -> Self {
+        let mut out = vec![0; 4];
+        out.extend(kind.to_ne_bytes());
+        out.extend((REQUEST | ACKNOWLEDGE | flags).to_ne_bytes());
+        out.extend([0; 8]);
+        out.extend(body);
+        Self(out)
+    }
+
+    /// About an interface: its number, and whether to turn it on.
+    fn link(flags: u16, number: u32, on: bool) -> Self {
+        let up = u32::from(on);
+        let mut body = vec![0; 4];
+        body.extend(number.to_ne_bytes());
+        body.extend(up.to_ne_bytes());
+        body.extend(up.to_ne_bytes());
+        Self::new(NEW_LINK, flags, &body)
+    }
+
+    fn put(mut self, kind: u16, value: &[u8]) -> Self {
+        self.0.extend((value.len() as u16 + 4).to_ne_bytes());
+        self.0.extend(kind.to_ne_bytes());
+        self.0.extend(value);
+        self.0.resize(self.0.len().next_multiple_of(4), 0);
+        self
+    }
+
+    /// Something that has more things inside.
+    fn nest(mut self, kind: u16, inside: impl FnOnce(Self) -> Self) -> Self {
+        let start = self.0.len();
+        self.0.extend([0; 2]);
+        self.0.extend(kind.to_ne_bytes());
+        let mut out = inside(self);
+        let size = (out.0.len() - start) as u16;
+        out.0[start..start + 2].copy_from_slice(&size.to_ne_bytes());
+        out
+    }
+
+    /// Sends it, and waits for Linux to do it.
+    fn send(mut self) -> io::Result<()> {
+        let size = (self.0.len() as u32).to_ne_bytes();
+        self.0[..4].copy_from_slice(&size);
+        let socket = socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE)?;
+        let mut answer = [0_u8; 4096];
+        // SAFETY: both buffers have the sizes that are said.
+        let read = unsafe {
+            let number = socket.as_raw_fd();
+            sys::check(libc::send(number, self.0.as_ptr().cast(), self.0.len(), 0) as i64)?;
+            let to = answer.as_mut_ptr().cast();
+            sys::check(libc::recv(number, to, answer.len(), 0) as i64)?
+        };
+        // After the header of the answer goes the error, or a zero.
+        match answer[..read as usize].get(16..20) {
+            Some(&[a, b, c, d]) => match i32::from_ne_bytes([a, b, c, d]) {
+                0 => Ok(()),
+                error => Err(io::Error::from_raw_os_error(-error)),
+            },
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+}
+
+fn socket(family: i32, kind: i32, protocol: i32) -> io::Result<OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: takes numbers, and what it gives is only of this process.
+    unsafe {
+        let number = sys::check(libc::socket(family, kind | libc::SOCK_CLOEXEC, protocol))?;
+        Ok(OwnedFd::from_raw_fd(number as i32))
+    }
+}
+
+/// The number of an interface.
+fn number_of(name: &str) -> io::Result<u32> {
+    let name = sys::text(name)?;
+    // SAFETY: the text ends in NUL.
+    match unsafe { libc::if_nametoindex(name.as_ptr()) } {
+        0 => Err(io::Error::last_os_error()),
+        number => Ok(number),
+    }
+}
+
+// What an interface has: its name, who has it, what it is, and the network where it goes.
+const NAME: u16 = 3;
+const MASTER: u16 = 10;
+const ABOUT: u16 = 18;
+const KIND: u16 = 1;
+const DATA: u16 = 2;
+const PEER: u16 = 1;
+const NETWORK: u16 = 28;
+
+/// Makes the bridge of the containers, in the network where this process is.
+pub fn make_bridge() -> io::Result<()> {
+    Message::link(0, 1, true).send()?;
+    Message::link(CREATE, 0, true)
+        .put(NAME, format!("{BRIDGE}\0").as_bytes())
+        .nest(ABOUT, |m| m.put(KIND, b"bridge"))
+        .send()?;
+    // What the computer sends to the hub, which is nothing, is not to go to the containers.
+    let path = "/proc/sys/net/ipv4/ip_forward";
+    let _ = fs::write(path, "0");
+    Ok(())
+}
+
+/// Does something in another network, from another thread.
+fn within<T: Send>(network: &File, f: impl FnOnce() -> io::Result<T> + Send) -> io::Result<T> {
+    std::thread::scope(|scope| {
+        let thread = scope.spawn(|| {
+            sys::setns(network, libc::CLONE_NEWNET)?;
+            f()
+        });
+        thread
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("a thread has ended")))
+    })
+}
+
+/// Gives an address to an interface.
+fn add_address(interface: u32, address: Ipv4Addr, bits: u8) -> io::Result<()> {
+    let mut body = vec![libc::AF_INET as u8, bits, 0, 0];
+    body.extend(interface.to_ne_bytes());
+    Message::new(NEW_ADDRESS, CREATE, &body)
+        .put(1, &address.octets())
+        .put(2, &address.octets())
+        .send()
+}
+
+/// Says that an address, or all if none, is reached through an interface.
+fn add_route(interface: u32, to: Option<Ipv4Addr>, through: Option<Ipv4Addr>) -> io::Result<()> {
+    /// The main table, set by the user, and for only one address.
+    const HOW: [u8; 3] = [254, 4, 1];
+    let bits = if to.is_some() { 32 } else { 0 };
+    // Whether it is right there, or anywhere.
+    let scope = if through.is_some() { 0 } else { 253 };
+    let mut body = vec![libc::AF_INET as u8, bits, 0, 0];
+    body.extend([HOW[0], HOW[1], scope, HOW[2]]);
+    body.extend([0; 4]);
+    let mut message = Message::new(NEW_ROUTE, CREATE, &body);
+    if let Some(to) = to {
+        message = message.put(1, &to.octets());
+    }
+    if let Some(through) = through {
+        message = message.put(5, &through.octets());
+    }
+    message.put(4, &interface.to_ne_bytes()).send()
+}
+
+/// What keeps a container connected.
+pub struct Connection {
+    pasta: Option<OwnedFd>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // It ends by itself, but its ports have to be free now.
+        if let Some(pasta) = &self.pasta
+            && sys::send_signal(pasta, 9).is_ok()
+        {
+            let mut wait = libc::pollfd {
+                fd: pasta.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: there is one, that can be written.
+            unsafe { libc::poll(&mut wait, 1, 2000) };
+        }
+    }
+}
+
+/// Connects the container whose first process is this one. `folder` is for a file of `pasta`.
+pub fn connect(process: i32, program: &Program, folder: &Path) -> Result<Connection, String> {
+    let bad = |what: &str| {
+        let what = what.to_owned();
+        move |e: io::Error| format!("the network of the container: {what}: {e}")
+    };
+    let path = format!("/proc/{process}/ns/net");
+    let network = File::open(&path).map_err(bad("not there"))?;
+    let own = || Message::link(0, 1, true).send();
+    if program.alone {
+        within(&network, own).map_err(bad("lo"))?;
+        return Ok(Connection { pasta: None });
+    }
+    let address = program.address.unwrap_or(NOBODY);
+    let pasta = std::thread::scope(|scope| {
+        let cable = scope.spawn(|| {
+            let Some(address) = program.address else {
+                return Ok(());
+            };
+            let hub = crate::hub::network()?;
+            let name = format!("v{process}\0");
+            within(&hub, || {
+                let bridge = number_of(BRIDGE)?;
+                Message::link(CREATE, 0, true)
+                    .put(NAME, name.as_bytes())
+                    .put(MASTER, &bridge.to_ne_bytes())
+                    .nest(ABOUT, |m| {
+                        m.put(KIND, b"veth").nest(DATA, |m| {
+                            m.nest(PEER, |mut m| {
+                                m.0.extend([0; 16]);
+                                m.put(NAME, b"eth1\0")
+                                    .put(NETWORK, &network.as_raw_fd().to_ne_bytes())
+                            })
+                        })
+                    })
+                    .send()
+            })?;
+            within(&network, || {
+                let interface = number_of("eth1")?;
+                Message::link(0, interface, true).send()?;
+                add_address(interface, address, 24)
+            })
+        });
+        let pasta = start_pasta(&path, address, program, folder);
+        let cable = cable.join().map_err(|_| "a thread has ended".to_owned());
+        cable?.map_err(bad("the cable"))?;
+        pasta
+    })?;
+    within(&network, || {
+        own()?;
+        let interface = number_of("eth0")?;
+        Message::link(0, interface, true).send()?;
+        add_address(interface, address, 32)?;
+        for near in [HOST, NAMES] {
+            add_route(interface, Some(near), None)?;
+        }
+        add_route(interface, None, Some(HOST))
+    })
+    .map_err(bad("eth0"))?;
+    Ok(Connection { pasta: Some(pasta) })
+}
+
+/// The addresses of this computer that lead to a container, as `pasta` wants them.
+fn ports(ports: &[(SocketAddr, u16)]) -> Vec<String> {
+    let mut all = Vec::new();
+    for (from, to) in ports {
+        match from.ip() {
+            IpAddr::V4(ip) => all.push(format!("{ip}/{}:{to}", from.port())),
+            // The containers have no addresses of this kind, and the same port is in the others.
+            IpAddr::V6(ip) if ip.is_unspecified() => {
+                let any = format!("0.0.0.0/{}:{to}", from.port());
+                if !all.contains(&any) {
+                    all.push(any);
+                }
+            }
+            IpAddr::V6(_) => {}
+        }
+    }
+    all.sort();
+    all.dedup();
+    all
+}
+
+fn start_pasta(
+    network: &str,
+    address: Ipv4Addr,
+    program: &Program,
+    folder: &Path,
+) -> Result<OwnedFd, String> {
+    let note = folder.join("pasta.pid");
+    let _ = fs::remove_file(&note);
+    let mut pasta = Command::new("pasta");
+    pasta
+        .args(["--quiet", "--ipv4-only", "--ns-ifname", "eth0"])
+        .args(["--address", &address.to_string(), "--netmask", "24"])
+        .args(["--gateway", &HOST.to_string()])
+        .args(["--map-host-loopback", &HOST.to_string()])
+        .args(["--dns-forward", &NAMES.to_string()])
+        // Nothing of the container is seen in the ports of this computer unless it is asked for.
+        .args(["-T", "none", "-U", "none"])
+        .args(["--netns", network])
+        .arg("--pid")
+        .arg(&note)
+        .stdin(Stdio::null())
+        .current_dir("/");
+    for (option, all) in [("-t", &program.ports), ("-u", &program.packets)] {
+        let all = ports(all);
+        if all.is_empty() {
+            pasta.args([option, "none"]);
+        }
+        for port in all {
+            pasta.args([option, &port]);
+        }
+    }
+    let done = pasta.output().map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => {
+            "the network of the containers needs pasta, of the package passt; \
+             see silobox doctor, or use --network none"
+                .to_owned()
+        }
+        _ => format!("pasta: {e}"),
+    })?;
+    if !done.status.success() {
+        let why = String::from_utf8_lossy(&done.stderr);
+        return Err(format!(
+            "the network of the container: pasta: {}",
+            why.trim()
+        ));
+    }
+    let number = fs::read_to_string(&note).ok();
+    let _ = fs::remove_file(&note);
+    let number = number.and_then(|n| n.trim().parse().ok());
+    let number = number.ok_or("pasta has not said its number")?;
+    sys::open_process(number).map_err(|e| format!("pasta has ended: {e}"))
+}
+
+/// The text of `/etc/resolv.conf`: who knows the names, and how this computer looks for them.
+pub fn names() -> String {
+    let own = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let mut out = format!("nameserver {NAMES}\n");
+    for line in own.lines() {
+        if line.starts_with("search ") || line.starts_with("options ") {
+            // This one is for a server that is only of the computer.
+            let line = line.replace(" edns0", "").replace(" trust-ad", "");
+            if line.contains(' ') {
+                out += &format!("{line}\n");
+            }
+        }
+    }
+    out
+}
+
+/// Gives each packet that comes to a container or goes from it to `to`, until it says that it is
+/// enough, or the container ends.
+pub fn capture(process: i32, mut to: impl FnMut(Duration, &[u8]) -> bool) -> io::Result<()> {
+    let network = File::open(format!("/proc/{process}/ns/net"))?;
+    let all = i32::from((libc::ETH_P_ALL as u16).to_be());
+    let packets = within(&network, || {
+        let packets = socket(libc::AF_PACKET, libc::SOCK_DGRAM, all)?;
+        let size: i32 = 8 << 20;
+        // SAFETY: the number is as large as it is said.
+        unsafe {
+            let size = (&raw const size).cast();
+            let number = packets.as_raw_fd();
+            libc::setsockopt(number, libc::SOL_SOCKET, libc::SO_RCVBUF, size, 4);
+        }
+        Ok(packets)
+    })?;
+    drop(network);
+    let container = sys::open_process(process)?;
+    let mut buffer = vec![0_u8; 1 << 17];
+    loop {
+        let mut wait = [packets.as_raw_fd(), container.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        // SAFETY: there are two, and they can be written.
+        unsafe { libc::poll(wait.as_mut_ptr(), 2, -1) };
+        if wait[0].revents == 0 {
+            if wait[1].revents != 0 {
+                return Ok(());
+            }
+            continue;
+        }
+        // SAFETY: zero is good for the structure, and all the sizes are the ones of what is given.
+        let (read, from) = unsafe {
+            let mut from: libc::sockaddr_ll = std::mem::zeroed();
+            let mut size = size_of_val(&from) as u32;
+            let (to, room) = (buffer.as_mut_ptr().cast(), buffer.len());
+            let whose = (&raw mut from).cast();
+            let read = libc::recvfrom(packets.as_raw_fd(), to, room, 0, whose, &mut size);
+            (sys::check(read as i64)?, from)
+        };
+        // Not what it says to itself, nor what is not of IP.
+        let protocol = i32::from(u16::from_be(from.sll_protocol));
+        let is_ip = protocol == libc::ETH_P_IP || protocol == libc::ETH_P_IPV6;
+        if from.sll_ifindex == 1 || !is_ip {
+            continue;
+        }
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        if !to(time, &buffer[..read as usize]) {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_goes_inside_counts_in_what_it_is_in() {
+        let m = Message::link(0, 1, true).nest(ABOUT, |m| m.put(KIND, b"veth!"));
+        // 16 of the header and 16 of the interface, and then 4 and 4 + 5 and 3 to fill.
+        assert_eq!(m.0.len(), 48);
+        assert_eq!(m.0[32..34], 16_u16.to_ne_bytes());
+        assert_eq!(m.0[36..38], 9_u16.to_ne_bytes());
+    }
+
+    #[test]
+    fn the_same_port_is_only_said_once() {
+        let all = ["0.0.0.0:80", "[::]:80", "127.0.0.1:81"].map(|a| (a.parse().unwrap(), 8080));
+        assert_eq!(ports(&all), ["0.0.0.0/80:8080", "127.0.0.1/81:8080"]);
+    }
+}

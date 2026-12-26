@@ -1,11 +1,9 @@
 //! The graphics cards of the computer: which ones they are, and how people number them.
 
+use crate::types::{Cards, Error, RegistryValue};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-
-use crate::compute::RegistryValue;
-use crate::win::Error;
 
 /// Declares functions of Windows that are looked for when they are called. Nano Server, where
 /// silobox also runs when it builds images, does not have them, and would not start it.
@@ -83,19 +81,6 @@ struct Query {
     kind: u32,
     data: *mut u32,
     size: u32,
-}
-
-/// The cards that a container is to see.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Cards {
-    /// The numbers that Windows gives them, with the one of the card that is only a program.
-    pub numbers: Vec<[u32; 2]>,
-    /// The PCI buses of the ones of NVIDIA.
-    pub buses: Vec<u32>,
-    /// Whether it is to see all the cards, whatever the ones above are.
-    pub all: bool,
-    /// The names of the devices of all the cards, without the NUL, and their numbers.
-    pub names: Vec<(Vec<u16>, [u32; 2])>,
 }
 
 impl Cards {

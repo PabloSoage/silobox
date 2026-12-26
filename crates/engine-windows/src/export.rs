@@ -22,7 +22,8 @@ use crate::backup::{
     BACKUP_ALTERNATE_DATA, BACKUP_DATA, BACKUP_EA_DATA, BACKUP_REPARSE_DATA, BACKUP_SECURITY_DATA,
     BACKUP_SPARSE_BLOCK, decode_attributes, decode_reparse,
 };
-use crate::win::{Error, last_error, verbatim};
+use crate::types::{Change, Error};
+use crate::win::{last_error, verbatim};
 
 /// Writes the layer exported to `staging` as a tar. Directories of the root called as in
 /// `skip` are left out: the places where folders were shared.
@@ -93,17 +94,6 @@ pub(crate) fn write_tar(staging: &Path, skip: &[&str], out: impl Write) -> Resul
     }
     tar.finish()?;
     Ok(())
-}
-
-/// What has happened to a file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Change {
-    /// It was not there.
-    New,
-    /// It was there, with something else in it.
-    Changed,
-    /// It is not there any more.
-    Gone,
 }
 
 /// Lists the files of the layer exported to `staging`, which goes over `parents`.

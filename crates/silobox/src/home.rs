@@ -2,7 +2,6 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, Cursor, Read};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
@@ -14,7 +13,7 @@ use silobox_engine_windows::{
     Staged, create_private_dir, create_volume_dir, delete_network, destroy_layer,
     discard_abandoned, discard_connection, enable_layer_privileges, import, unmount_abandoned,
 };
-use silobox_host::{Credentials, Host};
+use silobox_host::{Credentials, Host, forget, hold, is_held};
 use silobox_oci::{Descriptor, Digest, Image, Platform, Reference, Registry, Store};
 
 use crate::Failure;
@@ -22,7 +21,7 @@ use crate::record::{Record, now};
 use crate::unzip;
 
 /// Files beside a container's directory.
-const BESIDE: [&str; 5] = ["json", "log", "log.old", "stop", "name"];
+const BESIDE: [&str; 6] = ["json", "log", "log.old", "stop", "name", "lock"];
 
 /// What images are for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +88,7 @@ impl Home {
             }
         }
         let failure = failure.unwrap_or_else(|| "nowhere to look".into());
-        Err(if only {
+        Err(if only && cfg!(windows) {
             format!("{failure} (those of Windows need administrator rights)").into()
         } else {
             failure
@@ -122,10 +121,10 @@ impl Home {
         }
     }
 
-    /// `%LocalAppData%\silobox`, for Linux images. Nobody needs rights for it.
+    /// For Linux images. Nobody needs rights for it. In Windows it is `%LocalAppData%\silobox`,
+    /// and in Linux `~/.local/share/silobox`, or `/var/lib/silobox` for root.
     pub fn linux() -> Result<Self, Failure> {
-        let base = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?;
-        let root = PathBuf::from(base).join("silobox");
+        let root = own_folder()?;
         for name in ["layers", "containers", "volumes", "cache", "build"] {
             fs::create_dir_all(root.join(name))?;
         }
@@ -137,6 +136,9 @@ impl Home {
 
     /// `%ProgramData%\silobox`, closed to other users, for Windows images.
     pub fn windows() -> Result<Self, Failure> {
+        if cfg!(not(windows)) {
+            return Err("images of Windows need Windows".into());
+        }
         let base = std::env::var_os("ProgramData").ok_or("ProgramData is not set")?;
         let root = PathBuf::from(base).join("silobox");
         // Also the check for administrator rights, before anything is downloaded.
@@ -438,6 +440,7 @@ impl Home {
             // It may still be stopping, and then it cannot be deleted yet.
             insist(|| {
                 if self.os == Os::Linux {
+                    forget(id);
                     return Ok(fs::remove_dir_all(&path)?);
                 }
                 discard_connection(number(id)?)?;
@@ -532,7 +535,7 @@ impl Home {
                 let layer = name.split('.').next().unwrap_or_default();
                 let layer = path.with_file_name(format!("{layer}.pack"));
                 if !used.contains(&layer) {
-                    fs::remove_file(&path)?;
+                    silobox_engine_linux::discard(&path)?;
                 }
                 continue;
             }
@@ -571,6 +574,37 @@ impl Home {
         }
         Ok(freed)
     }
+}
+
+/// The folder of the user for Linux images.
+#[cfg(windows)]
+fn own_folder() -> Result<PathBuf, Failure> {
+    let base = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?;
+    Ok(PathBuf::from(base).join("silobox"))
+}
+
+/// The folder of the user for Linux images, that nobody else can enter: what is inside can belong
+/// to anybody, and have programs that run with the rights of their owner.
+#[cfg(unix)]
+fn own_folder() -> Result<PathBuf, Failure> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let path = if silobox_host::is_root() {
+        "/var/lib/silobox".into()
+    } else if let Some(base) = std::env::var_os("XDG_DATA_HOME").filter(|b| !b.is_empty()) {
+        PathBuf::from(base).join("silobox")
+    } else {
+        let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+        PathBuf::from(home).join(".local/share/silobox")
+    };
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&path)?;
+    let mode = fs::metadata(&path)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(path)
 }
 
 /// Whether an image exists, but not for the system that was asked for.
@@ -637,24 +671,14 @@ pub fn is_name(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// Whether a silobox is looking after the container in `path`. Its lock exists only while it
-/// is open.
+/// Whether a silobox is looking after the container in `path`.
 pub fn is_attended(path: &Path) -> bool {
-    path.with_extension("lock").exists()
+    is_held(&path.with_extension("lock"))
 }
 
-/// Marks the container in `path` as in use. Windows lets go of the mark when silobox ends, in
-/// whatever way.
+/// Marks the container in `path` as in use, until silobox ends in whatever way.
 pub fn lock_container(path: &Path) -> io::Result<File> {
-    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    const DELETE_AND_WRITE: u32 = 0x0001_0000 | 0x4000_0000;
-    File::options()
-        .access_mode(DELETE_AND_WRITE)
-        .write(true)
-        .create(true)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(path.with_extension("lock"))
+    hold(&path.with_extension("lock"))
 }
 
 fn open_layer(
@@ -725,9 +749,9 @@ mod tests {
         let lock = lock_container(&path).unwrap();
         assert!(lock_container(&path).is_err());
         assert!(is_attended(&path));
-        assert!(fs::remove_file(path.with_extension("lock")).is_err());
         drop(lock);
         assert!(!is_attended(&path));
+        let _ = fs::remove_file(path.with_extension("lock"));
     }
 
     #[test]

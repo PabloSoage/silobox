@@ -3225,6 +3225,7 @@ version = "0.1.0"
 dependencies = [
  "bzip2",
  "flate2",
+ "libc",
  "lzma-rust2",
  "ratatui",
  "ruzstd",
@@ -3232,6 +3233,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "silobox-engine-linux",
+ "silobox-engine-native",
  "silobox-engine-windows",
  "silobox-host",
  "silobox-oci",
@@ -3267,10 +3269,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "silobox-engine-native"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "silobox-common",
+ "silobox-host",
+]
+
+[[package]]
 name = "silobox-engine-windows"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "libc",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "tar",
@@ -3294,6 +3309,10 @@ dependencies = [
 name = "silobox-host"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "rustix 1.1.7",
+ "serde",
+ "serde_json",
  "windows-sys 0.101.0",
 ]
 

@@ -1,5 +1,6 @@
 //! Small wrappers over Win32 shared by the other modules.
 
+use crate::types::Error;
 use std::ffi::{OsStr, c_void};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -23,41 +24,6 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::core::PWSTR;
-
-/// What can go wrong running a container.
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    /// A Windows call failed.
-    #[error("{call}: {source}")]
-    Windows {
-        /// The call, with what it was about.
-        call: String,
-        /// The error Windows gave.
-        source: io::Error,
-    },
-    /// The Host Compute Service refused, and said why.
-    #[error("{call}: {source}\n{details}")]
-    Compute {
-        /// The call.
-        call: &'static str,
-        /// Its error code.
-        source: io::Error,
-        /// The JSON document that came with it.
-        details: String,
-    },
-    /// A layer is damaged, or tries something it must not.
-    #[error("invalid layer: {0}")]
-    Layer(String),
-    /// The service answered something silobox does not understand.
-    #[error("unexpected answer from the Host Compute Service: {0}")]
-    Answer(String),
-    /// There is no graphics card with this number, of so many.
-    #[error("there is no graphics card {0}: this computer has {1}, numbered from 0")]
-    NoCard(u32, usize),
-    /// Reading or writing files failed.
-    #[error(transparent)]
-    Io(#[from] io::Error),
-}
 
 pub(crate) fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()

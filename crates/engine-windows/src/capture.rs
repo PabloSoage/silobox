@@ -18,7 +18,7 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 
 use crate::network::compartment;
-use crate::win::Error;
+use crate::types::Error;
 
 /// A capture going on. It ends when dropped.
 pub struct Capture(SOCKET);

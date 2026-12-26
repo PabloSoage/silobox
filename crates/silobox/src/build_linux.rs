@@ -29,7 +29,7 @@ use crate::linux::{PATH, shell};
 use crate::unzip;
 
 /// Where the plan of a copy believes that it puts things.
-const PLANNED: &str = r"T:\";
+const PLANNED: &str = if cfg!(windows) { r"T:\" } else { "/" };
 
 /// A `RUN`, for the process that does it.
 #[derive(Debug, Serialize, Deserialize)]
@@ -40,7 +40,7 @@ pub struct Run {
     user: String,
     directory: String,
     alone: bool,
-    /// Folders of Windows, where they go, and whether they are only to be read.
+    /// Folders of the computer, where they go, and whether they are only to be read.
     folders: Vec<(PathBuf, String, bool)>,
     /// Where to leave what it changes.
     save: PathBuf,
@@ -50,6 +50,8 @@ pub struct Run {
 pub fn run(file: &Path) -> Result<ExitCode, Failure> {
     let run: Run = serde_json::from_slice(&fs::read(file)?)?;
     catch_interrupts()?;
+    #[cfg(target_os = "linux")]
+    let saved = run.save.clone();
     let folders = run.folders.into_iter();
     let folders = folders.map(|(path, target, read_only)| Folder {
         path,
@@ -83,6 +85,10 @@ pub fn run(file: &Path) -> Result<ExitCode, Failure> {
             silobox_engine_linux::stop(9);
         });
     })?;
+    #[cfg(target_os = "linux")]
+    if code == 0 {
+        silobox_engine_linux::close(&saved)?;
+    }
     Ok(ExitCode::from(code as u8))
 }
 
@@ -165,6 +171,19 @@ fn archive(path: &Path) -> Result<Option<Box<dyn Read>>, Failure> {
     Ok(Some(unzip::open(File::open(path)?)?))
 }
 
+/// The permissions of a file.
+#[cfg(unix)]
+fn mode_of(info: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    info.permissions().mode() & 0o7777
+}
+
+/// Windows does not say which ones can be run. Docker does the same.
+#[cfg(windows)]
+fn mode_of(_: &fs::Metadata) -> u32 {
+    0o755
+}
+
 /// Seconds since 1970, and nanoseconds, of the last change of a file.
 fn changed(path: &Path) -> Result<(i64, u32), Failure> {
     let time = fs::metadata(path)?.modified()?;
@@ -176,13 +195,19 @@ fn changed(path: &Path) -> Result<(i64, u32), Failure> {
 fn from_context<'a>(folder: &Path, plan: &Plan, adds: bool) -> Result<Vec<Placing<'a>>, Failure> {
     let inside = |path: &Path| -> Result<String, Failure> {
         let path = path.strip_prefix(PLANNED)?;
-        Ok(path.to_string_lossy().replace('\\', "/"))
+        let path = path.to_string_lossy();
+        Ok(if cfg!(windows) {
+            path.replace('\\', "/")
+        } else {
+            path.into_owned()
+        })
     };
     let mut all = Vec::new();
     for path in &plan.folders {
         all.push(Placing {
             to: inside(path)?,
             what: What::Directory,
+            // Of those that are made to put others in.
             mode: 0o755,
             changed: (0, 0),
         });
@@ -190,13 +215,23 @@ fn from_context<'a>(folder: &Path, plan: &Plan, adds: bool) -> Result<Vec<Placin
     for file in &plan.files {
         let path = folder.join(&file.from);
         let to = inside(&file.to)?;
+        if file.link {
+            all.push(Placing {
+                to,
+                what: What::Link(fs::read_link(&path)?.to_string_lossy().into_owned()),
+                mode: 0o777,
+                changed: (0, 0),
+            });
+            continue;
+        }
         let unpacked = if adds && !to.contains('/') {
             archive(&path)?
         } else {
             None
         };
         let changed = changed(&path)?;
-        let size = fs::metadata(&path)?.len();
+        let info = fs::metadata(&path)?;
+        let size = info.len();
         all.push(Placing {
             to,
             what: match unpacked {
@@ -206,8 +241,7 @@ fn from_context<'a>(folder: &Path, plan: &Plan, adds: bool) -> Result<Vec<Placin
                     Box::new(move || Ok(Box::new(File::open(path)?) as Box<dyn Read>)),
                 ),
             },
-            // Windows does not say which ones can be run. Docker does the same.
-            mode: 0o755,
+            mode: mode_of(&info),
             changed,
         });
     }
@@ -381,7 +415,7 @@ impl Home {
         let (digest, size) = compressed.finish()?.finish()?;
         // It is ready to be used as it is.
         let ready = self.layer(&digest).with_extension("pack");
-        if !ready.is_file() {
+        if !ready.exists() {
             fs::rename(pack, ready)?;
         }
         Ok(Made {
@@ -634,7 +668,7 @@ impl Builder<'_> {
     }
 }
 
-/// Takes a file or a directory out of an image, as files of Windows in `to`.
+/// Takes a file or a directory out of an image, as files of the computer in `to`.
 fn extract(image: &Image, source: &str, to: &Path) -> Result<PathBuf, Failure> {
     let source = if source.is_empty() { "/" } else { source };
     let mut out = to.to_owned();
@@ -649,11 +683,19 @@ fn extract(image: &Image, source: &str, to: &Path) -> Result<PathBuf, Failure> {
                     fs::create_dir_all(above)?;
                 }
                 std::io::copy(&mut open()?, &mut File::create(&path)?)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(one.mode))?;
+                }
                 if !one.to.contains('/') && image.find(source).is_some_and(|p| is_file(image, &p)) {
                     out = path;
                 }
             }
+            #[cfg(unix)]
+            What::Link(link) => std::os::unix::fs::symlink(link, &path)?,
             // As the file where it leads.
+            #[cfg(windows)]
             What::Link(link) => {
                 let from = absolute(&format!("{source}/{}/..", one.to), &link);
                 if let Some(real) = image.find(&from).filter(|p| is_file(image, p)) {

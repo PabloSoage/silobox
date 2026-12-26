@@ -1,6 +1,6 @@
 [package]
 name = "silobox-host"
-description = "What the Windows host offers to silobox: build, features, services, HCS"
+description = "What the computer offers to silobox"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,13 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[dependencies]
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.192"
+rustix = { version = "1.1.7", features = ["process", "termios"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_UI_Shell"] }
 
 [lints]

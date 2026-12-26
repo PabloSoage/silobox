@@ -18,7 +18,7 @@ use windows_sys::Win32::System::Services::{
 use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
 use windows_sys::core::PWSTR;
 
-use crate::{Feature, HcsError, Host, Service};
+use crate::windows::{Feature, HcsError, Host, Service};
 
 pub(crate) fn probe() -> Host {
     Host {

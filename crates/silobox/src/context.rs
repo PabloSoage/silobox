@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::Failure;
 
+/// Whether capital letters are others in the names of files.
+const EXACT: bool = cfg!(not(windows));
+
 /// What to do inside the container.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
@@ -34,6 +37,9 @@ pub struct Copy {
     pub from: PathBuf,
     /// Where to. If it is a folder there, it goes into it.
     pub to: PathBuf,
+    /// It is a link, and goes as it is. Only for images of Linux from a computer with it.
+    #[serde(default)]
+    pub link: bool,
 }
 
 /// Does what the plan in the file `path` says.
@@ -98,16 +104,20 @@ pub fn plan(
         }
         found.extend(matches);
     }
-    let folder = target.ends_with('\\') || found.len() > 1;
+    let folder = target.ends_with(std::path::MAIN_SEPARATOR) || found.len() > 1;
     let target = PathBuf::from(target);
     let mut plan = Plan::default();
     for path in found {
-        if !entry(&from.join(&path))?.is_dir() {
+        if !named(from, &path)?.is_dir() {
             let to = match path.file_name() {
                 Some(name) if folder => target.join(name),
                 _ => target.clone(),
             };
-            plan.files.push(Copy { from: path, to });
+            plan.files.push(Copy {
+                from: path,
+                to,
+                link: false,
+            });
             continue;
         }
         // What is inside, and not the folder itself.
@@ -117,7 +127,8 @@ pub fn plan(
             for name in names(&from.join(&path).join(&relative))? {
                 let relative = relative.join(name);
                 let source = path.join(&relative);
-                let is_folder = entry(&from.join(&source))?.is_dir();
+                let info = entry(&from.join(&source))?;
+                let is_folder = info.is_dir();
                 if ignored.contains(&source) {
                     // Something inside may be wanted again.
                     if is_folder && ignored.has_exceptions {
@@ -126,8 +137,9 @@ pub fn plan(
                 } else if is_folder {
                     plan.folders.push(target.join(&relative));
                     inside.push(relative);
-                } else {
+                } else if info.is_file() || info.is_symlink() {
                     plan.files.push(Copy {
+                        link: info.is_symlink(),
                         to: target.join(&relative),
                         from: source,
                     });
@@ -138,10 +150,25 @@ pub fn plan(
     Ok(plan)
 }
 
-/// What is at `path`, which cannot be a link: where it leads would depend on who looks.
+/// What is at a path that somebody has written. A link counts as what it leads to, that has to be
+/// in the same folder.
+fn named(root: &Path, path: &Path) -> Result<fs::Metadata, Failure> {
+    let whole = root.join(path);
+    if cfg!(windows) {
+        return entry(&whole);
+    }
+    let bad = |e| format!("{}: {e}", path.display());
+    let real = whole.canonicalize().map_err(bad)?;
+    if !real.starts_with(root.canonicalize()?) {
+        return Err(format!("{}: leads out of the folder", path.display()).into());
+    }
+    Ok(fs::metadata(real).map_err(bad)?)
+}
+
+/// What is at `path`. In Windows it cannot be a link: where it leads would depend on who looks.
 fn entry(path: &Path) -> Result<fs::Metadata, Failure> {
     let info = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if info.is_symlink() {
+    if info.is_symlink() && cfg!(windows) {
         return Err(format!("{}: links are not supported", path.display()).into());
     }
     Ok(info)
@@ -158,15 +185,19 @@ fn names(folder: &Path) -> io::Result<Vec<std::ffi::OsString>> {
 
 /// Paths under `root` that match `pattern`, relative to it. It cannot lead outside.
 fn find(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, Failure> {
-    let pattern = pattern.replace('\\', "/");
+    let pattern = if cfg!(windows) {
+        pattern.replace('\\', "/")
+    } else {
+        pattern.to_owned()
+    };
     // `C:/x` and `/x` both start at the root.
     let pattern = match pattern.split_once(':') {
-        Some((drive, rest)) if drive.eq_ignore_ascii_case("c") => rest,
+        Some((drive, rest)) if cfg!(windows) && drive.eq_ignore_ascii_case("c") => rest,
         _ => &pattern,
     };
     let mut found = vec![PathBuf::new()];
     for part in pattern.split('/').filter(|p| !p.is_empty() && *p != ".") {
-        if part == ".." || part.contains(':') {
+        if part == ".." || cfg!(windows) && part.contains(':') {
             return Err(format!("{pattern}: leads out of the folder").into());
         }
         let mut next = Vec::new();
@@ -175,7 +206,7 @@ fn find(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, Failure> {
             if part.contains(['*', '?']) {
                 if folder.is_dir() {
                     for name in names(&folder)? {
-                        if matches(part, &name.to_string_lossy(), false) {
+                        if matches(part, &name.to_string_lossy(), EXACT) {
                             next.push(path.join(name));
                         }
                     }
@@ -187,7 +218,7 @@ fn find(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, Failure> {
         found = next;
         // Each step on the way is checked too.
         for path in &found {
-            entry(&root.join(path))?;
+            named(root, path)?;
         }
     }
     Ok(found)
@@ -243,7 +274,7 @@ impl Ignored {
                     None => (true, line),
                 };
                 let parts = pattern
-                    .split(['/', '\\'])
+                    .split(|c| c == '/' || cfg!(windows) && c == '\\')
                     .filter(|p| !p.is_empty() && *p != ".")
                     .map(Into::into)
                     .collect();
@@ -280,7 +311,7 @@ fn covers(rule: &[String], path: &[String]) -> bool {
         Some((first, rest)) if first == "**" => (0..=path.len()).any(|n| covers(rest, &path[n..])),
         Some((first, rest)) => path
             .split_first()
-            .is_some_and(|(name, path)| matches(first, name, false) && covers(rest, path)),
+            .is_some_and(|(name, path)| matches(first, name, EXACT) && covers(rest, path)),
     }
 }
 
@@ -351,35 +382,43 @@ mod tests {
     fn the_last_rule_decides() {
         let ignored = Ignored::parse("# x\n*.log\n**/obj\nbin/\n!bin/keep.txt\n");
         for out in ["a.log", "obj", r"x\y\obj\z", r"bin\other"] {
-            assert!(ignored.contains(Path::new(out)), "{out}");
+            assert!(ignored.contains(Path::new(&own(out))), "{out}");
         }
         for not_out in [r"x\a.log", r"bin\keep.txt", "object"] {
-            assert!(!ignored.contains(Path::new(not_out)), "{not_out}");
+            assert!(!ignored.contains(Path::new(&own(not_out))), "{not_out}");
         }
+    }
+
+    /// A path with the separators of this computer.
+    fn own(path: &str) -> String {
+        path.replace('\\', std::path::MAIN_SEPARATOR_STR)
     }
 
     #[test]
     fn folders_are_copied_by_what_they_have() {
         let root = std::env::temp_dir().join(format!("silobox-context-{}", std::process::id()));
-        fs::create_dir_all(root.join(r"src\sub")).unwrap();
-        for file in [r"src\a.txt", r"src\sub\b.txt", r"src\c.log", "one.txt"] {
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        for file in ["src/a.txt", "src/sub/b.txt", "src/c.log", "one.txt"] {
             fs::write(root.join(file), file).unwrap();
         }
         let ignored = Ignored::parse("**/*.log");
         let sources = |list: &[&str]| list.iter().map(|&s| s.into()).collect::<Vec<String>>();
-        let mut made = plan(&root, &sources(&["src/"]), r"C:\app", &ignored).unwrap();
-        assert_eq!(made.folders, [r"C:\app", r"C:\app\sub"].map(PathBuf::from));
+        let mut made = plan(&root, &sources(&["src/"]), &own(r"C:\app"), &ignored).unwrap();
+        assert_eq!(
+            made.folders,
+            [r"C:\app", r"C:\app\sub"].map(|p| PathBuf::from(own(p)))
+        );
         let to: Vec<_> = made.files.iter().map(|f| f.to.to_str().unwrap()).collect();
-        assert_eq!(to, [r"C:\app\a.txt", r"C:\app\sub\b.txt"]);
+        assert_eq!(to, [r"C:\app\a.txt", r"C:\app\sub\b.txt"].map(own));
 
         // A file to a name, to a folder, and with others.
         let to = |list: &[&str], target: &str| {
-            let plan = plan(&root, &sources(list), target, &ignored).unwrap();
+            let plan = plan(&root, &sources(list), &own(target), &ignored).unwrap();
             plan.files[0].to.to_str().unwrap().to_owned()
         };
-        assert_eq!(to(&["one.txt"], r"C:\x"), r"C:\x");
-        assert_eq!(to(&["one.txt"], r"C:\x\"), r"C:\x\one.txt");
-        assert_eq!(to(&["*.txt", r"src\a.txt"], r"C:\x"), r"C:\x\one.txt");
+        assert_eq!(to(&["one.txt"], r"C:\x"), own(r"C:\x"));
+        assert_eq!(to(&["one.txt"], r"C:\x\"), own(r"C:\x\one.txt"));
+        assert_eq!(to(&["*.txt", "src/a.txt"], r"C:\x"), own(r"C:\x\one.txt"));
         for bad in ["../x", "missing", "src/c.log", "D:/x"] {
             assert!(
                 plan(&root, &sources(&[bad]), r"C:\x", &ignored).is_err(),
@@ -393,15 +432,15 @@ mod tests {
         made.gather = sources(&["src/sub"]);
         made.to = root.join("gathered");
         for folder in &mut made.folders {
-            *folder = out.join(folder.strip_prefix(r"C:\").unwrap());
+            *folder = out.join(folder.strip_prefix(own(r"C:\")).unwrap());
         }
         for file in &mut made.files {
-            file.to = out.join(file.to.strip_prefix(r"C:\").unwrap());
+            file.to = out.join(file.to.strip_prefix(own(r"C:\")).unwrap());
         }
         fs::write(root.join("plan"), serde_json::to_vec(&made).unwrap()).unwrap();
         place(&root.join("plan")).unwrap();
-        assert!(out.join(r"app\sub\b.txt").is_file());
-        assert!(root.join(r"gathered\src\sub\b.txt").is_file());
+        assert!(out.join("app/sub/b.txt").is_file());
+        assert!(root.join("gathered/src/sub/b.txt").is_file());
         fs::remove_dir_all(&root).unwrap();
     }
 }

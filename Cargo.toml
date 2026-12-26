@@ -16,6 +16,7 @@ silobox-host = { path = "crates/host" }
 silobox-oci = { path = "crates/oci" }
 silobox-panel = { path = "crates/panel" }
 silobox-common = { path = "crates/common" }
+silobox-engine-native = { path = "crates/engine-native" }
 silobox-engine-linux = { path = "crates/engine-linux" }
 silobox-engine-windows = { path = "crates/engine-windows" }
 

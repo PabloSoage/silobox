@@ -1,6 +1,5 @@
 //! Compute systems (containers) and the processes in them.
 
-use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io;
@@ -9,7 +8,7 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use windows_sys::Win32::Foundation::{HANDLE, HCS_E_CONNECTION_TIMEOUT, HCS_E_OPERATION_TIMEOUT};
 use windows_sys::core::PWSTR;
@@ -17,7 +16,8 @@ use windows_sys::core::PWSTR;
 use crate::network::Connection;
 use crate::storage::Scratch;
 use crate::timing::mark;
-use crate::win::{Error, take_local_string, wide};
+use crate::types::{Console, Error, Exit, ProcessSpec, RegistryValue, Resources, Running, Usage};
+use crate::win::{take_local_string, wide};
 
 type Handle = *mut c_void;
 
@@ -111,62 +111,6 @@ fn result(call: &'static str, code: i32, details: &str) -> Result<(), Error> {
         });
     }
     Ok(())
-}
-
-/// What a container may use and see of the host.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Resources {
-    /// Folders of the host to share with it.
-    pub folders: Vec<Folder>,
-    /// Share the graphics cards with it.
-    pub gpus: bool,
-    /// Only these ones, as `nvidia-smi` numbers them. Windows does not do this one:
-    /// who starts the programs has to.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub only_gpus: Vec<u32>,
-    /// What to add to its registry. It is found out at each start.
-    #[serde(skip)]
-    pub registry: Vec<RegistryValue>,
-    /// The most memory it may commit, in MB; no limit if none.
-    pub memory_mb: Option<u64>,
-    /// The most processor time it may use, in hundredths of a percent of the whole computer.
-    pub processor: Option<u32>,
-}
-
-/// A text for the registry of a container.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RegistryValue {
-    /// Where, below `SYSTEM`.
-    pub key: String,
-    /// Its name.
-    pub name: String,
-    /// The text.
-    pub value: String,
-}
-
-/// What a container is using.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Usage {
-    /// Time it has been running.
-    pub uptime: Duration,
-    /// Processor time used, added over all processors.
-    pub processor: Duration,
-    /// Memory in use that is only its own, in bytes.
-    pub memory: u64,
-}
-
-/// A program that runs in a container.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Running {
-    /// Its number, the same as outside.
-    pub id: u32,
-    /// The name of its file.
-    pub name: String,
-    /// Processor time that it has used.
-    pub processor: Duration,
-    /// Memory in use that is only its own, in bytes.
-    pub memory: u64,
 }
 
 /// A running container. Dropping the one that created it stops everything inside.
@@ -418,45 +362,6 @@ fn configuration(
     document.to_string()
 }
 
-/// A folder of the host that the container sees.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct Folder {
-    /// The folder, as an absolute path.
-    pub host_path: String,
-    /// Where it is seen, as an absolute path.
-    pub container_path: String,
-    /// Whether the container can only read it.
-    pub read_only: bool,
-}
-
-/// What to run in a container.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
-pub struct ProcessSpec {
-    /// Whole command line, already quoted.
-    pub command_line: String,
-    /// User inside the container; empty for the default.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub user: String,
-    /// Directory to start in; empty for the default.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub working_directory: String,
-    /// Variables added to the container's own.
-    pub environment: BTreeMap<String, String>,
-    /// Give it a pipe for input.
-    pub create_std_in_pipe: bool,
-    /// Give it a pipe for output.
-    pub create_std_out_pipe: bool,
-    /// Give it a pipe for errors.
-    pub create_std_err_pipe: bool,
-    /// Give it a terminal, which writes everything to the pipe for output.
-    pub emulate_console: bool,
-    /// Rows and columns of the terminal.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub console_size: Option<[u16; 2]>,
-}
-
 struct ProcessHandle(Handle);
 
 // SAFETY: the service lets any thread use its handles, several at once too.
@@ -471,16 +376,6 @@ impl Drop for ProcessHandle {
     }
 }
 
-/// Our ends of the pipes of a process.
-pub struct Console {
-    /// What we write, it reads.
-    pub stdin: Option<File>,
-    /// Its output.
-    pub stdout: Option<File>,
-    /// Its errors.
-    pub stderr: Option<File>,
-}
-
 /// A process in a container.
 pub struct Process {
     handle: Arc<ProcessHandle>,
@@ -488,13 +383,6 @@ pub struct Process {
     pub id: u32,
     /// Its pipes, to be taken.
     pub console: Console,
-}
-
-/// How a process ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Exit {
-    /// Its exit code.
-    pub code: u32,
 }
 
 impl Process {
@@ -653,6 +541,7 @@ fn parse_exit(text: &str) -> Result<Exit, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Folder;
 
     #[test]
     fn the_volume_always_ends_in_one_backslash() {

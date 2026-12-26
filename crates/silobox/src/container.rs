@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::fs;
 use std::hash::BuildHasher;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -806,15 +805,32 @@ fn write_hosts(system: &System, hosts: &[(String, String)]) -> Result<(), Failur
 
 /// Starts another silobox with no window, which goes on when this one ends.
 fn start_hidden(arguments: &[&str]) -> std::io::Result<Child> {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     keep_console_private();
-    Command::new(std::env::current_exe()?)
+    let mut process = Command::new(std::env::current_exe()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        process.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the call is good between `fork` and `exec`. It leaves the terminal, for its
+        // signals not to come. It can only fail if it is already so.
+        unsafe {
+            process.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            })
+        };
+    }
+    process
         .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
 }
 

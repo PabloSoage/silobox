@@ -3,6 +3,8 @@
 - `crates/engine-linux/src/vulkan.txt`, the names of the functions of Vulkan and the kind of each argument, is made
   from [`vk.xml`](https://github.com/KhronosGroup/Vulkan-Docs), Copyright The Khronos Group Inc., under Apache-2.0 or
   MIT.
+- `crates/engine-native/src/seccomp/table.rs`, what a container can ask Linux for, is made from the seccomp profile of
+  [Docker](https://github.com/moby/profiles), Copyright 2013-2018 Docker, Inc., under Apache-2.0.
 - `silobox-gui` carries the fonts of [egui](https://github.com/emilk/egui): Hack (MIT and Bitstream Vera), Noto Emoji
   (OFL-1.1), Ubuntu Light (Ubuntu font licence 1.0) and emoji-icon-font (MIT).
 
