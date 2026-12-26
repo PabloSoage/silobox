@@ -252,7 +252,15 @@ impl Prisoner {
     /// How it ended, if it has. Only the guard knows how.
     pub fn status(&self) -> Option<u32> {
         match &self.ended {
-            Some(ended) => self.look(ended, libc::WNOHANG).map(i32::cast_unsigned),
+            Some(ended) => {
+                let mut status = self.look(ended, libc::WNOHANG);
+                // While it ends, others do not find it any more, but it cannot be waited for without
+                // stopping yet. It is a moment.
+                if status.is_none() && shared::is_over(self.process) {
+                    status = self.look(ended, 0);
+                }
+                status.map(i32::cast_unsigned)
+            }
             None => shared::is_over(self.process).then_some(0),
         }
     }
