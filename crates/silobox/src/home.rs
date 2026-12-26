@@ -122,7 +122,8 @@ impl Home {
     }
 
     /// For Linux images. Nobody needs rights for it. In Windows it is `%LocalAppData%\silobox`,
-    /// and in Linux `~/.local/share/silobox`, or `/var/lib/silobox` for root.
+    /// in Linux `~/.local/share/silobox`, or `/var/lib/silobox` for root, and in macOS the folder of
+    /// silobox in `Library/Application Support`.
     pub fn linux() -> Result<Self, Failure> {
         let root = own_folder()?;
         for name in ["layers", "containers", "volumes", "cache", "build"] {
@@ -592,13 +593,22 @@ fn own_folder() -> Result<PathBuf, Failure> {
 #[cfg(unix)]
 fn own_folder() -> Result<PathBuf, Failure> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let mac = cfg!(target_os = "macos");
     let path = if silobox_host::is_root() {
-        "/var/lib/silobox".into()
+        if mac {
+            "/Library/Application Support/silobox".into()
+        } else {
+            "/var/lib/silobox".into()
+        }
     } else if let Some(base) = std::env::var_os("XDG_DATA_HOME").filter(|b| !b.is_empty()) {
         PathBuf::from(base).join("silobox")
     } else {
         let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-        PathBuf::from(home).join(".local/share/silobox")
+        PathBuf::from(home).join(if mac {
+            "Library/Application Support/silobox"
+        } else {
+            ".local/share/silobox"
+        })
     };
     fs::DirBuilder::new()
         .recursive(true)

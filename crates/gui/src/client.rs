@@ -195,7 +195,28 @@ pub fn open_terminal(arguments: &[String]) -> io::Result<()> {
         command.args(arguments).creation_flags(NEW_CONSOLE);
         command.spawn().map(drop)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // It takes a line of the shell.
+        let program = program().display().to_string();
+        let words = std::iter::once(&program).chain(arguments);
+        let line: Vec<_> = words
+            .map(|word| format!("'{}'", word.replace('\'', r"'\''")))
+            .collect();
+        let steps = [
+            "on run words",
+            "tell application \"Terminal\" to do script (item 1 of words)",
+            "tell application \"Terminal\" to activate",
+            "end run",
+        ];
+        let mut command = Command::new("osascript");
+        for step in steps {
+            command.args(["-e", step]);
+        }
+        command.arg(line.join(" ")).stdout(Stdio::null());
+        command.spawn().map(drop)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let mut last = io::Error::from(io::ErrorKind::NotFound);
         for terminal in ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"] {

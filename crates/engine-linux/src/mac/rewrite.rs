@@ -126,6 +126,7 @@ mod tests {
 
     #[test]
     fn only_some_instructions_change() {
+        thread::take_slots().unwrap();
         let words = [
             0xd280_0ba8_u32, // mov x8, #93
             0xd400_0001,     // svc #0

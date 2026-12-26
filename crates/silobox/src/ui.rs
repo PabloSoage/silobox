@@ -303,7 +303,11 @@ fn browse(address: &str) -> io::Result<()> {
         command
     };
     #[cfg(not(windows))]
-    let mut command = Command::new("xdg-open");
+    let mut command = Command::new(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    });
     command
         .arg(address)
         .stdout(Stdio::null())
