@@ -118,8 +118,9 @@ fn number_of(name: &str) -> io::Result<u32> {
     }
 }
 
-// What an interface has: its name, who has it, what it is, and the network where it goes.
+// What an interface has: its name, the size of its packets, who has it, what it is, and the network where it goes.
 const NAME: u16 = 3;
+const MTU: u16 = 4;
 const MASTER: u16 = 10;
 const ABOUT: u16 = 18;
 const KIND: u16 = 1;
@@ -256,7 +257,10 @@ pub fn connect(process: i32, program: &Program, folder: &Path) -> Result<Connect
     within(&network, || {
         own()?;
         let interface = number_of("eth0")?;
-        Message::link(0, interface, true).send()?;
+        // The packets only go to a program of this computer, which takes them this large.
+        Message::link(0, interface, true)
+            .put(MTU, &65520_u32.to_ne_bytes())
+            .send()?;
         add_address(interface, address, 32)?;
         for near in [HOST, NAMES] {
             add_route(interface, Some(near), None)?;

@@ -33,6 +33,8 @@ pub struct Exec {
     pub container: String,
     /// The program and its arguments.
     pub command: Vec<String>,
+    /// Leave it running, and do not wait for it.
+    pub behind: bool,
     /// Pass input on.
     pub interactive: bool,
     /// Give it a terminal.
@@ -255,8 +257,12 @@ impl Home {
             if let Some(directory) = &exec.directory {
                 command.directory.clone_from(directory);
             }
+            command.behind = exec.behind;
             catch_interrupts()?;
             return Ok(ExitCode::from(control::exec(&record.id, command)? as u8));
+        }
+        if exec.behind {
+            return Err("in Windows images, exec has no -d".into());
         }
         let mut spec = record.process;
         spec.command_line = quote::join(&exec.command);

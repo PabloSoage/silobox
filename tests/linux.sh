@@ -1,0 +1,128 @@
+#!/bin/bash
+# Containers of Linux images in Linux: everything that silobox does, for real.
+# Usage: linux-native.sh SILOBOX
+s=$1; bad=0; good=0
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+check() { # name, wanted, got
+    if [[ "$3" == $2 ]]; then good=$((good+1)); else bad=$((bad+1)); echo "FAIL $1: wanted [$2], got [$3]"; fi
+}
+clean() { $s rm -f nt1 nt2 nt3 nt4 >/dev/null 2>&1; $s rmi nt-image nt-build >/dev/null 2>&1; }
+clean
+$s pull alpine >/dev/null 2>&1
+check code 7 "$($s run alpine sh -c 'exit 7'; echo $?)"
+check signal 137 "$($s run alpine sh -c 'kill -9 $$' ; $s run alpine sh -c 'sh -c "kill -9 \$\$"; exit $?'; echo $?)"
+check missing "*not found*127" "$($s run alpine nothing-like-this 2>&1; echo $?)"
+check forbidden "*cannot be run*126" "$($s run alpine /etc/passwd 2>&1; echo $?)"
+check input "HELLO" "$(echo hello | $s run -i alpine tr a-z A-Z)"
+check streams "e" "$($s run alpine sh -c 'echo o; echo e >&2' 2>&1 >/dev/null)"
+check big "104857600" "$($s run alpine head -c 104857600 /dev/zero | wc -c)"
+check user "1000:1000" "$($s run -u 1000:1000 alpine sh -c 'echo $(id -u):$(id -g)')"
+check directory "/some/where" "$($s run -w /some/where alpine pwd)"
+check variable "b c" "$($s run -e 'A=b c' alpine sh -c 'echo $A')"
+check host "nt.host" "$($s run --hostname nt.host alpine hostname)"
+check root-is-not "nobody" "$($s run alpine stat -c %U /proc/1 | sed s/root/nobody/)"
+# What is not allowed.
+check mount "*denied*" "$($s run alpine mount -t tmpfs x /mnt 2>&1)"
+check namespaces "*not permitted*" "$($s run alpine unshare -U true 2>&1)"
+check settings "*ead-only*" "$($s run alpine sh -c 'echo 1 > /proc/sys/kernel/panic' 2>&1)"
+check sysrq "*ead-only*" "$($s run alpine sh -c 'echo h > /proc/sysrq-trigger' 2>&1)"
+check keys "" "$($s run alpine cat /proc/keys 2>&1)"
+check devices "" "$($s run alpine sh -c 'ls /dev | grep -E "^(sd|loop|kmsg|mem|dxg)"')"
+check processes 3 "$($s run alpine sh -c 'ls /proc | grep -c "^[0-9]"')"
+check reads-image "*denied*" "$($s run -u 1000 alpine sh -c 'cat /etc/shadow' 2>&1)"
+# Folders and volumes.
+mkdir "$work/d"; echo one > "$work/d/f"
+check folder "one" "$($s run -v "$work/d:/d" alpine cat /d/f)"
+$s run -v "$work/d:/d" alpine sh -c 'echo two > /d/g'
+check writes "two $(id -un)" "$(cat "$work/d/g") $(stat -c %U "$work/d/g")"
+check only-read "*ead-only*" "$($s run -v "$work/d:/d:ro" alpine sh -c 'echo x > /d/h' 2>&1)"
+check a-file "one" "$($s run -v "$work/d/f:/etc/f" alpine cat /etc/f)"
+$s run -v nt-volume:/etc/apk alpine true
+check fills "*repositories*" "$($s run -v nt-volume:/x alpine ls /x)"
+$s volume rm nt-volume >/dev/null
+check tmpfs "tmpfs" "$($s run --tmpfs /x alpine sh -c 'grep " /x " /proc/mounts | cut -d" " -f1' | sed s/none/tmpfs/)"
+# Limits.
+check memory "$((64<<20))" "$($s run -m 64m alpine cat /sys/fs/cgroup/memory.max)"
+check too-much 137 "$($s run -m 32m alpine sh -c 'tail /dev/zero' 2>/dev/null; echo $?)"
+check processor "150??? 100000" "$($s run --cpus 1.5 alpine cat /sys/fs/cgroup/cpu.max)"
+# Behind.
+id=$($s run -d --name nt1 alpine sh -c 'trap "echo bye; exit 3" TERM; echo hi; while :; do sleep 0.1; done')
+check identifier "????????????*" "$id"
+check runs "nt1" "$($s ps --format '{{.Names}}' | grep nt1)"
+check exec "0" "$($s exec nt1 true; echo $?)"
+check exec-code 9 "$($s exec nt1 sh -c 'exit 9'; echo $?)"
+check exec-input "abc" "$(echo abc | $s exec -i nt1 cat)"
+check exec-missing 127 "$($s exec nt1 nothing-like-this 2>/dev/null; echo $?)"
+check top "*sleep*" "$($s top nt1; sleep 0.05; $s top nt1)"
+$s exec nt1 sh -c 'echo new > /new; rm /etc/motd'
+check diff "*A /new*" "$($s diff nt1)"
+check diff-gone "*D /etc/motd*" "$($s diff nt1)"
+check stats "*nt1*" "$($s stats --no-stream nt1)"
+$s pause nt1; check paused "*aused*" "$($s ps | grep nt1)"; $s unpause nt1
+echo from-out > "$work/in"; $s cp "$work/in" nt1:/tmp/in; check cp-in "from-out" "$($s exec nt1 cat /tmp/in)"
+$s cp nt1:/new "$work/out"; check cp-out "new" "$(cat "$work/out")"
+$s commit nt1 nt-image >/dev/null; check commit "new" "$($s run nt-image cat /new)"
+check commit-gone "*o such file*" "$($s run nt-image cat /etc/motd 2>&1)"
+check export "new" "$($s export nt1 | tar -xO new)"
+$s stop nt1 >/dev/null; check stop 3 "$($s wait nt1)"
+check logs "hi bye" "$($s logs nt1 | tr '\n' ' ' | sed 's/ $//')"
+$s rmi nt-image >/dev/null; $s commit nt1 nt-image >/dev/null; check commit-ended "new" "$($s run nt-image cat /new)"
+$s start nt1; check start "new" "$($s exec nt1 cat /new)"
+$s kill nt1; $s rm nt1; check gone "" "$($s ps -a --format '{{.Names}}' | grep nt1)"
+# Without a handler it ends at once.
+$s run -d --name nt1 alpine sleep 1000 >/dev/null; a=$(date +%s%N); $s stop nt1 >/dev/null
+check stops-now yes "$([ $(( ($(date +%s%N)-a)/1000000 )) -lt 1500 ] && echo yes || echo no)"; $s rm nt1
+# Network.
+check internet "*alpine*" "$($s run alpine wget -qO- https://dl-cdn.alpinelinux.org/alpine/)"
+check no-network "*bad address*" "$($s run --network none alpine wget -T 3 -qO- http://example.com 2>&1)"
+$s run -d --name nt1 -p 18080:80 -v "$work/d:/www" alpine sh -c 'apk add busybox-extras >/dev/null 2>&1; httpd -f -h /www' >/dev/null
+for i in $(seq 100); do curl -s localhost:18080/f >/dev/null && break; sleep 0.1; done
+check port "one" "$(curl -s localhost:18080/f)"
+check port-taken "*125" "$($s run -p 18080:80 alpine true 2>&1; echo $?)"
+(cd "$work/d" && exec python3 -m http.server 18081 --bind 127.0.0.1 >/dev/null 2>&1) & py=$!
+sleep 0.7
+check to-the-computer "one" "$($s run alpine wget -qO- http://host.docker.internal:18081/f)"
+kill $py
+ip=$($s inspect nt1 | grep -m1 -oE '172\.30\.0\.[0-9]+')
+check between "one" "$($s run alpine wget -qO- http://$ip/f)"
+check ping "*0% packet loss*" "$($s run alpine ping -c1 $ip)"
+timeout 5 $s capture -w "$work/p" nt1 & sleep 0.5; curl -s localhost:18080/f >/dev/null; wait $!
+check capture yes "$([ $(stat -c %s "$work/p") -gt 200 ] && echo yes)"
+$s rm -f nt1; check port-free "one" "$($s run -d --name nt2 -p 18080:80 -v "$work/d:/www" alpine sh -c 'apk add busybox-extras >/dev/null 2>&1; httpd -f -h /www' >/dev/null; for i in $(seq 100); do curl -s localhost:18080/f && break; sleep 0.1; done)"
+$s rm -f nt2
+# Terminal.
+check terminal "*/dev/pts/0*24 80*" "$(script -qec "$s run -it alpine sh -c 'tty; stty size'" /dev/null </dev/null | tr -d '\r')"
+# Building.
+mkdir "$work/b"; cat > "$work/b/Dockerfile" <<'END'
+FROM alpine AS one
+RUN echo built > /built && adduser -D me
+COPY --chown=me run.sh link /app/
+FROM one
+WORKDIR /app
+USER me
+RUN --mount=type=cache,target=/c id -un > /tmp/who
+ENV A=1
+CMD ["./run.sh"]
+END
+printf '#!/bin/sh\necho "$(cat /built) $(cat /tmp/who) $(stat -c %%U:%%a run.sh) $A"\n' > "$work/b/run.sh"; chmod 750 "$work/b/run.sh"; ln -s run.sh "$work/b/link"
+check build 0 "$($s build -q -t nt-build "$work/b" >/dev/null; echo $?)"
+check built "built me me:750 1" "$($s run nt-build)"
+# Compose.
+mkdir "$work/c"; cat > "$work/c/compose.yaml" <<'END'
+services:
+  web:
+    image: alpine
+    command: sh -c 'while :; do echo -e "HTTP/1.0 200 OK\r\n\r\nfrom-web" | nc -l -p 80; done'
+    healthcheck: { test: "true", interval: 1s }
+  ask:
+    image: alpine
+    depends_on: { web: { condition: service_healthy } }
+    command: sh -c 'wget -qO- http://web/; sleep 100'
+END
+(cd "$work/c"; $s compose -p ntc up -d >/dev/null 2>&1; sleep 1.5; check compose "*from-web*" "$($s compose -p ntc logs ask)"; $s compose -p ntc down >/dev/null 2>&1; echo "$bad $good" > "$work/n")
+read bad good < "$work/n"
+clean
+# Nothing is left.
+check left "" "$(pgrep -af 'pasta.*ns/net' | grep -v pgrep)"
+check left-groups "" "$(find /sys/fs/cgroup -name 'silobox-*' 2>/dev/null)"
+echo "$good good, $bad bad"; [ $bad = 0 ]

@@ -195,6 +195,8 @@ impl Carriers {
 struct Coming {
     line: UnixStream,
     number: i32,
+    /// What it has already said, as it can be faster than who tells its number.
+    said: Option<(Reply, Option<OwnedFd>)>,
     carriers: Carriers,
 }
 
@@ -249,22 +251,36 @@ impl Coming {
         drop(process);
         drop(theirs);
         send(&line, order, None).map_err(bad)?;
-        let reply = receive::<Reply>(&line);
+        let mut said = None;
+        let number = loop {
+            match receive::<Reply>(&line) {
+                Ok(Some((Reply::Process(number), _))) => break Ok(number),
+                Ok(Some(other)) => said = Some(other),
+                Ok(None) => {
+                    break Err(match said.take() {
+                        Some((Reply::Failed(why, _), _)) => why,
+                        _ => "the program cannot be started".into(),
+                    });
+                }
+                Err(e) => break Err(bad(e)),
+            }
+        };
         let _ = child.wait();
-        match reply.map_err(bad)? {
-            Some((Reply::Process(number), _)) => Ok(Self {
-                line,
-                number,
-                carriers,
-            }),
-            Some((Reply::Failed(why, _), _)) => Err(why),
-            _ => Err("the program cannot be started".into()),
-        }
+        Ok(Self {
+            line,
+            number: number?,
+            said,
+            carriers,
+        })
     }
 
     /// Waits until it is ready, which is with its terminal if it has one.
-    fn ready(&self) -> Result<(Vec<String>, Option<OwnedFd>), String> {
-        match receive::<Reply>(&self.line).map_err(|e| e.to_string())? {
+    fn ready(&mut self) -> Result<(Vec<String>, Option<OwnedFd>), String> {
+        let said = match self.said.take() {
+            None => receive::<Reply>(&self.line).map_err(|e| e.to_string())?,
+            said => said,
+        };
+        match said {
             Some((Reply::Ready(made), terminal)) => Ok((made, terminal)),
             Some((Reply::Failed(why, _), _)) => Err(why),
             _ => Err("the container has ended before it started".into()),
@@ -335,7 +351,7 @@ impl Started {
 pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
     let running = running()?;
     let order = Order::Join(running.first, Box::new(program.clone()));
-    let coming = Coming::new(&order, program.terminal.is_some(), streams)?;
+    let mut coming = Coming::new(&order, program.terminal.is_some(), streams)?;
     let process = coming.number;
     let number = process as u32;
     let start = || {
@@ -689,7 +705,7 @@ pub fn run(
         own: mounts,
         graphics,
     }));
-    let coming = Coming::new(&order, program.terminal.is_some(), streams)?;
+    let mut coming = Coming::new(&order, program.terminal.is_some(), streams)?;
     let first = coming.number;
     let folder = changes.parent().unwrap_or(&changes);
     let unit = format!("{}-{}", std::process::id(), setup.name);

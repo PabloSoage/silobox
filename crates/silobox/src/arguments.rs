@@ -353,6 +353,7 @@ pub fn parse_exec(arguments: &[String]) -> Result<Exec, UsageError> {
     let mut exec = Exec::default();
     while let Some(option) = reader.next()? {
         match option.as_str() {
+            "-d" | "--detach" => exec.behind = true,
             "-i" | "--interactive" => exec.interactive = true,
             "-t" | "--tty" => exec.terminal = true,
             "-e" | "--env" => add_variable(&mut exec.environment, reader.value()?)?,
@@ -363,6 +364,10 @@ pub fn parse_exec(arguments: &[String]) -> Result<Exec, UsageError> {
     }
     match reader.rest {
         [container, command @ ..] if !command.is_empty() => {
+            if exec.behind {
+                // Nobody would be at the other side.
+                (exec.interactive, exec.terminal) = (false, false);
+            }
             exec.container.clone_from(container);
             exec.command = command.into();
             Ok(exec)

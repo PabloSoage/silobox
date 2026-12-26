@@ -69,6 +69,9 @@ pub struct Command {
     pub directory: String,
     /// Whether it gets what is written here.
     pub interactive: bool,
+    /// Whether nobody waits for it.
+    #[serde(default)]
+    pub behind: bool,
     /// Columns and rows of its terminal.
     pub terminal: Option<(u16, u16)>,
 }
@@ -385,6 +388,15 @@ fn answer(from: File) -> Result<(), Failure> {
                 output: Box::new(Pieces(to.clone(), OUTPUT)),
                 errors: Box::new(Pieces(to.clone(), ERRORS)),
             };
+            let streams = if program.behind {
+                Streams {
+                    input: None,
+                    output: Box::new(io::sink()),
+                    errors: Box::new(io::sink()),
+                }
+            } else {
+                streams
+            };
             let started = match silobox_engine_linux::exec(&program.program(), streams) {
                 Ok(started) => started,
                 Err(error) => {
@@ -392,6 +404,12 @@ fn answer(from: File) -> Result<(), Failure> {
                     return Ok(());
                 }
             };
+            if program.behind {
+                to.send(END, &0_i32.to_le_bytes())?;
+                drop((to, from));
+                started.wait();
+                return Ok(());
+            }
             let number = started.number;
             let resize = started.resizer();
             thread::spawn(move || {

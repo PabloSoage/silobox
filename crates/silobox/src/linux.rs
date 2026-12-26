@@ -160,6 +160,7 @@ pub fn command(
         user: record.process.user.clone(),
         directory: record.process.working_directory.clone(),
         interactive,
+        behind: false,
         terminal: terminal.then(terminal_size),
     }
 }

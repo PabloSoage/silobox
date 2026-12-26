@@ -189,6 +189,7 @@ with the same exit code.
 const EXEC_USAGE: &str = "\
 Usage: silobox exec [OPTIONS] CONTAINER COMMAND [ARGUMENT...]
 
+  -d             Do not wait for it (Linux)
   -i             Pass input on
   -t             Give it a terminal
   -e NAME=VALUE  Set a variable
