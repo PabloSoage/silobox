@@ -101,7 +101,7 @@ fn movk(to: u32, part: u64, place: u32) -> u32 {
 }
 
 /// Puts an address of the program in a register, with as few instructions as possible.
-fn load(to: u32, address: u64) -> Vec<u32> {
+pub fn load(to: u32, address: u64) -> Vec<u32> {
     let parts = (0..4).map(|i| (i, address >> (16 * i) & 0xffff));
     let mut out = Vec::with_capacity(4);
     for (place, part) in parts.filter(|p| p.1 != 0) {

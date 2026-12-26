@@ -10,10 +10,14 @@ pub use crate::codes::*;
 use crate::{low, thread};
 
 /// Changes when code made by another silobox cannot be used.
-pub const VERSION: u32 = 1002;
+pub const VERSION: u32 = 1003;
 
 /// The size of a detour. None is in two pages, nor in two pieces of this size.
 pub const DETOUR: usize = 32;
+
+/// Lines of 64 bytes, and code that has to be told when it changes. It is never less than what the
+/// processor needs.
+const CACHES: u64 = 0x8444_c004;
 
 const NOTHING: u32 = 0xd503_201f;
 
@@ -26,6 +30,8 @@ enum Work {
     Get(u32),
     /// `msr tpidr_el0, xN`
     Set(u32),
+    /// `mrs xN, ctr_el0`, how the caches are, which macOS does not let programs know.
+    Caches(u32),
     /// One that may lead to a program that is [below 4 GB](low).
     Leave(u32),
 }
@@ -37,6 +43,7 @@ impl Work {
             // To the register that is always zero, it does nothing.
             0xd53b_d040..=0xd53b_d05e => Some(Self::Get(word & 31)),
             0xd51b_d040..=0xd51b_d05f => Some(Self::Set(word & 31)),
+            0xd53b_0020..=0xd53b_003e => Some(Self::Caches(word & 31)),
             _ => None,
         }
     }
@@ -53,6 +60,7 @@ impl Work {
             Self::Call => thread::call_code(),
             Self::Get(register) => thread::get_pointer_code(register),
             Self::Set(register) => thread::set_pointer_code(register),
+            Self::Caches(register) => low::load(register, CACHES),
             Self::Leave(word) => low::from_library(word, site, detour).unwrap_or_default(),
         }
     }
