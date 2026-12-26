@@ -23,7 +23,7 @@ use crate::errno::Errno;
 use crate::shared::kernel;
 use crate::thread::Block;
 use crate::tree::{Kind, Node, Tree};
-use crate::{elf, gpu, processes};
+use crate::{elf, gpu, processes, screen};
 
 /// The first system call of the ones for Vulkan. Each driver has [`ROOM`] of them.
 const FIRST: u64 = 0x5343_0000;
@@ -61,6 +61,33 @@ struct Special {
     find: usize,
     find_of_device: usize,
 }
+
+/// What else has to be done for a function.
+#[derive(Clone, Copy, PartialEq)]
+enum Care {
+    Nothing,
+    /// It is all done in [`screen`].
+    Screen,
+    /// It uses a queue, which [`screen`] may be using.
+    Queue,
+    MakesDevice,
+    EndsDevice,
+    GivesQueue,
+    GivesQueueToo,
+}
+
+static KINDS: LazyLock<Vec<Care>> = LazyLock::new(|| {
+    let kind = |c: &(&str, &str)| match c.0 {
+        name if screen::has(name) => Care::Screen,
+        name if name.starts_with("vkQueue") => Care::Queue,
+        "vkCreateDevice" => Care::MakesDevice,
+        "vkDestroyDevice" => Care::EndsDevice,
+        "vkGetDeviceQueue" => Care::GivesQueue,
+        "vkGetDeviceQueue2" => Care::GivesQueueToo,
+        _ => Care::Nothing,
+    };
+    COMMANDS.iter().map(kind).collect()
+});
 
 static SPECIAL: LazyLock<Special> = LazyLock::new(|| {
     let find = |name| command(name).unwrap_or(usize::MAX);
@@ -300,7 +327,7 @@ fn is_time(i: usize) -> bool {
 }
 
 /// Serves a system call, if it is one of these. Also returns whether there may be signals.
-pub fn serve(block: &Block) -> Option<(u64, bool)> {
+pub fn serve(block: &mut Block) -> Option<(u64, bool)> {
     let r = &block.registers;
     let number = r.rax.checked_sub(FIRST)?;
     let (number, i) = ((number / ROOM) as usize, (number % ROOM) as usize);
@@ -312,7 +339,7 @@ pub fn serve(block: &Block) -> Option<(u64, bool)> {
         return None;
     }
     // SAFETY: a program that gives wrong arguments breaks itself, as with a library of its own.
-    let answer = unsafe { serve_one(number, i, &mut a, r.rsp) };
+    let answer = unsafe { serve_one(block, number, i, &mut a) };
     if *TRACE {
         let name = commands
             .get(i)
@@ -322,7 +349,8 @@ pub fn serve(block: &Block) -> Option<(u64, bool)> {
     Some((answer, is_time(i)))
 }
 
-unsafe fn serve_one(number: usize, i: usize, a: &mut [u64; 16], stack: u64) -> u64 {
+unsafe fn serve_one(block: &mut Block, number: usize, i: usize, a: &mut [u64; 16]) -> u64 {
+    let stack = block.registers.rsp;
     let Some(driver) = driver(number) else {
         return if i == COMMANDS.len() { 0 } else { FAILED };
     };
@@ -372,11 +400,13 @@ unsafe fn serve_one(number: usize, i: usize, a: &mut [u64; 16], stack: u64) -> u
         } else if i == special.create {
             create(function, a)
         } else if i == special.instance_extensions {
-            extensions(a[1], a[2], |count, list| {
+            let own: &[_] = if a[0] == 0 { &screen::OF_INSTANCE } else { &[] };
+            extensions(a[1], a[2], own, |count, list| {
                 call(function, &with([a[0], count, list, 0]))
             })
         } else if i == special.device_extensions {
-            extensions(a[2], a[3], |count, list| {
+            let own: &[_] = if a[1] == 0 { &screen::OF_DEVICE } else { &[] };
+            extensions(a[2], a[3], own, |count, list| {
                 call(function, &with([a[0], a[1], count, list]))
             })
         } else if i == special.cards {
@@ -384,8 +414,56 @@ unsafe fn serve_one(number: usize, i: usize, a: &mut [u64; 16], stack: u64) -> u
         } else if special.groups.contains(&i) {
             groups(driver, function, a)
         } else {
-            call_with(function, count, a)
+            let done = || call_with(function, count, a);
+            match KINDS[i] {
+                Care::Nothing => done(),
+                Care::Screen => screen::serve(block, COMMANDS[i].0, a),
+                Care::Queue => screen::with_queue(a[0], done),
+                Care::MakesDevice => {
+                    let answer = done();
+                    if answer & 0xffff_ffff == 0 {
+                        know_device(driver, a[0], *(a[3] as *const u64));
+                    }
+                    answer
+                }
+                Care::EndsDevice => {
+                    screen::remove_device(a[0]);
+                    done()
+                }
+                Care::GivesQueue => {
+                    done();
+                    screen::add_queue(a[0], a[1] as u32, *(a[3] as *const u64));
+                    0
+                }
+                Care::GivesQueueToo => {
+                    /// `queueFamilyIndex` in `VkDeviceQueueInfo2`.
+                    const FAMILY: u64 = 20;
+                    done();
+                    let family = *((a[1] + FAMILY) as *const u32);
+                    screen::add_queue(a[0], family, *(a[2] as *const u64));
+                    0
+                }
+            }
         }
+    }
+}
+
+/// Tells [`screen`] of a new device.
+unsafe fn know_device(driver: &Driver, card: u64, device: u64) {
+    let mut memory = ash::vk::PhysicalDeviceMemoryProperties::default();
+    let place = (&raw mut memory) as u64;
+    let at = |name| command(name).map_or(0, |i| driver.at(i));
+    let ask = at("vkGetPhysicalDeviceMemoryProperties");
+    let find = at("vkGetDeviceProcAddr");
+    // SAFETY: the card and the device are of this driver, and the rest is what they take.
+    unsafe {
+        if ask == 0 || find == 0 {
+            return;
+        }
+        call(ask, &with([card, place, 0, 0]));
+        screen::add_device(device, memory, &|name| {
+            call(find, &with([device, name.as_ptr() as u64, 0, 0])) as *const _
+        });
     }
 }
 
@@ -422,6 +500,7 @@ unsafe fn find(driver: &Driver, of: u64, name: u64, library: u64, of_device: boo
     } else {
         i == special.find || driver.look(of, i) != 0
     };
+    let there = there || KINDS[i] == Care::Screen;
     if there {
         library + (i * STUB) as u64
     } else {
@@ -475,7 +554,35 @@ unsafe fn create(function: u64, a: &[u64; 16]) -> u64 {
             copy[3] = own.as_ptr() as u64;
             a[0] = copy.as_ptr() as u64;
         }
+        // The driver does not know the ones for windows of X. `enabledExtensionCount` and
+        // `ppEnabledExtensionNames`.
+        let info = a[0] as *mut u8;
+        let (count, list) = (
+            info.add(48).cast::<u32>(),
+            info.add(56).cast::<*const *const c_char>(),
+        );
+        let old_list = (count.read(), list.read());
+        let is_known = |name: &*const c_char| {
+            let name = CStr::from_ptr(*name);
+            let mut own = screen::OF_INSTANCE.iter().map(|e| e.0);
+            let is_own = own.any(|e| e == name);
+            !is_own
+                || matches!(name.to_bytes(), b"VK_KHR_surface")
+                || name.to_bytes().ends_with(b"capabilities2")
+        };
+        let names: Vec<_> = match old_list.0 {
+            0 => Vec::new(),
+            size => std::slice::from_raw_parts(old_list.1, size as usize)
+                .iter()
+                .copied()
+                .filter(is_known)
+                .collect(),
+        };
+        count.write(names.len() as u32);
+        list.write(names.as_ptr());
         let answer = call(function, &a);
+        count.write(old_list.0);
+        list.write(old_list.1);
         if let (Some(version), Some(old)) = (version, old) {
             version.write(old);
         }
@@ -496,8 +603,18 @@ struct Extension {
 }
 
 impl Extension {
+    fn new((name, version): (&CStr, u32)) -> Self {
+        let mut new = Self {
+            name: [0; 256],
+            version,
+        };
+        new.name[..name.count_bytes()].copy_from_slice(name.to_bytes());
+        new
+    }
+
     /// Whether it is of use here. Not so the ones for windows and screens of Windows, the ones
-    /// that take its handles, and the ones that call the program.
+    /// that take its handles, and the ones that call the program. The ones that [`screen`] does are
+    /// added after.
     fn is_good(&self) -> bool {
         const BAD: [&str; 15] = [
             "win32",
@@ -523,8 +640,14 @@ impl Extension {
     }
 }
 
-/// Lists extensions, as Vulkan lists everything: without a place, it says how many there are.
-unsafe fn extensions(count: u64, list: u64, ask: impl Fn(u64, u64) -> u64) -> u64 {
+/// Lists extensions, as Vulkan lists everything: without a place, it says how many there are. After
+/// the ones of the driver go the ones of silobox.
+unsafe fn extensions(
+    count: u64,
+    list: u64,
+    own: &[(&CStr, u32)],
+    ask: impl Fn(u64, u64) -> u64,
+) -> u64 {
     let mut size = 0_u32;
     let answer = ask((&raw mut size) as u64, 0) & 0xffff_ffff;
     if answer != 0 {
@@ -541,6 +664,7 @@ unsafe fn extensions(count: u64, list: u64, ask: impl Fn(u64, u64) -> u64) -> u6
     }
     all.truncate(size as usize);
     all.retain(Extension::is_good);
+    all.extend(own.iter().copied().map(Extension::new));
     // SAFETY: the caller says that they are right.
     unsafe { give(&all, count, list) }
 }

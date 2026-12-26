@@ -24,8 +24,19 @@ use crate::tree::{Id, Kind, ROOT, Tree};
 use crate::users::User;
 use crate::{Program, processes};
 
-/// What tells Mesa which of its drivers to use.
-const OPENGL: &str = "GALLIUM_DRIVER=";
+/// What tells Mesa which of its drivers to use, and that windows do not need what only drivers of
+/// Linux can give to a server of X.
+const OPENGL: [&str; 3] = [
+    "GALLIUM_DRIVER=zink",
+    "MESA_LOADER_DRIVER_OVERRIDE=zink",
+    "LIBGL_KOPPER_DRI2=1",
+];
+/// If a program has any of these, it has already chosen.
+const CHOSEN: [&str; 3] = [
+    "GALLIUM_DRIVER=",
+    "MESA_LOADER_DRIVER_OVERRIDE=",
+    "LIBGL_ALWAYS_SOFTWARE=",
+];
 
 /// Where the input of a program comes from, and where its output goes. The [guard](crate::guard)
 /// has the other ends.
@@ -238,8 +249,9 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
         environment.push(format!("HOME={}", account.home));
     }
     // The OpenGL of Mesa can work on Vulkan, but only looks for it if somebody tells it.
-    if !k.vulkan.is_empty() && !environment.iter().any(|v| v.starts_with(OPENGL)) {
-        environment.push(format!("{OPENGL}zink"));
+    let has_chosen = |v: &String| CHOSEN.iter().any(|name| v.starts_with(name));
+    if !k.vulkan.is_empty() && !environment.iter().any(has_chosen) {
+        environment.extend(OPENGL.map(str::to_owned));
     }
     let name = program.arguments.first().cloned().unwrap_or_default();
     let job = Job::Exec {

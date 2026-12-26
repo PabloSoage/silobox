@@ -176,6 +176,11 @@ fn is_for_later(a: &[u64; 6]) -> bool {
     a[1] >= least && a[2] & 7 == 3 && a[3] & WANTED.1 == WANTED.0
 }
 
+/// Makes a call for the program, as if it had made it.
+pub fn ask(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
+    answer(block, number, a)
+}
+
 fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     if number == 9 && is_for_later(&a) {
         processes::be_watched();

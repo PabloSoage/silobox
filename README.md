@@ -21,7 +21,8 @@ silobox compose up -d
 It runs two kinds of images, side by side:
 
 - **Linux images** (x86-64), without being an administrator or turning anything on. Tried with Alpine,
-  Debian, nginx, PostgreSQL, MariaDB, Redis, SQL Server, Java, Python, Node.js, Go and Wine
+  Debian, nginx, PostgreSQL, MariaDB, Redis, SQL Server, Java, Python, Node.js, Go and Wine, for
+  Windows programs of 64 and 32 bits
   ([test](tests/linux.ps1)).
 - **Windows images**, for which Windows asks for an administrator and its `Containers` feature.
 
@@ -52,7 +53,9 @@ On Linux it runs Linux images with the kernel itself, with the same commands. Wh
   other cards from the programs, but is not a barrier against one that wants to find them.
   **Vulkan** and **OpenGL** work in any Linux image, also in Alpine, and with the cards of NVIDIA and AMD that Windows
   has: the image needs the loader of Vulkan (`libvulkan1`), or Mesa for OpenGL 4.6. `llama.cpp` on Vulkan goes as fast
-  as the one for Windows. OpenGL also draws in windows of an X server; Vulkan does not yet.
+  as the one for Windows. Both draw in the windows of an X server, in the container or across a network, but not in the
+  ones of Wayland. CUDA and Vulkan can share memory of the computer (`VK_EXT_external_memory_host`), but not of the card:
+  the CUDA that NVIDIA makes for this does not take it.
   Some programs compile their CUDA code the first time, which can take a minute, and the driver keeps it in a folder
   that goes away with the container. A volume and `CUDA_CACHE_PATH` keep it, as in
   `-v nvcache:/nvcache -e CUDA_CACHE_PATH=/nvcache`: `llama.cpp` for Linux goes from 41 s to 1.4 s.
@@ -66,8 +69,6 @@ On Linux it runs Linux images with the kernel itself, with the same commands. Wh
 - **`compose`**: services that find each other by name, dependencies with conditions, volumes,
   secrets, configs and builds. Tried with projects of
   [awesome-compose](https://github.com/docker/awesome-compose), such as WordPress, Gitea, Django, Spring, ASP.NET, MongoDB with Express, and Elasticsearch with Kibana. What a file asks for and silobox cannot do is refused, or reported and left out.
-
-Not there yet: Vulkan in windows of an X server, and sharing memory between CUDA and Vulkan, in Linux images.
 
 ## Install
 

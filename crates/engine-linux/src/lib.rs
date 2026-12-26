@@ -48,6 +48,7 @@ mod proc;
 mod processes;
 mod queues;
 mod rewrite;
+mod screen;
 mod shared;
 mod signals;
 mod terminal;
