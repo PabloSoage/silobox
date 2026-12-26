@@ -14,13 +14,15 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
+use silobox_engine_linux::Extra;
 use silobox_engine_windows::{Folder, catch_interrupts, interrupted};
 use silobox_oci::{Digest, Healthcheck, Reference};
 
 use crate::Failure;
 use crate::arguments::{
-    Options, UsageError, add_variable, add_variables, parse_cards, parse_empty, parse_folder,
-    parse_memory, parse_os, parse_processors, parse_restart, parse_seconds, parse_time,
+    Options, UsageError, add_extra, add_variable, add_variables, parse_cards, parse_empty,
+    parse_folder, parse_memory, parse_os, parse_processors, parse_restart, parse_seconds,
+    parse_time, settle_extra,
 };
 use crate::attach::raw;
 use crate::builder::Build;
@@ -884,7 +886,7 @@ fn read_service(
                 let text = match kind.as_str() {
                     "volume" if source.is_empty() => target,
                     // Only a path tells a folder from a volume.
-                    "bind" if is_name(&source) => format!(".\\{source}:{target}"),
+                    "bind" if is_name(&source) => format!("./{source}:{target}"),
                     "bind" | "volume" => format!("{source}:{target}"),
                     other => return Err(format!("volumes of type {other}: not supported").into()),
                 };
@@ -1008,6 +1010,7 @@ fn read_service(
     match fields.text("network_mode")?.as_deref() {
         None | Some("nat" | "bridge" | "default") => {}
         Some("none") => settings.network = false,
+        Some("host") if cfg!(target_os = "linux") => settings.extra.same_network = true,
         Some(other) => return Err(format!("network_mode {other}: not supported").into()),
     }
     if let Some(Value::Object(networks)) = fields.take("networks") {
@@ -1021,6 +1024,10 @@ fn read_service(
             }
         }
     }
+    if cfg!(target_os = "linux") {
+        read_extra(&mut fields, &mut settings.extra)?;
+    }
+    settle_extra(settings)?;
     if !settings.network && !settings.ports.is_empty() {
         return Err("ports need a network".into());
     }
@@ -1069,6 +1076,48 @@ fn read_service(
         os,
         after,
     })
+}
+
+/// Reads what only Linux can do.
+fn read_extra(fields: &mut Fields, extra: &mut Extra) -> Result<(), Failure> {
+    for name in ["init", "privileged", "read_only"] {
+        if fields.take(name) == Some(&Value::Bool(true)) {
+            add_extra(extra, &name.replace('_', "-"), "true")?;
+        }
+    }
+    for (name, option) in [
+        ("cap_add", "cap-add"),
+        ("cap_drop", "cap-drop"),
+        ("security_opt", "security-opt"),
+        ("shm_size", "shm-size"),
+        ("devices", "device"),
+        ("dns", "dns"),
+        ("memswap_limit", "memory-swap"),
+        ("pids_limit", "pids-limit"),
+        ("cpuset", "cpuset-cpus"),
+        ("group_add", "group-add"),
+    ] {
+        for value in list(fields.take(name)) {
+            add_extra(extra, option, &scalar(name, value)?)?;
+        }
+    }
+    for pair in pairs("sysctls", fields.take("sysctls"), '=')? {
+        add_extra(extra, "sysctl", &pair)?;
+    }
+    for (name, value) in entries("ulimits", fields.take("ulimits"))? {
+        let amounts = match value {
+            Value::Object(_) => {
+                let mut both = Fields::new("ulimits", value)?;
+                let soft = both.text("soft")?.ok_or("ulimits: soft is missing")?;
+                let hard = both.text("hard")?.ok_or("ulimits: hard is missing")?;
+                both.finish(&[]);
+                format!("{soft}:{hard}")
+            }
+            one => scalar("ulimits", one)?,
+        };
+        add_extra(extra, "ulimit", &format!("{name}={amounts}"))?;
+    }
+    Ok(())
 }
 
 fn read_build(

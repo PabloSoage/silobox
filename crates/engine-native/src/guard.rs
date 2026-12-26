@@ -391,12 +391,23 @@ pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
 /// Whether a program does something of its own with a signal.
 fn handles(process: i32, signal: u32) -> bool {
     let text = fs::read_to_string(format!("/proc/{process}/status")).unwrap_or_default();
-    // Also if it is waiting for it, for which it has to be blocked.
+    // The same call in the programs of 32 bits, before and after 2038 was thought of.
+    const OLD: [&str; 2] = ["177", "421"];
+    // While a thread waits for signals, as `tini` does, Linux tells that they are not blocked.
+    let waits = || {
+        let threads = fs::read_dir(format!("/proc/{process}/task")).into_iter();
+        threads.flatten().flatten().any(|thread| {
+            let call = fs::read_to_string(thread.path().join("syscall")).unwrap_or_default();
+            let call = call.split(' ').next().unwrap_or_default();
+            call == libc::SYS_rt_sigtimedwait.to_string() || OLD.contains(&call)
+        })
+    };
+    // Or it can be blocked, to read it from a file.
     ["SigCgt:", "SigBlk:"].iter().any(|name| {
         let line = text.lines().find_map(|l| l.strip_prefix(name));
         let set = line.and_then(|l| u64::from_str_radix(l.trim(), 16).ok());
         set.unwrap_or(0) >> (signal - 1) & 1 == 1
-    })
+    }) || waits()
 }
 
 /// Asks the program of the container to end with a signal. Without a handler for it, Linux would
@@ -682,7 +693,7 @@ pub fn run(
         Vec::new()
     };
     let address = match program.address {
-        _ if program.alone => Ipv4Addr::LOCALHOST,
+        _ if program.alone || program.extra.same_network => Ipv4Addr::LOCALHOST,
         Some(address) => address,
         None => net::NOBODY,
     };
@@ -692,7 +703,7 @@ pub fn run(
     for (name, text) in [
         ("hosts", hosts(address, &setup.name, &setup.hosts)),
         ("hostname", format!("{}\n", setup.name)),
-        ("resolv.conf", net::names()),
+        ("resolv.conf", net::names(&program.extra)),
     ] {
         fs::write(own.join(name), text).map_err(bad)?;
         mounts.push((own.join(name), format!("etc/{name}")));
@@ -719,7 +730,9 @@ pub fn run(
         // First what the container itself says, as without it nothing else goes well.
         let (made, terminal) = coming.ready()?;
         let network = network.map_err(|_| "a thread has ended".to_owned())??;
-        let limited = program.memory.is_some() || program.processor.is_some();
+        let limited = program.memory.is_some()
+            || program.processor.is_some()
+            || program.extra.processes.is_some();
         let group = match group {
             Err(why) if limited => return Err(Problem::Ours(why)),
             group => group.ok(),

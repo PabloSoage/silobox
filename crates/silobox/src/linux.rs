@@ -161,6 +161,7 @@ pub fn command(
         directory: record.process.working_directory.clone(),
         interactive,
         behind: false,
+        extra: record.settings.extra.clone(),
         terminal: terminal.then(terminal_size),
     }
 }
@@ -275,7 +276,8 @@ impl Session<'_> {
             alone: alone && self.home.is_volume(Path::new(&folder.host_path)),
         });
         let folders = folders.collect();
-        let address = settings.network.then(|| self.take_address()).transpose()?;
+        let has_own = settings.network && !settings.extra.same_network;
+        let address = has_own.then(|| self.take_address()).transpose()?;
         let program = Program {
             arguments: linux.arguments,
             environment: linux.environment,
@@ -293,6 +295,7 @@ impl Session<'_> {
             graphics: settings.resources.gpus,
             cards: settings.resources.only_gpus.clone(),
             folders,
+            extra: settings.extra.clone(),
         };
         let hosts = self.hosts()?;
         // The others know this one before anybody is told that it runs.

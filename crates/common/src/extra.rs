@@ -1,0 +1,168 @@
+//! What only Linux itself can give to a container, or take from it.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// The names of the rights that the root of Linux is made of, by their number.
+const RIGHTS: [&str; 41] = [
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "DAC_READ_SEARCH",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "SETGID",
+    "SETUID",
+    "SETPCAP",
+    "LINUX_IMMUTABLE",
+    "NET_BIND_SERVICE",
+    "NET_BROADCAST",
+    "NET_ADMIN",
+    "NET_RAW",
+    "IPC_LOCK",
+    "IPC_OWNER",
+    "SYS_MODULE",
+    "SYS_RAWIO",
+    "SYS_CHROOT",
+    "SYS_PTRACE",
+    "SYS_PACCT",
+    "SYS_ADMIN",
+    "SYS_BOOT",
+    "SYS_NICE",
+    "SYS_RESOURCE",
+    "SYS_TIME",
+    "SYS_TTY_CONFIG",
+    "MKNOD",
+    "LEASE",
+    "AUDIT_WRITE",
+    "AUDIT_CONTROL",
+    "SETFCAP",
+    "MAC_OVERRIDE",
+    "MAC_ADMIN",
+    "SYSLOG",
+    "WAKE_ALARM",
+    "BLOCK_SUSPEND",
+    "AUDIT_READ",
+    "PERFMON",
+    "BPF",
+    "CHECKPOINT_RESTORE",
+];
+
+/// The ones that a container has, which are those of Docker: `CHOWN`, `DAC_OVERRIDE`, `FOWNER`,
+/// `FSETID`, `KILL`, `SETGID`, `SETUID`, `SETPCAP`, `NET_BIND_SERVICE`, `NET_RAW`, `SYS_CHROOT`,
+/// `MKNOD`, `AUDIT_WRITE` and `SETFCAP`.
+const USUAL: u64 = 0xa804_25fb;
+const ALL: u64 = (1 << RIGHTS.len()) - 1;
+
+/// The names of the limits of a process, by their number.
+const LIMITS: [&str; 16] = [
+    "cpu",
+    "fsize",
+    "data",
+    "stack",
+    "core",
+    "rss",
+    "nproc",
+    "nofile",
+    "memlock",
+    "as",
+    "locks",
+    "sigpending",
+    "msgqueue",
+    "nice",
+    "rtprio",
+    "rttime",
+];
+
+/// The rights that a name is: one of them, or all.
+pub fn rights(name: &str) -> Option<u64> {
+    let name = name.to_ascii_uppercase();
+    let name = name.strip_prefix("CAP_").unwrap_or(&name);
+    if name == "ALL" {
+        return Some(ALL);
+    }
+    let place = RIGHTS.iter().position(|r| *r == name)?;
+    Some(1 << place)
+}
+
+/// The number of the limit with this name.
+pub fn limit(name: &str) -> Option<u32> {
+    let place = LIMITS.iter().position(|l| *l == name)?;
+    Some(place as u32)
+}
+
+/// What a container has apart from the usual.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Extra {
+    /// Rights that its root also has.
+    pub add: Vec<String>,
+    /// Rights that it does not have.
+    pub drop: Vec<String>,
+    /// Whether it can do all that silobox can.
+    pub privileged: bool,
+    /// Whether its files cannot be changed, apart from the folders put in it.
+    pub read_only: bool,
+    /// The most that can be in `/dev/shm`, in bytes.
+    pub shared: Option<u64>,
+    /// The most processes that it can have.
+    pub processes: Option<u64>,
+    /// The number of a limit of each process, how much, and up to where they can raise it.
+    pub limits: Vec<(u32, u64, u64)>,
+    /// Whether another program goes first, that takes care of those that nobody waits for.
+    pub first: bool,
+    /// Devices of the computer, and where they go.
+    pub devices: Vec<(PathBuf, String)>,
+    /// Whether it can ask Linux for anything.
+    pub unfiltered: bool,
+    /// Whether no program can have more rights than who starts it.
+    pub settled: bool,
+    /// Settings of Linux that are only for it.
+    pub settings: Vec<(String, String)>,
+    /// More groups for its user.
+    pub groups: Vec<String>,
+    /// The processors that it uses. Nothing for all.
+    pub processors: Vec<u32>,
+    /// The most memory that it may have in the disk, in bytes, apart from the other.
+    pub swap: Option<u64>,
+    /// Who it asks for names.
+    pub names: Vec<String>,
+    /// Whether it has the network of the computer, and not one of its own.
+    pub same_network: bool,
+}
+
+impl Extra {
+    /// The rights that its root has.
+    pub fn rights(&self) -> u64 {
+        if self.privileged {
+            return ALL;
+        }
+        let sum = |all: &[String]| all.iter().filter_map(|r| rights(r)).fold(0, |a, b| a | b);
+        // What is said of one alone wins over what is said of all.
+        let (added, dropped) = (sum(&self.add), sum(&self.drop));
+        let added = if added == ALL { ALL & !dropped } else { added };
+        let base = if dropped == ALL { 0 } else { USUAL & !dropped };
+        base | added
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rights_are_added_and_dropped() {
+        let extra = |add: &[&str], drop: &[&str]| Extra {
+            add: add.iter().map(|&r| r.into()).collect(),
+            drop: drop.iter().map(|&r| r.into()).collect(),
+            ..Extra::default()
+        };
+        assert_eq!(extra(&[], &[]).rights(), USUAL);
+        assert_eq!(extra(&["net_admin"], &["ALL"]).rights(), 1 << 12);
+        assert_eq!(extra(&["ALL"], &["CAP_CHOWN"]).rights(), ALL & !1);
+        assert_eq!(extra(&[], &["CHOWN"]).rights(), USUAL & !1);
+        assert_eq!(rights("NOTHING"), None);
+        assert_eq!(limit("nofile"), Some(7));
+    }
+}

@@ -22,11 +22,6 @@ pub const NAME: &str = "inside";
 /// Where they find the other end.
 pub const LINE: c_int = 3;
 
-/// The rights that the root of a container has, which are those of Docker: `CHOWN`, `DAC_OVERRIDE`,
-/// `FOWNER`, `FSETID`, `KILL`, `SETGID`, `SETUID`, `SETPCAP`, `NET_BIND_SERVICE`, `NET_RAW`,
-/// `SYS_CHROOT`, `MKNOD`, `AUDIT_WRITE` and `SETFCAP`.
-const RIGHTS: [u32; 14] = [0, 1, 3, 4, 5, 6, 7, 8, 10, 13, 18, 27, 29, 31];
-
 type Failure = (String, Option<i32>);
 
 /// What a failure is about.
@@ -66,14 +61,13 @@ fn go_on(line: &UnixStream, namespaces: c_int) -> Result<(), Failure> {
 
 fn begin(line: &UnixStream, start: &Start) -> Result<(), Failure> {
     let program = &start.program;
-    go_on(
-        line,
-        libc::CLONE_NEWNS
-            | libc::CLONE_NEWPID
-            | libc::CLONE_NEWNET
-            | libc::CLONE_NEWUTS
-            | libc::CLONE_NEWIPC,
-    )?;
+    let extra = &program.extra;
+    let mut namespaces =
+        libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC;
+    if !extra.same_network {
+        namespaces |= libc::CLONE_NEWNET;
+    }
+    go_on(line, namespaces)?;
     // What is mounted here from now on is only for here. What the computer mounts can still come.
     sys::mount(None, c"/", None, libc::MS_REC | libc::MS_SLAVE, None)
         .map_err(about("the files"))?;
@@ -84,6 +78,9 @@ fn begin(line: &UnixStream, start: &Start) -> Result<(), Failure> {
     for (from, to) in start.own.iter().chain(&start.graphics) {
         root.bind(from, to, false).map_err(about(to))?;
     }
+    for (from, to) in &extra.devices {
+        root.bind(from, to, false).map_err(about(from.display()))?;
+    }
     for path in &program.empty {
         root.add_empty(path).map_err(about(path))?;
     }
@@ -93,7 +90,13 @@ fn begin(line: &UnixStream, start: &Start) -> Result<(), Failure> {
     }
     let made = std::mem::take(&mut root.made);
     root.enter().map_err(about("the files of the container"))?;
-    files::set_network();
+    if !extra.same_network {
+        files::set_network();
+    }
+    for (name, value) in &extra.settings {
+        let path = format!("/proc/sys/{}", name.replace('.', "/"));
+        fs::write(path, value).map_err(about(name))?;
+    }
     let name = &start.name;
     // SAFETY: the name has the length that is said.
     sys::check(unsafe { libc::sethostname(name.as_ptr().cast(), name.len()) })
@@ -103,12 +106,20 @@ fn begin(line: &UnixStream, start: &Start) -> Result<(), Failure> {
         .map(|size| open_terminal(size, true))
         .transpose()
         .map_err(about("its terminal"))?;
-    files::hide().map_err(about("what is not for it"))?;
+    if !extra.privileged {
+        files::hide().map_err(about("what is not for it"))?;
+    }
+    if !program.directory.is_empty() {
+        let _ = fs::create_dir_all(&program.directory);
+    }
+    if extra.read_only {
+        files::close_root().map_err(about("its files"))?;
+    }
     let master = terminal.as_ref().map(|t| &t.0);
     send(line, &Reply::Ready(made), master).map_err(about("what looks after it"))?;
     wait_for_the_word(line);
     // Now that it is in its group.
-    files::see_groups();
+    files::see_groups(!extra.privileged);
     become_program(program, terminal, true)
 }
 
@@ -197,7 +208,11 @@ fn become_program(
     is_first: bool,
 ) -> Result<(), Failure> {
     let who = account(&read("/etc/passwd"), &read("/etc/group"), &program.user);
-    let Account { user, groups, home } = who.map_err(|e| (e, None))?;
+    let Account {
+        user,
+        mut groups,
+        home,
+    } = who.map_err(|e| (e, None))?;
     let mut environment = program.environment.clone();
     if !environment.iter().any(|v| v.starts_with("HOME=")) {
         environment.push(format!("HOME={home}"));
@@ -225,26 +240,40 @@ fn become_program(
         "" => "/",
         directory => directory,
     };
-    if is_first {
-        let _ = fs::create_dir_all(directory);
+    let extra = &program.extra;
+    if !extra.processors.is_empty() {
+        sys::use_processors(&extra.processors).map_err(about("its processors"))?;
+    }
+    for &(what, soft, hard) in &extra.limits {
+        sys::limit(what, soft, hard).map_err(about("a limit larger than the one of silobox"))?;
     }
 
+    let rights = extra.rights();
     // Not even root can get others back.
-    for right in 0..64 {
-        if !RIGHTS.contains(&right)
+    for right in 0..64_u32 {
+        if rights >> right & 1 == 0
             && sys::process_control(libc::PR_CAPBSET_READ, right.into()).is_ok_and(|v| v == 1)
         {
             sys::process_control(libc::PR_CAPBSET_DROP, right.into()).map_err(about("rights"))?;
         }
+    }
+    for name in &extra.groups {
+        // As a group of somebody, that is where it is found by its name.
+        let found = account("", &read("/etc/group"), &format!("0:{name}"));
+        groups.push(found.map_err(|e| (e, None))?.user.1);
     }
     match sys::set_groups(&groups) {
         // Where root is the only user, Linux does not let them be changed.
         Err(e) if groups.is_empty() && e.raw_os_error() == Some(libc::EPERM) => {}
         other => other.map_err(about("its groups"))?,
     }
-    let rights = RIGHTS.iter().fold(0, |all, right| all | 1 << right);
-    // It has to be now, while it still can. What is left to do is allowed.
-    seccomp::apply(rights).map_err(about("what it can ask for"))?;
+    if extra.settled {
+        sys::process_control(libc::PR_SET_NO_NEW_PRIVS, 1).map_err(about("rights"))?;
+    }
+    if !extra.privileged && !extra.unfiltered {
+        // It has to be now, while it still can. What is left to do is allowed.
+        seccomp::apply(rights).map_err(about("what it can ask for"))?;
+    }
     sys::become_user(user.0, user.1).map_err(about(format!("user {}:{}", user.0, user.1)))?;
     if user.0 == 0 {
         sys::keep_rights(rights).map_err(about("rights"))?;
@@ -253,6 +282,10 @@ fn become_program(
         // If the one that looks after it is killed, it goes too, and all the others with it.
         sys::process_control(libc::PR_SET_PDEATHSIG, libc::SIGKILL as _)
             .map_err(about("its end"))?;
+    }
+
+    if is_first && extra.first {
+        sys::go_first(LINE).map_err(about("the first program"))?;
     }
 
     // As its user, for what only others can see not to be a way in.

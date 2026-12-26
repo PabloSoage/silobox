@@ -1,6 +1,6 @@
 #!/bin/bash
 # Containers of Linux images in Linux: everything that silobox does, for real.
-# Usage: linux-native.sh SILOBOX
+# Usage: linux.sh SILOBOX
 s=$1; bad=0; good=0
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 check() { # name, wanted, got
@@ -45,6 +45,42 @@ check tmpfs "tmpfs" "$($s run --tmpfs /x alpine sh -c 'grep " /x " /proc/mounts 
 check memory "$((64<<20))" "$($s run -m 64m alpine cat /sys/fs/cgroup/memory.max)"
 check too-much 137 "$($s run -m 32m alpine sh -c 'tail /dev/zero' 2>/dev/null; echo $?)"
 check processor "150??? 100000" "$($s run --cpus 1.5 alpine cat /sys/fs/cgroup/cpu.max)"
+check processes-limit "*fork*" "$($s run --pids-limit 5 alpine sh -c 'for i in 1 2 3 4 5 6 7 8; do sleep 1 & done' 2>&1)"
+check swap "$((32<<20))" "$($s run -m 64m --memory-swap 96m alpine cat /sys/fs/cgroup/memory.swap.max)"
+check ulimit "100 200" "$($s run --ulimit nofile=100:200 alpine sh -c 'echo $(ulimit -Sn) $(ulimit -Hn)')"
+check processors 2 "$($s run --cpuset-cpus 0-1 alpine nproc)"
+check shared "134217728" "$($s run --shm-size 128m alpine sh -c 'echo $(($(stat -f -c "%b*%S" /dev/shm)))')"
+# Rights.
+rights() { $s run "$@" alpine sh -c 'grep CapEff /proc/self/status | cut -f2'; }
+check rights-usual 00000000a80425fb "$(rights)"
+check rights-none 0000000000000000 "$(rights --cap-drop ALL)"
+check rights-one 0000000000001000 "$(rights --cap-drop all --cap-add NET_ADMIN)"
+check rights-all 000001ffffffffff "$(rights --privileged)"
+check rights-user 0000000000000000 "$(rights -u 1000 --cap-add SYS_ADMIN)"
+check privileged-mounts 0 "$($s run --privileged alpine mount -t tmpfs x /mnt; echo $?)"
+check privileged-is-not-root "*" "$($s run --privileged alpine sh -c 'echo 1 > /proc/sys/kernel/panic' 2>&1)"
+check settled 1 "$($s run --security-opt no-new-privileges alpine sh -c 'grep NoNewPrivs /proc/self/status | cut -f2')"
+# The computer may already filter everything, as WSL does.
+filters() { grep Seccomp_filters /proc/self/status | cut -f2; }
+check unfiltered "$(filters)" "$($s run --security-opt seccomp=unconfined alpine sh -c 'grep Seccomp_filters /proc/self/status | cut -f2')"
+check filtered "$(($(filters)+1))" "$($s run alpine sh -c 'grep Seccomp_filters /proc/self/status | cut -f2')"
+check no-such-right "*no such right*" "$($s run --cap-add NOTHING alpine true 2>&1)"
+check closed "*ead-only*" "$($s run --read-only alpine touch /x 2>&1)"
+check closed-but "ok" "$($s run --read-only --tmpfs /tmp alpine sh -c 'touch /tmp/x /dev/shm/x && echo ok')"
+check setting 1 "$($s run --sysctl net.ipv4.ip_forward=1 alpine cat /proc/sys/net/ipv4/ip_forward)"
+check setting-of-all "*whole computer*" "$($s run --sysctl kernel.panic=1 alpine true 2>&1)"
+check groups "*2000*" "$($s run --group-add 2000 alpine id)"
+check device "crw*" "$($s run --device /dev/fuse alpine ls -l /dev/fuse)"
+check dns "nameserver 9.9.9.9" "$($s run --dns 9.9.9.9 alpine grep nameserver /etc/resolv.conf)"
+check same-network "$(ls /sys/class/net | tr '\n' ' ')" "$($s run --network host alpine ls /sys/class/net | tr '\n' ' ')"
+# With another program first, nobody is left dead and it can be ended.
+check first "1 0" "$($s run --init alpine sh -c 'sh -c "sleep 0.1 & exit" ; sleep 0.4; echo $(ps | grep -c "^ *1 root") $(ps | grep -c "\[sleep\]")')"
+check first-code 7 "$($s run --init alpine sh -c 'exit 7'; echo $?)"
+$s run -d --init --name nt1 alpine sleep 1000 >/dev/null; $s stop nt1 >/dev/null; check first-stop 143 "$($s wait nt1)"; $s rm nt1
+# The usual first program of many images waits for the signals without a handler.
+$s run -d --name nt1 alpine sh -c 'apk add tini >/dev/null; exec tini sleep 1000' >/dev/null
+for i in $(seq 100); do $s exec nt1 sh -c 'grep -q tini /proc/1/comm' && break; sleep 0.1; done
+$s stop nt1 >/dev/null; check tini-stop 143 "$($s wait nt1)"; $s rm nt1 >/dev/null
 # Behind.
 id=$($s run -d --name nt1 alpine sh -c 'trap "echo bye; exit 3" TERM; echo hi; while :; do sleep 0.1; done')
 check identifier "????????????*" "$id"
@@ -53,6 +89,10 @@ check exec "0" "$($s exec nt1 true; echo $?)"
 check exec-code 9 "$($s exec nt1 sh -c 'exit 9'; echo $?)"
 check exec-input "abc" "$(echo abc | $s exec -i nt1 cat)"
 check exec-missing 127 "$($s exec nt1 nothing-like-this 2>/dev/null; echo $?)"
+$s exec -d nt1 sh -c 'sleep 0.2; echo late > /late'; check exec-behind-returns "*o such file*" "$($s exec nt1 cat /late 2>&1)"
+sleep 0.4; check exec-behind late "$($s exec nt1 cat /late)"
+for i in $(seq 200); do $s exec nt1 true || echo no; done > "$work/many" 2>&1; check exec-many "" "$(cat "$work/many")"
+for i in $(seq 40); do $s exec nt1 true || echo no & done > "$work/many" 2>&1; wait; check exec-together "" "$(cat "$work/many")"
 check top "*sleep*" "$($s top nt1; sleep 0.05; $s top nt1)"
 $s exec nt1 sh -c 'echo new > /new; rm /etc/motd'
 check diff "*A /new*" "$($s diff nt1)"

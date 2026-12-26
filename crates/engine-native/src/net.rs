@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use silobox_common::Program;
+use silobox_common::{Extra, Program};
 
 use crate::sys;
 
@@ -187,13 +187,17 @@ fn add_route(interface: u32, to: Option<Ipv4Addr>, through: Option<Ipv4Addr>) ->
 /// What keeps a container connected.
 pub struct Connection {
     pasta: Option<OwnedFd>,
+    /// Whether it has ports of the computer.
+    has_ports: bool,
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        // It ends by itself, but its ports have to be free now.
+        // It ends by itself, but not at once, and its ports have to be free now. Without them,
+        // nobody has to wait for Linux to take the network apart.
         if let Some(pasta) = &self.pasta
             && sys::send_signal(pasta, 9).is_ok()
+            && self.has_ports
         {
             let mut wait = libc::pollfd {
                 fd: pasta.as_raw_fd(),
@@ -212,12 +216,21 @@ pub fn connect(process: i32, program: &Program, folder: &Path) -> Result<Connect
         let what = what.to_owned();
         move |e: io::Error| format!("the network of the container: {what}: {e}")
     };
+    if program.extra.same_network {
+        return Ok(Connection {
+            pasta: None,
+            has_ports: false,
+        });
+    }
     let path = format!("/proc/{process}/ns/net");
     let network = File::open(&path).map_err(bad("not there"))?;
     let own = || Message::link(0, 1, true).send();
     if program.alone {
         within(&network, own).map_err(bad("lo"))?;
-        return Ok(Connection { pasta: None });
+        return Ok(Connection {
+            pasta: None,
+            has_ports: false,
+        });
     }
     let address = program.address.unwrap_or(NOBODY);
     let pasta = std::thread::scope(|scope| {
@@ -268,7 +281,10 @@ pub fn connect(process: i32, program: &Program, folder: &Path) -> Result<Connect
         add_route(interface, None, Some(HOST))
     })
     .map_err(bad("eth0"))?;
-    Ok(Connection { pasta: Some(pasta) })
+    Ok(Connection {
+        pasta: Some(pasta),
+        has_ports: !program.ports.is_empty() || !program.packets.is_empty(),
+    })
 }
 
 /// The addresses of this computer that lead to a container, as `pasta` wants them.
@@ -346,9 +362,18 @@ fn start_pasta(
 }
 
 /// The text of `/etc/resolv.conf`: who knows the names, and how this computer looks for them.
-pub fn names() -> String {
+pub fn names(extra: &Extra) -> String {
     let own = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    let mut out = format!("nameserver {NAMES}\n");
+    if extra.same_network && extra.names.is_empty() {
+        return own;
+    }
+    let mut out = String::new();
+    for address in &extra.names {
+        out += &format!("nameserver {address}\n");
+    }
+    if out.is_empty() {
+        out = format!("nameserver {NAMES}\n");
+    }
     for line in own.lines() {
         if line.starts_with("search ") || line.starts_with("options ") {
             // This one is for a server that is only of the computer.

@@ -63,10 +63,14 @@ impl Group {
         if let Some(memory) = program.memory {
             properties.push(("MemoryMax", Value::Number(memory)));
             // As in Docker, it can have the same again in the disk.
-            properties.push(("MemorySwapMax", Value::Number(memory)));
+            let swap = program.extra.swap.unwrap_or(memory);
+            properties.push(("MemorySwapMax", Value::Number(swap)));
         }
         if let Some(part) = program.processor {
             properties.push(("CPUQuotaPerSecUSec", Value::Number(processors(part) * 10)));
+        }
+        if let Some(processes) = program.extra.processes {
+            properties.push(("TasksMax", Value::Number(processes)));
         }
         let asked = start_unit(outer_user(), &unit, &properties);
         if asked.is_ok() {
@@ -113,10 +117,14 @@ impl Group {
         }
         if let Some(memory) = program.memory {
             group.write("memory.max", &memory.to_string())?;
-            let _ = group.write("memory.swap.max", &memory.to_string());
+            let swap = program.extra.swap.unwrap_or(memory);
+            let _ = group.write("memory.swap.max", &swap.to_string());
         }
         if let Some(part) = program.processor {
             group.write("cpu.max", &format!("{} 100000", processors(part)))?;
+        }
+        if let Some(processes) = program.extra.processes {
+            group.write("pids.max", &processes.to_string())?;
         }
         group.add(process)?;
         Ok(group)

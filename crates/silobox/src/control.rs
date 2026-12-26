@@ -14,7 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use silobox_engine_linux::{ProcessInfo, Program, Streams, Usage};
+use silobox_engine_linux::{Extra, ProcessInfo, Program, Streams, Usage};
 use silobox_engine_windows::{Keys, Terminal, interrupted};
 use silobox_host::{Mailbox, write_to};
 
@@ -31,7 +31,7 @@ enum Question {
     Exec {
         /// The name of the pipe for the answer.
         answer: String,
-        program: Command,
+        program: Box<Command>,
     },
     /// What the container uses.
     Usage { answer: String },
@@ -74,6 +74,9 @@ pub struct Command {
     pub behind: bool,
     /// Columns and rows of its terminal.
     pub terminal: Option<(u16, u16)>,
+    /// What the container has apart from the usual.
+    #[serde(default)]
+    pub extra: Extra,
 }
 
 impl Command {
@@ -85,6 +88,7 @@ impl Command {
             user: self.user.clone(),
             directory: self.directory.clone(),
             terminal: self.terminal,
+            extra: self.extra.clone(),
             ..Program::default()
         }
     }
@@ -583,6 +587,7 @@ pub fn exec(id: &str, program: Command) -> Result<i32, Failure> {
         .transpose()?;
     let (keys, interactive) = (program.terminal.is_some(), program.interactive);
     let answer = new_id();
+    let program = Box::new(program);
     let question = Question::Exec {
         answer: answer.clone(),
         program,

@@ -90,8 +90,10 @@ pub fn copy_tree(at: &impl AsRawFd, path: &CStr, whole: bool) -> Result<OwnedFd>
     owned(unsafe { libc::syscall(libc::SYS_open_tree, at.as_raw_fd(), path.as_ptr(), flags) })
 }
 
-/// Takes from a copied tree what `flags` say: `MOUNT_ATTR_*`.
-pub fn restrict(tree: &OwnedFd, flags: u64) -> Result {
+/// Takes from what is mounted, and `whole` for what is below too, what `flags` say:
+/// `MOUNT_ATTR_*`.
+pub fn restrict(tree: &OwnedFd, flags: u64, whole: bool) -> Result {
+    let below = if whole { libc::AT_RECURSIVE } else { 0 };
     // SAFETY: zero is good for this structure.
     let mut wanted: libc::mount_attr = unsafe { std::mem::zeroed() };
     wanted.attr_set = flags;
@@ -101,7 +103,7 @@ pub fn restrict(tree: &OwnedFd, flags: u64) -> Result {
             libc::SYS_mount_setattr,
             tree.as_raw_fd(),
             c"".as_ptr(),
-            libc::AT_EMPTY_PATH | libc::AT_RECURSIVE,
+            libc::AT_EMPTY_PATH | below,
             &wanted,
             size_of_val(&wanted),
         )
@@ -231,6 +233,74 @@ pub fn lock_shared(file: &impl AsRawFd, how: c_int) -> Result {
         match check(unsafe { libc::flock(file.as_raw_fd(), how) }) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             other => return other.map(drop),
+        }
+    }
+}
+
+/// Makes this process and those that it starts use only these processors.
+pub fn use_processors(numbers: &[u32]) -> Result {
+    // SAFETY: zero is good for this structure, which has the size that is said, and the numbers
+    // fit in it.
+    check(unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        for &number in numbers.iter().filter(|n| **n < libc::CPU_SETSIZE as u32) {
+            libc::CPU_SET(number as usize, &mut set);
+        }
+        libc::sched_setaffinity(0, size_of_val(&set), &set)
+    })
+    .map(drop)
+}
+
+/// Sets a limit of this process and those that it starts.
+pub fn limit(what: u32, soft: u64, hard: u64) -> Result {
+    let limit = libc::rlimit {
+        rlim_cur: soft,
+        rlim_max: hard,
+    };
+    // SAFETY: the structure is the one of this call.
+    check(unsafe { libc::setrlimit(what as _, &limit) }).map(drop)
+}
+
+/// Goes on in a new process, and stays before it as the first one: gives it the signals that
+/// come, waits for the ones that nobody waits for, and ends as it does. `line` is not for it.
+pub fn go_first(line: RawFd) -> Result {
+    // SAFETY: there is only this thread, zero is good for the structures, and the calls only
+    // take them and numbers.
+    unsafe {
+        let mut all: libc::sigset_t = std::mem::zeroed();
+        libc::sigfillset(&mut all);
+        let mut before: libc::sigset_t = std::mem::zeroed();
+        libc::sigprocmask(libc::SIG_SETMASK, &all, &mut before);
+        let program = check(libc::fork())? as i32;
+        if program == 0 {
+            libc::sigprocmask(libc::SIG_SETMASK, &before, null_mut());
+            return Ok(());
+        }
+        libc::close(line);
+        loop {
+            let mut signal = 0;
+            if libc::sigwait(&all, &mut signal) != 0 {
+                continue;
+            }
+            if signal != libc::SIGCHLD {
+                libc::kill(program, signal);
+                continue;
+            }
+            let mut status = 0;
+            loop {
+                match libc::waitpid(-1, &mut status, libc::WNOHANG) {
+                    0 | -1 => break,
+                    ended if ended == program => {
+                        // With it go all the others.
+                        libc::_exit(if libc::WIFSIGNALED(status) {
+                            128 + libc::WTERMSIG(status)
+                        } else {
+                            libc::WEXITSTATUS(status)
+                        });
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 }

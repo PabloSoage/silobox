@@ -3,6 +3,7 @@
 
 mod account;
 mod below;
+mod extra;
 #[cfg(windows)]
 mod file;
 #[cfg(unix)]
@@ -22,6 +23,7 @@ use std::path::Path;
 
 pub use account::{Account, Pair, account};
 pub use below::{Below, below, direct, remove};
+pub use extra::{Extra, limit, rights};
 #[cfg(windows)]
 pub use file::{MAP_FROM, list, read_list};
 #[cfg(unix)]

@@ -138,16 +138,31 @@ impl Root {
     /// Puts what every Linux has.
     pub fn add_system(&mut self, program: &Program) -> Result<(), (String, Option<i32>)> {
         self.mount(c"proc", c"proc", CLOSED, None)?;
+        let extra = &program.extra;
+        let flags = if extra.privileged {
+            CLOSED
+        } else {
+            CLOSED | libc::MS_RDONLY
+        };
         // Where silobox is in another container, it may not be let. Few programs need it.
-        let _ = self.mount(c"sys", c"sysfs", CLOSED | libc::MS_RDONLY, None);
+        let _ = if extra.same_network {
+            // It only tells of a network to who made it.
+            self.system(c"sys").and_then(|_| {
+                self.bind(Path::new("/sys"), "sys", !extra.privileged)
+                    .map_err(|e| (e.to_string(), None))
+            })
+        } else {
+            self.mount(c"sys", c"sysfs", flags, None)
+        };
         let options = Some(c"mode=755,size=65536k");
         let flags = libc::MS_NOSUID | libc::MS_STRICTATIME;
         self.mount(c"dev", c"tmpfs", flags, options)?;
-        self.add_devices(program.terminal.is_some())
+        let shared = program.extra.shared.unwrap_or(64 << 20);
+        self.add_devices(program.terminal.is_some(), shared)
             .map_err(|e| (format!("/dev: {e}"), None))
     }
 
-    fn add_devices(&mut self, has_terminal: bool) -> io::Result<()> {
+    fn add_devices(&mut self, has_terminal: bool, shared: u64) -> io::Result<()> {
         let dev = sys::open_in(&self.root, c"dev", DIRECTORY)?;
         for name in [c"null", c"zero", c"full", c"random", c"urandom", c"tty"] {
             put_device(&dev, name, &c(&format!("/dev/{}", name.to_string_lossy()))?)?;
@@ -182,7 +197,8 @@ impl Root {
             .or_else(|_| mount(c"newinstance,ptmxmode=0666,mode=0620"))?;
         let (place, _shm) = folder(c"shm", 0o1777)?;
         let kind = Some(c"tmpfs");
-        sys::mount(kind, &place, kind, CLOSED, Some(c"mode=1777"))?;
+        let options = c(&format!("mode=1777,size={shared}"))?;
+        sys::mount(kind, &place, kind, CLOSED, Some(&options))?;
         let (place, _queues) = folder(c"mqueue", 0o1777)?;
         let kind = Some(c"mqueue");
         sys::mount(kind, &place, kind, CLOSED, None)
@@ -208,7 +224,7 @@ impl Root {
             flags |= libc::MOUNT_ATTR_RDONLY;
         }
         if flags != 0 {
-            sys::restrict(&tree, flags)?;
+            sys::restrict(&tree, flags, true)?;
         }
         sys::put_tree(&tree, &over)
     }
@@ -314,17 +330,23 @@ pub fn hide() -> io::Result<()> {
     for name in ONLY_READ {
         let Some(over) = open(name) else { continue };
         let tree = sys::copy_tree(&over, c"", true)?;
-        sys::restrict(&tree, libc::MOUNT_ATTR_RDONLY)?;
+        sys::restrict(&tree, libc::MOUNT_ATTR_RDONLY, true)?;
         sys::put_tree(&tree, &over)?;
     }
     Ok(())
 }
 
+/// Lets nobody change the files of the image. What is mounted over them stays as it is.
+pub fn close_root() -> io::Result<()> {
+    let root = sys::open_at(libc::AT_FDCWD, c"/", libc::O_PATH, 0)?;
+    sys::restrict(&root, libc::MOUNT_ATTR_RDONLY, false)
+}
+
 /// Shows the container its own control group as if there were no others above.
-pub fn see_groups() {
+pub fn see_groups(only_read: bool) {
     // Few programs look at it, and they live without it.
     if sys::unshare(libc::CLONE_NEWCGROUP).is_ok() {
-        let flags = CLOSED | libc::MS_RDONLY;
+        let flags = CLOSED | if only_read { libc::MS_RDONLY } else { 0 };
         let kind = Some(c"cgroup2");
         let _ = sys::mount(kind, c"/sys/fs/cgroup", kind, flags, None);
     }

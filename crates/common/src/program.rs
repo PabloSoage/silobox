@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::Extra;
+
 /// What to run.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Program {
@@ -42,6 +44,9 @@ pub struct Program {
     pub cards: Vec<u32>,
     /// Folders and files of this computer that it uses.
     pub folders: Vec<Folder>,
+    /// What only Linux itself can do.
+    #[serde(default)]
+    pub extra: Extra,
 }
 
 /// What a container has used.

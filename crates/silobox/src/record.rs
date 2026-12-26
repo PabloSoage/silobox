@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use silobox_engine_linux::Extra;
 use silobox_engine_windows::{Port, ProcessSpec, Resources};
 use silobox_oci::Healthcheck;
 
@@ -63,6 +64,13 @@ pub struct Settings {
     pub stop_signal: Option<String>,
     /// Seconds that it has to end by itself, if they are not the usual ones.
     pub stop_seconds: Option<u64>,
+    /// What only Linux itself can do.
+    #[serde(skip_serializing_if = "is_usual")]
+    pub extra: Extra,
+}
+
+fn is_usual(extra: &Extra) -> bool {
+    *extra == Extra::default()
 }
 
 /// Where a container is in its life.

@@ -5,6 +5,7 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Duration;
 
+use silobox_engine_linux::{Extra, limit, rights};
 use silobox_engine_windows::Folder;
 
 use crate::ports::parse_ports;
@@ -15,7 +16,7 @@ use crate::container::{NETWORK, Request};
 use crate::home::{Os, is_name};
 use crate::log::milliseconds;
 use crate::manage::Exec;
-use crate::record::Restart;
+use crate::record::{Restart, Settings};
 
 /// The command line cannot be understood.
 #[derive(Debug)]
@@ -28,6 +29,12 @@ impl std::fmt::Display for UsageError {
 }
 
 impl std::error::Error for UsageError {}
+
+impl From<&str> for UsageError {
+    fn from(text: &str) -> Self {
+        Self(text.into())
+    }
+}
 
 impl From<String> for UsageError {
     fn from(text: String) -> Self {
@@ -269,6 +276,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
             "--network" | "--net" => match reader.value()? {
                 "nat" | "bridge" | "default" => settings.network = true,
                 "none" => settings.network = false,
+                "host" if cfg!(target_os = "linux") => settings.extra.same_network = true,
                 "host" => {
                     let why = "--network host: not supported; publish its ports with -p";
                     return Err(UsageError(why.into()));
@@ -285,12 +293,26 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 }
             }
             // What most people write them for is already so, or has no place here.
-            "--init" | "--privileged" | "--read-only" => reader.leave_out(),
-            "--cap-add" | "--cap-drop" | "--security-opt" | "--ulimit" | "--shm-size" | "--ipc"
-            | "--pid" | "--userns" | "--log-driver" | "--log-opt" | "--device" | "--dns"
-            | "--memory-swap" | "--pids-limit" | "--cpuset-cpus" | "--sysctl" | "--group-add" => {
+            "--ipc" | "--pid" | "--userns" | "--log-driver" | "--log-opt" => {
                 reader.value()?;
                 reader.leave_out();
+            }
+            name @ ("--init" | "--privileged" | "--read-only") => {
+                if cfg!(target_os = "linux") {
+                    add_extra(&mut settings.extra, &name[2..], "true")?;
+                } else {
+                    reader.leave_out();
+                }
+            }
+            name @ ("--cap-add" | "--cap-drop" | "--security-opt" | "--ulimit" | "--shm-size"
+            | "--device" | "--dns" | "--memory-swap" | "--pids-limit" | "--cpuset-cpus"
+            | "--sysctl" | "--group-add") => {
+                let (name, value) = (name[2..].to_owned(), reader.value()?.to_owned());
+                if cfg!(target_os = "linux") {
+                    add_extra(&mut settings.extra, &name, &value)?;
+                } else {
+                    reader.leave_out();
+                }
             }
             "-m" | "--memory" => {
                 settings.resources.memory_mb = Some(parse_memory(reader.value()?)?);
@@ -330,6 +352,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
     if !request.settings.network && !request.settings.ports.is_empty() {
         return Err(UsageError("ports need a network".into()));
     }
+    settle_extra(&mut request.settings)?;
     if !request.settings.network && request.settings.group.is_some() {
         return Err(UsageError("one network, or none".into()));
     }
@@ -345,6 +368,126 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
         os,
         request,
     })
+}
+
+/// Notes one of the options that only Linux can do, called without its dashes.
+pub fn add_extra(extra: &mut Extra, name: &str, value: &str) -> Result<(), UsageError> {
+    let wrong = || UsageError(format!("--{name} {value}: not understood"));
+    match name {
+        "init" => extra.first = true,
+        "privileged" => extra.privileged = true,
+        "read-only" => extra.read_only = true,
+        "cap-add" | "cap-drop" => {
+            rights(value).ok_or_else(|| format!("no such right: {value}"))?;
+            let list = if name == "cap-add" {
+                &mut extra.add
+            } else {
+                &mut extra.drop
+            };
+            list.push(value.into());
+        }
+        "security-opt" => match value.replace(':', "=").as_str() {
+            "no-new-privileges" | "no-new-privileges=true" => extra.settled = true,
+            "seccomp=unconfined" => extra.unfiltered = true,
+            // There is no more to take off.
+            "no-new-privileges=false" | "apparmor=unconfined" | "label=disable" => {}
+            _ => return Err(UsageError(format!("--security-opt {value}: not supported"))),
+        },
+        "ulimit" => {
+            let (kind, amounts) = value.split_once('=').ok_or_else(wrong)?;
+            let kind = limit(kind).ok_or_else(wrong)?;
+            let (soft, hard) = amounts.split_once(':').unwrap_or((amounts, amounts));
+            let number = |text: &str| match text {
+                "-1" | "unlimited" => Ok(u64::MAX),
+                text => text.parse().map_err(|_| wrong()),
+            };
+            let (soft, hard) = (number(soft)?, number(hard)?);
+            if soft > hard {
+                return Err(wrong());
+            }
+            extra.limits.retain(|l| l.0 != kind);
+            extra.limits.push((kind, soft, hard));
+        }
+        "shm-size" => extra.shared = Some(parse_bytes(value)?),
+        // Together with the other memory, until that one is known.
+        "memory-swap" if value == "-1" => extra.swap = Some(u64::MAX),
+        "memory-swap" => extra.swap = Some(parse_bytes(value)?),
+        "pids-limit" if value == "-1" || value == "0" => extra.processes = None,
+        "pids-limit" => extra.processes = Some(value.parse().map_err(|_| wrong())?),
+        "device" => {
+            let mut parts = value.split(':');
+            let from = parts.next().unwrap_or_default();
+            let to = match parts.next() {
+                Some(to) if to.starts_with('/') => to,
+                _ => from,
+            };
+            if !Path::new(from).exists() || !to.starts_with('/') {
+                return Err(UsageError(format!(
+                    "--device {value}: there is no such device"
+                )));
+            }
+            extra.devices.push((from.into(), to.into()));
+        }
+        "dns" => {
+            let address: std::net::IpAddr = value.parse().map_err(|_| wrong())?;
+            extra.names.push(address.to_string());
+        }
+        "cpuset-cpus" => {
+            for part in value.split(',') {
+                let (first, last) = part.split_once('-').unwrap_or((part, part));
+                let number = |text: &str| text.trim().parse::<u32>().map_err(|_| wrong());
+                let (first, last) = (number(first)?, number(last)?);
+                if first > last || last >= 1024 {
+                    return Err(wrong());
+                }
+                extra.processors.extend(first..=last);
+            }
+        }
+        "sysctl" => {
+            let (name, value) = value.split_once('=').ok_or_else(wrong)?;
+            const OWN: [&str; 5] = [
+                "net.",
+                "kernel.shm",
+                "kernel.msg",
+                "kernel.sem",
+                "fs.mqueue.",
+            ];
+            let is_own = OWN.iter().any(|o| name.starts_with(o));
+            if !is_own || name.contains(['/', '\\']) || name.contains("..") {
+                let why = format!("{name} is of the whole computer, and not of a container");
+                return Err(UsageError(why));
+            }
+            extra.settings.push((name.into(), value.into()));
+        }
+        "group-add" => extra.groups.push(value.into()),
+        _ => return Err(wrong()),
+    }
+    Ok(())
+}
+
+/// Checks that what has been asked for goes together.
+pub fn settle_extra(settings: &mut Settings) -> Result<(), UsageError> {
+    let extra = &mut settings.extra;
+    if let Some(swap) = extra.swap.filter(|s| *s != u64::MAX) {
+        let memory = settings.resources.memory_mb.map(|mb| mb << 20);
+        let memory = memory.ok_or("--memory-swap needs --memory")?;
+        // It is said together with the memory.
+        extra.swap = Some(
+            swap.checked_sub(memory)
+                .ok_or("--memory-swap is less than --memory")?,
+        );
+    }
+    if extra.same_network {
+        if settings.group.is_some() || !settings.ports.is_empty() {
+            let why = "--network host has all the ports, and no names of others";
+            return Err(UsageError(why.into()));
+        }
+        if extra.settings.iter().any(|s| s.0.starts_with("net.")) {
+            let why = "--sysctl net... with --network host would be of the whole computer";
+            return Err(UsageError(why.into()));
+        }
+    }
+    Ok(())
 }
 
 /// Reads what follows `exec`.
@@ -585,6 +728,15 @@ pub fn parse_empty(text: &str) -> Result<String, UsageError> {
 
 /// Reads a size such as `512m` into MB. A plain number is bytes, as in Docker.
 pub fn parse_memory(text: &str) -> Result<u64, UsageError> {
+    parse_bytes(text)
+        .ok()
+        .map(|bytes| bytes >> 20)
+        .filter(|&mb| mb > 0)
+        .ok_or_else(|| UsageError(format!("not an amount of memory of at least 1m: {text}")))
+}
+
+/// Reads a size such as `512m`.
+fn parse_bytes(text: &str) -> Result<u64, UsageError> {
     let lower = text.to_ascii_lowercase();
     let short = lower
         .strip_suffix("ib")
@@ -600,9 +752,8 @@ pub fn parse_memory(text: &str) -> Result<u64, UsageError> {
         .parse::<u64>()
         .ok()
         .and_then(|n| n.checked_mul(unit))
-        .map(|bytes| bytes >> 20)
-        .filter(|&mb| mb > 0)
-        .ok_or_else(|| UsageError(format!("not an amount of memory of at least 1m: {text}")))
+        .filter(|&bytes| bytes > 0)
+        .ok_or_else(|| UsageError(format!("not an amount of memory: {text}")))
 }
 
 /// Reads a number of processors into hundredths of a percent of those of this computer.
@@ -958,7 +1109,9 @@ mod tests {
             "-p 80:81:x image",
             "-p 1:70000 image",
             "-p 1:1/x image",
+            #[cfg(not(target_os = "linux"))]
             "--network host image",
+            "--network host -p 1:1 image",
             "--gpus 0 image",
             "--gpus device=GPU-1 image",
             "--network none -p 1:1 image",

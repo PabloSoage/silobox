@@ -67,8 +67,8 @@ pub use guard::{
     share_volumes, signal, stop, usage,
 };
 pub use silobox_common::{
-    Change, Folder, Image, ImageKind, Layer, ProcessInfo, Program, Streams, Tag, Usage, discard,
-    pack, unpack,
+    Change, Extra, Folder, Image, ImageKind, Layer, ProcessInfo, Program, Streams, Tag, Usage,
+    discard, limit, pack, rights, unpack,
 };
 
 use crate::errno::Errno;

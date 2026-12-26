@@ -30,8 +30,8 @@ pub use guard::{
     share_volumes, signal, stop, usage,
 };
 pub use silobox_common::{
-    Change, Folder, Image, ImageKind, Layer, ProcessInfo, Program, Streams, Tag, Usage, close,
-    copy, discard, pack, unpack,
+    Change, Extra, Folder, Image, ImageKind, Layer, ProcessInfo, Program, Streams, Tag, Usage,
+    close, copy, discard, limit, pack, rights, unpack,
 };
 
 /// First argument of the processes that start programs. Who uses this engine has to call
