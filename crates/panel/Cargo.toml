@@ -1,0 +1,16 @@
+[package]
+name = "silobox-panel"
+description = "What the interfaces of silobox show, and what can be done from them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+
+[lints]
+workspace = true

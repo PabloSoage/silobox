@@ -78,7 +78,8 @@ try {
     sb rmi test-image | Out-Null
     $sockets = 'apk add -q iproute2; nc -l -p 99 & sleep 0.3; ss -tlnH; grep -c "eth0: *[1-9]" /proc/net/dev'
     Test 'sockets and counts' '^LISTEN.*:99 .* 1$' ((sb run --rm alpine sh -c $sockets) -join ' ')
-    Test 'nobody there' '100% packet loss' (sb run --rm alpine ping -c 1 -W 2 172.30.0.254)
+    # The address comes from the name: without one, now and then it would be the one it asks for.
+    Test 'nobody there' '100% packet loss' (sb run --rm --name test-ping alpine ping -c 1 -W 2 172.30.0.254)
     Test 'packages' 'curl \d' (sb run --rm alpine sh -c 'apk add -q curl && curl --version')
 
     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {

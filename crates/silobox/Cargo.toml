@@ -18,6 +18,8 @@ silobox-engine-linux.workspace = true
 silobox-engine-windows.workspace = true
 silobox-host.workspace = true
 silobox-oci.workspace = true
+silobox-panel.workspace = true
+ratatui = "0.30.2"
 tar = "0.4.47"
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }

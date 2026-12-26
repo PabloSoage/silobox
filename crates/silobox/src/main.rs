@@ -27,10 +27,13 @@ mod record;
 mod resources;
 mod startup;
 mod template;
+mod ui;
 mod unzip;
+mod watch;
 
 use std::process::ExitCode;
 
+use silobox_engine_windows::{catch_interrupts, interrupted};
 use silobox_host::{Credentials, Host, Verdict, ask, checks};
 use silobox_oci::Registry;
 
@@ -115,6 +118,8 @@ Several containers at once, from a compose.yaml:
   compose  up, down, ps, logs, exec, build, stop, start, restart
 
 Other:
+  ui       See and manage everything in the terminal, in the manner of lazydocker
+  watch    Print how everything is, a line of JSON each second; --once, only one
   events   Tell what happens to containers, images and volumes; --since, --until,
            --filter event=start, --format
   info     Print how many images, containers and volumes there are, and where
@@ -629,6 +634,16 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 wanted.filter(filter)?;
             }
             events::show(&Home::all()?, wanted)?;
+        }
+        "ui" => {
+            Options::parse(rest, &[], &[])?.names(0..=0)?;
+            ui::run()?;
+        }
+        "watch" => {
+            let options = Options::parse(rest, &["--once"], &[])?;
+            options.names(0..=0)?;
+            catch_interrupts()?;
+            watch::watch(options.has("--once"))?;
         }
         "prune" => {
             // It never asks.

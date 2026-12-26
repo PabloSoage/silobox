@@ -7,6 +7,8 @@ mod credentials;
 mod pipe;
 mod probe;
 
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
 pub use credentials::{Credentials, ask};
 pub use pipe::{Mailbox, hand_down, write_to};
 
@@ -100,6 +102,17 @@ impl Host {
     pub fn build_number() -> u32 {
         probe::build_number()
     }
+}
+
+/// The memory of the computer, in bytes, or 0 if Windows does not tell.
+pub fn memory() -> u64 {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..MEMORYSTATUSEX::default()
+    };
+    // SAFETY: the structure has the size that it says.
+    unsafe { GlobalMemoryStatusEx(&mut status) };
+    status.ullTotalPhys
 }
 
 /// Judges whether `host` can run Windows containers with process isolation.
