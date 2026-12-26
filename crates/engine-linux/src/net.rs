@@ -1204,7 +1204,7 @@ impl Call<'_> {
         if path.first() == Some(&0) {
             return Ok(Name::Text(path.to_vec()));
         }
-        let path = crate::text::decode(path);
+        let path = silobox_common::decode(path);
         let id = self.tree.find(self.files.current, &path, true)?;
         self.tree.allow(id, crate::users::WRITE)?;
         Ok(Name::Node(self.tree.node(id).number))
@@ -1282,7 +1282,7 @@ impl Call<'_> {
                     }
                     name
                 } else {
-                    let text = crate::text::decode(&path);
+                    let text = silobox_common::decode(&path);
                     let (directory, name) = self.tree.place(self.files.current, &text)?;
                     if self.tree.entries(directory)?.contains_key(name) {
                         return Err(Errno::ADDRINUSE);

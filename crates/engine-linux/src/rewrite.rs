@@ -21,8 +21,8 @@ use iced_x86::{
 use crate::data::{Data, Pages};
 use crate::errno::Errno;
 use crate::memory::{has_libraries, is_apart};
-use crate::pack::{Item, Piece, Writer};
 use crate::thread;
+use silobox_common::{Item, Piece, Writer};
 
 const JUMP: usize = 5;
 /// How many instructions at each side of a call may be needed for a jump to fit.

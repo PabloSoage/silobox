@@ -1,0 +1,453 @@
+//! Layers in Linux: a folder with the files as they are, for the kernel to put one over another
+//! with `overlayfs`, and beside them the list of what there is.
+//!
+//! What a container changes is another one, without a list while it runs.
+//!
+//! Layers come from anywhere, so each path is looked up by the kernel without leaving the folder,
+//! whatever the links in it say.
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Take};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use rustix::fs::{
+    AtFlags, CWD, Dir, FileType, Gid, Mode, OFlags, ResolveFlags, Timespec, Timestamps, Uid,
+    XattrFlags, chmodat, chownat, fgetxattr, fsetxattr, linkat, makedev, mkdirat, mknodat, openat,
+    openat2, readlinkat, statat, symlinkat, unlinkat, utimensat,
+};
+use rustix::io::Errno;
+
+use crate::item::{Item, Piece, items};
+use crate::text::{decode, encode};
+
+/// The files of a layer, inside its folder.
+pub const FILES: &str = "files";
+/// What `overlayfs` needs beside the ones that it changes.
+pub const WORK: &str = "work";
+const LIST: &str = "list";
+/// What a directory has when nothing of the layers under it is to be seen.
+const OPAQUE: &str = "user.overlay.opaque";
+
+/// What is of the engine, and not of the container.
+const OURS: [&str; 6] = [
+    "dev",
+    "proc",
+    "sys",
+    "etc/hostname",
+    "etc/hosts",
+    "etc/resolv.conf",
+];
+
+/// A layer that is open.
+pub struct Pack {
+    files: OwnedFd,
+    /// The files, by their place in the list.
+    paths: Vec<String>,
+}
+
+/// The contents of a file of it.
+pub type Part = Take<BufReader<File>>;
+
+impl Pack {
+    /// Opens one, and returns its list too.
+    pub fn open(path: &Path) -> io::Result<(Vec<Item>, Self)> {
+        let files = folder(&path.join(FILES))?;
+        let mut list = match fs::read(path.join(LIST)) {
+            Ok(bytes) => {
+                items(&bytes).ok_or_else(|| io::Error::other("not a layer, or damaged"))?
+            }
+            // A container has been changing it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut found = Found::default();
+                found.walk(files.as_fd(), "")?;
+                found.items
+            }
+            Err(e) => return Err(e),
+        };
+        let mut paths = Vec::new();
+        for (i, item) in list.iter_mut().enumerate() {
+            if let Piece::File(at, _) = &mut item.what {
+                *at = i as u64;
+                paths.push(item.path.clone());
+            } else {
+                paths.push(String::new());
+            }
+        }
+        Ok((list, Self { files, paths }))
+    }
+
+    /// The contents that are at a place.
+    pub fn part(&self, at: u64, size: u64) -> io::Result<Part> {
+        let path = self.paths.get(at as usize);
+        let path = path.ok_or(io::ErrorKind::NotFound)?;
+        let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let inside = ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS;
+        let file = openat2(&self.files, name(path), how, Mode::empty(), inside)?;
+        Ok(BufReader::with_capacity(1 << 17, File::from(file)).take(size))
+    }
+}
+
+fn folder(path: &Path) -> io::Result<OwnedFd> {
+    let how = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(openat(CWD, path, how, Mode::empty())?)
+}
+
+/// The bytes of a path, or the folder itself.
+fn name(path: &str) -> PathBuf {
+    let path = path.trim_matches('/');
+    if path.is_empty() {
+        return ".".into();
+    }
+    PathBuf::from(OsStr::from_bytes(&encode(path)))
+}
+
+fn above(path: &str) -> (&str, &str) {
+    let path = path.trim_matches('/');
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// What there is in a folder that has no list.
+#[derive(Default)]
+struct Found {
+    items: Vec<Item>,
+    /// Files with several names, and the first of them.
+    named: HashMap<(u64, u64), String>,
+}
+
+impl Found {
+    fn walk(&mut self, at: BorrowedFd, above: &str) -> io::Result<()> {
+        let mut names = Vec::new();
+        for entry in Dir::read_from(at)? {
+            let entry = entry?;
+            if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+                names.push(entry.file_name().to_owned());
+            }
+        }
+        names.sort();
+        for name in names {
+            let text = decode(name.to_bytes());
+            let path = if above.is_empty() {
+                text
+            } else {
+                format!("{above}/{text}")
+            };
+            if OURS.contains(&path.as_str()) {
+                continue;
+            }
+            let status = statat(at, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let mut item = Item {
+                path: path.clone(),
+                mode: status.st_mode & 0o7777,
+                user: status.st_uid,
+                group: status.st_gid,
+                changed: (status.st_mtime, status.st_mtime_nsec as u32),
+                what: Piece::Directory,
+            };
+            match FileType::from_raw_mode(status.st_mode) {
+                FileType::Directory => {
+                    let how =
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+                    let inside = openat(at, &name, how, Mode::empty())?;
+                    let mut mark = [0; 2];
+                    if fgetxattr(&inside, OPAQUE, &mut mark[..]) == Ok(1) && mark[0] == b'y' {
+                        let what = Piece::Empty;
+                        self.items.push(Item {
+                            what,
+                            ..item.clone()
+                        });
+                    }
+                    self.items.push(item);
+                    self.walk(inside.as_fd(), &path)?;
+                    continue;
+                }
+                FileType::CharacterDevice if status.st_rdev == 0 => item.what = Piece::Gone,
+                FileType::RegularFile => {
+                    let known = (status.st_dev, status.st_ino);
+                    item.what = match self.named.get(&known) {
+                        Some(first) => Piece::Name(first.clone()),
+                        None => Piece::File(0, status.st_size as u64),
+                    };
+                    if status.st_nlink > 1 && matches!(item.what, Piece::File(..)) {
+                        self.named.insert(known, path);
+                    }
+                }
+                FileType::Symlink => {
+                    let to = readlinkat(at, &name, Vec::new())?;
+                    item.what = Piece::Link(decode(to.to_bytes()));
+                }
+                FileType::Fifo => item.what = Piece::Fifo,
+                // Nobody is behind a socket, and nothing else can be made here.
+                _ => continue,
+            }
+            self.items.push(item);
+        }
+        Ok(())
+    }
+}
+
+/// Makes a layer.
+pub struct Writer {
+    path: PathBuf,
+    files: OwnedFd,
+    items: Vec<Item>,
+    /// The last folder where something was put, as the next thing usually goes there too.
+    last: Option<(String, OwnedFd)>,
+}
+
+impl Writer {
+    /// Makes one at `path`, where there must be nothing.
+    pub fn create(path: &Path) -> io::Result<Self> {
+        fs::create_dir(path)?;
+        fs::create_dir(path.join(FILES))?;
+        let files = folder(&path.join(FILES))?;
+        chmodat(&files, ".", Mode::from_raw_mode(0o755), AtFlags::empty())?;
+        Ok(Self {
+            path: path.to_owned(),
+            files,
+            items: Vec::new(),
+            last: None,
+        })
+    }
+
+    /// Opens a folder of the layer. The ones that are missing are made.
+    fn reach(&mut self, path: &str) -> io::Result<&OwnedFd> {
+        if self.last.as_ref().is_none_or(|l| l.0 != path) {
+            let how = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+            let inside = ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS;
+            let open = |path: &Path| openat2(&self.files, path, how, Mode::empty(), inside);
+            let mut at = open(&name(path));
+            if matches!(at, Err(Errno::NOENT)) {
+                let mut so_far = PathBuf::new();
+                for part in name(path).components() {
+                    let parent = if so_far.as_os_str().is_empty() {
+                        open(Path::new("."))?
+                    } else {
+                        open(&so_far)?
+                    };
+                    match mkdirat(&parent, part.as_os_str(), Mode::from_raw_mode(0o755)) {
+                        Ok(()) | Err(Errno::EXIST) => so_far.push(part),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                at = open(&name(path));
+            }
+            self.last = Some((path.to_owned(), at?));
+        }
+        // It has just been put there.
+        self.last
+            .as_ref()
+            .map(|l| &l.1)
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    /// Adds something with its contents, if it has them, and returns it with where they are.
+    pub fn put(&mut self, mut item: Item, from: &mut impl Read) -> io::Result<Item> {
+        let whole = item.path.trim_matches('/').to_owned();
+        let (folder, last) = above(&whole);
+        if matches!(last, "" | "." | "..") {
+            // The root itself, or nothing that can be made.
+            return Ok(item);
+        }
+        let file = name(last);
+        let is_new = !item.removes();
+        if let Piece::Name(of) = &item.what {
+            let (of_folder, of_name) = above(of);
+            let (of_folder, of_name) = (of_folder.to_owned(), name(of_name));
+            let from = self.reach(&of_folder)?.try_clone()?;
+            let to = self.reach(folder)?;
+            clear(to, &file, false)?;
+            match linkat(&from, of_name, to, &file, AtFlags::empty()) {
+                // It is of another layer, or nowhere: nothing to be done.
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(e) => return Err(e.into()),
+            }
+            self.items.push(item.clone());
+            return Ok(item);
+        }
+        if is_new {
+            let is_folder = item.what == Piece::Directory;
+            let at = self.reach(folder)?;
+            clear(at, &file, is_folder)?;
+            let private = Mode::from_raw_mode(0o600);
+            match &item.what {
+                Piece::Directory => match mkdirat(at, &file, Mode::from_raw_mode(0o700)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                },
+                Piece::File(_, size) => {
+                    let how = OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC;
+                    let mut to = File::from(openat(at, &file, how, private)?);
+                    if io::copy(&mut from.take(*size), &mut to)? != *size {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                }
+                Piece::Link(to) => symlinkat(OsStr::from_bytes(&encode(to)), at, &file)?,
+                Piece::Fifo => mknodat(at, &file, FileType::Fifo, private, 0)?,
+                // Nobody without rights can make them, and all containers have the usual ones.
+                _ => {
+                    self.items.push(item.clone());
+                    return Ok(item);
+                }
+            }
+            tag(at, &file, &item)?;
+        }
+        if let Piece::File(place, _) = &mut item.what {
+            *place = 0;
+        }
+        self.items.push(item.clone());
+        Ok(item)
+    }
+
+    /// Writes the list, and ends.
+    pub fn finish(mut self) -> io::Result<()> {
+        // Now that all the rest is there, as they are only about the layers under this one.
+        let gone: Vec<_> = self.items.iter().filter(|i| i.removes()).cloned().collect();
+        for item in gone {
+            let (folder, last) = above(&item.path);
+            let last = name(last);
+            let at = self.reach(folder)?;
+            let kind = statat(at, &last, AtFlags::SYMLINK_NOFOLLOW)
+                .map(|s| FileType::from_raw_mode(s.st_mode));
+            match (kind, &item.what) {
+                (Ok(FileType::Directory), _) => hide(at, &last)?,
+                (Err(Errno::NOENT), Piece::Gone) => {
+                    let none = Mode::empty();
+                    mknodat(at, &last, FileType::CharacterDevice, none, makedev(0, 0))?;
+                }
+                (Err(Errno::NOENT), _) => {
+                    mkdirat(at, &last, Mode::from_raw_mode(0o755))?;
+                    hide(at, &last)?;
+                }
+                // What is in its place already hides it.
+                _ => {}
+            }
+        }
+        // Putting things in the folders changed when they were changed.
+        let folders = self.items.iter().rev();
+        let folders: Vec<_> = folders
+            .filter(|i| i.what == Piece::Directory)
+            .cloned()
+            .collect();
+        for item in folders {
+            let (folder, last) = above(&item.path);
+            if matches!(last, "" | "." | "..") {
+                continue;
+            }
+            let last = name(last);
+            times(self.reach(folder)?, &last, &item)?;
+        }
+        self.items.sort_by_key(|i| !i.removes());
+        write_list(&self.path, &self.items)
+    }
+}
+
+fn write_list(path: &Path, all: &[Item]) -> io::Result<()> {
+    let mut list = Vec::new();
+    for item in all {
+        item.write(&mut list);
+    }
+    fs::write(path.join(LIST), list)
+}
+
+/// Takes away what there is at a name, unless it is a folder and another one goes there.
+fn clear(at: &OwnedFd, name: &Path, is_folder: bool) -> io::Result<()> {
+    let status = match statat(at, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(status) => status,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if FileType::from_raw_mode(status.st_mode) != FileType::Directory {
+        return Ok(unlinkat(at, name, AtFlags::empty())?);
+    }
+    if is_folder {
+        return Ok(());
+    }
+    let how = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let inside = openat(at, name, how, Mode::empty())?;
+    for entry in Dir::read_from(&inside)? {
+        let entry = entry?;
+        if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+            clear(
+                &inside,
+                Path::new(OsStr::from_bytes(entry.file_name().to_bytes())),
+                false,
+            )?;
+        }
+    }
+    Ok(unlinkat(at, name, AtFlags::REMOVEDIR)?)
+}
+
+/// Says that nothing of the layers under this one is to be seen in a folder.
+fn hide(at: &OwnedFd, name: &Path) -> io::Result<()> {
+    let how = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let folder = openat(at, name, how, Mode::empty())?;
+    Ok(fsetxattr(&folder, OPAQUE, b"y", XattrFlags::empty())?)
+}
+
+/// Gives something its owner, its permissions and its time.
+fn tag(at: &OwnedFd, name: &Path, item: &Item) -> io::Result<()> {
+    let (user, group) = (Uid::from_raw(item.user), Gid::from_raw(item.group));
+    match chownat(at, name, Some(user), Some(group), AtFlags::SYMLINK_NOFOLLOW) {
+        // Without more users for this one than itself, everything is its own.
+        Ok(()) | Err(Errno::INVAL) => {}
+        Err(e) => return Err(e.into()),
+    }
+    if !matches!(item.what, Piece::Link(_)) {
+        // After its owner, as changing that takes some of them away. It cannot be a link: it has
+        // just been made, and nobody else is in the folder.
+        chmodat(at, name, Mode::from_raw_mode(item.mode), AtFlags::empty())?;
+    }
+    times(at, name, item)
+}
+
+fn times(at: &OwnedFd, name: &Path, item: &Item) -> io::Result<()> {
+    let time = Timespec {
+        tv_sec: item.changed.0,
+        tv_nsec: item.changed.1.into(),
+    };
+    let times = Timestamps {
+        last_access: time,
+        last_modification: time,
+    };
+    Ok(utimensat(at, name, &times, AtFlags::SYMLINK_NOFOLLOW)?)
+}
+
+/// Gets a layer ready for a container to change it, or a new one.
+pub fn reopen(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path.join(LIST)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    for name in [FILES, WORK] {
+        let name = path.join(name);
+        if !name.is_dir() {
+            fs::create_dir_all(&name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Leaves what a container has changed as any other layer.
+pub fn close(path: &Path) -> io::Result<()> {
+    if path.join(WORK).is_dir() {
+        fs::remove_dir_all(path.join(WORK))?;
+    }
+    let (list, _) = Pack::open(path)?;
+    write_list(path, &list)
+}
+
+/// Deletes one.
+pub fn discard(path: &Path) -> io::Result<()> {
+    if path.is_dir() {
+        return fs::remove_dir_all(path);
+    }
+    fs::remove_file(path)
+}

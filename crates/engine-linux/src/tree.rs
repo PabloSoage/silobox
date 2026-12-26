@@ -8,11 +8,12 @@ use crate::data::Data;
 use crate::errno::Errno;
 use crate::folders::{Answers, Ask, Folders, Host};
 use crate::notify::{self, Watches};
-use crate::pack::{Item, Piece};
 use crate::pipe::{Common, Pipe, common};
 use crate::proc::Live;
 use crate::terminal::Terminal;
 use crate::users::{RUN, User, WRITE};
+pub use silobox_common::Device;
+use silobox_common::{Item, Piece};
 
 /// A file, directory... by its place in the list. On Linux, its inode.
 pub type Id = usize;
@@ -20,59 +21,6 @@ pub type Id = usize;
 pub const ROOT: Id = 0;
 /// Links followed before giving up.
 const MOST_LINKS: u32 = 40;
-
-/// Devices that every container has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Device {
-    /// Nothing to read, and takes everything.
-    Null,
-    /// Endless zeros.
-    Zero,
-    /// The same, but it takes nothing.
-    Full,
-    /// Endless random bytes.
-    Random,
-    /// One of `/dev/pts`.
-    Terminal(u32),
-    /// The terminal of whoever opens it.
-    Control,
-    /// Makes a terminal each time that it is opened.
-    Multiplexer,
-    /// Tells that there are graphics cards: they are used in another way.
-    Graphics,
-}
-
-impl Device {
-    /// The one with these numbers, if it is one of ours.
-    pub fn of(major: u32, minor: u32) -> Option<Self> {
-        match (major, minor) {
-            (1, 3) => Some(Self::Null),
-            (1, 5) => Some(Self::Zero),
-            (1, 7) => Some(Self::Full),
-            (1, 8 | 9) => Some(Self::Random),
-            _ => None,
-        }
-    }
-
-    /// Its numbers.
-    pub fn numbers(self) -> (u32, u32) {
-        match self {
-            Self::Null => (1, 3),
-            Self::Zero => (1, 5),
-            Self::Full => (1, 7),
-            Self::Random => (1, 9),
-            Self::Terminal(number) => (136, number),
-            Self::Control => (5, 0),
-            Self::Multiplexer => (5, 2),
-            Self::Graphics => (10, 125),
-        }
-    }
-
-    /// Whether opening it leads to a terminal.
-    pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Terminal(_) | Self::Control | Self::Multiplexer)
-    }
-}
 
 /// What a node is.
 #[derive(Debug)]
@@ -243,7 +191,7 @@ fn parts(path: &str) -> impl DoubleEndedIterator<Item = &str> {
 
 /// Whether a name can be as long as it is.
 fn check_name(name: &str) -> Result<(), Errno> {
-    if name.len() > 255 && crate::text::encode(name).len() > 255 {
+    if name.len() > 255 && silobox_common::encode(name).len() > 255 {
         return Err(Errno::NAMETOOLONG);
     }
     Ok(())

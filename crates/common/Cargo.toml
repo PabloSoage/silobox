@@ -1,0 +1,20 @@
+[package]
+name = "silobox-common"
+description = "What the engines for Linux images share: layers, users, and what to run"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+tar = "0.4.47"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs"] }
+
+[lints]
+workspace = true

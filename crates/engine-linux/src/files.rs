@@ -1078,7 +1078,7 @@ impl Files {
         }
         let mut out = Vec::new();
         while let Some((name, node, kind)) = open.listing.get(open.offset as usize) {
-            let name = crate::text::encode(name);
+            let name = silobox_common::encode(name);
             let length = (19 + name.len() + 1).next_multiple_of(8);
             if out.len() + length > size {
                 if out.is_empty() {

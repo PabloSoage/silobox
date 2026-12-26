@@ -1,0 +1,260 @@
+//! What layers are made of, and the list of it that goes with each.
+
+use std::io::Read;
+
+/// Devices that every container has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Device {
+    /// Nothing to read, and takes everything.
+    Null,
+    /// Endless zeros.
+    Zero,
+    /// The same, but it takes nothing.
+    Full,
+    /// Endless random bytes.
+    Random,
+    /// One of `/dev/pts`.
+    Terminal(u32),
+    /// The terminal of whoever opens it.
+    Control,
+    /// Makes a terminal each time that it is opened.
+    Multiplexer,
+    /// Tells that there are graphics cards: they are used in another way.
+    Graphics,
+}
+
+impl Device {
+    /// The one with these numbers, if it is one of ours.
+    pub fn of(major: u32, minor: u32) -> Option<Self> {
+        match (major, minor) {
+            (1, 3) => Some(Self::Null),
+            (1, 5) => Some(Self::Zero),
+            (1, 7) => Some(Self::Full),
+            (1, 8 | 9) => Some(Self::Random),
+            _ => None,
+        }
+    }
+
+    /// Its numbers.
+    pub fn numbers(self) -> (u32, u32) {
+        match self {
+            Self::Null => (1, 3),
+            Self::Zero => (1, 5),
+            Self::Full => (1, 7),
+            Self::Random => (1, 9),
+            Self::Terminal(number) => (136, number),
+            Self::Control => (5, 0),
+            Self::Multiplexer => (5, 2),
+            Self::Graphics => (10, 125),
+        }
+    }
+
+    /// Whether opening it leads to a terminal.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Terminal(_) | Self::Control | Self::Multiplexer)
+    }
+}
+
+/// Something that a layer does to the files under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    /// Where, from the root and without a `/` before.
+    pub path: String,
+    /// Its permissions.
+    pub mode: u32,
+    /// Its owner.
+    pub user: u32,
+    /// Its group.
+    pub group: u32,
+    /// Seconds since 1970, and nanoseconds.
+    pub changed: (i64, u32),
+    /// What it is.
+    pub what: Piece,
+}
+
+/// What an [`Item`] is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Piece {
+    /// A directory.
+    Directory,
+    /// Where its contents are, and their size.
+    File(u64, u64),
+    /// Where it leads.
+    Link(String),
+    /// Another name of this file.
+    Name(String),
+    /// A pipe with a name.
+    Fifo,
+    /// A device.
+    Device(Device),
+    /// What there was is not there any more.
+    Gone,
+    /// The same, for all that was in the directory.
+    Empty,
+}
+
+impl Item {
+    /// What an entry of a tar says. Nothing for what is of no use here.
+    pub fn of(entry: &tar::Entry<'_, impl Read>) -> std::io::Result<Option<Self>> {
+        let path = crate::text::decode(&entry.path_bytes());
+        let target = entry
+            .link_name_bytes()
+            .map(|l| crate::text::decode(&l))
+            .unwrap_or_default();
+        let header = entry.header();
+        let kind = header.entry_type();
+        let trimmed = path.trim_end_matches('/');
+        let (above, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
+        let (path, what) = if name == ".wh..wh..opq" {
+            (above.to_owned(), Piece::Empty)
+        } else if let Some(name) = name.strip_prefix(".wh.") {
+            (format!("{above}/{name}"), Piece::Gone)
+        } else {
+            let what = if kind.is_hard_link() {
+                Piece::Name(target)
+            } else if kind.is_dir() {
+                Piece::Directory
+            } else if kind.is_symlink() {
+                Piece::Link(target)
+            } else if kind.is_fifo() {
+                Piece::Fifo
+            } else if kind.is_character_special() {
+                let pair = (header.device_major()?, header.device_minor()?);
+                match Device::of(pair.0.unwrap_or(0), pair.1.unwrap_or(0)) {
+                    Some(device) => Piece::Device(device),
+                    None => return Ok(None),
+                }
+            } else if kind.is_file() {
+                Piece::File(0, entry.size())
+            } else {
+                return Ok(None);
+            };
+            (path, what)
+        };
+        Ok(Some(Self {
+            path,
+            mode: header.mode()? & 0o7777,
+            user: header.uid()? as u32,
+            group: header.gid()? as u32,
+            changed: (header.mtime()?.cast_signed(), 0),
+            what,
+        }))
+    }
+
+    /// Takes from what is under it, and not from its own layer.
+    pub(crate) fn removes(&self) -> bool {
+        matches!(self.what, Piece::Gone | Piece::Empty)
+    }
+
+    pub(crate) fn write(&self, to: &mut Vec<u8>) {
+        let none = String::new();
+        let (kind, text, a, b) = match &self.what {
+            Piece::Directory => (0_u8, &none, 0, 0),
+            Piece::File(at, size) => (1, &none, *at, *size),
+            Piece::Link(to) => (2, to, 0, 0),
+            Piece::Name(of) => (3, of, 0, 0),
+            Piece::Fifo => (4, &none, 0, 0),
+            Piece::Device(device) => (5, &none, u64::from(device.numbers().1), 0),
+            Piece::Gone => (6, &none, 0, 0),
+            Piece::Empty => (7, &none, 0, 0),
+        };
+        to.push(kind);
+        for number in [self.mode, self.user, self.group, self.changed.1] {
+            to.extend(number.to_le_bytes());
+        }
+        to.extend(self.changed.0.to_le_bytes());
+        to.extend(a.to_le_bytes());
+        to.extend(b.to_le_bytes());
+        for text in [&self.path, text] {
+            to.extend((text.len() as u32).to_le_bytes());
+            to.extend(text.as_bytes());
+        }
+    }
+
+    pub(crate) fn read(from: &mut &[u8]) -> Option<Self> {
+        let kind = take::<1>(from)?[0];
+        let mut small = [0; 4];
+        for number in &mut small {
+            *number = u32::from_le_bytes(take(from)?);
+        }
+        let [mode, user, group, rest] = small;
+        let seconds = i64::from_le_bytes(take(from)?);
+        let a = u64::from_le_bytes(take(from)?);
+        let b = u64::from_le_bytes(take(from)?);
+        let mut text = || {
+            let size = u32::from_le_bytes(take(from)?) as usize;
+            let (text, left) = from.split_at_checked(size)?;
+            *from = left;
+            Some(String::from_utf8_lossy(text).into_owned())
+        };
+        let (path, text) = (text()?, text()?);
+        Some(Self {
+            path,
+            mode,
+            user,
+            group,
+            changed: (seconds, rest),
+            what: match kind {
+                0 => Piece::Directory,
+                1 => Piece::File(a, b),
+                2 => Piece::Link(text),
+                3 => Piece::Name(text),
+                4 => Piece::Fifo,
+                5 => Piece::Device(Device::of(1, a as u32)?),
+                6 => Piece::Gone,
+                7 => Piece::Empty,
+                _ => return None,
+            },
+        })
+    }
+}
+
+pub(crate) fn take<const N: usize>(from: &mut &[u8]) -> Option<[u8; N]> {
+    let (first, rest) = from.split_first_chunk::<N>()?;
+    *from = rest;
+    Some(*first)
+}
+
+/// All that a list has. Nothing if it is damaged.
+pub(crate) fn items(mut list: &[u8]) -> Option<Vec<Item>> {
+    let mut items = Vec::new();
+    while !list.is_empty() {
+        items.push(Item::read(&mut list)?);
+    }
+    Some(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_written_is_read() {
+        let item = |path: &str, what| Item {
+            path: path.into(),
+            mode: 0o755,
+            user: 3,
+            group: 4,
+            changed: (-5, 6),
+            what,
+        };
+        let all = [
+            item("a", Piece::Directory),
+            item("a/ñ", Piece::File(4096, 70_000)),
+            item("l", Piece::Link("a/b".into())),
+            item("n", Piece::Name("a/ñ".into())),
+            item("d", Piece::Device(Device::Zero)),
+            item("g", Piece::Gone),
+        ];
+        let mut bytes = Vec::new();
+        for item in &all {
+            item.write(&mut bytes);
+        }
+        let mut left = &bytes[..];
+        for item in &all {
+            assert_eq!(Item::read(&mut left).as_ref(), Some(item));
+        }
+        assert!(left.is_empty());
+        assert_eq!(Item::read(&mut &bytes[..20]), None);
+    }
+}

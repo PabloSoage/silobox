@@ -450,7 +450,7 @@ impl Kernel {
             Live::System(subject) => {
                 let text = self.system(subject);
                 self.tree
-                    .set_text(id, crate::text::encode(&text).into_owned());
+                    .set_text(id, silobox_common::encode(&text).into_owned());
             }
             Live::Thread | Live::To(_) | Live::Open(_) => {}
         }
@@ -815,7 +815,7 @@ impl Kernel {
                 writeln!(out, "pos:\t{offset}\nflags:\t0{flags:o}\nmnt_id:\t100")
             }
         };
-        crate::text::encode(&out).into_owned()
+        silobox_common::encode(&out).into_owned()
     }
 
     fn system(&self, subject: Subject) -> String {

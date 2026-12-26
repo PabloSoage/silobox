@@ -38,7 +38,7 @@ use crate::{Answer, gpu, notify, signals, vulkan};
 const LAST_CAPABILITY: u64 = 40;
 
 /// Pieces of files smaller than this are copied, which is quicker.
-pub const MAP_FROM: u64 = 64 << 10;
+pub use silobox_common::MAP_FROM;
 /// The same for what the program is going to change, as each page would be copied on its own.
 const COPY_UP_TO: u64 = 16 << 20;
 
@@ -588,7 +588,7 @@ impl Facts {
             size: match &node.kind {
                 Kind::File(_) if node.live.is_some() => 0,
                 Kind::File(contents) => contents.size(),
-                Kind::Link(target) => crate::text::encode(target).len() as u64,
+                Kind::Link(target) => silobox_common::encode(target).len() as u64,
                 Kind::Directory(..) => PAGE,
                 Kind::Device(_) | Kind::Socket | Kind::Fifo(_) => 0,
             },
@@ -913,7 +913,7 @@ impl Call<'_> {
                 Errno::INVAL
             });
         };
-        let target = crate::text::encode(target);
+        let target = silobox_common::encode(target);
         let size = size.min(target.len() as u64);
         self.memory.put(to, &target[..size as usize])?;
         Ok(size)
@@ -1811,7 +1811,7 @@ impl Call<'_> {
                     return Err(Errno::NOENT);
                 }
                 let path = self.tree.path(current) + "\0";
-                let path = crate::text::encode(&path);
+                let path = silobox_common::encode(&path);
                 if path.len() as u64 > a[1] {
                     return Err(Errno::RANGE);
                 }

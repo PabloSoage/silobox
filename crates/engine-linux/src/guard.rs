@@ -30,7 +30,7 @@ use crate::net::to_windows;
 use crate::pack::{self, codes_of};
 use crate::shared::{self, SLOTS};
 use crate::wire::{self, Command, Echoed, Order, Reply, Section, Start, Step, Want};
-use crate::{Folder, ProcessInfo, Program, Usage, WORKER, gpu, limits, thread};
+use crate::{Folder, ProcessInfo, Program, Streams, Usage, WORKER, gpu, limits, thread};
 
 /// Milliseconds to wait for an echo.
 const PATIENCE: u32 = 5000;
@@ -39,46 +39,27 @@ fn hold<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Where the input of a program comes from, and where its output goes.
-pub struct Streams {
-    /// Its input. Without one, it is empty.
-    pub input: Option<Box<dyn Read + Send>>,
-    /// Its output, and with a terminal also its errors.
-    pub output: Box<dyn Write + Send>,
-    /// Its errors.
-    pub errors: Box<dyn Write + Send>,
-}
-
-impl Streams {
-    /// The ones of this process.
-    pub fn own() -> Self {
-        Self {
-            input: Some(Box::new(std::io::stdin())),
-            output: Box::new(std::io::stdout()),
-            errors: Box::new(std::io::stderr()),
-        }
+/// Puts threads to carry them. Returns the ends that the other half has got, and the threads
+/// that carry the output.
+fn carry(streams: Streams, inner: &Prisoner) -> std::io::Result<([usize; 3], Vec<JoinHandle<()>>)> {
+    let mut given = [0; 3];
+    if let Some(mut from) = streams.input {
+        let (end, mut to) = wire::pipe()?;
+        given[0] = wire::give(inner.handle(), &end)?;
+        // Not waited for: it may be reading for ever.
+        std::thread::spawn(move || copy(&mut from, &mut to));
     }
-
-    /// Puts threads to carry them. Returns the ends that the other half has got, and the threads
-    /// that carry the output.
-    fn carry(self, inner: &Prisoner) -> std::io::Result<([usize; 3], Vec<JoinHandle<()>>)> {
-        let mut given = [0; 3];
-        if let Some(mut from) = self.input {
-            let (end, mut to) = wire::pipe()?;
-            given[0] = wire::give(inner.handle(), &end)?;
-            // Not waited for: it may be reading for ever.
-            std::thread::spawn(move || copy(&mut from, &mut to));
-        }
-        let mut threads = Vec::new();
-        for (mut to, given) in [self.output, self.errors].into_iter().zip(&mut given[1..]) {
-            let (mut from, end) = wire::pipe()?;
-            *given = wire::give(inner.handle(), &end)?;
-            threads.push(std::thread::spawn(move || copy(&mut from, &mut to)));
-        }
-        Ok((given, threads))
+    let mut threads = Vec::new();
+    for (mut to, given) in [streams.output, streams.errors]
+        .into_iter()
+        .zip(&mut given[1..])
+    {
+        let (mut from, end) = wire::pipe()?;
+        *given = wire::give(inner.handle(), &end)?;
+        threads.push(std::thread::spawn(move || copy(&mut from, &mut to)));
     }
+    Ok((given, threads))
 }
-
 /// Copies until there is no more, or nobody wants it.
 fn copy(from: &mut dyn Read, to: &mut dyn Write) {
     let mut buffer = vec![0; 256 << 10];
@@ -108,7 +89,7 @@ impl Setup {
         let name = format!("silobox-{}-{}", std::process::id(), self.own.len());
         let path = std::env::temp_dir().join(name);
         self.own.push(path.clone());
-        pack::pack(tar, &path)?;
+        silobox_common::pack(tar, &path)?;
         self.add_changes(&path).map_err(std::io::Error::other)
     }
 
@@ -535,7 +516,7 @@ impl Started {
 /// Starts another program in the container that this process runs.
 pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
     let bad = |e: std::io::Error| e.to_string();
-    let (given, carriers) = streams.carry(&running()?.guard.inner).map_err(bad)?;
+    let (given, carriers) = carry(streams, &running()?.guard.inner).map_err(bad)?;
     let mut answers = order(Order::Exec(Box::new(program.clone()), given))?;
     match wire::receive_all(&mut answers) {
         Ok(Reply::Started(number)) => Ok(Started {
@@ -713,7 +694,7 @@ pub fn run(
     drop((own, their_orders));
     let errors = std::thread::spawn(move || copy(&mut errors, &mut std::io::stderr()));
 
-    let (given, carriers) = streams.carry(&inner).map_err(bad)?;
+    let (given, carriers) = carry(streams, &inner).map_err(bad)?;
     let (mut answers, their_answers) = wire::pipe().map_err(bad)?;
     let start = Start {
         answer: wire::give(inner.handle(), &their_answers).map_err(bad)?,

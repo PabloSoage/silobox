@@ -1922,7 +1922,7 @@ impl Memory {
                 if out.len() >= most {
                     return None;
                 }
-                return Some(Ok(crate::text::decode(&out)));
+                return Some(Ok(silobox_common::decode(&out)));
             }
             out.extend(part);
             at += part.len() as u64;

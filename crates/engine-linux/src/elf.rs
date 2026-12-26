@@ -421,7 +421,7 @@ pub fn load(
         memory.put(top, bytes)?;
         Ok(top)
     };
-    let mut text = |text: &str| push(&[&crate::text::encode(text)[..], &[0]].concat());
+    let mut text = |text: &str| push(&[&silobox_common::encode(text)[..], &[0]].concat());
     let path = text(path)?;
     let platform = text("x86_64")?;
     // One after another in memory: some programs write a title for themselves over all of them.

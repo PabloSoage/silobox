@@ -8,6 +8,7 @@
 //!
 //! Only the supervisor touches the disk.
 
+use silobox_common::Folder;
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -2043,21 +2044,6 @@ fn look_at_all(mount: usize) {
         }
         left.extend(directories.iter().map(|n| inside(n)));
     }
-}
-
-/// A folder to put in a container.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct Folder {
-    /// Where it is in Windows. It has to be there.
-    pub path: std::path::PathBuf,
-    /// Where it goes in the container.
-    pub target: String,
-    /// Whether programs cannot change it.
-    pub read_only: bool,
-    /// Whether it gets what the image has in its place, if there is nothing in it.
-    pub fill: bool,
-    /// Whether nobody else uses it, and so what is new can get to the disk a little later.
-    pub alone: bool,
 }
 
 /// Copies to the disk what the image has in a directory.

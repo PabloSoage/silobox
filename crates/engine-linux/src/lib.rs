@@ -28,7 +28,6 @@ mod futex;
 mod gpu;
 mod guard;
 mod host;
-mod image;
 mod inner;
 mod ipc;
 mod jail;
@@ -52,7 +51,6 @@ mod rewrite;
 mod shared;
 mod signals;
 mod terminal;
-mod text;
 mod thread;
 mod timers;
 mod tree;
@@ -61,21 +59,17 @@ mod users;
 mod vulkan;
 mod wire;
 
-use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
-use std::time::Duration;
-
-use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, INFINITE, WaitForSingleObject};
 
-pub use folders::Folder;
 pub use guard::{
-    Setup, Started, Streams, capture, copy_changes, exec, pause, processes, resize, run, set_hosts,
+    Setup, Started, capture, copy_changes, exec, pause, processes, resize, run, set_hosts,
     share_volumes, signal, stop, usage,
 };
-pub use image::{Change, Image, Kind as ImageKind, Layer, Tag, unpack};
-pub use pack::pack;
+pub use silobox_common::{
+    Change, Folder, Image, ImageKind, Layer, ProcessInfo, Program, Streams, Tag, Usage, discard,
+    pack, unpack,
+};
 
 use crate::errno::Errno;
 use crate::kernel::{End, Job, Kernel, Key, SUPERVISOR};
@@ -87,69 +81,6 @@ type Answer = Result<u64, Errno>;
 /// First argument of the processes that run programs. Who uses this engine has to call
 /// [`worker`] with the others when it gets it.
 pub const WORKER: &str = "linux-worker";
-
-/// What to run.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Program {
-    /// Its name or path, and its arguments.
-    pub arguments: Vec<String>,
-    /// `NAME=value` pairs.
-    pub environment: Vec<String>,
-    /// Who runs it: `USER` or `USER:GROUP`, by name or by number. Nothing for root.
-    pub user: String,
-    /// Where it starts. Nothing for the root. For the first one, it is made if needed.
-    pub directory: String,
-    /// Addresses of this computer, and the ports of the container where they lead.
-    pub ports: Vec<(SocketAddr, u16)>,
-    /// The same for packets.
-    pub packets: Vec<(SocketAddr, u16)>,
-    /// Whether it cannot reach anything outside.
-    pub alone: bool,
-    /// Its address, 172.30.0.N, if other containers can come to it.
-    pub address: Option<Ipv4Addr>,
-    /// The most memory that its programs may have, in bytes.
-    pub memory: Option<u64>,
-    /// The most processor time that they may use, in hundredths of a percent of the whole computer.
-    pub processor: Option<u32>,
-    /// Columns and rows of its terminal, if it has one.
-    pub terminal: Option<(u16, u16)>,
-    /// Directories that start empty and that anybody can write in, as those of `tmpfs`.
-    pub empty: Vec<String>,
-    /// Where to leave what it has changed in the files, for [`Setup::add_changes`].
-    pub save: Option<PathBuf>,
-    /// Whether it can use the graphics cards.
-    pub graphics: bool,
-    /// Only these ones, as `nvidia-smi` numbers them. Nothing for all.
-    pub cards: Vec<u32>,
-    /// Folders and files of Windows that it uses.
-    pub folders: Vec<Folder>,
-}
-
-/// What a container has used.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Usage {
-    /// Time since it started.
-    pub uptime: Duration,
-    /// Time of all the processors.
-    pub processor: Duration,
-    /// Memory, in bytes: of its programs, and of the files that it has changed.
-    pub memory: u64,
-}
-
-/// A program that runs in a container.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ProcessInfo {
-    /// Its number.
-    pub number: u32,
-    /// The number of the one that started it.
-    pub parent: u32,
-    /// The number of its user.
-    pub user: u32,
-    /// The time of the processors that it has used.
-    pub time: Duration,
-    /// What it was started with.
-    pub arguments: Vec<String>,
-}
 
 /// To be called first of all by any program that uses this crate, before it uses the network or
 /// loads anything.

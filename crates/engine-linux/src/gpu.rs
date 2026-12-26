@@ -12,10 +12,10 @@ use windows_sys::Win32::System::LibraryLoader::{
 
 use crate::calls::TRACE;
 use crate::errno::Errno;
-use crate::folders::Folder;
 use crate::shared::kernel;
 use crate::tree::{Device, Kind, Node, ROOT, Tree};
 use crate::{Answer, elf, processes};
+use silobox_common::Folder;
 
 /// The first system call of the ones for graphics cards.
 const FIRST: u64 = 0x5342_0000;

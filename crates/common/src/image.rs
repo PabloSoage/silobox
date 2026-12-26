@@ -1,14 +1,14 @@
 //! The files of an image, looked at and added to without running anything in it.
 
 use std::borrow::Cow;
-use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom, Take, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::changes::{Below, below, direct};
-use crate::pack::{self, Item, Piece, Writer};
+use crate::account::account;
+use crate::below::{Below, below, direct};
+use crate::item::{Item, Piece};
+use crate::store::{Pack, Part, Writer};
 use crate::text::encode;
-use crate::users::account;
 
 /// The places of the files in all the layers are one after another: this is the size of each.
 const LAYER: u32 = 44;
@@ -54,7 +54,7 @@ pub enum Change {
 /// All that some layers have.
 pub struct Image {
     below: Below,
-    packs: Vec<File>,
+    packs: Vec<Pack>,
 }
 
 impl Image {
@@ -63,13 +63,9 @@ impl Image {
         let mut packs = Vec::new();
         let mut lists = Vec::new();
         for path in layers.iter().rev() {
-            let bad = |e: std::io::Error| format!("{}: {e}", path.display());
-            let mut file = File::open(path).map_err(bad)?;
-            lists.push((
-                pack::read_list(&mut file).map_err(bad)?,
-                (packs.len() as u64) << LAYER,
-            ));
-            packs.push(file);
+            let (list, pack) = Pack::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            lists.push((list, (packs.len() as u64) << LAYER));
+            packs.push(pack);
         }
         Ok(Self {
             below: below(lists),
@@ -132,20 +128,15 @@ impl Image {
     }
 
     /// The contents of a file.
-    pub fn read(&self, path: &str) -> std::io::Result<Take<BufReader<File>>> {
+    pub fn read(&self, path: &str) -> std::io::Result<Part> {
         let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
         let path = self.find(path).ok_or_else(missing)?;
         let Some(Piece::File(at, size)) = self.below.get(&path).map(|i| &i.what) else {
             return Err(missing());
         };
-        let pack = self
-            .packs
-            .get((at >> LAYER) as usize)
-            .ok_or_else(missing)?
-            .try_clone()?;
-        let mut pack = BufReader::with_capacity(1 << 17, pack);
-        pack.seek(SeekFrom::Start(at & ((1 << LAYER) - 1)))?;
-        Ok(pack.take(*size))
+        let pack = self.packs.get((at >> LAYER) as usize);
+        let pack = pack.ok_or_else(missing)?;
+        pack.part(at & ((1 << LAYER) - 1), *size)
     }
 
     /// Writes all that there is as a tar.
@@ -175,7 +166,7 @@ impl Image {
             write_item(&mut tar, &item, |at, size| {
                 let pack = self.packs.get((at >> LAYER) as usize);
                 let pack = pack.ok_or(std::io::ErrorKind::NotFound)?;
-                part(pack, at & ((1 << LAYER) - 1), size)
+                pack.part(at & ((1 << LAYER) - 1), size)
             })?;
         }
         tar.into_inner()?.flush()
@@ -183,7 +174,7 @@ impl Image {
 
     /// What a pack changes here: each path, in order.
     pub fn changes(&self, path: &Path) -> std::io::Result<Vec<(Change, String)>> {
-        let items = pack::read_list(&mut File::open(path)?)?;
+        let (items, _) = Pack::open(path)?;
         let all = items.into_iter().map(|item| {
             let at = direct(&self.below, &item.path);
             let change = match item.what {
@@ -246,23 +237,29 @@ impl Layer {
     pub fn new(image: Image, path: &Path) -> std::io::Result<Self> {
         Ok(Self {
             image,
-            writer: Writer::new(File::create(path)?)?,
+            writer: Writer::create(path)?,
         })
     }
 
     /// Has all that a pack does to the image, that already counts with it.
     pub fn repeat(&mut self, pack: &Path) -> std::io::Result<()> {
-        let mut file = File::open(pack)?;
-        for mut item in pack::read_list(&mut file)? {
-            if let Piece::File(at, size) = &mut item.what {
-                *at = self.writer.contents(&mut part(&file, *at, *size)?, *size)?;
-            }
-            self.writer.add(item);
+        let (items, pack) = Pack::open(pack)?;
+        for item in items {
+            match item.what {
+                Piece::File(at, size) => self.writer.put(item, &mut pack.part(at, size)?)?,
+                _ => self.writer.put(item, &mut std::io::empty())?,
+            };
         }
         Ok(())
     }
 
-    fn add(&mut self, path: String, tag: Tag, what: Piece) {
+    fn add(
+        &mut self,
+        path: String,
+        tag: Tag,
+        what: Piece,
+        from: &mut impl Read,
+    ) -> Result<(), String> {
         let item = Item {
             path: path.clone(),
             mode: tag.mode,
@@ -271,8 +268,10 @@ impl Layer {
             changed: tag.changed,
             what,
         };
-        self.writer.add(item.clone());
+        let item = self.writer.put(item, from);
+        let item = item.map_err(|e| format!("/{path}: {e}"))?;
         self.image.below.insert(path, item);
+        Ok(())
     }
 
     /// Makes a directory, and those above it, if they are not there. Returns its real path.
@@ -301,7 +300,8 @@ impl Layer {
             } else {
                 DIRECTORY
             };
-            self.add(next.clone(), Tag { mode, ..tag }, Piece::Directory);
+            let tag = Tag { mode, ..tag };
+            self.add(next.clone(), tag, Piece::Directory, &mut std::io::empty())?;
             at = next;
         }
         Ok(at)
@@ -334,17 +334,13 @@ impl Layer {
         from: &mut impl Read,
     ) -> Result<(), String> {
         let path = self.place(path, tag)?;
-        let at = self.writer.contents(from, size);
-        let at = at.map_err(|e| format!("/{path}: {e}"))?;
-        self.add(path, tag, Piece::File(at, size));
-        Ok(())
+        self.add(path, tag, Piece::File(0, size), from)
     }
 
     /// Puts a link.
     pub fn link(&mut self, path: &str, tag: Tag, to: String) -> Result<(), String> {
         let path = self.place(path, tag)?;
-        self.add(path, tag, Piece::Link(to));
-        Ok(())
+        self.add(path, tag, Piece::Link(to), &mut std::io::empty())
     }
 
     /// Puts in a directory what a tar has. With `owner`, all of it is of that one.
@@ -375,7 +371,7 @@ impl Layer {
                 Piece::Name(of) => {
                     let of = direct(&self.image.below, &format!("{target}/{of}"));
                     let path = self.place(&path, tag)?;
-                    self.add(path, tag, Piece::Name(of));
+                    self.add(path, tag, Piece::Name(of), &mut std::io::empty())?;
                 }
                 _ => {}
             }
@@ -482,19 +478,12 @@ fn write_item<R: Read>(
     Ok(())
 }
 
-/// Part of a file, from where it is and its size.
-fn part(mut file: &File, at: u64, size: u64) -> std::io::Result<impl Read> {
-    file.seek(SeekFrom::Start(at))?;
-    Ok(BufReader::with_capacity(1 << 17, file).take(size))
-}
-
 /// Writes what a pack has as the tar of a layer.
 pub fn unpack(path: &Path, to: impl Write) -> std::io::Result<()> {
-    let mut file = File::open(path)?;
-    let items = pack::read_list(&mut file)?;
+    let (items, pack) = Pack::open(path)?;
     let mut tar = tar::Builder::new(to);
     for item in items {
-        write_item(&mut tar, &item, |at, size| part(&file, at, size))?;
+        write_item(&mut tar, &item, |at, size| pack.part(at, size))?;
     }
     tar.finish()
 }

@@ -1,0 +1,107 @@
+//! What to run in a container, and what there is to tell of it.
+
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+/// What to run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Program {
+    /// Its name or path, and its arguments.
+    pub arguments: Vec<String>,
+    /// `NAME=value` pairs.
+    pub environment: Vec<String>,
+    /// Who runs it: `USER` or `USER:GROUP`, by name or by number. Nothing for root.
+    pub user: String,
+    /// Where it starts. Nothing for the root. For the first one, it is made if needed.
+    pub directory: String,
+    /// Addresses of this computer, and the ports of the container where they lead.
+    pub ports: Vec<(SocketAddr, u16)>,
+    /// The same for packets.
+    pub packets: Vec<(SocketAddr, u16)>,
+    /// Whether it cannot reach anything outside.
+    pub alone: bool,
+    /// Its address, 172.30.0.N, if other containers can come to it.
+    pub address: Option<Ipv4Addr>,
+    /// The most memory that its programs may have, in bytes.
+    pub memory: Option<u64>,
+    /// The most processor time that they may use, in hundredths of a percent of the whole computer.
+    pub processor: Option<u32>,
+    /// Columns and rows of its terminal, if it has one.
+    pub terminal: Option<(u16, u16)>,
+    /// Directories that start empty and that anybody can write in, as those of `tmpfs`.
+    pub empty: Vec<String>,
+    /// Where to leave what it has changed in the files, for `Setup::add_changes`.
+    pub save: Option<PathBuf>,
+    /// Whether it can use the graphics cards.
+    pub graphics: bool,
+    /// Only these ones, as `nvidia-smi` numbers them. Nothing for all.
+    pub cards: Vec<u32>,
+    /// Folders and files of this computer that it uses.
+    pub folders: Vec<Folder>,
+}
+
+/// What a container has used.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Usage {
+    /// Time since it started.
+    pub uptime: Duration,
+    /// Time of all the processors.
+    pub processor: Duration,
+    /// Memory, in bytes: of its programs, and of the files that it has changed.
+    pub memory: u64,
+}
+
+/// A program that runs in a container.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    /// Its number.
+    pub number: u32,
+    /// The number of the one that started it.
+    pub parent: u32,
+    /// The number of its user.
+    pub user: u32,
+    /// The time of the processors that it has used.
+    pub time: Duration,
+    /// What it was started with.
+    pub arguments: Vec<String>,
+}
+
+/// A folder to put in a container.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Folder {
+    /// Where it is in this computer. It has to be there.
+    pub path: PathBuf,
+    /// Where it goes in the container.
+    pub target: String,
+    /// Whether programs cannot change it.
+    pub read_only: bool,
+    /// Whether it gets what the image has in its place, if there is nothing in it.
+    pub fill: bool,
+    /// Whether nobody else uses it, and so what is new can get to the disk a little later.
+    pub alone: bool,
+}
+
+/// Where the input of a program comes from, and where its output goes.
+pub struct Streams {
+    /// Its input. Without one, it is empty.
+    pub input: Option<Box<dyn Read + Send>>,
+    /// Its output, and with a terminal also its errors.
+    pub output: Box<dyn Write + Send>,
+    /// Its errors.
+    pub errors: Box<dyn Write + Send>,
+}
+
+impl Streams {
+    /// The ones of this process.
+    pub fn own() -> Self {
+        Self {
+            input: Some(Box::new(std::io::stdin())),
+            output: Box::new(std::io::stdout()),
+            errors: Box::new(std::io::stderr()),
+        }
+    }
+}
