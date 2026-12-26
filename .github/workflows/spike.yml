@@ -9,12 +9,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15, macos-26]
+        os: [macos-15, macos-26]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: |
-          sw_vers; uname -a; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; diskutil info / | grep -i 'personality'
-          for sdk in 11.0 12.0 13.0 15.0; do
-            echo "== sdk $sdk"; clang -w -O1 -o facts spike/facts.c -Wl,-platform_version,macos,11.0,$sdk -Wl,-U,_none && ./facts
-          done
+          sw_vers
+          v=-Wl,-platform_version,macos,11.0,12.0
+          clang -w -O1 -o more spike/more.c $v && ./more || echo "status $?"
+          for size in 0 0x4000 0x10000; do for more in "" "-Wl,-image_base,0x300000000" "-Wl,-no_pie"; do
+            echo "== page zero $size $more"
+            clang -w -O1 -o low spike/more.c $v -Wl,-pagezero_size,$size $more && { ./low 2>&1 | head -5; echo "status ${PIPESTATUS[0]}"; }
+          done; done
+          log show --last 2m --predicate 'eventMessage contains "low"' 2>/dev/null | grep -i -E 'pagezero|load|kernel.*low' | head
