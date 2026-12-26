@@ -61,6 +61,20 @@ impl Cell {
     }
 }
 
+static STARTING: Mutex<()> = Mutex::new(());
+
+/// Makes the processes that this one starts have some files, or not.
+fn keep_open(files: &[RawFd], open: bool) -> std::io::Result<()> {
+    let flags = if open { 0 } else { libc::FD_CLOEXEC };
+    for &file in files {
+        // SAFETY: takes no pointers.
+        if unsafe { libc::fcntl(file, libc::F_SETFD, flags) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 fn failed(error: &std::io::Error) -> String {
     format!("a process of the container cannot be started: {error}")
 }
@@ -103,18 +117,14 @@ impl Jail {
             command.env_clear();
             command.envs(std::env::vars_os().filter(|(name, _)| name == "SILOBOX_TRACE"));
         }
-        // SAFETY: only makes calls to the system that can be made there.
-        unsafe {
-            command.pre_exec(move || {
-                for &file in &given {
-                    if libc::fcntl(file, libc::F_SETFD, 0) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-        let child = command.spawn().map_err(failed)?;
+        // Nobody else starts processes here meanwhile. In the child, between `fork` and `exec`, it
+        // would have to be `fork`, and then macOS does not give it the ports.
+        let one = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let child = keep_open(&given, true).and_then(|()| command.spawn());
+        let closed = keep_open(&given, false);
+        drop(one);
+        let child = child.map_err(failed)?;
+        closed.map_err(failed)?;
         if leads {
             limits::GROUP.store(child.id(), Ordering::Relaxed);
         }
