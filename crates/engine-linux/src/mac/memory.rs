@@ -317,6 +317,9 @@ struct Copied {
 }
 
 /// Temporary.
+pub static BEGIN: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+/// Temporary.
 pub static TMP: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 

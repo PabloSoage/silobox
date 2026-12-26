@@ -1,11 +1,8 @@
 s=target/release/silobox
 for i in golang:1-alpine; do $s pull $i >/dev/null 2>&1; done
-for i in 1 2 3; do
-  $s run -v $PWD/tests/ends.go:/ends.go:ro golang:1-alpine sh -c 'time go build -o /ends /ends.go; time go build -o /ends /ends.go; for i in 1 2 3 4 5; do time /ends; done; time /ends 0; time go version' > /tmp/o 2>&1 &
-  p=$!; n=0
-  while kill -0 $p 2>/dev/null && [ $n -lt 150 ] && ! grep -q "TMP thread" /tmp/o; do sleep 1; n=$((n+1)); done
-  echo "$i: $n $(grep -v "^user\|^sys" /tmp/o | tail -c 6000)"
-  pkill -9 silobox
-done
-LIMIT=30 MOST=30 tests/mac.sh $s
-# 1798316515
+$s pull node:22-alpine >/dev/null 2>&1
+SILOBOX_TRACE=faults $s run -v $PWD/tests/ends.go:/ends.go:ro golang:1-alpine sh -c 'go build -o /ends /ends.go; echo NOW; /ends 0; /ends 0; /ends 100; go version; go version; go tool compile -V;echo NOW; go build -a -o /ends /ends.go' 2>&1 | grep -A60 NOW | grep "TMP\|NOW" | cut -c1-200
+SILOBOX_TRACE=faults $s run node:22-alpine sh -c 'node -e 0; node -e 0' 2>&1 | grep "TMP"
+SILOBOX_TRACE=1 $s run -v $PWD/tests/ends.go:/ends.go:ro golang:1-alpine sh -c 'go build -o /ends /ends.go; echo NOW; /ends 0; /ends 0' > /tmp/o 2>&1
+grep -a -A3000 "^NOW" /tmp/o | grep -a -A900 "\] \[59\] .*/ends" | cut -c1-110 | awk 'NR%1==0' | head -420
+# 1798317472
