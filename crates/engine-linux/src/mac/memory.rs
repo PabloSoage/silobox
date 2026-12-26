@@ -375,6 +375,15 @@ impl Memory {
         }
     }
 
+    /// The same for a child that runs in it, which does not have to look after the copies.
+    pub fn lend(&self) -> Self {
+        Self {
+            copies: BTreeMap::new(),
+            rooms: BTreeMap::new(),
+            ..self.clone()
+        }
+    }
+
     /// Whether the program is there.
     pub fn is_low(&self) -> bool {
         self.low

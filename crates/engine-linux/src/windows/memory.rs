@@ -1732,6 +1732,11 @@ impl Memory {
     /// To be told where a program that cannot be moved goes, which has been left for it.
     pub fn be_low(&mut self, _range: &Range<u64>) {}
 
+    /// The same for a child that runs in it.
+    pub fn lend(&self) -> Self {
+        self.clone()
+    }
+
     /// Memory for a program, which will have files in it.
     pub fn map_for_files(&mut self, size: u64) -> Result<u64, Errno> {
         let at = self.find_in(&VIEWS, pages(size)?)?;
