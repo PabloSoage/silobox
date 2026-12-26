@@ -448,6 +448,10 @@ impl Home {
             })?;
         }
         for extension in BESIDE {
+            // Windows deletes it when it is let go, and does not let anybody until then.
+            if cfg!(windows) && extension == "lock" {
+                continue;
+            }
             match fs::remove_file(path.with_extension(extension)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}

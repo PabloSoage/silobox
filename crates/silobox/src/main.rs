@@ -73,9 +73,9 @@ Containers:
   pause    Stop containers where they are, without ending them (Linux)
   unpause  Let them go on
   restart  Stop and start containers
-  startup  on, off: whether the containers with --restart always start with
-           Windows; now, start them; with nothing, tell. Those of Linux images
-           start when you sign in; for the others, --platform windows
+  startup  on, off: whether the containers with --restart always start with the
+           computer; now, start them; with nothing, tell. In Windows, those of
+           Linux images do when you sign in; for the others, --platform windows
   wait     Wait for a container to end and print its exit code
   rm       Delete containers; -f, even if they are running; -v, also their
            volumes without a name
@@ -127,12 +127,13 @@ Other:
   events   Tell what happens to containers, images and volumes; --since, --until,
            --filter event=start, --format
   info     Print how many images, containers and volumes there are, and where
-  doctor   Check whether this Windows can run containers; changes nothing
+  doctor   Check whether this computer can run containers; changes nothing
   version  Print the version
   help     Print this, or the options of `run`, `exec`, `build`
            or `compose`
 
-Containers and images of Windows need administrator rights. Those of Linux do not.";
+Containers and images of Windows need Windows and administrator rights. Those of
+Linux do not.";
 
 const RUN_USAGE: &str = "\
 Usage: silobox run [OPTIONS] IMAGE [COMMAND [ARGUMENT...]]
@@ -167,7 +168,8 @@ with the same exit code.
   --tmpfs PATH         An empty directory each time it starts (Linux)
   --mount type=bind|volume|tmpfs,source=...,target=...[,readonly]
                        The same as -v and --tmpfs, in more words
-  --network nat|none   Connect it through this computer (default) or not at all
+  --network nat|none   Connect it through this computer (default) or not at all;
+                       in Linux also host: with the network of this computer
   --network NAME       The same as nat, and those with the same NAME find each
                        other by theirs; --network-alias adds one more
   -l, --label NAME=VALUE
@@ -184,7 +186,27 @@ with the same exit code.
   --health-interval, --health-timeout, --health-start-period TIME
                        Such as 30s or 1m
   --health-retries N   Failures in a row that mean it is not well
-  --no-healthcheck     Do not check it, even if the image says how";
+  --no-healthcheck     Do not check it, even if the image says how
+
+Only when silobox runs in Linux:
+  --cap-add, --cap-drop RIGHT
+                       Give its root one more right, such as NET_ADMIN, or take
+                       it away; ALL, every one
+  --privileged         All the rights, and nothing hidden. Even so, its root is
+                       not the one of this computer, if you are not
+  --security-opt no-new-privileges|seccomp=unconfined
+  --read-only          Nobody can change its files, but for volumes and --tmpfs
+  --init               Put a small program first, that ends well and takes care
+                       of what others leave
+  --device PATH[:PATH] Give it a device of this computer
+  --shm-size SIZE      The most that /dev/shm holds (64m)
+  --pids-limit N       The most processes it may have
+  --memory-swap SIZE   The most memory together with that in the disk
+  --cpuset-cpus LIST   The processors it uses, such as 0-3,8
+  --ulimit NAME=N[:N]  A limit for each process, such as nofile=1024:4096
+  --sysctl NAME=VALUE  A setting of Linux only for it, such as net.core.somaxconn
+  --group-add GROUP    One more group for its user
+  --dns ADDRESS        Who to ask for names";
 
 const EXEC_USAGE: &str = "\
 Usage: silobox exec [OPTIONS] CONTAINER COMMAND [ARGUMENT...]

@@ -1,6 +1,7 @@
 # silobox
 
-Containers on Windows without a virtual machine: no Hyper-V, no WSL, no background service.
+Containers without a virtual machine. On Windows, of Linux and Windows images, with no Hyper-V, no WSL and no
+background service. On Linux, without being root and with no service either.
 One program with a command line that will feel familiar to a Docker user.
 
 ```powershell
@@ -11,7 +12,7 @@ silobox build -t my-app .
 silobox compose up -d
 ```
 
-> **Early work.** silobox has been tried on one Windows 11 PC and on Windows Server 2025. Windows
+> **Early work.** silobox has been tried on one Windows 11 PC, on Windows Server 2025 and on Ubuntu 24.04 and 26.04. Windows
 > images also with Hyper-V, the virtual machine platform and WSL all turned off
 > ([how](.github/workflows/without-hyper-v.yml)).
 
@@ -23,6 +24,8 @@ It runs two kinds of images, side by side:
   Debian, nginx, PostgreSQL, MariaDB, Redis, SQL Server, Java, Python, Node.js, Go and Wine
   ([test](tests/linux.ps1)).
 - **Windows images**, for which Windows asks for an administrator and its `Containers` feature.
+
+On Linux it runs Linux images with the kernel itself, with the same commands. What follows is for both unless it says otherwise.
 
 - **Images**: `pull`, `push`, `tag`, `images`, `history`, `rmi`, with downloads that resume; `login` for private
   registries, with the password kept by Windows; `save` and `load` for files that Docker reads too.
@@ -86,6 +89,13 @@ For Windows images, which only administrators can run:
    silobox doctor
    ```
 
+### On Linux
+
+You need an x86-64 Linux with kernel 5.13 or later, systemd, and two packages: in Debian and Ubuntu,
+`sudo apt install uidmap passt`. Build silobox with `cargo build --release -p silobox` and put
+`target/release/silobox` in your `PATH`. `silobox doctor` tells what is missing. Ubuntu 24.04 and later do not let
+programs without a profile make containers without being root, and `doctor` prints the profile to add.
+
 ## Use
 
 `silobox help` lists the commands, and `silobox help run` (or `exec`, `build`, `compose`) their
@@ -96,6 +106,10 @@ options. Some things differ from Docker:
   you run `silobox startup on` once: then those with `--restart always` start when you sign in. It is
   only a shortcut in your Startup folder. For those of Windows images it is a scheduled task, with
   `--platform windows`.
+  On Linux it is a unit of systemd, of your user.
+- **On Linux**, `run` also takes `--cap-add`, `--cap-drop`, `--privileged`, `--read-only`, `--init`, `--device`,
+  `--ulimit`, `--pids-limit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
+  and it is said. The graphics cards have not been tried on Linux yet, nor being root.
 - **Linux or Windows.** If an image exists for both, silobox takes the Linux one, unless told
   `--platform windows`.
 - **What a Linux container changes in its files** is saved when it ends. If its `silobox` process is
@@ -114,7 +128,7 @@ options. Some things differ from Docker:
 - **In Windows images, `COPY` does not follow links**, and `ADD` neither downloads nor unpacks.
 
 Linux images and containers are kept in `%LOCALAPPDATA%\silobox`, and Windows ones in
-`%ProgramData%\silobox`. `silobox prune` frees what no image needs. The network
+`%ProgramData%\silobox`. On Linux, in `~/.local/share/silobox`. `silobox prune` frees what no image needs. The network
 of Windows containers is called `silobox` and lasts until Windows restarts. With `SILOBOX_TIMINGS` set, silobox prints how
 many milliseconds each step takes.
 
@@ -129,17 +143,21 @@ running `cmd /c exit 0` and getting the prompt back takes 0.6 s without network 
 
 ## Safety
 
-Containers share the kernel with Windows, so they are not a boundary as strong as a virtual machine.
+Containers share the kernel with the computer, so they are not a boundary as strong as a virtual machine.
 Do not run hostile code in them.
 
-The programs of a Linux container run in processes that Windows does not let open any file, registry
+On Windows, the programs of a Linux container run in processes that it does not let open any file, registry
 key, network connection or program of the computer: they have a restricted token of an application
 container, the lowest integrity and no privileges. All they can use is what silobox does for them.
 
 With `--gpus` the driver of Windows runs in them too, and it needs more: then they can also read the files and the
 settings of Windows that any isolated application can, which are the ones of the system and not yours.
 
-They share memory with a process that serves them, so a program written to attack silobox could take
+On Linux a container has namespaces of its own, and its root is a user without any right in the computer. It has the
+14 capabilities of Docker and its filter of system calls. Nothing of silobox runs as root, except `newuidmap` and
+`newgidmap` of the distribution when it starts.
+
+On Windows, they share memory with a process that serves them, so a program written to attack silobox could take
 that one over. It cannot open anything of the computer either, except the network. What it needs of
 your files it asks from the `silobox` process that you started, which never sees that memory, and only
 opens what is in the folders given with `-v`, without following links out of them.
@@ -151,7 +169,8 @@ One front end (images, layers, command line) over engines:
 | Engine | Runs | How | State |
 |---|---|---|---|
 | `windows` | Windows images | process isolation in the Windows kernel, through the Host Compute Service, as Docker does | works |
-| `linux` | Linux x86-64 images | the program's code runs directly on the CPU in a Windows process; its system calls are served by silobox | works |
+| `native` | Linux images, on Linux | namespaces, control groups and overlayfs of the kernel, with networks through `pasta` | works |
+| `linux` | Linux x86-64 images, on Windows | the program's code runs directly on the CPU in a Windows process; its system calls are served by silobox | works |
 
 The aims, in order: speed, measured against Docker on native Ubuntu on the same machine; access to
 hardware; and compatibility with OCI images and the Docker command line.

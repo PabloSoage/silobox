@@ -8,10 +8,12 @@ last version gets corrections.
 
 ## What to expect
 
-- Containers share the kernel with Windows. They are not a boundary as strong as a virtual machine, and hostile code
+- Containers share the kernel with the computer. They are not a boundary as strong as a virtual machine, and hostile code
   should not run in them. The README says what each engine lets programs do.
 - A way for a program in a Linux container to open files, registry keys, network connections or programs of the computer
   that its container was not given is a vulnerability. So is a file written outside its place by an image or an archive.
+- On Linux, so is a way for a program in a container to act as anybody but the users of its container, to see the files
+  of others, or to have capabilities outside. With `--privileged` only the last part of this holds, and as root nothing.
 - There is no service listening: silobox runs with the rights of who starts it, and only opens the ports asked for with `-p`.
 
 ## What is done about it
@@ -19,6 +21,6 @@ last version gets corrections.
 - Everything that comes from a registry is checked against its SHA-256 digest. Connections use TLS 1.3 when the server
   has it, and agree on keys with X25519 and ML-KEM-768 together, so that what is recorded today cannot be read later with
   a quantum computer. Servers without ML-KEM are still accepted, with X25519 alone.
-- Passwords of registries are kept by the Credential Manager of Windows.
+- Passwords of registries are kept by the Credential Manager of Windows. On Linux they are in a file that only you can read.
 - `cargo deny` looks for known vulnerabilities in the libraries at every change and every week, and the actions of the
   workflows are fixed to one commit.
