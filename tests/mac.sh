@@ -23,6 +23,8 @@ clean() { for n in nt1 nt2 nt3 nt4; do limit 20 $s rm -f $n; done >/dev/null 2>&
 clean
 $s doctor
 $s pull alpine 2>&1
+# The first time it also unpacks it, and says so.
+$s run alpine true
 check hello 'Linux aarch64 0' '$s run alpine sh -c "echo \$(uname) \$(uname -m) \$(id -u)"'
 check code 7 '$s run alpine sh -c "exit 7"; echo $?'
 check signal 137 '$s run alpine sh -c "sh -c \"kill -9 \\\$\\\$\"; exit \$?" 2>/dev/null; echo $?'
@@ -88,6 +90,9 @@ check between one 'ip=$($s inspect nt2 | grep -m1 -oE "172\.30\.0\.[0-9]+"); $s 
 check ping "*0% packet loss*" 'ip=$($s inspect nt2 | grep -m1 -oE "172\.30\.0\.[0-9]+"); $s run alpine ping -c1 -W 2 $ip'
 check capture yes 'limit 5 $s capture -w "$work/p" nt2 >/dev/null 2>&1 & sleep 1; curl -s localhost:18080/f >/dev/null; wait $!; [ $(stat -f %z "$work/p") -gt 200 ] && echo yes'
 check port-ends "" '$s rm -f nt2 >/dev/null; curl -s localhost:18080/f'
+# What macOS itself would give to a program that asks it, instead of silobox.
+mkdir "$work/private"; echo secret > "$work/private/f"
+check jail "ended 0" 'sleep 100 & other=$!; (cd "$work/d" && exec python3 -m http.server 18083 --bind 127.0.0.1 >/dev/null 2>&1) & sleep 1; $s run -v "$here/outside.c:/o.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -static -o /o /o.c && /o $work/private/f $work/private 18083 $other; echo ended \$?"; kill $other %2; ls "$work/private" | grep -v "^f$"'
 # Terminal.
 check terminal "*/dev/pts/0*[0-9]* [0-9]*" 'script -q /dev/null $s run -it alpine sh -c "tty; stty size" </dev/null'
 # Building.
@@ -132,6 +137,7 @@ check overflow "*recovered 3 times the child, 3 the threads, 12 without a handle
 check nginx "*Welcome to nginx*" '$s run -d --name nt4 -p 18082:80 nginx:alpine >/dev/null; for i in $(seq 100); do curl -s localhost:18082 && break; sleep 0.1; done; $s rm -f nt4 >/dev/null'
 check redis "*PONG*" '$s run -d --name nt4 redis:alpine >/dev/null; for i in $(seq 50); do $s exec nt4 redis-cli ping 2>&1 && break; sleep 0.2; done; $s logs nt4 | tail -5; $s rm -f nt4 >/dev/null'
 check postgres "*42*" '$s run -d --name nt4 -e POSTGRES_PASSWORD=x postgres:17-alpine >/dev/null; for i in $(seq 100); do $s exec nt4 psql -U postgres -Atc "select 6*7" 2>/dev/null && break; sleep 0.3; done; $s logs nt4 | tail -5; $s rm -f nt4 >/dev/null'
+check power-cut "10000" '$s run -d --name nt4 -e POSTGRES_PASSWORD=x -v nt-data:/var/lib/postgresql/data postgres:17-alpine >/dev/null; ask() { for i in $(seq 100); do $s exec nt4 psql -h 127.0.0.1 -U postgres -Atc "$1" 2>/dev/null && break; sleep 0.3; done; }; ask "create table t as select generate_series(1, 10000)" >/dev/null; pkill -9 -f "supervise linux"; sleep 0.5; $s start nt4 >/dev/null; ask "select count(*) from t"; $s rm -f nt4 >/dev/null; $s volume rm nt-data >/dev/null'
 check java "*21.*" '$s run eclipse-temurin:21-alpine java -version'
 check node "*42*" '$s run node:22-alpine node -e "console.log(6*7)"'
 check go "*done" '$s run -v "$here/ends.go:/ends.go:ro" golang:1-alpine sh -c "go build -o /ends /ends.go && /ends 2>&1"'

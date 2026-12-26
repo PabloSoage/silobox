@@ -308,13 +308,13 @@ impl Drop for Prisoner {
     }
 }
 
-/// What all of them can do: to know about themselves, and to end each other. Of the other processes
-/// of the computer they cannot even know that they are there.
+/// What all of them can do: to know about themselves, and to end each other. Of the rest of the
+/// computer they cannot even know which processes there are, which has to be said: `default` leaves
+/// it out. Those of the same group are not `others`.
 const COMMON: &str = "(version 1)(deny default)\
     (allow process-fork)\
     (allow signal (target pgrp))\
-    (allow process-info* (target self))\
-    (allow process-info* (target pgrp))\
+    (deny process-info* (target others))\
     (deny process-info-listpids)\
     (allow sysctl-read)\
     (deny sysctl-read (sysctl-name-prefix \"kern.proc\"))\
