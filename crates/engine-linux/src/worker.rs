@@ -66,6 +66,8 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
             continue;
         };
         processes::set_current(number);
+        #[cfg(target_os = "macos")]
+        let begin = std::time::Instant::now();
         kernel(|k| {
             if let Some(process) = k.processes.get_mut(&number) {
                 process.usage.begin();
@@ -132,6 +134,12 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
             }
         }
         processes::wait_for_threads();
+        #[cfg(target_os = "macos")]
+        if *crate::calls::FAULTS {
+            let all = crate::memory::TMP.each_ref();
+            let all = all.map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed));
+            eprintln!("TMP {number}: {all:?} in {:?}", begin.elapsed());
+        }
         // Whoever waits for the process already knows. Now this one gets ready for the next.
         let left = kernel(|k| {
             let mut memory = k.slots[slot].left.take();

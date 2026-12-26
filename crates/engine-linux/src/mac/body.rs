@@ -20,9 +20,11 @@ pub fn keep_to(_thread: usize, _which: u64) {}
 /// The same for this one.
 pub fn use_processors(_which: Option<u64>) {}
 
-/// Makes a thread look at its signals, if it is where it can be stopped, which only it knows.
+/// Makes a thread look at its signals, if it is where it can be stopped, which only it knows: so
+/// this never tells that it has been done, as it may be about to sleep.
 pub fn interrupt((_, process): (usize, u32), known: &Thread, _may: impl Fn(u64) -> bool) -> bool {
-    thread::interrupt(process, known.event)
+    thread::interrupt(process, known.event);
+    false
 }
 
 /// A process whose memory is read or written. Nothing if it is this one.

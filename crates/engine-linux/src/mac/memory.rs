@@ -21,8 +21,9 @@ use crate::shared;
 pub const PAGE: u64 = 16 << 10;
 /// What is kept under the first stack, for nothing else.
 pub const UNDER_STACK: u64 = 64 << 10;
-/// All that a program can have. macOS keeps what is below for itself, and for graphics cards.
-const ALL: Range<u64> = 0x0100_0000_0000..0x2800_0000_0000;
+/// All that a program can have. macOS keeps what is below for itself, and for graphics cards. Java
+/// needs something under 1 TB.
+const ALL: Range<u64> = 0x0080_0000_0000..0x2800_0000_0000;
 /// Where what nobody has given a place to goes.
 const HIGH: Range<u64> = 0x1000_0000_0000..0x1800_0000_0000;
 /// Where files go.
@@ -314,6 +315,10 @@ struct Copied {
     /// Whether it may have changed since then.
     is_old: bool,
 }
+
+/// Temporary.
+pub static TMP: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// How many instructions a page has.
 const WORDS: usize = PAGE as usize / 4;
@@ -1429,6 +1434,18 @@ impl Memory {
         address: u64,
         how: Access,
     ) -> Result<bool, Errno> {
+        let start = std::time::Instant::now();
+        let result = self.mend_it(words, address, how);
+        let which = usize::from(how != Access::Run);
+        TMP[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TMP[which + 2].fetch_add(
+            start.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        result
+    }
+
+    fn mend_it(&mut self, words: &mut [u64; 34], address: u64, how: Access) -> Result<bool, Errno> {
         use crate::frame::{PC, SP};
         if !self.low {
             return Ok(false);

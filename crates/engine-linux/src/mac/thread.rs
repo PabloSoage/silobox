@@ -653,11 +653,13 @@ const STOP_SOME: i32 = libc::SIGUSR1;
 const STOP: i32 = libc::SIGUSR2;
 
 /// Stops a thread of a process that is calculating, by its event, for it to see its signals.
-/// Returns whether it has been asked for: if it cannot stop where it is, it will not.
-pub fn interrupt(process: u32, event: usize) -> bool {
+/// If it cannot stop where it is, it will not.
+pub fn interrupt(process: u32, event: usize) {
     shared::stops(event).store(true, Ordering::SeqCst);
-    // SAFETY: takes no pointers.
-    process != 0 && unsafe { libc::kill(process.cast_signed(), STOP_SOME) } == 0
+    if process != 0 {
+        // SAFETY: takes no pointers.
+        unsafe { libc::kill(process.cast_signed(), STOP_SOME) };
+    }
 }
 
 /// Goes on with [`interrupt`] in the process.
