@@ -368,10 +368,11 @@ fn start_pasta(
 }
 
 /// Where the `pasta` of root has the folder of the container: distributions with AppArmor only let it
-/// have files there, or in the home of the user, or in `/run/user`.
+/// have files there, or in the home of the user, or in `/run/user`. The door has a folder of its own
+/// because `pasta` also reads the one where it is, and it may not read `/tmp` itself.
 const LENT: &CStr = c"/tmp";
 const LENT_NOTE: &str = "/tmp/pasta.pid";
-const LENT_DOOR: &CStr = c"/tmp/net";
+const LENT_DOOR: &CStr = c"/tmp/door/net";
 
 /// Lets the `pasta` of root into a network. It leaves most of its rights before it looks for it, and
 /// then it cannot see what is of another process, but it can open a file. So the network is
@@ -381,7 +382,9 @@ fn lend_network(pasta: &mut Command, network: &str, folder: &Path) -> Result<(),
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
     let bad = |e: io::Error| format!("the network of the container: {}: {e}", folder.display());
-    File::create(folder.join("net")).map_err(bad)?;
+    let door = folder.join("door");
+    fs::create_dir_all(&door).map_err(bad)?;
+    File::create(door.join("net")).map_err(bad)?;
     let text = |bytes: &[u8]| CString::new(bytes).map_err(|e| bad(e.into()));
     let network = text(network.as_bytes())?;
     let folder = text(folder.as_os_str().as_bytes())?;
