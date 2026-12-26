@@ -1079,7 +1079,7 @@ fn exec_elsewhere(
         if guest {
             give_back(k);
         }
-        let events = me(k, |p| {
+        let (old, events) = me(k, |p| {
             // For ever.
             if !guest {
                 let _ = stop_others(p);
@@ -1095,13 +1095,14 @@ fn exec_elsewhere(
                 processors,
                 ..Thread::default()
             };
-            p.slot = slot;
+            let before = std::mem::replace(&mut p.slot, slot);
             p.memory = p.memory.empty();
             let old = std::mem::replace(&mut p.threads, BTreeMap::from([(number, new)]));
-            old.into_values().map(|t| t.event).collect::<Vec<_>>()
+            let events = old.into_values().map(|t| t.event);
+            (before, events.filter(|&e| e >= SLOTS).collect::<Vec<_>>())
         });
         if !guest {
-            k.events.extend(events.into_iter().filter(|&e| e >= SLOTS));
+            k.slots[old].events.extend(events);
         }
     });
     kernel(|k| {

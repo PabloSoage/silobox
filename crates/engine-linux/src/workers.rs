@@ -28,6 +28,8 @@ impl Workers {
             }
             // Those that end by themselves have found a mistake in this engine.
             let lost = kernel(|k| {
+                let events = std::mem::take(&mut k.slots[slot].events);
+                k.events.extend(events);
                 k.slots[slot] = Slot::default();
                 k.idle.retain(|&s| s != slot);
                 k.processes
@@ -41,7 +43,11 @@ impl Workers {
                     "silobox: process {number} was lost ({status:#x}) {}",
                     shared::told()
                 );
-                kernel(|k| k.end(number, End::Signal(11)));
+                kernel(|k| {
+                    k.end(number, End::Signal(11));
+                    let events = std::mem::take(&mut k.slots[slot].events);
+                    k.events.extend(events);
+                });
             }
         }
         loop {

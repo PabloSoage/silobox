@@ -208,6 +208,9 @@ pub struct Slot {
     pub left: Option<Memory>,
     /// Somebody takes care of its [exceptions](crate::deep).
     pub watched: bool,
+    /// The events of the threads that it had when its program ended. They may still be asleep in
+    /// them, so nobody else can have them until the process is gone.
+    pub events: Vec<usize>,
 }
 
 /// The state of a container.
@@ -392,7 +395,7 @@ impl Kernel {
         let is_leader = process.session == number;
         for thread in std::mem::take(&mut process.threads).into_values() {
             if thread.event >= SLOTS && !process.borrowed {
-                self.events.push(thread.event);
+                self.slots[process.slot].events.push(thread.event);
             }
         }
         let empty = process.memory.empty();
