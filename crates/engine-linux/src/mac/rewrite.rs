@@ -57,7 +57,8 @@ pub fn plan(
     _functions: impl FnOnce() -> Vec<Range<usize>>,
 ) -> Option<Plan> {
     let mut works = Vec::new();
-    for part in parts.unwrap_or_else(|| vec![0..code.len()]) {
+    let all = 0..code.len();
+    for part in parts.unwrap_or_else(|| vec![all]) {
         let start = part.start.next_multiple_of(4).min(code.len());
         let part = &code[start..part.end.clamp(start, code.len())];
         for (i, word) in part.as_chunks::<4>().0.iter().enumerate() {

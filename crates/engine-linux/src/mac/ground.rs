@@ -74,10 +74,16 @@ pub fn tell_lock(lock: &AtomicU32) {
 
 /// Whether a process has ended.
 pub fn is_over(process: u32) -> bool {
-    // SAFETY: takes no pointers. With 0 it only looks.
-    let found = unsafe { libc::kill(process.cast_signed(), 0) } == 0;
-    // One of another user has the number of ours.
-    !found
+    // SAFETY: zeros are right for a structure of numbers, and it says how much room there is.
+    unsafe {
+        let mut facts: libc::proc_bsdshortinfo = std::mem::zeroed();
+        let size = size_of_val(&facts) as i32;
+        let to = (&raw mut facts).cast();
+        let what = libc::PROC_PIDT_SHORTBSDINFO;
+        // It does not find the ones that have ended, also if nobody has waited for them yet.
+        libc::proc_pidinfo(process.cast_signed(), what, 0, to, size) <= 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
 }
 
 /// The ends of the pipe that makes the supervisor look at its connections.

@@ -106,6 +106,7 @@ pub enum Job {
         environment: Vec<String>,
     },
     /// Go on from a `fork`.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
     Go {
         /// Where from.
         registers: Box<Registers>,

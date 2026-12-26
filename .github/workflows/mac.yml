@@ -21,22 +21,32 @@ jobs:
           base=https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64
           curl -fsSO "$base/alpine-minirootfs-3.22.0-aarch64.tar.gz"
           curl -fsS "$base/alpine-minirootfs-3.22.0-aarch64.tar.gz.sha256" | shasum -a 256 -c
-      - run: cargo test -p silobox-engine-linux --lib --tests --no-run
+      - run: cargo test -p silobox-engine-linux --lib --tests --no-run 2>&1 | tee built
+      - run: cargo test -p silobox-engine-linux --lib -- --test-threads 1 --nocapture
+        if: always()
+      - name: Programs of Alpine
+        if: always()
+        run: |
+          export SILOBOX_ALPINE=$PWD/alpine-minirootfs-3.22.0-aarch64.tar.gz
+          test=$(sed -n 's/.*alpine.rs (\(.*\))/\1/p' built)
+          "$test" & number=$!
+          for i in $(seq 90); do sleep 1; kill -0 $number 2>/dev/null || break; done
+          if kill -0 $number 2>/dev/null; then
+            ps -axo pid,ppid,pgid,stat,command | grep alpine | grep -v grep
+            for p in $(pgrep -f alpine- | tail -4); do sudo sample $p 1 2>/dev/null | sed -n '/Call graph/,/Total number/p' | head -40; done
+            sudo pkill -9 -f alpine-; echo "it does not end"; exit 1
+          fi
+          wait $number
       - name: One by one
+        if: failure()
         run: |
           export file=$PWD/alpine-minirootfs-3.22.0-aarch64.tar.gz
-          test=$(ls -t target/debug/deps/alpine-* | grep -v '\.' | head -1)
+          test=$(sed -n 's/.*alpine.rs (\(.*\))/\1/p' built)
           try() {
             echo "== $*"
-            SILOBOX_TRACE=1 perl -e 'alarm 20; exec @ARGV' "$test" guest "$file" "$@" > out 2> errors
-            echo "status $?"; head -c 1500 out; tail -${LINES:-40} errors
+            SILOBOX_TRACE=1 perl -e 'alarm 10; exec @ARGV' "$test" guest "$file" "$@" > out 2> errors || echo "status $?"
+            head -c 1500 out; tail -${LINES:-40} errors
           }
-          try /bin/busybox true
-          try /bin/busybox uname -a
-          try /bin/sh -c 'echo $((6*7)); ls / | head -3; exit 3'
+          try /bin/sh -c '(while :; do :; done) & kill -9 $!; wait $!; echo $?'
           log show --last 1m --predicate 'eventMessage contains "alpine-" and (eventMessage contains "deny" or eventMessage contains "crash")' 2>/dev/null | head -20
           for f in ~/Library/Logs/DiagnosticReports/*.ips; do test -e "$f" && head -c 6000 "$f"; done | head -200
-      - run: cargo test -p silobox-engine-linux --lib
-        if: always()
-      - run: SILOBOX_ALPINE=$PWD/alpine-minirootfs-3.22.0-aarch64.tar.gz perl -e 'alarm 300; exec @ARGV' cargo test -p silobox-engine-linux --test alpine
-        if: always()

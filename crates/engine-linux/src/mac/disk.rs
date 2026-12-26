@@ -574,12 +574,12 @@ mod events {
 
     type Told = Sender<Option<String>>;
     type Callback =
-        unsafe extern "C" fn(*const c_void, *const Told, usize, *const *const c_char, *const u32);
+        unsafe extern "C" fn(*const c_void, *const c_void, usize, *const *const c_char, *const u32);
 
     #[repr(C)]
     struct Context {
         version: isize,
-        info: *mut Told,
+        info: *mut c_void,
         retain: *const c_void,
         release: *const c_void,
         describe: *const c_void,
@@ -633,7 +633,7 @@ mod events {
 
     unsafe extern "C" fn tell(
         _stream: *const c_void,
-        told: *const Told,
+        told: *const c_void,
         count: usize,
         paths: *const *const c_char,
         flags: *const u32,
@@ -648,7 +648,7 @@ mod events {
                     _ => None,
                 };
                 let path = path.map(|p| p.to_string_lossy().into_owned());
-                let _ = (*told).send(path);
+                let _ = (*told.cast::<Told>()).send(path);
             }
         }
     }
@@ -671,7 +671,7 @@ mod events {
                 let told = Box::into_raw(Box::new(told));
                 let context = Context {
                     version: 0,
-                    info: told,
+                    info: told.cast(),
                     retain: null(),
                     release: null(),
                     describe: null(),

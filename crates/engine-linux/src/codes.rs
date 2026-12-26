@@ -34,6 +34,7 @@ pub fn set_traps(new: &[(u64, u64)]) {
 }
 
 /// The detour for the `int3` at `address`, if it is one of ours.
+#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
 pub fn trap(address: u64) -> Option<u64> {
     let traps = TRAPS.lock().unwrap_or_else(PoisonError::into_inner);
     traps.as_ref()?.get(&address).copied()

@@ -42,6 +42,7 @@ const PIECE: u64 = 256 << 10;
 const AHEAD: u64 = 2 << 20;
 /// Files of this size or more are not copied while nobody changes them: Windows puts them in the
 /// memory of the processes.
+#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
 const LARGE: u64 = 4 << 20;
 /// The most that is read at once.
 const LARGEST: u64 = 4 << 20;
@@ -222,9 +223,11 @@ pub struct Folders {
     /// What programs may change in their memory.
     mapped: Vec<(Id, u64)>,
     /// The files that Windows has put in memory, by their place in the tree and their number.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
     there: Vec<(Id, u64)>,
     /// Which processes of Windows have the files that are in each place: the handle of the process,
     /// and the one that it has.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
     given: Vec<(u64, usize, u64)>,
     /// The files with several names: by their folder and what tells them apart in the disk, their
     /// place and their number.

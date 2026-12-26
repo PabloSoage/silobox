@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 /// What the system calls something that is open. Of a process, it is the socket to give it files.
+#[allow(clippy::upper_case_acronyms, reason = "as in the other systems")]
 pub type HANDLE = usize;
 
 /// Something that is open.

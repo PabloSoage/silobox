@@ -6,6 +6,11 @@
 //! comes from there are the questions of the [other half](crate::inner), and each is checked as
 //! if a program had written it.
 
+#![cfg_attr(
+    target_os = "macos",
+    allow(clippy::unnecessary_cast, reason = "handles are pointers in Windows")
+)]
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -697,6 +702,15 @@ mod tests {
 
     #[test]
     fn nothing_leads_out_of_a_folder() {
+        if cfg!(target_os = "macos") {
+            for good in ["a", "a/b.c", "a/..b", ".../x", " ", r"a\..\b", "a:b"] {
+                assert!(is_inside(good), "{good}");
+            }
+            for bad in ["", "..", "a/../b", "a//b", "a/", ".", "a\0"] {
+                assert!(!is_inside(bad), "{bad}");
+            }
+            return;
+        }
         for good in ["a", r"a\b.c", r"a\..b", r"...\x", " "] {
             assert!(is_inside(good), "{good}");
         }

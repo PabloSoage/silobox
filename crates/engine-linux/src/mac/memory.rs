@@ -170,16 +170,6 @@ pub fn pages(size: u64) -> Result<u64, Errno> {
     Ok(size.checked_add(PAGE - 1).ok_or(Errno::NOMEM)? & !(PAGE - 1))
 }
 
-/// Whether a program with libraries of Windows inside may have them there. There are none.
-pub fn is_apart(_address: u64) -> bool {
-    false
-}
-
-/// Whether what may be at an address is only for those.
-pub fn has_libraries(_address: u64) -> bool {
-    false
-}
-
 /// Nothing has to be reserved. Returns whether programs that cannot be moved have where to be:
 /// macOS does not give the first 4 GB to anybody.
 #[allow(
@@ -425,11 +415,6 @@ impl Memory {
             end = region.end;
         }
         self.unmap(at..end)
-    }
-
-    /// The files of the computer that it has: none, as all are copied.
-    pub fn files(&self) -> Vec<(u64, u64)> {
-        Vec::new()
     }
 
     /// Addresses for `size` bytes, that the program cannot use yet, where files go.
@@ -743,11 +728,6 @@ impl Memory {
     /// gives what is used.
     pub fn map_later(&mut self, at: Option<u64>, size: u64) -> Result<u64, Errno> {
         self.map(at, size, Rights::WRITE)
-    }
-
-    /// Whether somebody has to take care of its [exceptions](crate::deep).
-    pub fn is_deep(&self) -> bool {
-        false
     }
 
     /// Memory for a program, which will have files in it.

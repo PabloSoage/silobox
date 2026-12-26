@@ -755,6 +755,7 @@ fn add_thread(block: &mut Block, flags: u64, a: [u64; 6]) -> Answer {
 }
 
 /// Says that this process of Windows cannot be used for another program.
+#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
 pub fn use_up() {
     MANY.store(true, Ordering::Relaxed);
 }
