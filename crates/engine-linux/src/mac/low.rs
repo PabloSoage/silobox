@@ -132,13 +132,17 @@ fn if_high(register: u32, words: u32) -> u32 {
     0xb700_0000 | (HIGH_BIT - 32) << 19 | words << 5 | register
 }
 
-/// `stur xREGISTER, [sp, #-16]`, and `ldur`.
-fn save(register: u32) -> u32 {
-    0xf81f_03e0 | register
+/// How far below the stack detours leave what they have to give back. Go has something of its own
+/// nearer when it starts a thread, also during a call.
+pub const BELOW: u64 = 64;
+
+/// `stur xREGISTER, [sp, #-64]`, and `ldur`.
+pub fn save(register: u32) -> u32 {
+    0xf81c_03e0 | register
 }
 
-fn recover(register: u32) -> u32 {
-    0xf85f_03e0 | register
+pub fn recover(register: u32) -> u32 {
+    0xf85c_03e0 | register
 }
 
 /// `br xREGISTER`

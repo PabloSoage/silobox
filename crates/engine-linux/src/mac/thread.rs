@@ -307,14 +307,14 @@ pub fn call_code() -> Vec<u32> {
     let [first, second] = values(16);
     let block = keys().0 as usize;
     vec![
-        0xa93f_7bf0, // stp x16, x30, [sp, #-16]
+        CALL_START,
         first,
         second,
         load(16, 16, block),
         load(30, 16, offset_of!(Block, enter) / 8),
         0xd63f_03c0, // blr x30
         // Here it comes back.
-        0xa97f_7bf0, // ldp x16, x30, [sp, #-16]
+        0xa97d_7bf0, // ldp x16, x30, [sp, #-48]
     ]
 }
 
@@ -328,10 +328,10 @@ pub fn get_pointer_code(register: u32) -> Vec<u32> {
 /// The same for `msr tpidr_el0, xN`.
 pub fn set_pointer_code(register: u32) -> Vec<u32> {
     let free = if register == 16 { 17 } else { 16 };
-    let mut out = vec![0xf81f_03e0 | free]; // stur xFREE, [sp, #-16]
+    let mut out = vec![low::save(free)];
     out.extend(values(free));
     out.push(load(register, free, keys().1 as usize) & !STORE);
-    out.push(0xf85f_03e0 | free); // ldur xFREE, [sp, #-16]
+    out.push(low::recover(free));
     out
 }
 
@@ -359,7 +359,7 @@ unsafe extern "C" fn enter() {
         "stp x25, x26, [x0, #200]",
         "stp x27, x28, [x0, #216]",
         "str x29, [x0, #232]",
-        "ldp x1, x2, [sp, #-16]",
+        "ldp x1, x2, [sp, #-48]",
         "str x1, [x0, #128]",
         "str x2, [x0, #240]",
         "mov x1, sp",
@@ -455,7 +455,7 @@ unsafe extern "C" fn back() {
         // What the detour takes from there.
         "ldr x1, [x0, #128]",
         "ldr x2, [x0, #240]",
-        "stp x1, x2, [sp, #-16]",
+        "stp x1, x2, [sp, #-48]",
         "ldp x8, x9, [x0, #64]",
         "ldp x10, x11, [x0, #80]",
         "ldp x12, x13, [x0, #96]",
@@ -753,10 +753,10 @@ fn is_in_long_detour(place: u64) -> bool {
     low::is_active() && unsafe { ((place & !(memory::PAGE - 1)) as *const u32).read() } == low::MARK
 }
 
-/// The first of the instructions of [`call_code`].
-const CALL_START: u32 = 0xa93f_7bf0;
-/// The one of [`back`] that writes in the stack of the program: `stp x1, x2, [sp, #-16]`.
-const BACK_WRITES: u32 = 0xa93f_0be1;
+/// The first of the instructions of [`call_code`]: `stp x16, x30, [sp, #-48]`.
+const CALL_START: u32 = 0xa93d_7bf0;
+/// The one of [`back`] that writes in the stack of the program: `stp x1, x2, [sp, #-48]`.
+const BACK_WRITES: u32 = 0xa93d_0be1;
 
 /// Whether a thread was at one of these.
 fn is_at(place: u64, word: u32) -> bool {
@@ -798,7 +798,7 @@ fn show_program(state: &mut State, info: Option<&mut Info>) {
             if let Some((register, was_kept)) = undo.register {
                 let value = &mut state.words[register as usize];
                 if was_kept {
-                    let at = state.words[SP].wrapping_sub(16);
+                    let at = state.words[SP].wrapping_sub(low::BELOW);
                     let kept = shared::kernel(|k| processes::me(k, |p| p.memory.number(at)));
                     state.words[register as usize] = kept.unwrap_or_default();
                 } else {

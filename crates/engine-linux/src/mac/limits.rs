@@ -137,9 +137,9 @@ fn limit_processor(most: Duration) {
             let stopped = stop();
             // As many periods as it takes to pay for it.
             let count = (debt.as_secs_f64() / most.as_secs_f64()).floor().min(50.0) as u32;
-            std::thread::sleep((start + PERIOD * count).saturating_duration_since(Instant::now()));
+            start += PERIOD * count;
+            std::thread::sleep(start.saturating_duration_since(Instant::now()));
             debt = debt.saturating_sub(most * count);
-            start = Instant::now();
             if !PAUSED.load(Ordering::SeqCst) {
                 stopped
                     .iter()

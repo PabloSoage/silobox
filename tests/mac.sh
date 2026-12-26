@@ -128,7 +128,7 @@ check python "*499999500000 *" '$s run python:3.12-alpine python -c "import sys,
 check python-pip "*2.*" '$s run python:3.12-slim sh -c "pip install -q numpy 2>/dev/null && python -c \"import numpy; print(numpy.__version__, (numpy.ones((200,200)) @ numpy.ones((200,200))).sum())\""'
 check calls "" '$s run -v "$here/calls.py:/calls.py:ro" python:3.12-alpine python -W ignore /calls.py > "$work/calls"; diff "$here/calls.txt" "$work/calls"'
 check ports "" '$s run -v "$here/ports.py:/ports.py:ro" python:3.12-alpine python /ports.py > "$work/ports"; diff "$here/ports.txt" "$work/ports"'
-check overflow "*recovered 3 times the child, 3 the threads, 12 without a handler, signal 11" '$s run -v "$here/overflow.c:/overflow.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -O1 -pthread -o /overflow /overflow.c && /overflow"'
+check overflow "*recovered 3 times the child, 3 the threads, 12 without a handler, signal 11" '$s run -v "$here/overflow.c:/overflow.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -O1 -pthread -o /overflow /overflow.c && echo \$(/overflow)"'
 check nginx "*Welcome to nginx*" '$s run -d --name nt4 -p 18082:80 nginx:alpine >/dev/null; for i in $(seq 100); do curl -s localhost:18082 && break; sleep 0.1; done; $s rm -f nt4 >/dev/null'
 check redis "*PONG*" '$s run -d --name nt4 redis:alpine >/dev/null; for i in $(seq 50); do $s exec nt4 redis-cli ping 2>&1 && break; sleep 0.2; done; $s logs nt4 | tail -5; $s rm -f nt4 >/dev/null'
 check postgres "*42*" '$s run -d --name nt4 -e POSTGRES_PASSWORD=x postgres:17-alpine >/dev/null; for i in $(seq 100); do $s exec nt4 psql -U postgres -Atc "select 6*7" 2>/dev/null && break; sleep 0.3; done; $s logs nt4 | tail -5; $s rm -f nt4 >/dev/null'
