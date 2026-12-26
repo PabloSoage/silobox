@@ -54,3 +54,34 @@ jobs:
         run: |
           cargo build --release --locked
           tests\linux.ps1
+
+  # silobox on Linux itself, for real, and its speed next to that of Docker.
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: What silobox needs of Ubuntu
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy uidmap passt iperf3
+          # Ubuntu does not let programs without a profile have namespaces of their own.
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          grep "$USER" /etc/subuid /etc/subgid
+      - name: Lints
+        run: cargo clippy --workspace --exclude silobox-engine-linux --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --exclude silobox-engine-linux --locked
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: unshare --map-root-user --map-auto
+      - run: cargo build --release --locked -p silobox
+      - name: Containers
+        run: tests/linux.sh target/release/silobox
+      - name: Speed
+        run: bash tests/speed.sh target/release/silobox docker
