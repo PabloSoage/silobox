@@ -12,7 +12,9 @@ use crate::shared::SLOTS;
 /// A right, as this process calls it.
 pub type Right = u32;
 
-/// The number of the process of the first slot. The ones before are for memory.
+/// The number of the port of the supervisor, where to ask for the memory of the container.
+const SUPERVISOR: u64 = 0;
+/// The number of the process of the first slot.
 pub const PROCESSES: u64 = 1 << 16;
 
 const RECEIVE: u32 = 1;
@@ -35,6 +37,7 @@ const AT_ONCE: i32 = 0x10;
 const KEEP: i32 = 0x51b0;
 const ASK: i32 = 0x51b1;
 const ANSWER: i32 = 0x51b2;
+const FILL: i32 = 0x51b3;
 
 /// `mach_msg_header_t` and what comes after it. With no right, the rest is only bytes.
 #[repr(C)]
@@ -92,8 +95,31 @@ pub fn drop_right(right: Right) {
 
 fn new_port() -> Option<Right> {
     let mut port = 0;
-    // SAFETY: there is room for it.
-    (unsafe { mach_port_allocate(own(), RECEIVE, &mut port) } == 0).then_some(port)
+    // SAFETY: there is room for it, and it is new.
+    let good = unsafe {
+        mach_port_allocate(own(), RECEIVE, &mut port) == 0
+            && mach_port_insert_right(own(), port, port, MAKE) == 0
+    };
+    good.then_some(port)
+}
+
+/// Gives every message that comes to a port, and takes back what it still has afterwards.
+fn listen(port: Right, mut deal: impl FnMut(&mut Message) + Send + 'static) {
+    std::thread::spawn(move || {
+        loop {
+            let mut message = Message::default();
+            let room = size_of::<Message>() as u32;
+            // SAFETY: there is that room, and what it has is given back only once.
+            unsafe {
+                if mach_msg(&mut message, TO_RECEIVE, 0, room, port, 0, 0) == 0 {
+                    if message.size == SIZE {
+                        deal(&mut message);
+                    }
+                    mach_msg_destroy(&mut message);
+                }
+            }
+        }
+    });
 }
 
 impl Message {
@@ -106,76 +132,106 @@ impl Message {
         self.bits &= !WITH_RIGHT;
         Some(self.right)
     }
+
+    /// Answers it, maybe with a right that this process keeps.
+    fn answer(&mut self, right: Option<(Right, [u64; 2])>) {
+        if self.bits & 31 != ONCE {
+            return;
+        }
+        let mut reply = Self {
+            bits: ONCE,
+            size: SIZE,
+            to: self.to,
+            what: ANSWER,
+            number: self.number,
+            ..Self::default()
+        };
+        self.to = 0;
+        self.bits &= !31;
+        if let Some((right, value)) = right {
+            reply.bits |= WITH_RIGHT;
+            (reply.count, reply.right, reply.kind) = (1, right, COPY << 16);
+            reply.value = value;
+        }
+        // SAFETY: the message is right. If it is not sent, what it has is given back.
+        unsafe {
+            if mach_msg(&mut reply, TO_SEND | AT_ONCE, SIZE, 0, 0, 0, 0) != 0 {
+                mach_msg_destroy(&mut reply);
+            }
+        }
+    }
 }
 
 /// Makes the processes that this one starts from now on able to give things to each other.
 pub fn serve() -> Result<(), String> {
     let failed = || "macOS does not let the processes of the container know each other".to_owned();
     let port = new_port().ok_or_else(failed)?;
-    // SAFETY: the port is new, and there is one.
-    let good = unsafe {
-        mach_port_insert_right(own(), port, port, MAKE) == 0
-            && mach_ports_register(own(), &port, 1) == 0
-    };
-    if !good {
+    // SAFETY: there is one.
+    if unsafe { mach_ports_register(own(), &port, 1) } != 0 {
         return Err(failed());
     }
-    std::thread::spawn(move || {
-        let mut all = HashMap::new();
-        loop {
-            let mut message = Message::default();
-            let room = size_of::<Message>() as u32;
-            // SAFETY: there is that room.
-            let got = unsafe { mach_msg(&mut message, TO_RECEIVE, 0, room, port, 0, 0) };
-            if got == 0 {
-                answer(&mut message, &mut all);
-            }
-        }
-    });
+    let mut all = HashMap::new();
+    listen(port, move |message| deal(message, &mut all));
     Ok(())
 }
 
 /// Does what a message from a process of the container wants. Those may have been changed by what
 /// they run, so nothing in it is taken as right.
-fn answer(message: &mut Message, all: &mut HashMap<u64, (Right, [u64; 2])>) {
+fn deal(message: &mut Message, all: &mut HashMap<u64, (Right, [u64; 2])>) {
     let is_process = (PROCESSES..PROCESSES + SLOTS as u64).contains(&message.number);
     match message.what {
-        KEEP if message.size == SIZE && (is_process || message.number < PROCESSES) => {
-            // Memory is given before there are programs, and nobody changes it later.
-            if (is_process || !all.contains_key(&message.number))
-                && let Some(right) = message.take_right()
+        // The supervisor says which its port is before there are programs, and nobody changes it.
+        KEEP if is_process
+            || message.number == SUPERVISOR && !all.contains_key(&message.number) =>
+        {
+            if let Some(right) = message.take_right()
                 && let Some((old, _)) = all.insert(message.number, (right, message.value))
             {
                 drop_right(old);
             }
         }
-        ASK if message.size == SIZE && message.bits & 31 == ONCE => {
-            let mut reply = Message {
-                bits: ONCE,
-                size: SIZE,
-                to: message.to,
-                what: ANSWER,
-                number: message.number,
-                ..Message::default()
-            };
-            message.to = 0;
-            message.bits &= !31;
-            if let Some(&(right, value)) = all.get(&message.number) {
-                reply.bits |= WITH_RIGHT;
-                (reply.count, reply.right, reply.kind) = (1, right, COPY << 16);
-                reply.value = value;
-            }
-            // SAFETY: the message is right. If it is not sent, what it has is given back.
-            unsafe {
-                if mach_msg(&mut reply, TO_SEND | AT_ONCE, SIZE, 0, 0, 0, 0) != 0 {
-                    mach_msg_destroy(&mut reply);
-                }
-            }
-        }
+        ASK => message.answer(all.get(&message.number).copied()),
         _ => {}
     }
-    // SAFETY: it has just been received, and gives back what is still in it.
-    unsafe { mach_msg_destroy(message) };
+}
+
+/// Makes this process put things in the memory of the others, before those run programs: `fill`
+/// does it, and tells whether it could.
+pub fn fill_others(mut fill: impl FnMut(Right) -> bool + Send + 'static) {
+    let Some(port) = new_port() else { return };
+    // In the tests there is nobody to tell.
+    keep(SUPERVISOR, port, [0; 2]);
+    listen(port, move |message| {
+        if message.what == FILL
+            && let Some(process) = message.take_right()
+        {
+            let done = fill(process);
+            drop_right(process);
+            message.answer(done.then_some((port, [0; 2])));
+        }
+    });
+}
+
+/// Asks for that, for this process.
+pub fn be_filled() -> bool {
+    let Some((supervisor, _)) = ask(SUPERVISOR) else {
+        return false;
+    };
+    let mut message = Message {
+        bits: COPY | WITH_RIGHT,
+        to: supervisor,
+        what: FILL,
+        count: 1,
+        right: own(),
+        kind: COPY << 16,
+        ..Message::default()
+    };
+    let answer = message.send_and_wait();
+    drop_right(supervisor);
+    answer.is_some_and(|(right, _)| {
+        drop_right(right);
+        true
+    })
 }
 
 /// Where to leave and ask for rights. Nothing if nobody [serves](serve).
@@ -214,32 +270,40 @@ pub fn keep(number: u64, right: Right, value: [u64; 2]) -> bool {
 
 /// A right that somebody has left, with its numbers. It is of whoever asks.
 pub fn ask(number: u64) -> Option<(Right, [u64; 2])> {
-    /// Where the answers come.
-    static REPLIES: Mutex<Option<Right>> = Mutex::new(None);
-    let mut replies = REPLIES.lock().unwrap_or_else(PoisonError::into_inner);
-    let from = match *replies {
-        Some(port) => port,
-        None => *replies.insert(new_port()?),
-    };
     let mut message = Message {
-        bits: COPY | MAKE_ONCE << 8,
-        size: SIZE,
+        bits: COPY,
         to: top()?,
-        from,
         what: ASK,
         number,
         ..Message::default()
     };
-    let (options, room) = (TO_SEND | TO_RECEIVE, size_of::<Message>() as u32);
-    // SAFETY: the message is right, and there is room for the answer. If the other end goes away,
-    // macOS sends another one instead.
-    if unsafe { mach_msg(&mut message, options, SIZE, room, from, 0, 0) } != 0 {
-        return None;
+    message.send_and_wait()
+}
+
+impl Message {
+    /// Sends it, and waits for the right of its answer.
+    fn send_and_wait(&mut self) -> Option<(Right, [u64; 2])> {
+        /// Where the answers come.
+        static REPLIES: Mutex<Option<Right>> = Mutex::new(None);
+        let mut replies = REPLIES.lock().unwrap_or_else(PoisonError::into_inner);
+        let from = match *replies {
+            Some(port) => port,
+            None => *replies.insert(new_port()?),
+        };
+        self.bits |= MAKE_ONCE << 8;
+        (self.from, self.size) = (from, SIZE);
+        let number = self.number;
+        let (options, room) = (TO_SEND | TO_RECEIVE, size_of::<Self>() as u32);
+        // SAFETY: the message is right, and there is room for the answer. If the other end goes
+        // away, macOS sends another one instead.
+        if unsafe { mach_msg(self, options, SIZE, room, from, 0, 0) } != 0 {
+            return None;
+        }
+        if self.what != ANSWER || self.number != number {
+            return None;
+        }
+        Some((self.take_right()?, self.value))
     }
-    if message.what != ANSWER || message.number != number {
-        return None;
-    }
-    Some((message.take_right()?, message.value))
 }
 
 #[cfg(test)]
@@ -256,9 +320,11 @@ mod tests {
         assert_eq!((right, value), (own(), [1, 2]));
         assert!(keep(PROCESSES, own(), [3, 4]));
         assert_eq!(ask(PROCESSES).unwrap().1, [3, 4]);
-        // Memory stays as it was given first.
-        assert!(keep(1, own(), [1, 1]) && keep(1, own(), [2, 2]));
-        assert_eq!(ask(1).unwrap().1, [1, 1]);
         assert!(ask(2).is_none());
+        // Nobody else can take the place of the supervisor.
+        assert!(!be_filled());
+        fill_others(|process| process == own());
+        assert!(be_filled());
+        assert!(keep(SUPERVISOR, own(), [0; 2]) && be_filled());
     }
 }

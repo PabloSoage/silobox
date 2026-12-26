@@ -5,15 +5,16 @@ use std::ffi::c_void;
 use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use super::{EVENTS, READY, SIZE, begin, shared};
 use crate::data::STORE_SIZE;
-use crate::ports::{self, Right};
 use crate::wire::{self, HANDLE};
+use crate::{memory, ports};
 
 /// Where the state is. macOS puts nothing of its own from there up to what `malloc` uses for what
 /// is small.
@@ -40,28 +41,6 @@ fn ground() -> &'static Ground {
 unsafe extern "C" {
     fn __ulock_wait2(kind: u32, at: *const c_void, value: u64, time: u64, value2: u64) -> i32;
     fn __ulock_wake(kind: u32, at: *const c_void, value: u64) -> i32;
-    fn mach_make_memory_entry_64(
-        task: Right,
-        size: *mut u64,
-        at: u64,
-        rights: i32,
-        entry: *mut Right,
-        parent: Right,
-    ) -> i32;
-    #[allow(clippy::too_many_arguments, reason = "it is of macOS")]
-    fn mach_vm_map(
-        task: Right,
-        at: *mut u64,
-        size: u64,
-        mask: u64,
-        flags: i32,
-        entry: Right,
-        offset: u64,
-        copy: i32,
-        rights: i32,
-        most: i32,
-        inherit: u32,
-    ) -> i32;
 }
 
 /// `UL_COMPARE_AND_WAIT_SHARED`, and not to touch `errno`.
@@ -165,61 +144,27 @@ pub fn stops(slot: usize) -> &'static AtomicBool {
     &ground().stops[slot]
 }
 
-/// Lets the other processes have some memory of this one, at the same addresses.
-fn offer(at: usize, size: usize, rights: i32) -> Result<(), String> {
-    /// `MAP_MEM_VM_SHARE`: whatever it is made of.
-    const ALL_OF_IT: i32 = 0x40_0000;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let size = size.next_multiple_of(crate::memory::PAGE as usize) as u64;
-    let (mut found, mut entry) = (size, 0);
-    // SAFETY: the memory is there, and there is room for what it tells.
-    let result = unsafe {
-        let me = ports::own();
-        mach_make_memory_entry_64(me, &mut found, at as u64, rights | ALL_OF_IT, &mut entry, 0)
-    };
-    if result != 0 || found < size {
-        return Err(format!("macOS does not share the memory: {result}"));
-    }
-    // In the tests there is nobody to give it to.
-    let number = NEXT.fetch_add(1, Ordering::Relaxed);
-    ports::keep(number, entry, [at as u64, size | rights as u64]);
-    ports::drop_right(entry);
-    Ok(())
+/// The memory that all the processes have, at the same addresses.
+static OF_ALL: Mutex<Vec<Range<u64>>> = Mutex::new(Vec::new());
+
+fn of_all() -> MutexGuard<'static, Vec<Range<u64>>> {
+    OF_ALL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Lets the other processes have some memory of this one.
+fn offer(at: usize, size: usize) {
+    let size = size.next_multiple_of(memory::PAGE as usize);
+    // With the lock, it is not for the state.
+    super::privately(|| of_all().push(at as u64..(at + size) as u64));
 }
 
 /// Puts in this process what the first one has offered, before running programs.
 pub fn join(port: HANDLE) -> Result<(), String> {
-    /// `VM_FLAGS_FIXED` and `VM_FLAGS_OVERWRITE`
-    const HERE: i32 = 0x4000;
-    /// `VM_INHERIT_NONE`
-    const FOR_NOBODY: u32 = 2;
     PORT[1].store(port as i32, Ordering::Relaxed);
     leave_files();
-    for number in 0.. {
-        let Some((entry, [at, size])) = ports::ask(number) else {
-            if number == 0 {
-                return Err("the memory of the container is not there".into());
-            }
-            break;
-        };
-        let (rights, mut to) = ((size & 7) as i32, at);
-        let size = size & !7;
-        // SAFETY: nobody has those addresses here, as nobody had them there.
-        let result = unsafe {
-            let me = ports::own();
-            let same = 0;
-            mach_vm_map(
-                me, &mut to, size, 0, HERE, entry, 0, same, rights, rights, FOR_NOBODY,
-            )
-        };
-        ports::drop_right(entry);
-        if result != 0 {
-            return Err(format!(
-                "the memory of the container cannot be mapped: {result}"
-            ));
-        }
+    if !ports::be_filled() {
+        return Err("the memory of the container is not there".into());
     }
-    // For the others to be able to put things in it.
     READY.store(true, Ordering::Release);
     Ok(())
 }
@@ -256,7 +201,7 @@ pub fn add_section((section, size): (usize, usize)) -> Result<&'static [u8], Str
         if there == libc::MAP_FAILED {
             return Err(failed());
         }
-        offer(at, size, rights)?;
+        offer(at, size);
         Ok(std::slice::from_raw_parts(at as *const u8, size))
     }
 }
@@ -309,7 +254,8 @@ fn share(at: usize, size: usize) -> Result<(), String> {
     if there == libc::MAP_FAILED {
         return Err(failed());
     }
-    offer(at, size, rights)
+    offer(at, size);
+    Ok(())
 }
 
 /// Makes the state of a new container, in the first of its processes.
@@ -333,5 +279,9 @@ pub fn start(handles: &Handles) -> Result<(), String> {
             next_layer: FIRST_LAYER,
         });
     }
+    ports::fill_others(|process| {
+        let mut all = of_all().clone().into_iter();
+        all.all(|range| memory::view_in(process, range.start, &range, false).is_ok())
+    });
     Ok(())
 }

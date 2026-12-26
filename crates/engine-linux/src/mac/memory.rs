@@ -230,7 +230,7 @@ fn view(from: u64, to: &Range<u64>, copy: bool) -> Result<(), Errno> {
 }
 
 /// The same, in the memory of a process.
-fn view_in(process: Right, from: u64, to: &Range<u64>, copy: bool) -> Result<(), Errno> {
+pub fn view_in(process: Right, from: u64, to: &Range<u64>, copy: bool) -> Result<(), Errno> {
     /// `VM_FLAGS_FIXED`, over what there is: `VM_FLAGS_OVERWRITE`.
     const HERE: i32 = 0x4000;
     /// For the children, the same pages or a copy: `VM_INHERIT_SHARE` and `VM_INHERIT_COPY`.
