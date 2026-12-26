@@ -14,12 +14,12 @@ use std::sync::{Once, OnceLock};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, WriteProcessMemory};
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_DECOMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
-    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
-    MapViewOfFile3, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
-    PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, UnmapViewOfFile2, VirtualAlloc,
-    VirtualAlloc2, VirtualAllocEx, VirtualFree, VirtualFreeEx, VirtualProtectEx, VirtualQuery,
-    VirtualQueryEx, VirtualUnlock,
+    MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    PAGE_WRITECOPY, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualAllocEx, VirtualFree,
+    VirtualFreeEx, VirtualProtectEx, VirtualQuery, VirtualQueryEx, VirtualUnlock,
 };
 use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -277,6 +277,33 @@ pub fn reserve() -> Result<bool, String> {
     }
 }
 
+/// Windows only gives addresses in pieces of this size.
+const STEP: u64 = 64 << 10;
+
+/// Takes what is free of a range in another process, and returns it.
+fn take_free(process: HANDLE, range: &Range<u64>) -> Vec<Range<u64>> {
+    if take(process, range) {
+        return vec![range.clone()];
+    }
+    let mut out = Vec::new();
+    let mut at = range.start;
+    while at < range.end {
+        let mut found = MEMORY_BASIC_INFORMATION::default();
+        let size = size_of_val(&found);
+        // SAFETY: the structure has the size it says.
+        if unsafe { VirtualQueryEx(process, at as *const c_void, &mut found, size) } == 0 {
+            break;
+        }
+        let end = (at + found.RegionSize as u64).min(range.end);
+        let part = at.next_multiple_of(STEP)..end / STEP * STEP;
+        if found.State == MEM_FREE && !part.is_empty() && take(process, &part) {
+            out.push(part);
+        }
+        at = end;
+    }
+    out
+}
+
 fn take(process: HANDLE, range: &Range<u64>) -> bool {
     // SAFETY: only takes addresses that nobody has, or fails.
     !unsafe {
@@ -314,8 +341,6 @@ pub fn reserve_early(process: HANDLE, cards: bool) -> bool {
 
 /// Something to do for a child to have the same memory.
 pub enum Part {
-    /// Addresses to reserve.
-    Place(Range<u64>),
     /// How a piece of the addresses has to be.
     Piece(Range<u64>, Kind),
     /// Memory to copy.
@@ -393,7 +418,7 @@ impl Snapshot {
             size += match part {
                 // The child does not have those files yet.
                 Part::Piece(_, Kind::View(v)) if v.offset >= FILES => return Err(parts),
-                Part::Piece(..) | Part::Place(_) => 0,
+                Part::Piece(..) => 0,
                 Part::Private {
                     range,
                     rights: Rights::NONE,
@@ -439,7 +464,7 @@ impl Snapshot {
                 Part::Private { range, rights, .. } if *rights != Rights::NONE => {
                     commit(range, Rights::WRITE)?;
                 }
-                Part::Piece(..) | Part::Place(_) => part.copy(me)?,
+                Part::Piece(..) => part.copy(me)?,
                 Part::View { changed, own, .. } => {
                     for range in changed {
                         set_rights(range, Rights::WRITE, *own)?;
@@ -492,14 +517,13 @@ impl Part {
             Self::Private { rights, .. } if *rights == Rights::NONE => Vec::new(),
             Self::Private { used, .. } => used.clone(),
             Self::View { changed, .. } => changed.clone(),
-            Self::Piece(..) | Self::Place(_) => Vec::new(),
+            Self::Piece(..) => Vec::new(),
         }
     }
 
     /// Makes it at the same address of another process, where there is nothing.
     pub fn copy(&self, process: HANDLE) -> Result<(), Errno> {
         match self {
-            Self::Place(range) => windows(take(process, range)),
             Self::Piece(range, kind) => {
                 // It fails if the hole has just this size, and then there is no need.
                 let _ = split(process, range);
@@ -863,8 +887,6 @@ impl Memory {
     /// Takes these addresses, if they are not of the program yet and Windows has nothing there.
     /// If it is not possible, whoever asks for them will know when it uses them.
     pub fn reach(&mut self, range: &Range<u64>) {
-        /// Windows only gives addresses in pieces of this size.
-        const STEP: u64 = 64 << 10;
         let inside = |all: &Range<u64>| all.start <= range.start && range.end <= all.end;
         if range.is_empty() || ![BETWEEN, ABOVE].iter().any(inside) {
             return;
@@ -1033,11 +1055,62 @@ impl Memory {
         self.watched.contains(&(address & !(PAGE - 1)))
     }
 
+    /// How it will be for a child, in a process that has nothing yet: takes there the addresses
+    /// besides the ones that all have. Windows may have put something of its own among them, and
+    /// then the child does not have those, as if they had never been given. That is only possible
+    /// if they were reserved and no more, as Wine does with all that is free.
+    pub fn for_child(&self, process: HANDLE) -> Result<Self, Errno> {
+        let mut new = self.clone();
+        new.more.clear();
+        for range in &self.more {
+            let taken = take_free(process, range);
+            let mut at = range.start;
+            for part in taken.iter().chain([&(range.end..range.end)]) {
+                new.lose(&(at..part.start))?;
+                at = part.end;
+            }
+            new.more.extend(taken);
+        }
+        Ok(new)
+    }
+
+    /// Forgets addresses that are not in the process.
+    fn lose(&mut self, range: &Range<u64>) -> Result<(), Errno> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let is_used = self
+            .overlapping(range)
+            .any(|(_, region)| region.rights != Rights::NONE);
+        if is_used {
+            return Err(Errno::NOMEM);
+        }
+        for (piece, kind) in self.pieces_in(range) {
+            let part = piece.start.max(range.start)..piece.end.min(range.end);
+            if matches!(kind, Kind::View(_)) || matches!(kind, Kind::Private) && has_memory(&part) {
+                return Err(Errno::NOMEM);
+            }
+            self.pieces.remove(&piece.start);
+            for side in [piece.start..part.start, part.end..piece.end] {
+                if !side.is_empty() {
+                    self.pieces.insert(side.start, (side.end, kind.clone()));
+                }
+            }
+        }
+        self.cut(range);
+        Ok(())
+    }
+
+    /// Whether it has addresses that a new process of Windows does not have ready.
+    pub fn has_more(&self) -> bool {
+        !self.more.is_empty()
+    }
+
     /// What a child needs. What is under `stack`, where the program is in its stack, does not
     /// matter, and is most of it.
     pub fn parts(&self, stack: u64) -> Vec<Part> {
         let used = stack.saturating_sub(128) & !(PAGE - 1);
-        let mut parts: Vec<_> = self.more.iter().cloned().map(Part::Place).collect();
+        let mut parts = Vec::new();
         for (&start, (end, kind)) in &self.pieces {
             let range = start..*end;
             let private = matches!(kind, Kind::Private);
@@ -1109,7 +1182,7 @@ impl Memory {
                         add_written(&range, changed);
                     }
                 }
-                Part::Piece(..) | Part::Place(_) => {}
+                Part::Piece(..) => {}
             }
         }
         parts

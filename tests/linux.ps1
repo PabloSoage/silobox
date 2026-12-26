@@ -386,6 +386,16 @@ print(seen > 25, good)
     Test 'events' '^create start die start die commit$' "$events"
     sb rm test-attach | Out-Null
     sb rmi test-changed | Out-Null
+    # Programs of Windows of 32 bits, in the Wine of an image. It has libraries of Windows inside.
+    New-Item -ItemType Directory "$folder\wine" | Out-Null
+    Set-Content "$folder\wine\Dockerfile" @(
+        'FROM alpine:edge'
+        'RUN apk add -q --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community wine')
+    $log = sb build -q -t test-wine "$folder\wine"
+    $wine = 'wine cmd /c echo 64; wine C:\\windows\\syswow64\\cmd.exe /c echo 32'
+    Test 'wine' '\b64\s+32\b' (& $program run --rm -e WINEDEBUG=-all test-wine sh -c $wine 2>$null)
+    if ($failed) { $log }
+    sb rmi test-wine | Out-Null
     Set-Content "$folder\compose.yaml" @(
         'name: silobox-test'
         'services:'

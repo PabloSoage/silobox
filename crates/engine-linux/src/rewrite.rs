@@ -30,7 +30,7 @@ const AROUND: usize = 4;
 /// How many to look at before a call that is in no function that is known.
 const LOOK: usize = 12;
 /// To be changed each time that this file makes code in another way.
-const VERSION: u32 = 12;
+const VERSION: u32 = 13;
 /// The most a detour can take: a few instructions, larger when they move, and the way out.
 const DETOUR: usize = 160;
 
@@ -392,7 +392,8 @@ pub fn plan(
     // Reading a whole program is slow, and much of what is mapped to run has nothing to change.
     // `e` is in all texts, but not before these.
     let is_other = |w: &[u8]| w[0] == 0x65 && (w[1] >= 0x80 || w[1] >> 4 == 4);
-    let suspicious = |w: &[u8]| w[0] == 0x0f && w[1] == 0x05 || w[0] == 0x64 || is_other(w);
+    let suspicious =
+        |w: &[u8]| w[0] == 0x0f && matches!(w[1], 0x05 | 0xae) || w[0] == 0x64 || is_other(w);
     parts.retain_mut(|part| {
         *part = part.start.min(code.len())..part.end.min(code.len());
         code[part.clone()].windows(2).any(suspicious)
@@ -530,6 +531,10 @@ impl Reader<'_> {
             return true;
         }
         let is_call = i.code() == Code::Syscall;
+        // Nor are there others like these.
+        if moves_pointer(i) {
+            return true;
+        }
         if !is_call {
             let far = i.memory_displacement64().cast_signed();
             let is_near = (-0x10_0000..0x2000).contains(&far);
@@ -730,6 +735,12 @@ fn loads_pointer(i: &Instruction) -> bool {
         && i.len() == 9
 }
 
+/// Whether it asks the processor itself for the address of the thread, or changes it: Wine does it
+/// each time that it goes from the code of Windows to its own, if the program is of 32 bits.
+fn moves_pointer(i: &Instruction) -> bool {
+    matches!(i.code(), Code::Rdfsbase_r64 | Code::Wrfsbase_r64)
+}
+
 /// Whether it only looks at `fs:0x28`, the number with which compilers of C watch over the stack.
 fn loads_canary(i: &Instruction) -> bool {
     i.memory_base() == Register::None
@@ -843,6 +854,9 @@ fn direct(i: &Instruction) -> Option<Vec<u8>> {
 /// stacks with less than that.
 fn uses_thread(i: &Instruction) -> bool {
     let is_wide = |r: Register| r == Register::None || r.is_gpr64();
+    if moves_pointer(i) {
+        return true;
+    }
     (i.segment_prefix() == Register::FS && !loads_pointer(i) && !loads_canary(i) || is_other(i))
         && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)
         && i.flow_control() == FlowControl::Next
@@ -1032,6 +1046,9 @@ impl Site {
         let mut out = moved(&self.before, start)?;
         if self.call.code() == Code::Syscall {
             thread::write_call(&mut out);
+        } else if moves_pointer(&self.call) {
+            let changes = self.call.code() == Code::Wrfsbase_r64;
+            thread::write_pointer(&mut out, self.call.op0_register().number() as u8, changes);
         } else {
             out.extend(without_segment(&self.call, start + out.len() as u64)?);
         }
@@ -1046,6 +1063,27 @@ impl Site {
 fn distance(from: u64, to: u64) -> Option<[u8; 4]> {
     let distance = i32::try_from(to.wrapping_sub(from).cast_signed()).ok()?;
     Some(distance.to_le_bytes())
+}
+
+/// The instruction at an address, of 32 bits or of 64.
+///
+/// # Safety
+/// There has to be one there.
+pub unsafe fn instruction_at(at: u64, is_narrow: bool) -> Instruction {
+    const LONGEST: usize = 15;
+    let bits = if is_narrow { 32 } else { 64 };
+    let read = |size: usize| {
+        // SAFETY: the instruction has at least one byte in its page, and the rest of that page is
+        // there too. It is only read further if it does not end in it.
+        let code = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
+        Decoder::with_ip(bits, code, at, DecoderOptions::NONE).decode()
+    };
+    let here = read(LONGEST.min(4096 - (at % 4096) as usize));
+    if here.is_invalid() {
+        read(LONGEST)
+    } else {
+        here
+    }
 }
 
 /// Whether the instruction at an address uses the register of the thread, `fs`.
@@ -1242,6 +1280,26 @@ mod tests {
         assert_eq!(list[2].memory_displacement64(), -8_i64 as u64);
         assert_eq!(list[2].op0_register(), Register::RCX);
         assert_eq!(list[4].near_branch64(), BASE + 9);
+    }
+
+    #[test]
+    fn the_engine_knows_when_the_thread_pointer_changes() {
+        // wrfsbase r9; ret
+        let mut code = [0xf3, 0x49, 0x0f, 0xae, 0xd1, 0xc3];
+        let plan = plan(&code, BASE, None, Vec::new).unwrap();
+        let out = plan.apply(&mut code, 0x5000).unwrap();
+        assert_eq!((code[0], code[5]), (0xe9, 0xc3));
+        let list: Vec<_> = Decoder::with_ip(64, &out, 0x5000, DecoderOptions::NONE)
+            .iter()
+            .collect();
+        assert_eq!(list.len(), 7);
+        for i in &list[2..4] {
+            assert_eq!(i.op0_kind(), OpKind::Memory);
+            assert_eq!(i.op1_register(), Register::R9);
+        }
+        assert_eq!(list[5].code(), Code::Wrfsbase_r64);
+        assert_eq!(list[5].op0_register(), Register::R9);
+        assert_eq!(list[6].near_branch64(), BASE + 5);
     }
 
     #[test]

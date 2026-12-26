@@ -1328,7 +1328,10 @@ impl Call<'_> {
         }
         if let Some(pages) = contents.pages()
             && size
-                >= if rights.0 & 2 == 0 {
+                >= if pages.mapped.get() {
+                    // Somebody writes there: until the program changes a page, it has to see it.
+                    0
+                } else if rights.0 & 2 == 0 {
                     MAP_FROM
                 } else {
                     COPY_UP_TO

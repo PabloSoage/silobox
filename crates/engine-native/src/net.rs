@@ -5,7 +5,7 @@
 //! what comes to its published ports to the container. Nobody has to be root for any of it, and
 //! nothing changes in the network of the computer.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -317,6 +317,7 @@ fn start_pasta(
 ) -> Result<OwnedFd, String> {
     let note = folder.join("pasta.pid");
     let _ = fs::remove_file(&note);
+    let is_root = silobox_host::is_root();
     let mut pasta = Command::new("pasta");
     pasta
         .args(["--quiet", "--ipv4-only", "--ns-ifname", "eth0"])
@@ -327,12 +328,11 @@ fn start_pasta(
         // Nothing of the container is seen in the ports of this computer unless it is asked for.
         .args(["-T", "none", "-U", "none"])
         .arg("--pid")
-        .arg(&note)
+        .arg(if is_root { Path::new(LENT_NOTE) } else { &note })
         .stdin(Stdio::null())
         .current_dir("/");
-    let door = folder.join("net");
-    if silobox_host::is_root() {
-        lend_network(&mut pasta, network, &door)?;
+    if is_root {
+        lend_network(&mut pasta, network, folder)?;
     } else {
         pasta.args(["--netns", network]);
     }
@@ -367,28 +367,35 @@ fn start_pasta(
     sys::open_process(number).map_err(|e| format!("pasta has ended: {e}"))
 }
 
+/// Where the `pasta` of root has the folder of the container: distributions with AppArmor only let it
+/// have files there, or in the home of the user, or in `/run/user`.
+const LENT: &CStr = c"/tmp";
+const LENT_NOTE: &str = "/tmp/pasta.pid";
+const LENT_DOOR: &CStr = c"/tmp/net";
+
 /// Lets the `pasta` of root into a network. It leaves most of its rights before it looks for it, and
 /// then it cannot see what is of another process, but it can open a file. So the network is
-/// put at `door`, where only this `pasta` sees it. The file has to stay: it ends without it.
-fn lend_network(pasta: &mut Command, network: &str, door: &Path) -> Result<(), String> {
+/// put in one of the folder, where only this `pasta` sees it. The file has to stay: it ends without
+/// it.
+fn lend_network(pasta: &mut Command, network: &str, folder: &Path) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
-    let bad = |e: io::Error| format!("the network of the container: {}: {e}", door.display());
-    File::create(door).map_err(bad)?;
+    let bad = |e: io::Error| format!("the network of the container: {}: {e}", folder.display());
+    File::create(folder.join("net")).map_err(bad)?;
     let text = |bytes: &[u8]| CString::new(bytes).map_err(|e| bad(e.into()));
-    let (from, to) = (
-        text(network.as_bytes())?,
-        text(door.as_os_str().as_bytes())?,
-    );
+    let network = text(network.as_bytes())?;
+    let folder = text(folder.as_os_str().as_bytes())?;
     // Not as `nobody`, who could not open it.
-    pasta.args(["--runas", "0:0", "--netns"]).arg(door);
+    pasta.args(["--runas", "0:0", "--netns"]);
+    pasta.arg(std::ffi::OsStr::from_bytes(LENT_DOOR.to_bytes()));
     // SAFETY: only makes calls that are good between `fork` and `exec`, with texts made before.
     unsafe {
         pasta.pre_exec(move || {
             sys::unshare(libc::CLONE_NEWNS)?;
             let private = libc::MS_REC | libc::MS_PRIVATE;
             sys::mount(None, c"/", None, private, None)?;
-            sys::mount(Some(&from), &to, None, libc::MS_BIND, None)
+            sys::mount(Some(&folder), LENT, None, libc::MS_BIND, None)?;
+            sys::mount(Some(&network), LENT_DOOR, None, libc::MS_BIND, None)
         });
     }
     Ok(())

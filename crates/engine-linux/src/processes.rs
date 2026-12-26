@@ -559,13 +559,25 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
         Ok(())
     })?;
     let slot = take_worker()?;
-    let process = kernel(|k| k.slots[slot].process);
-    let (parts, others) = kernel(|k| {
+    let (process, has_more) = kernel(|k| {
+        let process = k.slots[slot].process;
+        (process, me(k, |p| p.memory.has_more()))
+    });
+    // It may ask for memory, so not when the others are stopped.
+    let to = has_more.then(|| open(slot, process)).transpose()?;
+    let (parts, memory, others) = kernel(|k| {
         me(k, |p| {
             let others = stop_others(p);
-            let parts = p.memory.parts(block.registers.rsp);
+            let memory = match to {
+                Some(to) => p.memory.for_child(to),
+                None => Ok(p.memory.clone()),
+            };
+            let parts = match &memory {
+                Ok(memory) => memory.parts(block.registers.rsp),
+                Err(_) => Vec::new(),
+            };
             // The quick way: the child puts everything in its place while this one goes on.
-            (Snapshot::new(parts).map(Box::new), others)
+            (Snapshot::new(parts).map(Box::new), memory, others)
         })
     });
     let (parts, snapshot) = match parts {
@@ -582,8 +594,12 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     let_go(&others);
     // They count who has the pages of the files.
     kernel(|_| drop(parts));
+    let (copied, memory) = match memory {
+        Ok(memory) => (copied, Some(memory)),
+        Err(error) => (Err(error), None),
+    };
     if let Err(error) = copied {
-        kernel(|_| drop(snapshot));
+        kernel(|_| drop((snapshot, memory)));
         // What it has got is of no use. Another will take its place.
         if let Ok(handle) = open(slot, process) {
             // SAFETY: one of ours, that was waiting.
@@ -604,7 +620,7 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     let child = kernel(|k| {
         let child = k.number();
         let new = me(k, |p| Process {
-            memory: p.memory.clone(),
+            memory: memory.unwrap_or_else(|| p.memory.clone()),
             files: p.files.fork(),
             signals: p.signals.fork(),
             user: p.user.child(),

@@ -9,6 +9,7 @@ use std::mem::offset_of;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 
+use iced_x86::{Code, OpKind, Register};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT,
     EXCEPTION_DATATYPE_MISALIGNMENT, EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_INT_DIVIDE_BY_ZERO,
@@ -26,7 +27,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_SUSPEND_RESUME, TlsAlloc, TlsFree, TlsGetValue, TlsSetValue,
 };
 
-use crate::signals::{Info, RIP, RSP, State};
+use crate::signals::{DATA, Info, NARROW_CODE, RIP, RSP, State, WIDE_CODE};
 use crate::{calls, memory, processes, rewrite, shared};
 
 /// What a thread is doing, for the code in this file and for the system calls.
@@ -51,13 +52,22 @@ pub struct Block {
     r11: u64,
     /// What `iretq` takes: the address, the flags and the stack, with the segments between them.
     exact: [u64; 5],
-    /// Where the program was when the supervisor stopped it.
+    /// The addresses that `set_thread_area` gave to the segments of this thread, for `fs` in code
+    /// of 32 bits.
+    segments: [u64; SEGMENTS.end - SEGMENTS.start],
+    /// Where the program was when the supervisor stopped it, with [`NARROW`].
     stopped: [u64; 2],
     /// If it was for an [exception](rescue), what it was: one, its code, its kind and its address.
     wrong: [u64; 4],
     /// What an exception found, for [`after_exception`].
     found: Option<(State, Option<Info>)>,
 }
+
+/// The places of the table of the processor that Linux has for the segments of each thread.
+const SEGMENTS: std::ops::Range<usize> = 12..15;
+
+/// What tells, in an address, that it is of code of 32 bits.
+const NARROW: u64 = 1 << 63;
 
 /// Go back, as after any system call.
 const BACK: u64 = 0;
@@ -121,12 +131,15 @@ impl Block {
             rcx: w[14],
             rsp: w[15],
         };
-        /// The segments of all the programs of 64 bits in Windows.
-        const SEGMENTS: [u64; 2] = [0x33, 0x2b];
+        let code = if state.is_narrow {
+            NARROW_CODE
+        } else {
+            WIDE_CODE
+        };
         // An address that the processor does not take is wrong there, and not here.
         let to = if w[RIP] >> 47 == 0 { w[RIP] } else { 0 };
         self.r11 = w[3];
-        self.exact = [to, SEGMENTS[0], w[17], w[RSP], SEGMENTS[1]];
+        self.exact = [to, code.into(), w[17], w[RSP], DATA.into()];
         self.way = EXACT;
         if !state.vectors.is_empty() {
             let size = state.vectors.len().min(self.vectors.len());
@@ -149,6 +162,7 @@ impl Block {
                 r.rdx, r.rax, r.rcx, r.rsp, r.rcx, 0x202,
             ],
             vectors: Vec::new(),
+            is_narrow: false,
         }
     }
 
@@ -361,6 +375,40 @@ pub fn write_call(out: &mut Vec<u8>) {
     // jmp [r11 + ENTER]
     out.extend([0x41, 0xff, 0xa3]);
     out.extend((ENTER as u32).to_le_bytes());
+}
+
+/// Writes, at the end of `out`, what does the work of `wrfsbase REGISTER`, or of `rdfsbase` if it
+/// does not change it, as [`Block::set_pointer`] and [`Block::pointer`]. The flags, the stack and
+/// the other registers stay.
+pub fn write_pointer(out: &mut Vec<u8>, register: u8, changes: bool) {
+    const LOAD: u8 = 0x8b;
+    const STORE: u8 = 0x89;
+    let slot = |out: &mut Vec<u8>, operation: u8, register: u8, place: u32| {
+        out.extend([0x65, 0x48 | register >> 3 << 2, operation]);
+        out.extend([0x04 | (register & 7) << 3, 0x25]);
+        out.extend(place.to_le_bytes());
+    };
+    if !changes {
+        return slot(out, LOAD, register, pointer_slot());
+    }
+    // `rax`, or `rcx` if that is the one.
+    let free = u8::from(register == 0);
+    slot(out, STORE, free, scratch_slot());
+    slot(
+        out,
+        LOAD,
+        free,
+        SLOTS.get().map_or(place(0), |s| place(s.block)),
+    );
+    // mov [FREE + POINTER], REGISTER
+    out.extend([0x48 | register >> 3 << 2, STORE]);
+    out.push(0x80 | (register & 7) << 3 | free);
+    out.extend((offset_of!(Block, pointer) as u32).to_le_bytes());
+    slot(out, STORE, register, pointer_slot());
+    slot(out, LOAD, free, scratch_slot());
+    // wrfsbase REGISTER
+    out.extend([0xf3, 0x48 | register >> 3, 0x0f, 0xae]);
+    out.push(0xd0 | register & 7);
 }
 
 const REGISTERS: usize = offset_of!(Block, registers);
@@ -720,6 +768,7 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
         way: BACK,
         r11: 0,
         exact: [0; 5],
+        segments: [0; _],
         stopped: [0; 2],
         wrong: [0; 4],
         found: None,
@@ -754,6 +803,20 @@ pub fn slot_numbers() -> [u64; 5] {
     ]
 }
 
+/// Where a thread is, with [`NARROW`] if that is so.
+fn marked(context: &CONTEXT) -> u64 {
+    match context.SegCs == NARROW_CODE {
+        true => context.Rip | NARROW,
+        false => context.Rip,
+    }
+}
+
+/// What follows is of this engine, which is all of 64 bits.
+fn be_wide(context: &mut CONTEXT) {
+    context.SegCs = WIDE_CODE;
+    context.SegSs = DATA;
+}
+
 /// The registers of a thread. Windows wants them at a multiple of 16.
 #[repr(C, align(16))]
 struct Context(CONTEXT);
@@ -779,7 +842,7 @@ pub fn interrupt(process: HANDLE, thread: usize, block: u64, may: impl Fn(u64) -
             let mut stack = 0_u64;
             let from = block + offset_of!(Block, host_stack) as u64;
             let to = block + offset_of!(Block, stopped) as u64;
-            let old = [context.0.Rip, context.0.Rsp];
+            let old = [marked(&context.0), context.0.Rsp];
             let read = ReadProcessMemory(
                 process,
                 from as *const _,
@@ -791,6 +854,7 @@ pub fn interrupt(process: HANDLE, thread: usize, block: u64, may: impl Fn(u64) -
             if read != 0 && memory::write_to(process, to, &bytes).is_ok() {
                 context.0.Rip = stop as *const () as u64;
                 context.0.Rsp = stack - 1024;
+                be_wide(&mut context.0);
                 done = SetThreadContext(handle, &context.0) != 0;
             }
         }
@@ -852,7 +916,7 @@ pub unsafe fn rescue(
             return false;
         };
         let what = [
-            context.0.Rip,
+            marked(&context.0),
             stack,
             1,
             u64::from(record.ExceptionCode as u32),
@@ -868,6 +932,7 @@ pub unsafe fn rescue(
         }
         context.0.Rip = stop as *const () as u64;
         context.0.Rsp = host - 1024;
+        be_wide(&mut context.0);
         SetThreadContext(thread, &context.0) != 0
     }
 }
@@ -1060,16 +1125,24 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
         if current != block.pointer && !runs && unsafe { rewrite::is_with_pointer(context.Rip) } {
             // SAFETY: Windows does not use this register.
             unsafe { asm!("wrfsbase {}", in(reg) block.pointer) };
-            return EXCEPTION_CONTINUE_EXECUTION;
+            return go_on(block, context);
+        }
+        let is_unknown = record.ExceptionInformation[1] == usize::MAX;
+        // SAFETY: as above.
+        if is_unknown && !stopped && unsafe { use_segment(block, context) } {
+            return go_on(block, context);
         }
     }
     let mut state = State {
         words: words(context),
         // SAFETY: it is the context of an exception, with all that Windows puts after it.
         vectors: unsafe { vectors(context) },
+        is_narrow: context.SegCs == NARROW_CODE,
     };
     let info = if stopped {
         [state.words[RIP], state.words[RSP]] = block.stopped;
+        state.is_narrow = state.words[RIP] & NARROW != 0;
+        state.words[RIP] &= !NARROW;
         let at = record.ExceptionAddress as u64;
         if at != stop {
             // It is done again when the program goes on, and so is its exception.
@@ -1103,7 +1176,140 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     context.Rsp = block.host_stack;
     context.Rbx = &raw mut *block as u64;
     context.EFlags = 0x202;
+    be_wide(context);
     EXCEPTION_CONTINUE_EXECUTION
+}
+
+/// Goes on with the program after an exception, with what `context` says.
+fn go_on(block: &mut Block, context: &mut CONTEXT) -> i32 {
+    if context.SegCs == NARROW_CODE {
+        // Windows would go on there as if it was of 64 bits.
+        block.exact = [
+            context.Rip,
+            NARROW_CODE.into(),
+            context.EFlags.into(),
+            context.Rsp,
+            DATA.into(),
+        ];
+        block.r11 = context.R11;
+        context.R11 = &raw mut *block as u64;
+        context.Rip = narrow as *const () as u64;
+        context.EFlags = 0x202;
+        be_wide(context);
+    }
+    EXCEPTION_CONTINUE_EXECUTION
+}
+
+/// Goes to code of 32 bits. All the registers are already as it has to find them, but for `r11`,
+/// which has the block.
+#[unsafe(naked)]
+unsafe extern "C" fn narrow() {
+    naked_asm!(
+        // Those of the block have nothing now.
+        "mov [r11 + {rax}], rax",
+        "mov rax, [r11 + {pointer}]",
+        "wrfsbase rax",
+        "mov rax, [r11 + {rax}]",
+        "lea rsp, [r11 + {exact}]",
+        "mov r11, [r11 + {r11}]",
+        "iretq",
+        rax = const REGISTERS + offset_of!(Registers, rax),
+        pointer = const offset_of!(Block, pointer),
+        exact = const offset_of!(Block, exact),
+        r11 = const offset_of!(Block, r11),
+    )
+}
+
+/// Does what Windows does not let programs do with segments, which is what Wine needs for the
+/// programs of Windows of 32 bits: `set_thread_area`, that is only among the system calls of 32
+/// bits, and to load `fs` with what it gave. Returns whether it was one of those.
+///
+/// # Safety
+/// The thread was running at that place.
+unsafe fn use_segment(block: &mut Block, context: &mut CONTEXT) -> bool {
+    const SET_THREAD_AREA: u32 = 243;
+    let is_narrow = context.SegCs == NARROW_CODE;
+    // SAFETY: there is an instruction, which may be the last in its page.
+    let instruction = unsafe { rewrite::instruction_at(context.Rip, is_narrow) };
+    if !is_narrow
+        && instruction.code() == Code::Int_imm8
+        && instruction.immediate8() == 0x80
+        && context.Rax as u32 == SET_THREAD_AREA
+    {
+        let place = u64::from(context.Rbx as u32) as *mut u32;
+        // SAFETY: as for Linux, the program has to have a structure there. If not, it is wrong in
+        // its own memory, as it would be there.
+        let [entry, address] = unsafe { place.cast::<[u32; 2]>().read_unaligned() };
+        let entry = match entry {
+            u32::MAX => {
+                let free = block.segments.iter().position(|&s| s == 0);
+                free.map(|i| i + SEGMENTS.start)
+            }
+            entry => Some(entry as usize).filter(|e| SEGMENTS.contains(e)),
+        };
+        context.Rax = match entry {
+            Some(entry) => {
+                block.segments[entry - SEGMENTS.start] = address.into();
+                // SAFETY: as above.
+                unsafe { place.write_unaligned(entry as u32) };
+                0
+            }
+            // `ESRCH` or `EINVAL`, that nobody tells apart.
+            None => (-22_i64).cast_unsigned(),
+        };
+        context.Rip += instruction.len() as u64;
+        return true;
+    }
+    let is_load = matches!(
+        instruction.code(),
+        Code::Mov_Sreg_rm16 | Code::Mov_Sreg_r32m16 | Code::Mov_Sreg_r64m16
+    );
+    if !is_load || instruction.op0_register() != Register::FS {
+        return false;
+    }
+    let pointer = block.pointer;
+    let value = |register: Register| match register {
+        Register::FS => Some(pointer),
+        Register::GS => Some(other_pointer()),
+        r if r.is_segment_register() => Some(0),
+        r => general(context, r),
+    };
+    let selector = if instruction.op1_kind() == OpKind::Memory {
+        let place = instruction.virtual_address(1, 0, |register, _, _| value(register));
+        // SAFETY: the processor has read it to know that it was wrong, or else that is what is
+        // wrong, as above.
+        place.map(|p| u64::from(unsafe { (p as *const u16).read_unaligned() }))
+    } else {
+        value(instruction.op1_register())
+    };
+    let Some(selector) = selector.map(|s| s as u16 as usize) else {
+        return false;
+    };
+    // The rest are of the computer, or of the process.
+    if selector & 7 != 3 || !SEGMENTS.contains(&(selector >> 3)) {
+        return false;
+    }
+    let address = block.segments[(selector >> 3) - SEGMENTS.start];
+    block.set_pointer(address);
+    // SAFETY: Windows does not use this register.
+    unsafe { asm!("wrfsbase {}", in(reg) address) };
+    context.Rip += instruction.len() as u64;
+    true
+}
+
+/// What a general register has.
+fn general(c: &CONTEXT, register: Register) -> Option<u64> {
+    let all = [
+        c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12,
+        c.R13, c.R14, c.R15,
+    ];
+    let whole = all.get(register.full_register().number()).copied()?;
+    match register {
+        r if r.is_gpr64() => Some(whole),
+        r if r.is_gpr32() => Some(whole & u64::from(u32::MAX)),
+        r if r.is_gpr16() => Some(whole & 0xffff),
+        _ => None,
+    }
 }
 
 /// Goes on after an exception, in the stack of Windows. `rbx` is the block.

@@ -69,7 +69,15 @@ pub struct State {
     pub words: [u64; 18],
     /// As `xsave` leaves them. Nothing if they do not matter.
     pub vectors: Vec<u8>,
+    /// Whether it is running code of 32 bits, as Wine does for old programs of Windows.
+    pub is_narrow: bool,
 }
+
+/// The segment of the code of 64 bits, and the one of 32. They are the same in Linux as in Windows.
+pub const WIDE_CODE: u16 = 0x33;
+pub const NARROW_CODE: u16 = 0x23;
+/// The one of the stack and of the rest.
+pub const DATA: u16 = 0x2b;
 
 /// Places in [`State::words`].
 pub const RDI: usize = 8;
@@ -562,8 +570,15 @@ impl Signals {
         put(8 + STACK + 8, u64::from(is_on_stack));
         put(8 + STACK + 16, mask.stack.1);
         put(8 + VECTORS, vectors);
-        // The segments of code and of the stack, the same in Linux as in Windows.
-        put(8 + REGISTERS + 18 * 8, 0x2b << 48 | 0x33);
+        // The handler is always of 64 bits.
+        let code = match std::mem::take(&mut state.is_narrow) {
+            true => NARROW_CODE,
+            false => WIDE_CODE,
+        };
+        put(
+            8 + REGISTERS + 18 * 8,
+            u64::from(DATA) << 48 | u64::from(code),
+        );
         put(8 + REGISTERS + 19 * 8, processor.0);
         put(8 + REGISTERS + 20 * 8, processor.1);
         // The address again, as the processor tells it.
@@ -617,6 +632,7 @@ pub fn leave(mask: &mut Mask, memory: &Memory, stack: u64) -> Result<(State, boo
     for (i, word) in state.words.iter_mut().enumerate() {
         *word = get(REGISTERS + i * 8)?;
     }
+    state.is_narrow = get(REGISTERS + 18 * 8)? as u16 == NARROW_CODE;
     // Only the flags that a program can change.
     state.words[17] = state.words[17] & 0xcd5 | 0x202;
     let vectors = get(VECTORS)?;
