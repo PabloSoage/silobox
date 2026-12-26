@@ -349,11 +349,10 @@ fn read_far(word: u32, from: u64) -> Option<Vec<u32>> {
     Some(words)
 }
 
-/// `br` to an address of the program. Functions may be given the register, if it is one of the
-/// first.
+/// `br` to an address of the program. No other register is free: it may be in the middle of a
+/// function. If this one is still used, it only goes to the same place.
 fn jump_to(register: u32) -> Vec<u32> {
-    let through = if register <= 8 { 17 } else { register };
-    vec![set_bit(through, register, CODE_BIT), branch(through)]
+    vec![set_bit(register, register, CODE_BIT), branch(register)]
 }
 
 /// The same for functions, which do not expect anything in x17.

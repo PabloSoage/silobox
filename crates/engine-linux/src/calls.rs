@@ -1245,7 +1245,9 @@ impl Call<'_> {
         } else {
             // Without `MAP_FIXED` it is where the program would like it to be.
             let place = address..end;
-            let good = address.is_multiple_of(PAGE) && self.memory.is_free(&place);
+            let good = address.is_multiple_of(PAGE)
+                && self.memory.suits(address)
+                && self.memory.is_free(&place);
             match flags & FIXED != 0 || good && address != 0 {
                 true => Some(address),
                 false if flags & BELOW_2_GB != 0 => self.memory.find_low(size)?,

@@ -394,6 +394,13 @@ impl Memory {
         self.low
     }
 
+    /// Whether something may go at an address that is only a wish of the program. Go wants one for
+    /// its memory that is below 4 GB sometimes, where everything is slower, and there it finds
+    /// its stacks in another place.
+    pub fn suits(&self, address: u64) -> bool {
+        !self.low || address >= low::END
+    }
+
     /// Where what nobody has given a place to goes, and where files go.
     fn places(&self) -> [Range<u64>; 2] {
         if self.low {

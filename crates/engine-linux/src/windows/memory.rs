@@ -1732,6 +1732,11 @@ impl Memory {
     /// To be told where a program that cannot be moved goes, which has been left for it.
     pub fn be_low(&mut self, _range: &Range<u64>) {}
 
+    /// Whether something may go at an address that is only a wish of the program.
+    pub fn suits(&self, _address: u64) -> bool {
+        true
+    }
+
     /// The same for a child that runs in it.
     pub fn lend(&self) -> Self {
         self.clone()
