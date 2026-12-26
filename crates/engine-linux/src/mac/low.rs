@@ -30,9 +30,10 @@ const DATA_BIT: u32 = 41;
 const CODE_BIT: u32 = 42;
 /// The bit that all the other addresses of the program have.
 const HIGH_BIT: u32 = 44;
-/// Where the memory without a file is, and where the files are.
-pub const HIGH: Range<u64> = 0x1000_0000_0000..0x1400_0000_0000;
-pub const FILES: Range<u64> = 0x1c00_0000_0000..0x2000_0000_0000;
+/// Where the memory without a file is, and where the files are. Not up to where the bits change,
+/// as programs also have the addresses of what is before or after something of theirs.
+pub const HIGH: Range<u64> = 0x1001_0000_0000..0x13ff_0000_0000;
+pub const FILES: Range<u64> = 0x1c01_0000_0000..0x1fff_0000_0000;
 /// How far a jump can go, with some room.
 pub const REACH: u64 = 127 << 20;
 /// The most instructions that a detour has.

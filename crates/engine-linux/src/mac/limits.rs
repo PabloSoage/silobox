@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::shared::{self, kernel};
 use crate::wire::HANDLE;
-use crate::{Program, Usage, host, proc, usage};
+use crate::{Program, Usage, proc, processes, usage};
 
 /// The group of the processes of the container.
 pub static GROUP: AtomicU32 = AtomicU32::new(0);
@@ -97,14 +97,13 @@ fn limit_memory(most: u64) {
         let Some(&(_, largest)) = sizes.iter().max() else {
             continue;
         };
-        let number = kernel(|k| {
+        kernel(|k| {
             let mut all = k.processes.iter();
             let found = all.find(|(_, p)| p.slot == largest && p.ended.is_none());
-            found.map(|(&number, _)| number)
+            if let Some((&number, _)) = found {
+                processes::end_now(k, number);
+            }
         });
-        if let Some(number) = number {
-            host::signal(number, 9);
-        }
     }
 }
 

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::mem::ManuallyDrop;
-use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::ptr::{null, null_mut};
 use std::time::Duration;
@@ -14,6 +14,7 @@ use std::time::Duration;
 use crate::echo;
 use crate::errno::Errno;
 use crate::kernel::Key;
+use crate::near::{self, Kind};
 use crate::net::{HOST, Net, Outside, Passed, Work, count, from_windows, to_windows};
 use crate::pipe::{Address, LARGE, key};
 use crate::shared::{self, kernel};
@@ -28,6 +29,8 @@ struct Connection {
     socket: RawFd,
     packets: bool,
     six: bool,
+    /// Whether it is with other containers.
+    near: bool,
     connecting: bool,
     /// Whether there may be something to read, or room to write: until macOS says that not.
     readable: bool,
@@ -96,6 +99,9 @@ fn load(address: &libc::sockaddr_storage) -> SocketAddr {
             let a = place.cast::<libc::sockaddr_in6>().read();
             let ip = std::net::Ipv6Addr::from(a.sin6_addr.s6_addr);
             SocketAddr::new(ip.into(), u16::from_be(a.sin6_port))
+        } else if i32::from(address.ss_family) == libc::AF_UNIX {
+            near::load(&place.cast::<libc::sockaddr_un>().read())
+                .unwrap_or(SocketAddr::from((HOST, 0)))
         } else {
             let a = place.cast::<libc::sockaddr_in>().read();
             let ip = std::net::Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes());
@@ -136,13 +142,8 @@ fn bind(socket: RawFd, to: SocketAddr, six: bool) -> Result<(), i32> {
 
 /// Starts connecting. Returns whether it is done already.
 fn connect(socket: RawFd, to: SocketAddr, six: bool) -> Result<bool, i32> {
-    if let IpAddr::V4(ip) = to.ip().to_canonical()
-        && ip != HOST
-        && to_windows(ip) != ip
-        && let Some(own) = kernel(|k| k.net.address)
-    {
-        // For the other container to know who it is.
-        bind(socket, SocketAddr::from((own, 0)), six)?;
+    if let Some(whose) = near::of(to.ip()) {
+        return connect_near(socket, whose, to.port()).map(|()| true);
     }
     let (to, size) = store(to, six);
     // SAFETY: the address says its size.
@@ -152,6 +153,25 @@ fn connect(socket: RawFd, to: SocketAddr, six: bool) -> Result<bool, i32> {
     match last() {
         libc::EINPROGRESS => Ok(false),
         other => Err(other),
+    }
+}
+
+/// Connects to another container, which macOS does at once.
+fn connect_near(socket: RawFd, whose: u8, port: u16) -> Result<(), i32> {
+    let number = |e: std::io::Error| e.raw_os_error().unwrap_or(libc::EHOSTUNREACH);
+    let own = kernel(|k| k.net.address).ok_or(libc::EHOSTUNREACH)?;
+    let own = near::of(own.into()).ok_or(libc::EHOSTUNREACH)?;
+    // For the other container to know who it is.
+    let mine = near::bind(socket, own, 0, Kind::Connection).map_err(number)?;
+    let (address, size) = near::store(whose, port, Kind::Stream).map_err(number)?;
+    // SAFETY: the address says its size.
+    let result = unsafe { libc::connect(socket, (&raw const address).cast(), size) };
+    let error = last();
+    near::forget(own, mine, Kind::Connection);
+    match (result, error) {
+        (0, _) => Ok(()),
+        _ if !near::is_there(whose) => Err(libc::EHOSTUNREACH),
+        _ => Err(libc::ECONNREFUSED),
     }
 }
 
@@ -242,8 +262,7 @@ fn open(all: &mut HashMap<u16, RawFd>, port: u16) {
     let (listens, own) = kernel(|k| (k.net.listens(port), k.net.address));
     let Some(own) = own else { return };
     if listens && !all.contains_key(&port) {
-        let at = SocketAddr::from((to_windows(own), port));
-        match publish(at, port) {
+        match publish_near(own, port) {
             Ok(socket) => {
                 all.insert(port, socket);
                 kernel(|k| k.net.open.push(port));
@@ -257,6 +276,9 @@ fn open(all: &mut HashMap<u16, RawFd>, port: u16) {
     } else if !listens && let Some(socket) = all.remove(&port) {
         // SAFETY: the thread that has it ends with this, and does not close it.
         unsafe { libc::close(socket) };
+        if let Some(own) = near::of(own.into()) {
+            near::forget(own, port, Kind::Stream);
+        }
         kernel(|k| k.net.open.retain(|&p| p != port));
     }
 }
@@ -269,12 +291,21 @@ fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: RawFd)
         Work::Near(_) => (true, false),
         Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) => (false, false),
     };
+    let near = match work {
+        Work::Connect(to) => near::of(to.ip()).is_some(),
+        Work::Near(_) => true,
+        _ => false,
+    };
     // SAFETY: takes no pointers.
     let socket = unsafe {
         let socket = match work {
             Work::Accepted(socket) => *socket as RawFd,
             _ => libc::socket(
-                if six { libc::AF_INET6 } else { libc::AF_INET },
+                match (near, six) {
+                    (true, _) => libc::AF_UNIX,
+                    (_, true) => libc::AF_INET6,
+                    _ => libc::AF_INET,
+                },
                 if packets {
                     libc::SOCK_DGRAM
                 } else {
@@ -287,7 +318,9 @@ fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: RawFd)
         libc::fcntl(socket, libc::F_SETFD, libc::FD_CLOEXEC);
         socket
     };
-    if packets {
+    // Those with other containers may be of any kind of socket.
+    let is_named = near || matches!(work, Work::Accepted(_)) && is_unix(socket);
+    if packets || is_named {
         // For the largest ones, that at first it does not take.
         set(socket, libc::SOL_SOCKET, libc::SO_SNDBUF, 1 << 18);
         set(socket, libc::SOL_SOCKET, libc::SO_RCVBUF, 1 << 20);
@@ -309,7 +342,13 @@ fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: RawFd)
             }
             bind(socket, at.unwrap_or(any), six).map(|()| false)
         }
-        Work::Near(at) => bind(socket, *at, false).map(|()| false),
+        Work::Near(at) => near::of(at.ip())
+            .ok_or(libc::EADDRNOTAVAIL)
+            .and_then(|own| {
+                let done = near::bind(socket, own, at.port(), Kind::Packets);
+                done.map_err(|e| e.raw_os_error().unwrap_or(0))
+            })
+            .map(|_| false),
         Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) => Ok(false),
     };
     let connecting = match result {
@@ -339,6 +378,7 @@ fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: RawFd)
             socket,
             packets,
             six,
+            near,
             connecting,
             readable: false,
             writable: !connecting,
@@ -505,7 +545,18 @@ fn send(c: &mut Connection, id: u32) -> bool {
     let part = &c.buffer[*start..];
     // SAFETY: the bytes and the address say their sizes.
     let sent = unsafe {
-        if let Address::Net(to) = to {
+        if let Address::Net(to) = to
+            && c.near
+        {
+            let whose = near::of(to.ip()).unwrap_or_default();
+            // If it is not there, it is lost.
+            let Ok((to, length)) = near::store(whose, to.port(), Kind::Packets) else {
+                c.sending = None;
+                return true;
+            };
+            let to = (&raw const to).cast();
+            libc::sendto(c.socket, part.as_ptr().cast(), part.len(), 0, to, length)
+        } else if let Address::Net(to) = to {
             let (to, length) = store(*to, c.six);
             let to = (&raw const to).cast();
             libc::sendto(c.socket, part.as_ptr().cast(), part.len(), 0, to, length)
@@ -611,11 +662,79 @@ pub fn publish_packets(at: SocketAddr, to: u16) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether a socket is one of those between containers.
+fn is_unix(socket: RawFd) -> bool {
+    // SAFETY: zeros are right for a structure of numbers, and it says how much room there is.
+    unsafe {
+        let mut address: libc::sockaddr_storage = std::mem::zeroed();
+        let mut size = size_of_val(&address) as u32;
+        libc::getsockname(socket, (&raw mut address).cast(), &mut size) == 0
+            && i32::from(address.ss_family) == libc::AF_UNIX
+    }
+}
+
+/// Gives a connection to the container. Returns whether somebody was waiting for it.
+fn give(port: u16, from: SocketAddr, socket: RawFd) -> bool {
+    kernel(|k| {
+        let keys = k.net.accept(port, from, socket as usize)?;
+        k.wake(&keys);
+        Some(())
+    })
+    .is_some()
+}
+
+/// Takes the connections of other containers to a port of this one, in the same way.
+fn publish_near(own: Ipv4Addr, port: u16) -> std::io::Result<RawFd> {
+    const WAITING: i32 = 1024;
+    let own = near::of(own.into()).ok_or(ErrorKind::AddrNotAvailable)?;
+    // SAFETY: takes no pointers.
+    let socket = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if socket < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let ready = near::bind(socket, own, port, Kind::Stream).and_then(|_| {
+        // SAFETY: takes no pointers.
+        match unsafe { libc::listen(socket, WAITING) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    });
+    if let Err(error) = ready {
+        // SAFETY: only this had it.
+        unsafe { libc::close(socket) };
+        return Err(error);
+    }
+    std::thread::spawn(move || {
+        loop {
+            // SAFETY: zeros are right for a structure of numbers, and it says how much room there
+            // is.
+            let (connection, from) = unsafe {
+                let mut from: libc::sockaddr_storage = std::mem::zeroed();
+                let mut size = size_of_val(&from) as u32;
+                let place = (&raw mut from).cast();
+                (libc::accept(socket, place, &mut size), from)
+            };
+            if connection < 0 {
+                match last() {
+                    libc::ECONNABORTED | libc::EINTR => continue,
+                    libc::EMFILE | libc::ENFILE => std::thread::sleep(PAUSE),
+                    _ => return,
+                }
+            } else if !give(port, load(&from), connection) {
+                // SAFETY: nobody else has it.
+                unsafe { libc::close(connection) };
+            }
+        }
+    });
+    Ok(socket)
+}
+
+/// To let others go when there is no room for more.
+const PAUSE: Duration = Duration::from_millis(50);
+
 /// Takes the connections to an address of this computer to a port of the container, until the
 /// socket that it returns is closed.
 pub fn publish(at: SocketAddr, port: u16) -> std::io::Result<RawFd> {
-    /// To let others go when there is no room for more.
-    const PAUSE: Duration = Duration::from_millis(50);
     let listener = ManuallyDrop::new(TcpListener::bind(at)?);
     let socket = listener.as_raw_fd();
     std::thread::spawn(move || {
@@ -635,14 +754,9 @@ pub fn publish(at: SocketAddr, port: u16) -> std::io::Result<RawFd> {
             let Ok(from) = connection.peer_addr() else {
                 continue;
             };
-            let handle = connection.as_raw_fd() as usize;
+            let handle = connection.as_raw_fd();
             let from = seen(from);
-            let taken = kernel(|k| {
-                let keys = k.net.accept(port, from, handle)?;
-                k.wake(&keys);
-                Some(())
-            });
-            if taken.is_some() {
+            if give(port, from, handle) {
                 // The bridge has it from now on.
                 let _ = connection.into_raw_fd();
             }

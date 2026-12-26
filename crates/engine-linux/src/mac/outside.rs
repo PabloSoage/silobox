@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::errno::Errno;
+use crate::near;
+pub use crate::near::{Held, hold as hold_place};
 use crate::net::HOST;
 use crate::wire::Echoed;
 
@@ -42,6 +44,14 @@ fn sum(bytes: &[u8]) -> u16 {
 
 /// Sends an echo and waits for the answer.
 pub fn echo(to: Ipv4Addr, hops: u8, data: &[u8]) -> Result<Echoed, Errno> {
+    if near::of(to.into()).is_some() {
+        // The guard has seen that it is there.
+        return Ok(Echoed {
+            status: 0,
+            from: to.octets(),
+            hops: 64,
+        });
+    }
     static LAST: AtomicU16 = AtomicU16::new(0);
     // Only the ones of this program are told from others by it.
     let mark = [

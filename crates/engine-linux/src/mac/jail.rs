@@ -338,7 +338,14 @@ pub fn lock_programs() -> Result<(), String> {
 /// For the supervisor, which has the network of the container.
 pub fn lock() -> Result<(), String> {
     end_with_guard();
-    enter(&format!("{COMMON}(allow network*)(allow system-socket)"))
+    let address = crate::shared::kernel(|k| k.net.address);
+    if let Some(address) = address {
+        crate::near::clean(address);
+    }
+    let near = address.map(crate::near::rules).unwrap_or_default();
+    enter(&format!(
+        "{COMMON}(allow network*)(allow system-socket){near}"
+    ))
 }
 
 /// Ends all the group when the [guard](crate::guard) does, however it was.

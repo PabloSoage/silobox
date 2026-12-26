@@ -61,6 +61,9 @@ mod low;
 #[cfg_attr(target_os = "macos", path = "mac/memory.rs")]
 mod memory;
 mod more;
+#[cfg(target_os = "macos")]
+#[path = "mac/near.rs"]
+mod near;
 mod net;
 mod notify;
 #[cfg(target_os = "macos")]

@@ -479,6 +479,7 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             user: p.user.child(),
             info: Rc::new(proc::Info {
                 started: proc::ticks(),
+                is_copy: true,
                 ..(*p.info).clone()
             }),
             parent: if flags & SAME_PARENT == 0 {
@@ -911,6 +912,7 @@ fn exec_in(
         arguments,
         environment: environment.to_vec(),
         started: process.info.started,
+        is_copy: false,
     });
     for thread in process.threads.values_mut() {
         thread.name = None;
@@ -1377,6 +1379,18 @@ pub fn signal(k: &mut Kernel, number: u32, thread: Option<u32>, signal: u32) {
     }
     k.raise(number, thread, signal);
     LOOK.set(true);
+}
+
+/// Ends a process at once, whichever it is, as Linux does when there is no memory left. Not for
+/// one of the threads of the program.
+#[cfg(target_os = "macos")]
+pub fn end_now(k: &mut Kernel, number: u32) {
+    let Some(slot) = k.processes.get(&number).map(|p| p.slot) else {
+        return;
+    };
+    if body::end(slot, k.slots[slot].process) {
+        k.end(number, End::Signal(9));
+    }
 }
 
 fn kill(which: i32, number: u64) -> Answer {

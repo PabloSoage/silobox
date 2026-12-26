@@ -1,6 +1,6 @@
 //! What the guard asks Windows about the network.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, UdpSocket};
 
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -13,6 +13,16 @@ use crate::wire::Echoed;
 
 /// Milliseconds to wait for an echo.
 const PATIENCE: u32 = 5000;
+
+/// The place of a container in the network, while it is there.
+pub type Held = UdpSocket;
+
+/// Takes the place of a container in the network, unless there is one with it.
+pub fn hold_place(address: Ipv4Addr) -> Option<Held> {
+    /// Nothing uses it: it was for finding out what services a computer had.
+    const PORT: u16 = 1;
+    UdpSocket::bind((address, PORT)).ok()
+}
 
 /// The servers of names that this computer uses.
 pub fn name_servers() -> Vec<String> {

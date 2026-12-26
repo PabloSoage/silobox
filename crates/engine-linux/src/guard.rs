@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -25,7 +25,7 @@ use crate::disk::{self, SEPARATOR};
 use crate::errno::Errno;
 use crate::jail::{Cell, Jail, Prisoner};
 use crate::net::to_windows;
-use crate::outside::{echo, name_servers};
+use crate::outside::{Held, echo, hold_place, name_servers};
 use crate::pack::{self, codes_of};
 use crate::shared::{self, SLOTS};
 use crate::wire::{self, Command, Echoed, HANDLE, Order, Raw, Reply, Section, Start, Step, Want};
@@ -162,7 +162,7 @@ struct Guard {
     /// The files of code that are being written.
     codes: Mutex<HashMap<usize, PathBuf>>,
     /// Where other containers find this one. While it is held, they know that it is there.
-    place: Option<(Ipv4Addr, Option<UdpSocket>)>,
+    place: Option<(Ipv4Addr, Option<Held>)>,
     /// No program has run yet. Until then the folders that are only to be read can be filled.
     fills: AtomicBool,
 }
@@ -375,13 +375,6 @@ impl Guard {
         let (path, partial) = self.partial(copy)?;
         Ok(std::fs::rename(partial, path)?)
     }
-}
-
-/// Takes the place of a container in the network, unless there is one with it.
-fn hold_place(address: Ipv4Addr) -> Option<UdpSocket> {
-    /// Nothing uses it: it was for finding out what services a computer had.
-    const PORT: u16 = 1;
-    UdpSocket::bind((address, PORT)).ok()
 }
 
 /// The container that this process looks after.
@@ -608,6 +601,8 @@ pub fn run(
     let mut all = handles.all();
     all.extend(setup.sections());
     let cell = Cell::new()?;
+    let place = program.address.map(to_windows);
+    let place = place.map(|a| (a, hold_place(a)));
     let job = limits::job(&program)?;
     let jail = cell.for_programs(job, all.clone(), program.graphics)?;
 
@@ -645,7 +640,7 @@ pub fn run(
         save: program.save.clone(),
         copy: Mutex::default(),
         codes: Mutex::default(),
-        place: program.address.map(to_windows).map(|a| (a, hold_place(a))),
+        place,
         fills: AtomicBool::new(true),
     });
     let sent = wire::send(&mut orders, &start);

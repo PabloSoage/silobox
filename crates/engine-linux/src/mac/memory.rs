@@ -370,6 +370,7 @@ impl Memory {
     pub fn be_low(&mut self, range: &Range<u64>) {
         if range.end <= low::END && self.regions.is_empty() {
             self.low = true;
+            self.heap = low::HIGH.start..low::HIGH.start;
             low::set(true);
         }
     }
@@ -500,7 +501,7 @@ impl Memory {
         all.map(|(&start, region)| {
             let note = if self.stack.contains(&start) {
                 "[stack]"
-            } else if start == HIGH.start && !self.heap.is_empty() {
+            } else if start == self.heap.start && !self.heap.is_empty() {
                 "[heap]"
             } else if region.kind == Contents::Shared {
                 "shared"

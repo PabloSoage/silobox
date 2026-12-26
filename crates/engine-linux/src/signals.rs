@@ -454,7 +454,11 @@ impl Signals {
             self.actions[place] = Action {
                 handler: memory.number(new)?,
                 flags: memory.number(new + 8)?,
-                restorer: memory.number(new + 16)?,
+                // Without `SA_RESTORER` there may be anything.
+                restorer: match memory.number(new + 8)? & 0x0400_0000 {
+                    0 => 0,
+                    _ => memory.number(new + 16)?,
+                },
                 blocked: memory.number(new + 24)?,
             };
             if self.is_ignored(signal as u32) {

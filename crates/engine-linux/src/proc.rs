@@ -92,6 +92,8 @@ pub enum Subject {
 pub struct Info {
     /// Path of the program.
     pub path: String,
+    /// Whether it still is the one of its parent.
+    pub is_copy: bool,
     /// Its arguments.
     pub arguments: Vec<String>,
     /// Its environment.
@@ -724,9 +726,7 @@ impl Kernel {
                         let least = (here >> 10).min(4);
                         let here = ((part as u64) >> 12 << 2).max(least);
                         // A child has the pages of its parent, until one of them changes them.
-                        let above = self.processes.get(&process.parent);
-                        let is_child = above.is_some_and(|p| Rc::ptr_eq(&p.info, &process.info));
-                        let is_shared = note == "shared" || is_child;
+                        let is_shared = note == "shared" || process.info.is_copy;
                         if each {
                             pages(&mut out, size >> 10, here, is_shared);
                         }
