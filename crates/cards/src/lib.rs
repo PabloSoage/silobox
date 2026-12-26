@@ -1,9 +1,12 @@
-//! Hides graphics cards from a program and from the ones it starts.
+//! Lets a program and the ones it starts use the graphics cards in a container, and hides some.
 //!
 //! Windows gives a container all the cards or none: its kernel lists them without looking at who
 //! asks. All the libraries of graphics reach the kernel through a few functions of `win32u.dll`,
 //! so this library, once loaded in a program, takes their place and leaves out the cards that
 //! were not chosen. It does the same with the one that creates processes, to follow the program.
+//!
+//! The kernel does not find a card by the name of its device from a container, which is how the
+//! drivers of Vulkan look for theirs. It does by its number, so this library knows the names.
 //!
 //! It is not a barrier: a program that wants to can do the system calls by itself. It is for
 //! programs that use whatever cards they find.
@@ -58,6 +61,8 @@ const NOT_FOUND: Status = 0xC000_0225_u32 as i32;
 
 /// The most cards there can be.
 const MOST: usize = 16;
+/// The longest name of a device, with its NUL.
+const NAME: usize = 200;
 
 /// What can be seen. silobox writes it in the file, after the mark.
 #[repr(C)]
@@ -69,6 +74,12 @@ struct Visible {
     cards: [[u32; 2]; MOST],
     /// The PCI buses of the ones of NVIDIA.
     buses: [u32; MOST],
+    /// Not zero if nothing is hidden.
+    all: u32,
+    /// How many names there are, of which cards, and the names.
+    named: u32,
+    names_of: [[u32; 2]; MOST],
+    names: [[u16; NAME]; MOST],
 }
 
 #[used]
@@ -77,6 +88,10 @@ static VISIBLE: Visible = Visible {
     counts: [0; 2],
     cards: [[0; 2]; MOST],
     buses: [0; MOST],
+    all: 0,
+    named: 0,
+    names_of: [[0; 2]; MOST],
+    names: [[0; NAME]; MOST],
 };
 
 /// The table, as it is in the file and not as the compiler sees it.
@@ -88,7 +103,7 @@ fn visible() -> &'static Visible {
 
 fn is_hidden(card: [u32; 2]) -> bool {
     let table = visible();
-    !table.cards[..(table.counts[0] as usize).min(MOST)].contains(&card)
+    table.all == 0 && !table.cards[..(table.counts[0] as usize).min(MOST)].contains(&card)
 }
 
 /// Declares the functions that this library takes the place of, with the originals.
@@ -285,9 +300,47 @@ unsafe extern "system" fn own_open_number(structure: *mut u32) -> Status {
 unsafe extern "system" fn own_open_name(structure: *mut u32) -> Status {
     // SAFETY: as above.
     unsafe {
-        let status = original!(open_name(structure));
+        let mut status = original!(open_name(structure));
+        if status < 0
+            && let Some([low, high]) = named(structure.cast::<*const u16>().read_unaligned())
+        {
+            let mut by_number = [low, high, 0];
+            status = original!(open_number(by_number.as_mut_ptr()));
+            if status >= 0 {
+                *structure.add(2) = by_number[2];
+                *structure.add(3) = low;
+                *structure.add(4) = high;
+            }
+        }
         close_hidden(status, structure.add(2))
     }
+}
+
+/// The number of the card whose device has this name.
+///
+/// # Safety
+/// The name ends in NUL, or is nothing.
+unsafe fn named(name: *const u16) -> Option<[u32; 2]> {
+    if name.is_null() {
+        return None;
+    }
+    let small = |c: u16| u8::try_from(c).map_or(c, |c| c.to_ascii_lowercase().into());
+    let table = visible();
+    let count = (table.named as usize).min(MOST);
+    let is = |known: &[u16; NAME]| {
+        for (i, &letter) in known.iter().enumerate() {
+            // SAFETY: the ones before were the same and not NUL, so the name goes on.
+            if small(unsafe { name.add(i).read_unaligned() }) != small(letter) {
+                return false;
+            }
+            if letter == 0 {
+                return true;
+            }
+        }
+        false
+    };
+    let at = table.names[..count].iter().position(is)?;
+    Some(table.names_of[at])
 }
 
 /// A context to draw on a screen, the handle, and the number.
@@ -336,6 +389,9 @@ unsafe extern "system" fn own_escape(structure: *mut u32) -> Status {
             return status;
         }
         let table = visible();
+        if table.all != 0 {
+            return status;
+        }
         let buses = &table.buses[..(table.counts[1] as usize).min(MOST)];
         let numbers = message.add(first).cast::<u32>();
         let mut kept = 0;

@@ -1,11 +1,11 @@
 //! What Windows leaves for others to do in a container with graphics cards. Its programs start
 //! through silobox, which lets them find the libraries of graphics that Server Core does not have
-//! and, when they are not to see all the cards, loads a library of its own in them.
+//! and loads a library of its own in them, that finds the cards and hides the ones not chosen.
 
 use std::fs;
 use std::path::PathBuf;
 
-use silobox_engine_windows::{Cards, Folder, find_cards, start_with};
+use silobox_engine_windows::{Cards, Folder, RegistryValue, find_cards, start_with};
 
 use crate::Failure;
 use crate::container::new_id;
@@ -17,6 +17,8 @@ const LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cards.dll"));
 const MARK: &[u8] = b"silobox: visible";
 /// The most cards that the table can have.
 const MOST: usize = 16;
+/// The longest name of a device that it can have, with its NUL.
+const NAME: usize = 200;
 /// The folder of the container with silobox and the library.
 const FOLDER: &str = r"C:\silobox-cards";
 /// The libraries of the computer that programs and drivers use with the cards. The ones that the
@@ -31,18 +33,17 @@ const SYSTEM: [&str; 5] = [
 /// The command of silobox that starts a program with all this.
 pub const COMMAND: &str = "with-cards";
 
-/// A folder with what the container needs, deleted at the end.
-pub struct Handed(PathBuf);
+/// A folder with what the container needs, deleted at the end, and what goes in its registry.
+pub struct Handed(PathBuf, Vec<RegistryValue>);
 
 impl Handed {
     /// Makes one that lets only the cards with these numbers be seen, or all if there are none.
     pub fn new(home: &Home, numbers: &[u32]) -> Result<Self, Failure> {
-        let handed = Self(home.build(&new_id()));
+        let cards = find_cards(numbers)?;
+        let handed = Self(home.build(&new_id()), cards.registry());
         fs::create_dir(&handed.0)?;
         fs::copy(std::env::current_exe()?, handed.0.join("silobox.exe"))?;
-        if !numbers.is_empty() {
-            fs::write(handed.0.join("cards.dll"), library(&find_cards(numbers)?)?)?;
-        }
+        fs::write(handed.0.join("cards.dll"), library(&cards)?)?;
         let system = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
         let system = PathBuf::from(system).join("System32");
         for name in SYSTEM {
@@ -52,6 +53,11 @@ impl Handed {
             }
         }
         Ok(handed)
+    }
+
+    /// What to add to the registry of the container.
+    pub fn registry(&self) -> Vec<RegistryValue> {
+        self.1.clone()
     }
 
     /// The folder, for the container.
@@ -90,8 +96,7 @@ pub fn run() -> Result<u32, Failure> {
     path.push(format!(";{FOLDER}"));
     // SAFETY: there is only this thread.
     unsafe { std::env::set_var("PATH", path) };
-    let library = library.exists().then_some(library.as_path());
-    Ok(start_with(library, COMMAND)?)
+    Ok(start_with(Some(&library), COMMAND)?)
 }
 
 /// The library, with the table filled in.
@@ -109,9 +114,20 @@ fn library(cards: &Cards) -> Result<Vec<u8>, Failure> {
     table.extend(cards.numbers.iter().flatten());
     table.resize(2 + 2 * MOST, 0);
     table.extend(&cards.buses);
-    for (i, number) in table.into_iter().enumerate() {
-        library[mark + 4 * i..][..4].copy_from_slice(&number.to_le_bytes());
+    table.resize(2 + 3 * MOST, 0);
+    // One that does not fit is not found by its name, as without this library.
+    let names = cards.names.iter().filter(|n| n.0.len() < NAME).take(MOST);
+    let names: Vec<_> = names.collect();
+    table.extend([cards.all.into(), names.len() as u32]);
+    table.extend(names.iter().flat_map(|n| n.1));
+    table.resize(4 + 5 * MOST, 0);
+    let mut bytes: Vec<u8> = table.into_iter().flat_map(u32::to_le_bytes).collect();
+    for (name, _) in names {
+        let end = bytes.len() + 2 * NAME;
+        bytes.extend(name.iter().flat_map(|c| c.to_le_bytes()));
+        bytes.resize(end, 0);
     }
+    library[mark..][..bytes.len()].copy_from_slice(&bytes);
     Ok(library)
 }
 
@@ -124,6 +140,8 @@ mod tests {
         let cards = Cards {
             numbers: vec![[1, 2], [3, 4]],
             buses: vec![5],
+            all: true,
+            names: vec![(vec![7, 8], [6, 0])],
         };
         let library = library(&cards).unwrap();
         assert_eq!(library.len(), LIBRARY.len());
@@ -137,5 +155,9 @@ mod tests {
             [2, 1, 1, 2, 3, 4]
         );
         assert_eq!(at(2 + 2 * MOST), 5);
+        assert_eq!([at(2 + 3 * MOST), at(3 + 3 * MOST)], [1, 1]);
+        assert_eq!(at(4 + 3 * MOST), 6);
+        let name = start + 4 * (4 + 5 * MOST);
+        assert_eq!(library[name..][..6], [7, 0, 8, 0, 0, 0]);
     }
 }

@@ -19,7 +19,8 @@ mod win;
 
 pub use capture::Capture;
 pub use compute::{
-    Console, Exit, Folder, Killer, Process, ProcessSpec, Resources, Running, System, Usage,
+    Console, Exit, Folder, Killer, Process, ProcessSpec, RegistryValue, Resources, Running, System,
+    Usage,
 };
 pub use export::Change;
 pub use graphics::{Cards, find_cards};

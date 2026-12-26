@@ -125,10 +125,24 @@ pub struct Resources {
     /// who starts the programs has to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub only_gpus: Vec<u32>,
+    /// What to add to its registry. It is found out at each start.
+    #[serde(skip)]
+    pub registry: Vec<RegistryValue>,
     /// The most memory it may commit, in MB; no limit if none.
     pub memory_mb: Option<u64>,
     /// The most processor time it may use, in hundredths of a percent of the whole computer.
     pub processor: Option<u32>,
+}
+
+/// A text for the registry of a container.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegistryValue {
+    /// Where, below `SYSTEM`.
+    pub key: String,
+    /// Its name.
+    pub name: String,
+    /// The text.
+    pub value: String,
 }
 
 /// What a container is using.
@@ -389,6 +403,18 @@ fn configuration(
             "InterfaceClassGuid": GPU_CLASS,
         }]);
     }
+    if !resources.registry.is_empty() {
+        let value = |v: &RegistryValue| {
+            json!({
+                "Key": {"Hive": "System", "Name": v.key},
+                "Name": v.name,
+                "Type": "String",
+                "StringValue": v.value,
+            })
+        };
+        let values: Vec<_> = resources.registry.iter().map(value).collect();
+        document["Container"]["RegistryChanges"] = json!({"AddValues": values});
+    }
     document.to_string()
 }
 
@@ -648,6 +674,11 @@ mod tests {
             folders: vec![folder],
             gpus: true,
             only_gpus: Vec::new(),
+            registry: vec![RegistryValue {
+                key: "a".into(),
+                name: "b".into(),
+                value: "c".into(),
+            }],
             memory_mb: Some(512),
             processor: Some(2500),
         };
@@ -659,6 +690,9 @@ mod tests {
         assert_eq!(mapped["ReadOnly"], true);
         let devices = &json["Container"]["AssignedDevices"];
         assert_eq!(devices[0]["InterfaceClassGuid"], GPU_CLASS);
+        let value = &json["Container"]["RegistryChanges"]["AddValues"][0];
+        assert_eq!(value["Key"]["Name"], "a");
+        assert_eq!(value["StringValue"], "c");
         assert_eq!(json["Container"]["Memory"]["SizeInMB"], 512);
         assert_eq!(json["Container"]["Processor"]["Maximum"], 2500);
     }

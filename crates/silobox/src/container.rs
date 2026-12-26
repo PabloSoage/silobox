@@ -526,6 +526,7 @@ impl<'a> Session<'a> {
         let handed = if resources.gpus {
             let handed = Handed::new(self.home, &resources.only_gpus)?;
             resources.folders.push(handed.folder()?);
+            resources.registry = handed.registry();
             Some(handed)
         } else {
             None

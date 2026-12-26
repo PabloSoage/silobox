@@ -44,12 +44,12 @@ It runs two kinds of images, side by side:
 - **Graphics cards**: `--gpus all`, with the driver of the computer; the image needs none. CUDA has been tried
   with two NVIDIA cards. Linux images need glibc, such as `debian` or `python:slim`: `nvidia-smi` and PyTorch,
   with `DataLoader` and several processes, `llama.cpp`, and `ffmpeg` with NVENC and NVDEC, work in them, and
-  `--gpus device=1` chooses the card. Windows images share all the cards; it works in Server Core and not in Nano Server.
-  CUDA, `llama.cpp`, Direct3D 11 and NVENC have been tried there. Windows cannot give them only some of the cards, but
-  `-e CUDA_VISIBLE_DEVICES=1` chooses the ones that CUDA uses.
+  `--gpus device=1` chooses the card. In Windows images, which have to be Server Core and not Nano Server, CUDA,
+  `llama.cpp`, Vulkan, Direct3D 11, NVENC and the encoder of a Radeon have been tried. There `--gpus device=1` hides the
+  other cards from the programs, but is not a barrier against one that wants to find them.
   Some programs compile their CUDA code the first time, which can take a minute, and the driver keeps it in a folder
-  that goes away with the container. `-v nvcache:/nvcache -e CUDA_CACHE_PATH=/nvcache` keeps it: `llama.cpp` for Linux
-  goes from 41 s to 1.4 s.
+  that goes away with the container. A volume and `CUDA_CACHE_PATH` keep it, as in
+  `-v nvcache:/nvcache -e CUDA_CACHE_PATH=/nvcache`: `llama.cpp` for Linux goes from 41 s to 1.4 s.
 - **`build`**: Dockerfiles with stages, cache, `.dockerignore`, `ARG`, `SHELL` and `HEALTHCHECK`. For
   Linux images also `RUN --mount`, here-documents, `ONBUILD`, `ADD` of addresses and archives (gzip,
   bzip2, xz and zstd), and `FROM scratch`.
@@ -57,7 +57,7 @@ It runs two kinds of images, side by side:
   secrets, configs and builds. Tried with projects of
   [awesome-compose](https://github.com/docker/awesome-compose), such as WordPress, Gitea, Django, Spring, ASP.NET, MongoDB with Express, and Elasticsearch with Kibana. What a file asks for and silobox cannot do is refused, or reported and left out.
 
-Not there yet: choosing one graphics card for Windows images.
+Not there yet: Vulkan and OpenGL in Linux images.
 
 ## Install
 

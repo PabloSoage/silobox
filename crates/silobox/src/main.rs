@@ -166,7 +166,7 @@ with the same exit code.
   --pull always        Look for a newer image first
   -m, --memory SIZE    The most memory it may use, such as 512m or 2g
   --cpus NUMBER        The most processors it may use, such as 1.5
-  --gpus all           Share the graphics cards; for Linux images, also device=0
+  --gpus all           Share the graphics cards; or only some, as device=0
   --restart POLICY     When its program ends: no (default), always, on-failure,
                        or on-failure:TIMES
   --stop-signal NAME   The signal that asks its program to end (Linux)
