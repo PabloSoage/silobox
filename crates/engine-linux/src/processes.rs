@@ -660,13 +660,14 @@ fn of_descriptor(k: &mut Kernel, number: u64) -> Result<u32, Errno> {
 /// Does something with the memory that this thread runs in, whose it is: after a `vfork`, of the
 /// parent, that may have other threads.
 #[cfg(target_os = "macos")]
-pub fn with_memory<T>(k: &mut Kernel, f: impl FnOnce(&mut crate::memory::Memory) -> T) -> T {
+pub fn with_memory<T>(
+    k: &mut Kernel,
+    f: impl FnOnce(&mut crate::memory::Memory, &mut crate::rewrite::Codes) -> T,
+) -> Option<T> {
     let owner = LENT.with_borrow(|all| all.first().map(|l| l.parent));
     let owner = owner.filter(|o| k.processes.contains_key(o));
-    match owner.and_then(|o| k.processes.get_mut(&o)) {
-        Some(owner) => f(&mut owner.memory),
-        None => me(k, |p| f(&mut p.memory)),
-    }
+    let process = k.processes.get_mut(&owner.unwrap_or(current()))?;
+    Some(f(&mut process.memory, &mut k.codes))
 }
 
 /// Whether this thread runs a child in the memory of its parent.

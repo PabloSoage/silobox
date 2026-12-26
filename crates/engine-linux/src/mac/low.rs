@@ -17,6 +17,7 @@
 //!
 //! This file only makes the code. [`Memory`](crate::memory::Memory) puts it where it goes.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -89,6 +90,122 @@ pub fn to_program(place: u64) -> u64 {
 /// Where it really is.
 pub fn to_real(address: u64) -> u64 {
     if is_active() { address | CODE } else { address }
+}
+
+/// How many instructions a page has.
+pub const WORDS: usize = 4096;
+/// The instructions of a page, a bit for each one.
+pub type Marks = [u64; WORDS / 64];
+
+/// The pages that have run in this container or in others with the same image, and which of their
+/// instructions read or write below [`END`]: so that they are right from the start in the next
+/// process. A mistake here only makes something slower.
+#[derive(Default)]
+pub struct Known {
+    /// What others have left: for each page what tells it, in order, and its marks.
+    old: &'static [u8],
+    /// What this container has seen, with the old marks of the same pages.
+    new: HashMap<u64, Box<Marks>>,
+    /// Whether there is something in it that the others did not know.
+    is_new: bool,
+}
+
+impl Known {
+    /// Of a page.
+    const SIZE: usize = 8 + WORDS / 8;
+    /// The most pages.
+    const MOST: usize = 16 << 10;
+
+    /// What tells a page from any other: where it is, and what it has.
+    pub fn key(page: u64, words: &[u32]) -> u64 {
+        const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mix = |a: u64, b: u64| (a ^ b).wrapping_mul(ODD).rotate_left(29);
+        // Four at once, which the processor can do.
+        let mut parts = [page, 1, 2, 3];
+        for some in words.as_chunks::<8>().0 {
+            for (i, part) in parts.iter_mut().enumerate() {
+                let two = u64::from(some[i * 2]) | u64::from(some[i * 2 + 1]) << 32;
+                *part = mix(*part, two);
+            }
+        }
+        parts.into_iter().fold(0, mix)
+    }
+
+    /// Takes what others have left.
+    pub fn load(&mut self, bytes: &'static [u8]) {
+        if bytes.len().is_multiple_of(Self::SIZE) {
+            self.old = bytes;
+        }
+    }
+
+    fn all_old(&self) -> impl Iterator<Item = (u64, Marks)> {
+        self.old.chunks_exact(Self::SIZE).map(|one| {
+            let mut words = one.as_chunks().0.iter().map(|w| u64::from_le_bytes(*w));
+            let key = words.next().unwrap_or_default();
+            (
+                key,
+                std::array::from_fn(|_| words.next().unwrap_or_default()),
+            )
+        })
+    }
+
+    /// What is known of a page, if it has ever run.
+    pub fn find(&self, key: u64) -> Option<Marks> {
+        if let Some(marks) = self.new.get(&key) {
+            return Some(**marks);
+        }
+        let (mut from, mut to) = (0, self.old.len() / Self::SIZE);
+        while from < to {
+            let middle = usize::midpoint(from, to);
+            let one = &self.old[middle * Self::SIZE..][..Self::SIZE];
+            let (found, marks) = one.split_at(8);
+            match u64::from_le_bytes(found.try_into().ok()?).cmp(&key) {
+                std::cmp::Ordering::Less => from = middle + 1,
+                std::cmp::Ordering::Greater => to = middle,
+                std::cmp::Ordering::Equal => {
+                    let marks = marks.as_chunks().0;
+                    return Some(std::array::from_fn(|i| u64::from_le_bytes(marks[i])));
+                }
+            }
+        }
+        None
+    }
+
+    /// Notes that a page runs, and maybe that one of its instructions uses those addresses.
+    pub fn note(&mut self, key: u64, word: Option<usize>) {
+        let old = self.find(key);
+        let mut marks = old.unwrap_or([0; _]);
+        if let Some(word) = word {
+            marks[word / 64] |= 1 << (word % 64);
+        }
+        if old != Some(marks) && (self.new.len() < Self::MOST || self.new.contains_key(&key)) {
+            self.new.insert(key, Box::new(marks));
+            self.is_new = true;
+        }
+    }
+
+    /// All of it, for others, and whether there is something new.
+    pub fn save(&self) -> (Vec<u8>, bool) {
+        let mut all: Vec<_> = self
+            .new
+            .iter()
+            .map(|(&key, marks)| (key, **marks))
+            .collect();
+        let old = self
+            .all_old()
+            .filter(|(key, _)| !self.new.contains_key(key));
+        all.extend(old.take(Self::MOST));
+        all.sort_unstable_by_key(|one| one.0);
+        let words = all
+            .iter()
+            .flat_map(|(key, marks)| [key].into_iter().chain(marks));
+        (words.flat_map(|w| w.to_le_bytes()).collect(), self.is_new)
+    }
+}
+
+/// Whether an instruction is marked.
+pub fn is_marked(marks: &Marks, word: usize) -> bool {
+    marks[word / 64] >> (word % 64) & 1 != 0
 }
 
 /// `movz xTO, #part, lsl #(16 * place)`, and `movk`.
@@ -541,6 +658,32 @@ mod tests {
 
     fn changed(word: u32, next: u32) -> Change {
         change(word, Some(next), AT, DETOUR, |_| false).unwrap()
+    }
+
+    #[test]
+    fn what_is_known_is_kept() {
+        let mut known = Known::default();
+        let pages: Vec<Vec<u32>> = (0..5).map(|i| vec![i; WORDS]).collect();
+        let keys: Vec<u64> = pages.iter().map(|p| Known::key(0x10000, p)).collect();
+        assert_ne!(keys[0], Known::key(0x14000, &pages[0]));
+        assert_eq!(known.find(keys[0]), None);
+        for (i, &key) in keys.iter().enumerate() {
+            known.note(key, None);
+            known.note(key, Some(i * 1000));
+        }
+        let (bytes, is_new) = known.save();
+        assert!(is_new);
+        let mut next = Known::default();
+        next.load(bytes.leak());
+        for (i, &key) in keys.iter().enumerate() {
+            let marks = next.find(key).unwrap();
+            assert!(is_marked(&marks, i * 1000) && !is_marked(&marks, 7));
+            next.note(key, Some(i * 1000));
+        }
+        assert!(!next.save().1);
+        next.note(keys[2], Some(7));
+        let (bytes, is_new) = next.save();
+        assert!(is_new && bytes.len() == 5 * Known::SIZE);
     }
 
     #[test]

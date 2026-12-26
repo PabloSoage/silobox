@@ -929,9 +929,11 @@ unsafe extern "C" fn deal(block: *mut Block) {
             return;
         }
         let mended = shared::kernel(|k| {
-            processes::with_memory(k, |m| m.mend(&mut state.words, info.address, how))
+            processes::with_memory(k, |memory, codes| {
+                memory.mend(&mut state.words, info.address, how, &mut codes.known)
+            })
         });
-        if mended.unwrap_or(false) {
+        if mended.is_some_and(|m| m.unwrap_or(false)) {
             state.words[PC] = low::to_program(state.words[PC]);
             block.restore(&state);
             return;

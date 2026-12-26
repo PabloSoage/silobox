@@ -12,7 +12,7 @@ use std::sync::Once;
 use crate::data::{Pages, STORE};
 use crate::errno::Errno;
 pub use crate::low::there;
-use crate::low::{self, Change};
+use crate::low::{self, Change, Known};
 use crate::ports::{self, Right};
 use crate::rewrite::{self, Codes, Image};
 use crate::shared;
@@ -314,6 +314,8 @@ struct Copied {
     before: Option<Box<[u32]>>,
     /// Whether it may have changed since then.
     is_old: bool,
+    /// What tells it, for it to be [known](low::Known).
+    key: Option<u64>,
 }
 
 /// Temporary.
@@ -323,8 +325,7 @@ pub static BEGIN: std::sync::LazyLock<std::time::Instant> =
 pub static TMP: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// How many instructions a page has.
-const WORDS: usize = PAGE as usize / 4;
+const WORDS: usize = low::WORDS;
 
 /// The instructions that are at an address, for `count` of them.
 ///
@@ -1364,15 +1365,25 @@ impl Memory {
     }
 
     /// Makes the copy of a page of the program that runs.
-    fn copy(&mut self, page: u64, may_change: bool) -> Result<(), Errno> {
+    fn copy(&mut self, page: u64, may_change: bool, known: &mut Known) -> Result<(), Errno> {
         let (range, real) = (page..page + PAGE, low::to_real(page));
         let mut opened = Opened(Vec::new());
-        // From here on, macOS tells if somebody writes.
-        set_rights(&range, Rights(1))?;
+        if may_change {
+            // From here on, macOS tells if somebody writes.
+            set_rights(&range, Rights(1))?;
+        }
         // SAFETY: it is there and can be read. If other threads were writing, they have not run it
         // yet.
         let now = shared::privately(|| unsafe { words(there(page), WORDS) }.to_vec());
         let before = self.copies.remove(&page).and_then(|c| c.before);
+        let key = (page < low::END).then(|| Known::key(page, &now));
+        let marks = key.and_then(|key| known.find(key));
+        if let Some(key) = key
+            && marks.is_none()
+        {
+            known.note(key, None);
+        }
+        let marks = marks.unwrap_or([0; _]);
         if before.is_none() {
             fill(&(real..real + PAGE), Rights::WRITE)?;
         } else {
@@ -1389,7 +1400,12 @@ impl Memory {
             let is_same = !is_other(i) && (low::stays(word) || !is_other(i + 1));
             let read = low::reads(word, place(i));
             // Most of them, and quickly.
-            let is_plain = read.is_none() && low::stays(word) && !rewrite::changes(word);
+            let access = match low::is_marked(&marks, i) {
+                true => low::access(word),
+                false => None,
+            };
+            let is_plain =
+                access.is_none() && read.is_none() && low::stays(word) && !rewrite::changes(word);
             if is_plain && is_other(i) {
                 code[i] = word;
             }
@@ -1400,6 +1416,13 @@ impl Memory {
                 continue;
             }
             let (room, detour) = self.room(place(i) | low::CODE, &mut opened)?;
+            if let Some((words, kind)) = access {
+                let real = low::to_real(place(i));
+                let words = low::end_access(words, kind, detour, real).ok_or(Errno::NOEXEC)?;
+                self.use_room(room, &words);
+                code[i] = low::jump(real, detour).ok_or(Errno::NOEXEC)?;
+                continue;
+            }
             let change = match rewrite::instead(word) {
                 Some(words) => {
                     low::end_detour(words, detour, low::to_real(place(i)) + 4).map(Change::Detour)
@@ -1407,6 +1430,9 @@ impl Memory {
                 None => low::change(word, next, place(i), detour, |from| {
                     let first = from.wrapping_sub(page) / 4;
                     let is_kept = |i: u64| {
+                        if low::is_marked(&marks, i as usize) {
+                            return false;
+                        }
                         let word = now.get(i as usize);
                         word.is_some_and(|&w| low::stays(w) && !rewrite::changes(w))
                     };
@@ -1431,7 +1457,36 @@ impl Memory {
             None => now[..].into(),
         });
         let is_old = false;
-        self.copies.insert(page, Copied { before, is_old });
+        self.copies.insert(
+            page,
+            Copied {
+                before,
+                is_old,
+                key,
+            },
+        );
+        Ok(())
+    }
+
+    /// Copies the pages after one that are known to run, so that macOS does not have to tell each
+    /// of them.
+    fn copy_after(&mut self, page: u64, known: &mut Known) -> Result<(), Errno> {
+        const MOST: u64 = 16;
+        for page in (1..=MOST).map(|i| page + i * PAGE) {
+            let range = page..page + PAGE;
+            let found = self.overlapping(&range).next();
+            let is_code = found
+                .is_some_and(|(at, r)| at <= page && range.end <= r.end && r.rights == Rights::RUN);
+            if page >= low::END || self.copies.contains_key(&page) || !is_code {
+                break;
+            }
+            // SAFETY: it is there, and can be read.
+            let key = Known::key(page, unsafe { words(there(page), WORDS) });
+            if known.find(key).is_none() {
+                break;
+            }
+            self.copy(page, false, known)?;
+        }
         Ok(())
     }
 
@@ -1443,9 +1498,10 @@ impl Memory {
         words: &mut [u64; 34],
         address: u64,
         how: Access,
+        known: &mut Known,
     ) -> Result<bool, Errno> {
         let start = std::time::Instant::now();
-        let result = self.mend_it(words, address, how);
+        let result = self.mend_it(words, address, how, known);
         let which = usize::from(how != Access::Run);
         TMP[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         TMP[which + 2].fetch_add(
@@ -1455,7 +1511,13 @@ impl Memory {
         result
     }
 
-    fn mend_it(&mut self, words: &mut [u64; 34], address: u64, how: Access) -> Result<bool, Errno> {
+    fn mend_it(
+        &mut self,
+        words: &mut [u64; 34],
+        address: u64,
+        how: Access,
+        known: &mut Known,
+    ) -> Result<bool, Errno> {
         use crate::frame::{PC, SP};
         if !self.low {
             return Ok(false);
@@ -1482,7 +1544,8 @@ impl Memory {
                 let copied = self.copies.get(&page(program));
                 if copied.is_none_or(|c| c.is_old) {
                     let may_change = rights.0 & 2 != 0 || program >= low::END;
-                    self.copy(page(program), may_change)?;
+                    self.copy(page(program), may_change, known)?;
+                    self.copy_after(page(program), known)?;
                 }
                 words[PC] = low::to_real(program);
             }
@@ -1497,7 +1560,7 @@ impl Memory {
             return Ok(false);
         }
         if address < low::END {
-            return self.reach_low(words, SP, place);
+            return self.reach_low(words, SP, place, known);
         }
         if kind != Contents::Either || !low::is_apart(program) {
             return Ok(false);
@@ -1509,7 +1572,13 @@ impl Memory {
     }
 
     /// Makes the instruction at `place` read or write where the contents are.
-    fn reach_low(&mut self, regs: &mut [u64; 34], sp: usize, place: u64) -> Result<bool, Errno> {
+    fn reach_low(
+        &mut self,
+        regs: &mut [u64; 34],
+        sp: usize,
+        place: u64,
+        known: &mut Known,
+    ) -> Result<bool, Errno> {
         // SAFETY: the thread was running it.
         let word = unsafe { words(place, 1)[0] };
         if low::is_jump(word) {
@@ -1531,6 +1600,11 @@ impl Memory {
         // SAFETY: it is open.
         unsafe { words(place, 1)[0] = low::jump(place, at).ok_or(Errno::NOMEM)? };
         opened.close()?;
+        let program = low::to_program(place);
+        let copied = self.copies.get(&(program & !(PAGE - 1)));
+        if let Some(key) = copied.and_then(|c| c.key) {
+            known.note(key, Some((program % PAGE / 4) as usize));
+        }
         Ok(true)
     }
 

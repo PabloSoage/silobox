@@ -95,6 +95,20 @@ struct Ready {
     traps: Vec<(u64, u64)>,
 }
 
+/// How what is known of the code that runs in another place is called.
+const KNOWN: &str = "known";
+
+fn item(path: String, what: Piece) -> Item {
+    Item {
+        path,
+        mode: 0,
+        user: 0,
+        group: 0,
+        changed: (0, 0),
+        what,
+    }
+}
+
 /// All the code already changed in a container. All of it is the same wherever it is, if the
 /// detours are at the same distance.
 #[derive(Default)]
@@ -107,6 +121,9 @@ pub struct Codes {
     parts: Option<(Vec<Range<u64>>, u64)>,
     /// That file.
     file: Data,
+    /// What is known of the code that runs in another place.
+    #[cfg(target_os = "macos")]
+    pub known: crate::low::Known,
 }
 
 impl Codes {
@@ -216,6 +233,12 @@ impl Codes {
     pub fn load(&mut self, start: u64, section: Section) -> Option<()> {
         let (items, all) = crate::pack::open(section).ok()?;
         for item in items {
+            #[cfg(target_os = "macos")]
+            if let (KNOWN, Piece::File(at, size)) = (item.path.as_str(), &item.what) {
+                let end = at.checked_add(*size)?;
+                self.known.load(all.get(*at as usize..end as usize)?);
+                continue;
+            }
             let numbers: Vec<u64> = item
                 .path
                 .split(':')
@@ -254,10 +277,12 @@ impl Codes {
         Some(())
     }
 
-    /// Leaves the code of a layer for other containers, if there is something new.
+    /// Leaves the code of a layer for other containers, if there is something new. The `last` one
+    /// also has what is of no layer.
     pub fn save(
         &self,
         layer: Range<u64>,
+        last: bool,
         make: impl FnOnce() -> std::io::Result<File>,
     ) -> std::io::Result<bool> {
         let mine = || {
@@ -266,10 +291,18 @@ impl Codes {
             let all = self.images.iter().filter(move |(o, _)| is_common(o));
             all.flat_map(|(o, images)| images.iter().map(move |i| (o, i)))
         };
-        if mine().all(|(_, image)| image.code.is_fixed()) {
+        #[cfg(target_os = "macos")]
+        let (known, is_new) = last.then(|| self.known.save()).unwrap_or_default();
+        #[cfg(not(target_os = "macos"))]
+        let (known, is_new) = (Vec::new(), last && false);
+        if !is_new && mine().all(|(_, image)| image.code.is_fixed()) {
             return Ok(false);
         }
         let mut writer = Writer::new(make()?)?;
+        if !known.is_empty() {
+            let at = writer.pages(&known)?;
+            writer.add(item(KNOWN.into(), Piece::File(at, known.len() as u64)));
+        }
         for (origin, image) in mine() {
             let mut put = |bytes: &[u8]| writer.pages(bytes);
             let code = put(image.code.bytes())?;
@@ -282,23 +315,17 @@ impl Codes {
                 .flatten()
                 .collect();
             let traps = (put(&traps)?, image.traps.len());
-            writer.add(Item {
-                path: format!(
-                    "{}:{}:{}:{}:{}:{}:{}",
-                    origin.0 - layer.start,
-                    origin.1,
-                    image.distance,
-                    detours.0,
-                    detours.1,
-                    traps.0,
-                    traps.1
-                ),
-                mode: 0,
-                user: 0,
-                group: 0,
-                changed: (0, 0),
-                what: Piece::File(code, origin.1 as u64),
-            });
+            let path = format!(
+                "{}:{}:{}:{}:{}:{}:{}",
+                origin.0 - layer.start,
+                origin.1,
+                image.distance,
+                detours.0,
+                detours.1,
+                traps.0,
+                traps.1
+            );
+            writer.add(item(path, Piece::File(code, origin.1 as u64)));
         }
         writer.finish()?;
         Ok(true)

@@ -86,12 +86,13 @@ pub fn keep_code(layer: &Path, partial: &Path, well: bool) {
 /// Leaves the code that has been changed for this container, for the next ones not to do it
 /// again. It does not matter if it cannot be done.
 pub fn save_codes() {
-    for (i, range) in layers().iter().enumerate() {
+    let layers = layers();
+    for (i, range) in layers.iter().enumerate() {
         let make = || {
             let file = wire::ask_file(&Want::Code(i));
             file.map_err(|_| std::io::ErrorKind::PermissionDenied.into())
         };
-        let done = shared::kernel(|k| k.codes.save(range.clone(), make));
+        let done = shared::kernel(|k| k.codes.save(range.clone(), i + 1 == layers.len(), make));
         if !matches!(done, Ok(false)) {
             let _ = wire::ask::<()>(&Want::CodeDone(i, done.is_ok()));
         }
