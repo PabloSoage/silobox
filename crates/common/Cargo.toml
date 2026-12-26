@@ -13,7 +13,7 @@ publish.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 tar = "0.4.47"
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.4", features = ["fs"] }
 
 [lints]

@@ -10,30 +10,21 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, UdpSocket};
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::NetworkManagement::IpHelper::{
-    FIXED_INFO_W2KSP1, GetNetworkParams, ICMP_ECHO_REPLY, IP_OPTION_INFORMATION, IcmpCloseHandle,
-    IcmpCreateFile, IcmpSendEcho,
-};
-
-use crate::disk;
+use crate::disk::{self, SEPARATOR};
 use crate::errno::Errno;
 use crate::jail::{Cell, Jail, Prisoner};
 use crate::net::to_windows;
+use crate::outside::{echo, name_servers};
 use crate::pack::{self, codes_of};
 use crate::shared::{self, SLOTS};
-use crate::wire::{self, Command, Echoed, Order, Reply, Section, Start, Step, Want};
+use crate::wire::{self, Command, Echoed, HANDLE, Order, Raw, Reply, Section, Start, Step, Want};
 use crate::{Folder, ProcessInfo, Program, Streams, Usage, WORKER, gpu, limits, thread};
-
-/// Milliseconds to wait for an echo.
-const PATIENCE: u32 = 5000;
 
 fn hold<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
@@ -147,8 +138,8 @@ struct Place {
 
 /// Whether what follows the path of a folder stays in it, whatever Windows makes of it.
 fn is_inside(rest: &str) -> bool {
-    rest.split('\\')
-        .all(|part| !matches!(part, "" | "." | "..") && !part.contains(['/', ':', '\0']))
+    rest.split(SEPARATOR)
+        .all(|part| !matches!(part, "" | "." | "..") && !part.contains(disk::NEVER))
 }
 
 struct Guard {
@@ -178,7 +169,7 @@ impl Guard {
         for place in &self.places {
             let is_it = match path.strip_prefix(&place.path) {
                 Some("") => !inside,
-                Some(rest) if !place.is_file => rest.strip_prefix('\\').is_some_and(is_inside),
+                Some(rest) if !place.is_file => rest.strip_prefix(SEPARATOR).is_some_and(is_inside),
                 _ => false,
             };
             if is_it && !(writes && place.read_only && !self.fills.load(Ordering::Relaxed)) {
@@ -191,7 +182,7 @@ impl Guard {
         Err(error)
     }
 
-    fn give(&self, file: &impl AsRawHandle) -> Result<usize, Errno> {
+    fn give(&self, file: &impl Raw) -> Result<usize, Errno> {
         Ok(wire::give(self.inner.handle(), file)?)
     }
 
@@ -310,7 +301,7 @@ impl Guard {
         let alone: Vec<_> = self.places.iter().filter(|p| p.is_file).collect();
         let alone: Vec<_> = alone
             .iter()
-            .filter_map(|p| p.path.strip_prefix(path)?.strip_prefix('\\'))
+            .filter_map(|p| p.path.strip_prefix(path)?.strip_prefix(SEPARATOR))
             .collect();
         let whole = self.check(path, false, false).is_ok();
         if !whole && alone.is_empty() {
@@ -386,69 +377,6 @@ fn hold_place(address: Ipv4Addr) -> Option<UdpSocket> {
     /// Nothing uses it: it was for finding out what services a computer had.
     const PORT: u16 = 1;
     UdpSocket::bind((address, PORT)).ok()
-}
-
-/// The servers of names that this computer uses.
-fn name_servers() -> Vec<String> {
-    let mut size = 0;
-    // SAFETY: the first call only tells the size, and the second has it. The list is inside.
-    unsafe {
-        GetNetworkParams(std::ptr::null_mut(), &mut size);
-        let mut buffer = vec![0_u64; (size as usize).div_ceil(8).max(1)];
-        let info = buffer.as_mut_ptr().cast::<FIXED_INFO_W2KSP1>();
-        if GetNetworkParams(info, &mut size) != 0 {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut next = &raw const (*info).DnsServerList;
-        while let Some(server) = next.as_ref() {
-            let text = server.IpAddress.String.iter().take_while(|&&c| c != 0);
-            let text: String = text.map(|&c| c as u8 as char).collect();
-            if !text.is_empty() {
-                out.push(text);
-            }
-            next = server.Next;
-        }
-        out
-    }
-}
-
-/// Sends an echo and waits for the answer.
-fn echo(to: Ipv4Addr, hops: u8, data: &[u8]) -> Result<Echoed, Errno> {
-    // With room for the message of a mistake, as they ask for.
-    let mut buffer = vec![0_u64; (size_of::<ICMP_ECHO_REPLY>() + data.len() + 64).div_ceil(8)];
-    let options = IP_OPTION_INFORMATION {
-        Ttl: hops,
-        ..Default::default()
-    };
-    let size = u16::try_from(data.len()).map_err(|_| Errno::MSGSIZE)?;
-    // SAFETY: the sizes are the ones of the buffers, and the handle is closed once.
-    let reply = unsafe {
-        let handle = IcmpCreateFile();
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            return Err(Errno::IO);
-        }
-        let count = IcmpSendEcho(
-            handle,
-            u32::from_ne_bytes(to.octets()),
-            data.as_ptr().cast(),
-            size,
-            &options,
-            buffer.as_mut_ptr().cast(),
-            (buffer.len() * 8) as u32,
-            PATIENCE,
-        );
-        IcmpCloseHandle(handle);
-        if count == 0 {
-            return Err(Errno::TIMEDOUT);
-        }
-        buffer.as_ptr().cast::<ICMP_ECHO_REPLY>().read()
-    };
-    Ok(Echoed {
-        status: reply.Status,
-        from: reply.Address.to_ne_bytes(),
-        hops: reply.Options.Ttl,
-    })
 }
 
 /// The container that this process looks after.
@@ -634,7 +562,7 @@ fn places(folders: &mut [Folder]) -> Result<Vec<Place>, String> {
     let mut places = Vec::new();
     for folder in folders {
         let path = disk::real(&folder.path)?;
-        let path = path.trim_end_matches('\\').to_owned();
+        let path = path.trim_end_matches(SEPARATOR).to_owned();
         folder.path = path.clone().into();
         // With another name that is the same for Windows, it would be known too late.
         folder.alone = folder.alone && disk::tells_case(&path);
@@ -668,7 +596,7 @@ pub fn run(
     let places = places(&mut program.folders)?;
     disk::keep_to(places.iter().flat_map(|p| {
         // To know what changes in a file, the directory has to be looked at.
-        let above = p.path.rsplit_once('\\').filter(|_| p.is_file);
+        let above = p.path.rsplit_once(SEPARATOR).filter(|_| p.is_file);
         [p.path.as_str()].into_iter().chain(above.map(|a| a.0))
     }))?;
 
@@ -683,14 +611,11 @@ pub fn run(
     let (from, their_to) = wire::pipe().map_err(bad)?;
     let (their_from, to) = wire::pipe().map_err(bad)?;
     let (mut errors, their_errors) = wire::pipe().map_err(bad)?;
-    all.extend([&their_orders, &their_from, &their_to].map(AsRawHandle::as_raw_handle));
+    all.extend([&their_orders, &their_from, &their_to].map(Raw::raw));
     let own = cell.for_supervisor(limits::own_job()?, all, their_errors)?;
-    let number = (their_orders.as_raw_handle() as usize).to_string();
+    let number = (their_orders.raw() as usize).to_string();
     let inner = own.start(&[WORKER, crate::inner::NAME, &number])?;
-    let line = (
-        their_from.as_raw_handle() as usize,
-        their_to.as_raw_handle() as usize,
-    );
+    let line = (their_from.raw() as usize, their_to.raw() as usize);
     drop((own, their_orders));
     let errors = std::thread::spawn(move || copy(&mut errors, &mut std::io::stderr()));
 

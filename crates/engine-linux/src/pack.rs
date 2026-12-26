@@ -4,9 +4,7 @@
 //! All the processes of a container have it in memory, so opening a container copies nothing.
 //! What programs may map starts at a page.
 
-use std::fs::OpenOptions;
 use std::ops::Range;
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -21,10 +19,7 @@ use crate::wire::{self, Section, Step, Want};
 
 /// Opens a pack for the processes of a container.
 pub fn section(path: &Path) -> Result<Section, String> {
-    const READ_AND_RUN: u32 = 0xa000_0000;
-    let file = OpenOptions::new().access_mode(READ_AND_RUN).open(path);
-    let section = file.and_then(|f| shared::section_for_all(&f));
-    section.map_err(|e| format!("{}: {e}", path.display()))
+    shared::section_for_all(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Puts a pack in the memory of all the processes, and returns its list and all of it.

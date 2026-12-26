@@ -5,13 +5,10 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows_sys::Win32::System::Threading::GetCurrentProcessorNumber;
-
 use crate::counters::Counters;
 use crate::data::{Data, Pages};
 use crate::errno::Errno;
+use crate::facts::{self, physical_memory};
 use crate::files::{self, CLOSE_ON_EXEC, Files, HERE, What, random};
 use crate::filters::{self, Verdict};
 use crate::folders::settle;
@@ -32,7 +29,7 @@ use crate::thread::Block;
 use crate::tree::{Device, Id, Kind, Limits, Node, ROOT, Tree, now};
 use crate::usage::Usage;
 use crate::users::{RUN, User, WRITE};
-use crate::{Answer, gpu, notify, signals, vulkan};
+use crate::{Answer, frame, gpu, notify, signals, vulkan};
 
 /// The last thing that Linux may let a program do without being root.
 const LAST_CAPABILITY: u64 = 40;
@@ -54,19 +51,19 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
     // SAFETY: only `thread::enter` calls here, with the block of this thread.
     let block = unsafe { &mut *block };
     loop {
-        let r = &block.registers;
-        let number = r.rax;
-        let a = [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9];
+        let (number, a) = block.registers.call();
         match filters::look(block, number, a) {
             Verdict::Go => {}
             Verdict::Done => return,
             Verdict::Answer(error) => {
-                block.registers.rax = i64::from(-error.0).cast_unsigned();
+                block
+                    .registers
+                    .set_answer(i64::from(-error.0).cast_unsigned());
                 return;
             }
         }
         if let Some((answer, look)) = vulkan::serve(block) {
-            block.registers.rax = answer;
+            block.registers.set_answer(answer);
             if look && processes::has_signals() {
                 let state = block.state();
                 processes::deal_with_signals(block, state, None);
@@ -74,7 +71,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             return;
         }
         if let Some(status) = gpu::serve(number, a[0]) {
-            block.registers.rax = status;
+            block.registers.set_answer(status);
             return;
         }
         // rt_sigreturn: the registers are the ones of before, and nothing else is to be done.
@@ -82,19 +79,19 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             let old = kernel(|k| {
                 me(k, |p| {
                     let (thread, _, memory) = processes::split(p);
-                    signals::leave(&mut thread.mask, memory, block.registers.rsp)
+                    signals::leave(&mut thread.mask, memory, block.registers.stack())
                 })
             });
             match old {
                 Ok((mut state, again)) => {
                     block.restore(&state);
-                    let call = again.then_some(state.words[signals::RAX]);
-                    let next = state.words[signals::RIP];
+                    let call = again.then_some(state.words[frame::ANSWER]);
+                    let next = state.words[frame::PC];
                     // Others may have come during the handler, and the call would not see them.
                     if processes::has_signals() {
                         if again {
                             let interrupted = i64::from(-Errno::INTR.0);
-                            state.words[signals::RAX] = interrupted.cast_unsigned();
+                            state.words[frame::ANSWER] = interrupted.cast_unsigned();
                         }
                         if !processes::deal_with_signals(block, state, call) {
                             return;
@@ -103,7 +100,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
                     if again {
                         // The registers are the ones of the call.
                         block.go_back();
-                        block.registers.rcx = next;
+                        block.registers.set_place(next);
                         continue;
                     }
                 }
@@ -145,12 +142,12 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             processes::own_mistake(signals::TOO_LONG);
         }
         // After `execve` there is a new program, which finds nothing there.
-        block.registers.rax = match answer {
+        block.registers.set_answer(match answer {
             Ok(value) => value,
             Err(Errno::PIPE_QUIET) => i64::from(-Errno::PIPE.0).cast_unsigned(),
             Err(Errno::TOO_LONG) => i64::from(-Errno::FBIG.0).cast_unsigned(),
             Err(error) => i64::from(-error.0).cast_unsigned(),
-        };
+        });
         if processes::has_signals() {
             let call = (answer == Err(Errno::INTR)).then_some(number);
             let state = block.state();
@@ -200,7 +197,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
         131 => kernel(|k| {
             me(k, |p| {
                 let (thread, _, memory) = processes::split(p);
-                let stack = block.registers.rsp;
+                let stack = block.registers.stack();
                 thread.mask.change_stack(memory, a[0], a[1], stack)?;
                 if a[0] != 0 && thread.mask.has_stack() {
                     memory.watch_stack(stack);
@@ -500,29 +497,9 @@ pub fn clock_time(clock: u64) -> Result<(i64, u32), Errno> {
             Ok((spent.as_secs().cast_signed(), spent.subsec_nanos()))
         }
         // Time since the start, in all its kinds.
-        1 | 4 | 6 | 7 | 9 => {
-            let (mut count, mut second) = (0, 1);
-            // SAFETY: writes on two numbers.
-            unsafe {
-                QueryPerformanceCounter(&mut count);
-                QueryPerformanceFrequency(&mut second);
-            }
-            let rest = i128::from(count % second) * 1_000_000_000 / i128::from(second);
-            Ok((count / second, rest as u32))
-        }
+        1 | 4 | 6 | 7 | 9 => Ok(facts::running()),
         _ => Err(Errno::INVAL),
     }
-}
-
-/// The memory of the computer, all and free, in bytes.
-pub fn physical_memory() -> (u64, u64) {
-    let mut status = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: the structure says its size.
-    unsafe { GlobalMemoryStatusEx(&mut status) };
-    (status.ullTotalPhys, status.ullAvailPhys)
 }
 
 /// Writes a structure of numbers of several sizes.
@@ -1445,7 +1422,7 @@ impl Call<'_> {
             self.net.name.as_str(),
             "6.6.0",
             "#1 SMP silobox",
-            "x86_64",
+            facts::MACHINE,
             "(none)",
         ]
         .iter()
@@ -1733,8 +1710,7 @@ impl Call<'_> {
                 Ok(0)
             }
             309 => {
-                // SAFETY: takes no arguments.
-                let here = unsafe { GetCurrentProcessorNumber() };
+                let here = facts::processor();
                 for (address, value) in [(a[0], here), (a[1], 0)] {
                     if address != 0 {
                         self.put(address, &value.to_le_bytes())?;
