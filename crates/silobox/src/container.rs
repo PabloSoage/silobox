@@ -360,7 +360,7 @@ impl Home {
                 );
             }
             if !record.settings.resources.only_gpus.is_empty() {
-                return Err("Windows shares all the graphics cards with its containers".into());
+                return Err("Windows shares all the graphics cards with its containers: use --gpus all, and CUDA_VISIBLE_DEVICES to choose the ones for CUDA".into());
             }
         }
         for folder in &record.settings.resources.folders {

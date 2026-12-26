@@ -45,6 +45,11 @@ It runs two kinds of images, side by side:
   with two NVIDIA cards. Linux images need glibc, such as `debian` or `python:slim`: `nvidia-smi` and PyTorch,
   with `DataLoader` and several processes, `llama.cpp`, and `ffmpeg` with NVENC and NVDEC, work in them, and
   `--gpus device=1` chooses the card. Windows images share all the cards; it works in Server Core and not in Nano Server.
+  CUDA, `llama.cpp`, Direct3D 11 and NVENC have been tried there. Windows cannot give them only some of the cards, but
+  `-e CUDA_VISIBLE_DEVICES=1` chooses the ones that CUDA uses.
+  Some programs compile their CUDA code the first time, which can take a minute, and the driver keeps it in a folder
+  that goes away with the container. `-v nvcache:/nvcache -e CUDA_CACHE_PATH=/nvcache` keeps it: `llama.cpp` for Linux
+  goes from 41 s to 1.4 s.
 - **`build`**: Dockerfiles with stages, cache, `.dockerignore`, `ARG`, `SHELL` and `HEALTHCHECK`. For
   Linux images also `RUN --mount`, here-documents, `ONBUILD`, `ADD` of addresses and archives (gzip,
   bzip2, xz and zstd), and `FROM scratch`.
