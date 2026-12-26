@@ -1,4 +1,4 @@
-# A tag such as v0.1.0 builds silobox.exe and leaves a draft release, to be published by hand.
+# A tag such as v0.1.0 builds silobox and leaves a draft release, to be published by hand.
 # Started by hand, it only leaves the files in the run.
 name: Release
 
@@ -35,7 +35,7 @@ jobs:
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           $name = "silobox-v$version-x86_64-windows"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target\release\silobox.exe, LICENSE, README.md, THIRD_PARTY.md, SECURITY.md $name
+          Copy-Item target\release\silobox.exe, target\release\silobox-gui.exe, LICENSE, README.md, THIRD_PARTY.md, SECURITY.md $name
           .github\scripts\licenses.ps1 -Out "$name\THIRD-PARTY.txt"
           Compress-Archive $name "$name.zip"
           $hash = (Get-FileHash "$name.zip").Hash.ToLower()

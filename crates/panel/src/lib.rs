@@ -414,6 +414,33 @@ pub fn size(bytes: u64) -> String {
     format!("{amount:.1} TB")
 }
 
+/// A line of a program without its colors nor anything else meant for a terminal.
+pub fn plain(line: &[u8]) -> String {
+    let text = String::from_utf8_lossy(line);
+    // Only what stays after going back to the start, as in a bar that grows.
+    let text = text.trim_end_matches('\r');
+    let text = text.rsplit('\r').next().unwrap_or(text);
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                Some('[') => drop(chars.find(|c| ('@'..='~').contains(c))),
+                Some(']') => {
+                    if chars.find(|c| matches!(c, '\x07' | '\x1b')) == Some('\x1b') {
+                        chars.next();
+                    }
+                }
+                _ => {}
+            },
+            '\t' => plain.push_str("    "),
+            c if c.is_control() => {}
+            c => plain.push(c),
+        }
+    }
+    plain
+}
+
 /// The name of an image without what goes without saying.
 pub fn short(image: &str) -> &str {
     let short = image.strip_prefix("docker.io/library/");
@@ -486,6 +513,12 @@ mod tests {
     fn pages_are_only_of_tcp() {
         let pages = container(1, 1).pages();
         assert_eq!(pages, ["http://localhost:8080", "https://localhost:4430"]);
+    }
+
+    #[test]
+    fn a_line_is_only_its_text() {
+        let line = b"10%\r\x1b[31mbad\x1b[0m\t\x1b]0;title\x07ok\x1b]8;;x\x1b\\!\r";
+        assert_eq!(plain(line), "bad    ok!");
     }
 
     #[test]

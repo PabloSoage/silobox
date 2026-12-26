@@ -56,6 +56,7 @@ It runs two kinds of images, side by side:
 - **`ui`**: everything at a glance in the terminal, in the manner of [lazydocker](https://github.com/jesseduffield/lazydocker):
   projects, containers, images, volumes and networks, with logs, graphs of CPU and memory, programs and settings, and
   keys or the mouse to stop, start, open a shell, delete or free space. `watch` prints the same as JSON, a line each second.
+  `silobox-gui` is a small window with the same, beside `silobox`.
 - **`build`**: Dockerfiles with stages, cache, `.dockerignore`, `ARG`, `SHELL` and `HEALTHCHECK`. For
   Linux images also `RUN --mount`, here-documents, `ONBUILD`, `ADD` of addresses and archives (gzip,
   bzip2, xz and zstd), and `FROM scratch`.
@@ -68,7 +69,7 @@ Not there yet: Vulkan in windows of an X server, and sharing memory between CUDA
 ## Install
 
 You need 64-bit Windows 11 or Windows Server. Get `silobox.exe` from the
-[releases](https://github.com/PabloSoage/silobox/releases), or build it with Rust 1.89 or later:
+[releases](https://github.com/PabloSoage/silobox/releases), or build it with Rust 1.95 or later:
 `cargo build --release`. That is all for Linux images.
 
 For Windows images, which only administrators can run:
