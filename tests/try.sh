@@ -1,41 +1,29 @@
-s=$PWD/target/release/silobox
-$s run alpine true; $s run alpine sh -c 'ps; for i in 1 2 3; do (true); done; sleep 0.1 & wait; echo fine'
-echo secret > ~/secret; mkdir -p ~/open
-sleep 1000 & p=$!
-(cd /tmp && exec python3 -m http.server 18099 --bind 127.0.0.1 >/dev/null 2>&1) &
-sleep 1
-$s run -v $PWD/tests/outside.c:/o.c:ro alpine sh -c "apk add -q gcc musl-dev && gcc -static -O1 -o /o /o.c && /o $HOME/secret $HOME/open 18099 $p; echo ended \$?"
-ls -la ~/open; cat ~/secret; kill $p
-echo "== ui"
-$s run -d --name shown alpine sh -c 'while :; do date; sleep 1; done'
-cat > /tmp/ui.py <<'E'
-import os,pty,sys,time,select,struct,fcntl,termios,re
-pid,fd=pty.fork()
-if pid==0: os.environ['TERM']='xterm-256color'; os.execv(sys.argv[1],[sys.argv[1],'ui'])
-fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',40,140,0,0))
-out=b''
-def go(t):
-    global out
-    end=time.time()+t
-    while time.time()<end:
-        if select.select([fd],[],[],0.1)[0]:
-            try: out+=os.read(fd,65536)
-            except OSError: return
-go(4); a=len(out); os.write(fd,b'q'); t=time.time(); st=None
-while time.time()-t<8:
-    go(0.2); p,st=os.waitpid(pid,os.WNOHANG)
-    if p: break
-else: os.system(f'sample {pid} 1 -file /tmp/s >/dev/null 2>&1; head -60 /tmp/s'); os.kill(pid,9)
-text=re.sub(rb'\x1b\[[0-9;?]*[A-Za-z]',b' ',out[:a]).decode(errors='replace')
-print('bytes',a,'code',st,'after',round(time.time()-t,2)); print(re.sub(r'[ \n]+',' ',text)[:1500])
+cat > /tmp/p.c <<'E'
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <errno.h>
+#include <libproc.h>
+#include <sys/sysctl.h>
+int sandbox_init(const char*,uint64_t,char**);
+int main(int n,char**w){ char*e=0; int other=atoi(w[2]);
+ pid_t child=fork(); if(!child){sleep(5);_exit(0);} // same group
+ setpgid(0,0); pid_t near=fork(); if(!near){sleep(5);_exit(0);}
+ if(sandbox_init(w[1],0,&e)){printf("  bad: %s\n",e);return 1;}
+ int who[]={getpid(),near,child,other}; const char*names[]={"self","group","child-out","other"};
+ for(int i=0;i<4;i++){ struct proc_bsdshortinfo s; struct proc_bsdinfo b; static char big[65536]; size_t z=sizeof big; int m[]={CTL_KERN,KERN_PROCARGS2,who[i]};
+  int r1=proc_pidinfo(who[i],PROC_PIDT_SHORTBSDINFO,0,&s,sizeof s),e1=errno; int r2=proc_pidinfo(who[i],PROC_PIDTBSDINFO,0,&b,sizeof b); 
+  struct rusage_info_v4 ri; int r3=proc_pid_rusage(who[i],4,(rusage_info_t*)&ri);
+  int r=sysctl(m,3,big,&z,0,0); printf("  %-10s short %d(%d) bsd %d usage %d args %d %zu\n",names[i],r1,e1,r2,r3,r,z);}
+ int m[]={CTL_KERN,KERN_PROC,KERN_PROC_ALL}; size_t z=0; printf("  all %d %zu", sysctl(m,3,0,&z,0,0),z); int pids[999]; printf(" list %d\n",proc_listpids(1,0,pids,sizeof pids)); kill(near,9); }
 E
-perl -e 'alarm 30; exec @ARGV' python3 /tmp/ui.py $s
-perl -e 'alarm 3; exec @ARGV' $s watch | head -2 | cut -c1-600
-$s stats --no-stream
-echo "== gui"
-cargo build --release --locked -p silobox-gui 2>&1 | tail -3
-target/release/silobox-gui > /tmp/g 2>&1 & g=$!
-sleep 8; ps -o pid,%cpu,rss,command -p $g; screencapture -x /tmp/window.png; ls -la /tmp/window.png; sips -Z 1400 /tmp/window.png >/dev/null; kill $g; head /tmp/g
-$s rm -f shown
-# 1798325492
-# 1798326455
+cc -w -o /tmp/p /tmp/p.c
+perl -e 'setpgrp; exec "sleep","1000"' & o=$!; sleep 1
+c='(version 1)(deny default)(allow file-write-data (literal "/dev/fd/1"))(allow process-fork)(allow signal (target pgrp))'
+for r in '(allow process-info*)(allow sysctl-read)' '(allow sysctl-read)' '(allow process-info* (target self))(allow sysctl-read)(deny sysctl-read (sysctl-name-prefix "kern.proc"))' '(allow process-info* (target pgrp))' \
+ '(deny process-info*)' '(deny process-info-pidinfo)' '(allow process-info* (target same-sandbox))' '(allow process-info-pidinfo (target pgrp))' '(deny process-info* (target others))' '(allow process-info*)(deny process-info* (target others))(deny sysctl-read (sysctl-name "kern.procargs2"))' \
+ '(allow sysctl-read)(deny sysctl-read (sysctl-name-regex #"^kern.proc"))' '(allow sysctl-read (sysctl-name-prefix "hw."))'; do
+echo "$r"; /tmp/p "$c$r" $o; done
+kill $o
+# 1798326865
