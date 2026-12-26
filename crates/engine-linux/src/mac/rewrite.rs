@@ -10,7 +10,7 @@ pub use crate::codes::*;
 use crate::{low, thread};
 
 /// Changes when code made by another silobox cannot be used.
-pub const VERSION: u32 = 1004;
+pub const VERSION: u32 = 1005;
 
 /// The size of a detour. None is in two pages, nor in two pieces of this size.
 pub const DETOUR: usize = 32;
@@ -26,6 +26,8 @@ const NOTHING: u32 = 0xd503_201f;
 enum Work {
     /// `svc #0`
     Call,
+    /// The same, for a thread to end. Its stack may already be of another: Go does it.
+    End,
     /// `mrs xN, tpidr_el0`
     Get(u32),
     /// `msr tpidr_el0, xN`
@@ -58,6 +60,7 @@ impl Work {
     fn words(self, site: u64, detour: u64) -> Vec<u32> {
         match self {
             Self::Call => thread::call_code(),
+            Self::End => thread::end_code(),
             Self::Get(register) => thread::get_pointer_code(register),
             Self::Set(register) => thread::set_pointer_code(register),
             Self::Caches(register) => low::load(register, CACHES),
@@ -66,14 +69,24 @@ impl Work {
     }
 }
 
+/// Whether an instruction is the call that ends a thread, by the one `before` it.
+fn ends(word: u32, before: Option<u32>) -> bool {
+    /// `mov x8, #93`
+    const NUMBER: u32 = 0xd280_0ba8;
+    Work::of(word) == Some(Work::Call) && before == Some(NUMBER)
+}
+
 /// Whether an instruction has to be changed in every program.
 pub fn changes(word: u32) -> bool {
     Work::of(word).is_some()
 }
 
-/// What does the work of an instruction that has to be changed, but for the jump back.
-pub fn instead(word: u32) -> Option<Vec<u32>> {
-    Some(Work::of(word)?.words(0, 0))
+/// What does the work of an instruction that has to be changed, but for the jump back. It is after
+/// another one.
+pub fn instead(word: u32, before: Option<u32>) -> Option<Vec<u32>> {
+    let work = Work::of(word)?;
+    let work = if ends(word, before) { Work::End } else { work };
+    Some(work.words(0, 0))
 }
 
 /// What has to be changed in some code.
@@ -98,10 +111,14 @@ pub fn plan(
     for part in parts.unwrap_or_else(|| vec![all]) {
         let start = part.start.next_multiple_of(4).min(code.len());
         let part = &code[start..part.end.clamp(start, code.len())];
+        let mut before = None;
         for (i, word) in part.as_chunks::<4>().0.iter().enumerate() {
-            if let Some(work) = Work::of_library(u32::from_le_bytes(*word), is_low) {
+            let word = u32::from_le_bytes(*word);
+            if let Some(work) = Work::of_library(word, is_low) {
+                let work = if ends(word, before) { Work::End } else { work };
                 works.push((start + i * 4, work));
             }
+            before = Some(word);
         }
     }
     works.sort_unstable_by_key(|w| w.0);

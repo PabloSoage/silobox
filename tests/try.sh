@@ -1,6 +1,6 @@
 s=target/release/silobox
 $s pull golang:1-alpine >/dev/null 2>&1
-for i in 1 2 3 4 5 6 7; do
+for i in 1 2 3 4 5 6 7 8; do
 $s run -v $PWD/tests/ends.go:/ends.go:ro golang:1-alpine sh -c 'go build -o /ends /ends.go; for i in 1 2 3 4 5 6 7 8 9; do /ends; done' > /tmp/o 2>&1 &
   p=$!; n=0
   while kill -0 $p 2>/dev/null && [ $n -lt 120 ]; do sleep 1; n=$((n+1)); done
@@ -11,7 +11,7 @@ $s run -v $PWD/tests/ends.go:/ends.go:ro golang:1-alpine sh -c 'go build -o /end
     pkill -9 silobox; echo HANG
   fi
 grep -v "ownload\|^TMP .*: \[\|ended with 9" /tmp/o | cut -c1-900 | sort | uniq -c | head -30
-grep -q "mistake\|wrong" /tmp/o || [ $n = 120 ] && break
+grep -q "mistake\|wrong" /tmp/o && break; [ $n = 120 ] && break
 done
 sleep 5
 cat > /tmp/r.py <<'E'
@@ -26,3 +26,4 @@ for f in sorted(glob.glob(os.path.expanduser('~/Library/Logs/DiagnosticReports/s
 E
 python3 /tmp/r.py
 # 1798321898
+# 1798322383

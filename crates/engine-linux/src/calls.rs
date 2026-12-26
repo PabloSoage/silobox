@@ -84,6 +84,11 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             block.registers.set_answer(status);
             return;
         }
+        #[cfg(target_os = "macos")]
+        if number == 11 && block.registers.stack().wrapping_sub(a[0]) <= a[1] {
+            // What the detour does last would write in the stack, which may be of another by then.
+            block.registers.set_place(block.registers.place());
+        }
         // rt_sigreturn: the registers are the ones of before, and nothing else is to be done.
         if number == 15 {
             let old = kernel(|k| {

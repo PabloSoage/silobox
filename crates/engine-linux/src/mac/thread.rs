@@ -39,6 +39,8 @@ pub struct Block {
     found: Option<(State, Option<Info>)>,
     /// All the stack of macOS.
     host: Range<u64>,
+    /// Where the calls that end a thread go: [`enter_to_end`].
+    enter_to_end: unsafe extern "C" fn(),
 }
 
 /// Go back, as after any system call.
@@ -318,6 +320,18 @@ pub fn call_code() -> Vec<u32> {
     ]
 }
 
+/// The same for the call that ends a thread, which does not touch the stack. Nothing comes back.
+pub fn end_code() -> Vec<u32> {
+    let [first, second] = values(16);
+    vec![
+        first,
+        second,
+        load(16, 16, keys().0 as usize),
+        load(30, 16, offset_of!(Block, enter_to_end) / 8),
+        0xd63f_03c0, // blr x30
+    ]
+}
+
 /// The same for `mrs xN, tpidr_el0`.
 pub fn get_pointer_code(register: u32) -> Vec<u32> {
     let mut out = values(register).to_vec();
@@ -407,6 +421,19 @@ unsafe extern "C" fn enter() {
         host = const offset_of!(Block, host_stack),
         serve = sym calls::serve,
         back = sym back,
+    )
+}
+
+/// Where the calls that end a thread arrive. The program does not need the rest of the registers.
+#[unsafe(naked)]
+unsafe extern "C" fn enter_to_end() {
+    naked_asm!(
+        "ldr x17, [x16, #{host}]",
+        "mov sp, x17",
+        "stp x16, x30, [sp, #-48]",
+        "b {enter}",
+        host = const offset_of!(Block, host_stack),
+        enter = sym enter,
     )
 }
 
@@ -578,6 +605,7 @@ pub fn run(mut registers: Registers, pointer: u64) -> Result<(), String> {
     let mut block = Box::new(Block {
         registers,
         enter,
+        enter_to_end,
         vectors,
         host_stack: 0,
         way: BACK,

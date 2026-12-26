@@ -151,7 +151,9 @@ pub fn wait_event(slot: usize, longest: Option<Duration>) {
     // 0 is for ever.
     let time = longest.map_or(0, |t| u64::try_from(t.as_nanos()).unwrap_or(0).max(1));
     wait_word(event, 0, time);
-    event.store(0, Ordering::SeqCst);
+    // Not only written: whoever finds a 1 here does not wake this thread, so it has to see all that
+    // was done before. In this processor a read that comes later could be done earlier.
+    event.swap(0, Ordering::SeqCst);
 }
 
 /// Whether the thread of an event has to stop calculating.

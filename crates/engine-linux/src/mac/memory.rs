@@ -1423,7 +1423,7 @@ impl Memory {
                 code[i] = low::jump(real, detour).ok_or(Errno::NOEXEC)?;
                 continue;
             }
-            let change = match rewrite::instead(word) {
+            let change = match rewrite::instead(word, i.checked_sub(1).map(|i| now[i])) {
                 Some(words) => {
                     low::end_detour(words, detour, low::to_real(place(i)) + 4).map(Change::Detour)
                 }
