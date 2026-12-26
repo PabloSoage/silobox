@@ -720,7 +720,9 @@ impl Kernel {
                         let size = range.end - range.start;
                         let here = if rights == 0 { 0 } else { size };
                         let part = u128::from(here) * u128::from(resident) / u128::from(used);
-                        let here = (part as u64) >> 12 << 2;
+                        // At least a page of what it can use, as some look for one of theirs.
+                        let least = (here >> 10).min(4);
+                        let here = ((part as u64) >> 12 << 2).max(least);
                         // A child has the pages of its parent, until one of them changes them.
                         let above = self.processes.get(&process.parent);
                         let is_child = above.is_some_and(|p| Rc::ptr_eq(&p.info, &process.info));

@@ -134,6 +134,8 @@ impl Registers {
         new.x[0] = 0;
         if stack != 0 {
             new.stack = stack;
+            // Not through the detour, which uses what is below: Go leaves something there for it.
+            new.set_place(new.place());
         }
         new
     }
