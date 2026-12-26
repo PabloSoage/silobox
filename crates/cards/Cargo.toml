@@ -1,0 +1,20 @@
+[package]
+name = "silobox-cards"
+description = "Hides graphics cards from the programs of a Windows container"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# `silobox` compiles this file by itself in its `build.rs`, to carry the library inside. Here it
+# is only for the lints and the editor, so it cannot use other crates.
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[lints]
+workspace = true

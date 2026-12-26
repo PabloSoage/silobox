@@ -121,7 +121,8 @@ pub struct Resources {
     pub folders: Vec<Folder>,
     /// Share the graphics cards with it.
     pub gpus: bool,
-    /// Only these ones, as `nvidia-smi` numbers them. Only for Linux images.
+    /// Only these ones, as `nvidia-smi` numbers them. Windows does not do this one:
+    /// who starts the programs has to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub only_gpus: Vec<u32>,
     /// The most memory it may commit, in MB; no limit if none.

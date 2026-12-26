@@ -5,6 +5,7 @@ mod arguments;
 mod attach;
 mod build_linux;
 mod builder;
+mod cards;
 mod compose;
 mod container;
 mod context;
@@ -670,6 +671,8 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             Some("compose") => COMPOSE_USAGE,
             _ => USAGE,
         }),
+        // Not for people: it starts the programs of containers that see only some cards.
+        cards::COMMAND => return Ok(ExitCode::from(cards::run()? as u8)),
         // Not for people: it runs inside the containers of `build`.
         "place" => {
             let [plan] = rest else {

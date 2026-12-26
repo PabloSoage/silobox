@@ -51,6 +51,9 @@ pub enum Error {
     /// The service answered something silobox does not understand.
     #[error("unexpected answer from the Host Compute Service: {0}")]
     Answer(String),
+    /// There is no graphics card with this number, of so many.
+    #[error("there is no graphics card {0}: this computer has {1}, numbered from 0")]
+    NoCard(u32, usize),
     /// Reading or writing files failed.
     #[error(transparent)]
     Io(#[from] io::Error),

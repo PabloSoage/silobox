@@ -12,6 +12,7 @@ use silobox_oci::Reference;
 
 use crate::Failure;
 use crate::attach::{Output, attend, raw};
+use crate::cards;
 use crate::container::exit_code;
 use crate::control;
 use crate::describe;
@@ -259,6 +260,9 @@ impl Home {
         }
         let mut spec = record.process;
         spec.command_line = quote::join(&exec.command);
+        if record.settings.resources.gpus {
+            spec.command_line = cards::through(&spec.command_line);
+        }
         if let Some(user) = &exec.user {
             spec.user.clone_from(user);
         }

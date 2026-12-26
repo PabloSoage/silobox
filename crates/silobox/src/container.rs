@@ -21,6 +21,7 @@ use silobox_oci::{Healthcheck, Image, Reference, RunConfig};
 
 use crate::Failure;
 use crate::attach::{Output, attend};
+use crate::cards::{self, Handed};
 use crate::home::{Home, Os, is_name, lock_container, number};
 use crate::linux;
 use crate::log::Log;
@@ -359,9 +360,6 @@ impl Home {
                     "Windows publishes the ports of its containers on every address".into(),
                 );
             }
-            if !record.settings.resources.only_gpus.is_empty() {
-                return Err("Windows shares all the graphics cards with its containers: use --gpus all, and CUDA_VISIBLE_DEVICES to choose the ones for CUDA".into());
-            }
         }
         for folder in &record.settings.resources.folders {
             if folder.container_path.starts_with('/') != (self.os == Os::Linux) {
@@ -524,12 +522,20 @@ impl<'a> Session<'a> {
         } else {
             None
         };
+        let mut resources = settings.resources.clone();
+        let handed = if resources.gpus {
+            let handed = Handed::new(self.home, &resources.only_gpus)?;
+            resources.folders.push(handed.folder()?);
+            Some(handed)
+        } else {
+            None
+        };
         let system = System::create(
             &record.id,
             &settings.host_name,
             scratch,
             connection.as_ref(),
-            &settings.resources,
+            &resources,
         )?;
         thread::scope(|scope| {
             let attached = connection.as_ref().map(|c| scope.spawn(|| c.attach()));
@@ -552,6 +558,9 @@ impl<'a> Session<'a> {
         }
 
         let mut spec = record.process.clone();
+        if handed.is_some() {
+            spec.command_line = cards::through(&spec.command_line);
+        }
         if self.terminal.is_some() {
             spec.console_size = Terminal::size();
         }
@@ -680,9 +689,12 @@ impl<'a> Session<'a> {
     }
 
     fn check_windows(&self, system: &System, check: &Healthcheck, over: &AtomicBool) {
-        let Some(command_line) = health_line(check) else {
+        let Some(mut command_line) = health_line(check) else {
             return;
         };
+        if self.record().settings.resources.gpus {
+            command_line = cards::through(&command_line);
+        }
         let spec = ProcessSpec {
             command_line,
             create_std_in_pipe: false,
