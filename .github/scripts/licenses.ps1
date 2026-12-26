@@ -1,7 +1,8 @@
 # Writes the licenses of the libraries that go inside the programs for this system to the file $Out.
 param([Parameter(Mandatory)][string]$Out)
 $ErrorActionPreference = 'Stop'
-$target, $programs = if ($IsLinux) { 'x86_64-unknown-linux-gnu', @('silobox') } else { 'x86_64-pc-windows-msvc', @('silobox', 'silobox-gui') }
+$target = $IsLinux ? 'x86_64-unknown-linux-gnu' : $IsMacOS ? 'aarch64-apple-darwin' : 'x86_64-pc-windows-msvc'
+$programs = $IsLinux ? @('silobox') : @('silobox', 'silobox-gui')
 $used = cargo tree ($programs | ForEach-Object { '-p', $_ }) -e normal --target $target --prefix none --format '{p}' --locked |
     ForEach-Object { ($_ -split ' ')[0, 1] -join ' ' } | Sort-Object -Unique
 $mit = @'

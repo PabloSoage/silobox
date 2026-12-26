@@ -1,14 +1,16 @@
+# Linux images in macOS without a virtual machine, on the Macs that GitHub lends.
 name: macOS
 on:
   push:
-    branches: [macos]
-    paths-ignore: [tests/try.sh, .github/workflows/try.yml]
-concurrency: { group: "mac", cancel-in-progress: true }
+    branches: [main]
+  pull_request:
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 env:
   CARGO_TERM_COLOR: always
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 jobs:
   linux-images:
     strategy:
@@ -19,33 +21,27 @@ jobs:
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          save-if: "true"
-          cache-on-failure: "true"
-      - run: |
-          base=https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64
-          curl -fsSO "$base/alpine-minirootfs-3.22.0-aarch64.tar.gz"
-          curl -fsS "$base/alpine-minirootfs-3.22.0-aarch64.tar.gz.sha256" | shasum -a 256 -c
-      - run: cargo test -p silobox-engine-linux --lib --tests --no-run 2>&1 | tee built
-      - run: cargo test -p silobox-engine-linux --lib -- --test-threads 1 --nocapture
-        if: always()
-      - run: cargo test -p silobox-host -p silobox-common -p silobox-oci -p silobox -p silobox-panel
-        if: always()
-      - name: Programs of Alpine
-        if: always()
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Lints
+        run: cargo clippy --locked -p silobox-engine-linux -p silobox-host -p silobox-common -p silobox-oci -p silobox-panel -p silobox -p silobox-gui -- -D warnings
+      - name: Alpine Linux, to test the engine
         run: |
-          export SILOBOX_ALPINE=$PWD/alpine-minirootfs-3.22.0-aarch64.tar.gz
-          test=$(sed -n 's/.*alpine.rs (\(.*\))/\1/p' built)
-          perl -e 'alarm 90; exec @ARGV' "$test"
-      - run: cargo build --release --locked -p silobox
-        if: always()
+          file=alpine-minirootfs-3.22.0-aarch64.tar.gz
+          curl -fsSLO "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/$file"
+          curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/$file.sha256" | shasum -a 256 -c
+          echo "SILOBOX_ALPINE=$PWD/$file" >> "$GITHUB_ENV"
+      # Each test makes a container, which has its own state in the process.
+      - name: Tests of the engine
+        run: cargo test --locked -p silobox-engine-linux --lib --tests -- --test-threads 1
+      - name: Tests
+        run: cargo test --locked -p silobox-host -p silobox-common -p silobox-oci -p silobox -p silobox-panel
+      - run: cargo build --release --locked -p silobox -p silobox-gui
       - name: Containers
-        if: always()
-        timeout-minutes: 20
         run: tests/mac.sh target/release/silobox
       - name: Crashes
         if: failure()
-        run: |
-          log show --last 20m --predicate 'eventMessage contains "silobox" and (eventMessage contains "deny" or eventMessage contains "crash")' 2>/dev/null | tail -20
-          for f in $(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -4); do head -c 5000 "$f"; echo; done
+        run: for f in $(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -4); do head -c 5000 "$f"; echo; done

@@ -92,7 +92,7 @@ check capture yes 'limit 5 $s capture -w "$work/p" nt2 >/dev/null 2>&1 & sleep 1
 check port-ends "" '$s rm -f nt2 >/dev/null; curl -s localhost:18080/f'
 # What macOS itself would give to a program that asks it, instead of silobox.
 mkdir "$work/private"; echo secret > "$work/private/f"
-check jail "ended 0" 'sleep 100 & other=$!; (cd "$work/d" && exec python3 -m http.server 18083 --bind 127.0.0.1 >/dev/null 2>&1) & sleep 1; $s run -v "$here/outside.c:/o.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -static -o /o /o.c && /o $work/private/f $work/private 18083 $other; echo ended \$?"; kill $other %2; ls "$work/private" | grep -v "^f$"'
+check jail "ended 0" 'sleep 100 & other=$!; (cd "$work/d" && exec python3 -m http.server 18083 --bind 127.0.0.1 >/dev/null 2>&1) & sleep 1; $s run -v "$here/outside.c:/o.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -static -o /o /o.c && /o $work/private/f $work/private 18083 $other; echo ended \$?"; disown -a; kill $other $!; ls "$work/private" | grep -v "^f$"'
 # Terminal.
 check terminal "*/dev/pts/0*[0-9]* [0-9]*" 'script -q /dev/null $s run -it alpine sh -c "tty; stty size" </dev/null'
 # Building.
