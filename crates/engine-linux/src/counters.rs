@@ -456,8 +456,14 @@ impl Call<'_> {
             }
             // IPC_STAT, SEM_STAT and SEM_STAT_ANY
             2 | 18 | 20 => {
-                let out = set.owner.tell().u64(set.used.cast_unsigned()).u64(0);
-                let out = out.u64(set.owner.changed.cast_unsigned()).u64(0);
+                // Only x86-64 has a hole after each time.
+                let mut out = set.owner.tell();
+                for time in [set.used, set.owner.changed] {
+                    out = out.u64(time.cast_unsigned());
+                    if cfg!(target_arch = "x86_64") {
+                        out = out.u64(0);
+                    }
+                }
                 let out = out.u64(count as u64).u64(0).u64(0);
                 self.memory.put(value, &out.0)?;
                 return Ok(if what == 2 { 0 } else { number });

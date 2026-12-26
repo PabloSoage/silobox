@@ -1,0 +1,42 @@
+name: macOS
+on:
+  push:
+    branches: [macos]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+jobs:
+  linux-images:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: |
+          base=https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64
+          curl -fsSO "$base/alpine-minirootfs-3.22.0-aarch64.tar.gz"
+          curl -fsS "$base/alpine-minirootfs-3.22.0-aarch64.tar.gz.sha256" | shasum -a 256 -c
+      - run: cargo test -p silobox-engine-linux --lib --tests --no-run
+      - name: One by one
+        run: |
+          export file=$PWD/alpine-minirootfs-3.22.0-aarch64.tar.gz
+          test=$(ls -t target/debug/deps/alpine-* | grep -v '\.' | head -1)
+          try() {
+            echo "== $*"
+            SILOBOX_TRACE=1 perl -e 'alarm 20; exec @ARGV' "$test" guest "$file" "$@" > out 2> errors
+            echo "status $?"; head -c 1500 out; tail -${LINES:-40} errors
+          }
+          try /bin/busybox true
+          try /bin/busybox uname -a
+          try /bin/sh -c 'echo $((6*7)); ls / | head -3; exit 3'
+          log show --last 1m --predicate 'eventMessage contains "alpine-" and (eventMessage contains "deny" or eventMessage contains "crash")' 2>/dev/null | head -20
+          for f in ~/Library/Logs/DiagnosticReports/*.ips; do test -e "$f" && head -c 6000 "$f"; done | head -200
+      - run: cargo test -p silobox-engine-linux --lib
+        if: always()
+      - run: SILOBOX_ALPINE=$PWD/alpine-minirootfs-3.22.0-aarch64.tar.gz perl -e 'alarm 300; exec @ARGV' cargo test -p silobox-engine-linux --test alpine
+        if: always()

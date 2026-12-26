@@ -16,6 +16,7 @@ mod aio;
 mod bridge;
 mod calls;
 mod changes;
+mod codes;
 mod counters;
 mod data;
 #[cfg_attr(windows, path = "windows/deep.rs")]
@@ -59,6 +60,9 @@ mod memory;
 mod more;
 mod net;
 mod notify;
+#[cfg(target_os = "macos")]
+#[path = "mac/numbers.rs"]
+mod numbers;
 #[cfg_attr(windows, path = "windows/outside.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/outside.rs")]
 mod outside;
@@ -86,8 +90,6 @@ mod terminal;
 mod thread;
 mod timers;
 mod tree;
-#[cfg_attr(windows, path = "windows/usage.rs")]
-#[cfg_attr(target_os = "macos", path = "mac/usage.rs")]
 mod usage;
 mod users;
 #[cfg_attr(windows, path = "windows/vulkan.rs")]

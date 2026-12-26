@@ -117,9 +117,19 @@ impl Registers {
         (self.rax, given)
     }
 
-    /// Leaves what a call answers, or its number for it to be made again.
+    /// The number of the system call, as the program gives it.
+    pub fn number(&self) -> u64 {
+        self.rax
+    }
+
+    /// Leaves what a call answers.
     pub fn set_answer(&mut self, answer: u64) {
         self.rax = answer;
+    }
+
+    /// Leaves the number of a call, for it to be made again.
+    pub fn ask_again(&mut self, number: u64) {
+        self.rax = number;
     }
 
     /// Where the program goes on.

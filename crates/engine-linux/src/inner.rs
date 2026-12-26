@@ -78,6 +78,8 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         }
         add_limits(&mut k.tree, program).map_err(|e| format!("/sys cannot be made: {e:?}"))
     })?;
+    // Before there are more threads.
+    let mut workers = Workers::new();
     let _ = changes::EMPTY.set(program.empty.clone());
     LOW.set(low).map_err(|_| "only once per process")?;
     // Windows gets each kind of network ready the first time, and could not later.
@@ -95,7 +97,6 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
 
     folders::mount(&program.folders)?;
     std::thread::spawn(bridge::run);
-    let mut workers = Workers::new();
     workers.look_after()?;
     while kernel(|k| k.idle.is_empty()) {
         processes::sleep_until(SUPERVISOR, Some(Instant::now() + Duration::from_millis(10)));

@@ -30,10 +30,12 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::{EVENTS, READY, SIZE, STEP, begin, is_first, mistake, privately, shared};
-use crate::data::{FILES, STORE, STORE_SIZE};
+use crate::data::{FILES, STORE_SIZE};
 
 /// Where the state is.
 pub const BASE: usize = 0x6000_0000_0000;
+/// Where every process has all the pages of the files.
+pub const STORE: usize = 0x6800_0000_0000;
 /// Most layers of an image.
 const LAYERS: usize = 256;
 /// Where they start, after [`STORE`].

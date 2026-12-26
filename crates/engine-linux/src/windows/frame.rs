@@ -50,6 +50,11 @@ pub const SP: usize = 15;
 pub const PC: usize = 16;
 
 impl State {
+    /// The number of the call that is to be made again.
+    pub fn call(&self) -> u64 {
+        self.words[ANSWER]
+    }
+
     /// Makes the thread go to a handler: writes on the stack of the program, down from `top`,
     /// what there is now, and changes it for what the handler has to find.
     pub fn enter(

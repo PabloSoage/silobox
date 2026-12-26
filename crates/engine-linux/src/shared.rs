@@ -382,6 +382,34 @@ pub fn kernel<T>(f: impl FnOnce(&mut Kernel) -> T) -> T {
     result
 }
 
+/// Makes a child of this process with the lock, so that no other thread is in the middle of a
+/// change, and returns what `fork` does. Only the parent lets the lock go.
+#[cfg(target_os = "macos")]
+pub fn fork_with(f: impl FnOnce(&mut Kernel) -> i32) -> i32 {
+    let _inside = crate::processes::has_several().then(Inside::new);
+    lock();
+    LOCKED.set(true);
+    // SAFETY: this thread has the lock.
+    let result = match unsafe { &mut (*shared()).kernel } {
+        Some(kernel) => f(kernel),
+        None => std::process::abort(),
+    };
+    LOCKED.set(false);
+    if result != 0 {
+        unlock();
+    }
+    result
+}
+
+/// Gets a child that has just been made ready: it only has this thread, and is not the supervisor.
+#[cfg(target_os = "macos")]
+pub fn be_child() {
+    FIRST.store(false, Ordering::Relaxed);
+    INSIDE.store(0, Ordering::Relaxed);
+    OVER.store(false, Ordering::Relaxed);
+    LAST.set(false);
+}
+
 /// Whether the thread of an event waits. Only to tell it.
 pub fn asleep(slot: usize) -> &'static AtomicBool {
     // SAFETY: the memory lasts as long as the process, and this part is only changed as atomics.

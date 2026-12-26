@@ -26,8 +26,10 @@ use crate::{Answer, elf, files, filters, futex, proc, rewrite, thread, usage};
 #[cfg_attr(target_os = "macos", path = "mac/body.rs")]
 mod body;
 
+#[cfg(target_os = "macos")]
+pub use body::take_slot;
 pub use body::{be_watched, set_off, sleep_until};
-use body::{handle, stop_others, take_worker, use_processors, vanish};
+use body::{handle, stop_others, use_processors, vanish};
 
 /// The slot of this process.
 static SLOT: AtomicUsize = AtomicUsize::new(0);
@@ -198,6 +200,12 @@ pub fn set_current(process: u32) {
 /// Says which slot this process has.
 pub fn set_slot(slot: usize) {
     SLOT.store(slot, Ordering::Relaxed);
+}
+
+/// The slot of this process.
+#[cfg(target_os = "macos")]
+pub fn slot() -> usize {
+    SLOT.load(Ordering::Relaxed)
 }
 
 /// The number of this process.
@@ -384,6 +392,36 @@ fn copy_between(writes: bool, a: [u64; 6]) -> Answer {
         }
         Ok(done)
     })
+}
+
+/// A process of the system with nothing to do. There is always one soon.
+fn take_worker() -> Result<usize, Errno> {
+    loop {
+        let slot = wait(None, Ok(0), |k| match k.take_idle() {
+            Some(slot) => Ok(slot as u64),
+            None if k.slots.iter().skip(1).all(|s| s.taken) => Err(Errno::AGAIN),
+            None => {
+                set_waits(k, vec![Key::Worker]);
+                Err(Errno::WAIT)
+            }
+        });
+        match slot {
+            // On Linux no signal makes these calls fail. It is dealt with when they end.
+            Err(Errno::INTR) => {
+                let is_killed = kernel(|k| {
+                    me(k, |p| {
+                        let (thread, signals, _) = split(p);
+                        signals.is_killed(&thread.mask)
+                    })
+                });
+                if is_killed {
+                    return Err(Errno::INTR);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            slot => return slot.map(|slot| slot as usize),
+        }
+    }
 }
 
 /// `fork`, `vfork`, and `clone` when it makes a process: the memory is copied to a process of
@@ -1324,11 +1362,12 @@ pub fn signal(k: &mut Kernel, number: u32, thread: Option<u32>, signal: u32) {
         let slot = process.slot;
         if body::end(slot, k.slots[slot].process) {
             k.end(number, End::Signal(signal));
+            return;
         }
-    } else {
-        k.raise(number, thread, signal);
-        LOOK.set(true);
+        // It is only starting.
     }
+    k.raise(number, thread, signal);
+    LOOK.set(true);
 }
 
 fn kill(which: i32, number: u64) -> Answer {
@@ -1577,7 +1616,7 @@ pub fn deal_with_signals(block: &mut Block, mut state: State, call: Option<u64>)
         Outcome::End(signal) => finish(block, End::Signal(signal)),
         // No program has to know that it stopped for a while.
         Outcome::Nothing if call.is_some() => {
-            block.registers.set_answer(call.unwrap_or_default());
+            block.registers.ask_again(call.unwrap_or_default());
             return true;
         }
         _ => block.restore(&state),

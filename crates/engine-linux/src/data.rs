@@ -11,8 +11,7 @@ use crate::errno::Errno;
 use crate::memory::PAGE;
 use crate::shared;
 
-/// Where every process has all the pages.
-pub const STORE: usize = 0x6800_0000_0000;
+pub use crate::shared::STORE;
 /// How many bytes of addresses they have. Windows only gives memory for what is used.
 pub const STORE_SIZE: usize = 256 << 30;
 /// Files up to this size are not in pages of their own.

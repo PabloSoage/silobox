@@ -19,9 +19,9 @@ use windows_sys::Win32::System::Threading::{
     WaitForMultipleObjects, WaitForSingleObject,
 };
 
-use super::{SLOT, THREAD, me, set_waits, split, wait};
+use super::{SLOT, THREAD, me, take_worker};
 use crate::errno::Errno;
-use crate::kernel::{Job, Key, Process, SUPERVISOR, Thread};
+use crate::kernel::{Job, Process, SUPERVISOR, Thread};
 use crate::memory::{Memory, Snapshot};
 use crate::rewrite;
 use crate::shared::{self, kernel};
@@ -169,36 +169,6 @@ fn open(slot: usize, process: u32) -> Result<HANDLE, Errno> {
     }
     known.insert(slot, (process, handle as usize));
     Ok(handle)
-}
-
-/// A process of Windows with nothing to do. There is always one soon.
-pub fn take_worker() -> Result<usize, Errno> {
-    loop {
-        let slot = wait(None, Ok(0), |k| match k.take_idle() {
-            Some(slot) => Ok(slot as u64),
-            None if k.slots.iter().skip(1).all(|s| s.taken) => Err(Errno::AGAIN),
-            None => {
-                set_waits(k, vec![Key::Worker]);
-                Err(Errno::WAIT)
-            }
-        });
-        match slot {
-            // On Linux no signal makes these calls fail. It is dealt with when they end.
-            Err(Errno::INTR) => {
-                let is_killed = kernel(|k| {
-                    me(k, |p| {
-                        let (thread, signals, _) = split(p);
-                        signals.is_killed(&thread.mask)
-                    })
-                });
-                if is_killed {
-                    return Err(Errno::INTR);
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            slot => return slot.map(|slot| slot as usize),
-        }
-    }
 }
 
 /// Stops the other threads of this process. With the lock, so none of them has it.

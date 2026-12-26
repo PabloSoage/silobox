@@ -322,12 +322,12 @@ impl Call<'_> {
         if what == 2 {
             return l.items.remove(&place).map(|_| 0).ok_or(Errno::NOENT);
         }
-        let bytes = self.memory.read(event, 12)?;
+        let bytes = self.memory.read(event, BEFORE_DATA + 8)?;
         let events = u32::from_le_bytes(*bytes.first_chunk().ok_or(Errno::FAULT)?);
         let item = Item {
             open: std::rc::Rc::downgrade(&open),
             events,
-            data: self.memory.number(event + 4)?,
+            data: self.memory.number(event + BEFORE_DATA)?,
             told: None,
         };
         match (what, l.items.contains_key(&place)) {
@@ -469,6 +469,10 @@ fn depth(list: &Common<List>, looked: &Common<List>) -> Result<usize, Errno> {
     Ok(most + 1)
 }
 
+/// What there is in `struct epoll_event` before what the program wants back. Only in x86-64 it has
+/// no holes.
+const BEFORE_DATA: u64 = if cfg!(target_arch = "x86_64") { 4 } else { 8 };
+
 /// Adds an item to what `epoll_wait` tells, if there is something to tell.
 fn look(item: &mut Item, waits: &mut Waits, out: &mut Structure) -> bool {
     let Some(open) = item.open.upgrade() else {
@@ -486,7 +490,8 @@ fn look(item: &mut Item, waits: &mut Waits, out: &mut Structure) -> bool {
     if item.events & ONE_SHOT != 0 {
         item.events &= EDGE | ONE_SHOT;
     }
-    *out = std::mem::take(out).u32(events).u64(item.data);
+    let start = out.0.len() + BEFORE_DATA as usize;
+    *out = std::mem::take(out).u32(events).zeros(start).u64(item.data);
     true
 }
 

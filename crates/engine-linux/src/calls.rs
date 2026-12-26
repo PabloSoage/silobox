@@ -52,7 +52,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
     let block = unsafe { &mut *block };
     loop {
         let (number, a) = block.registers.call();
-        match filters::look(block, number, a) {
+        match filters::look(block, a) {
             Verdict::Go => {}
             Verdict::Done => return,
             Verdict::Answer(error) => {
@@ -85,7 +85,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             match old {
                 Ok((mut state, again)) => {
                     block.restore(&state);
-                    let call = again.then_some(state.words[frame::ANSWER]);
+                    let call = again.then(|| state.call());
                     let next = state.words[frame::PC];
                     // Others may have come during the handler, and the call would not see them.
                     if processes::has_signals() {
@@ -595,6 +595,29 @@ impl Facts {
         }
     }
 
+    /// `struct stat`, which each kind of processor has in its own way.
+    #[cfg(target_arch = "aarch64")]
+    fn stat(&self) -> Vec<u8> {
+        Structure::default()
+            .u64(self.mount)
+            .u64(self.number)
+            .u32(self.mode)
+            .u32(self.names as u32)
+            .u32(self.user)
+            .u32(self.group)
+            .u64(u64::from(self.device.0 << 8 | self.device.1))
+            .u64(0)
+            .u64(self.size)
+            .u64(PAGE)
+            .u64(self.size.div_ceil(512))
+            .time(self.read)
+            .time(self.changed)
+            .time(self.changed)
+            .zeros(128)
+            .0
+    }
+
+    #[cfg(target_arch = "x86_64")]
     fn stat(&self) -> Vec<u8> {
         Structure::default()
             .u64(self.mount)

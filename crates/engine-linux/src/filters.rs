@@ -201,18 +201,18 @@ pub enum Verdict {
 }
 
 /// Asks the filters of this thread about the call that it makes.
-pub fn look(block: &mut Block, number: u64, a: [u64; 6]) -> Verdict {
+pub fn look(block: &mut Block, a: [u64; 6]) -> Verdict {
     if !ANY.load(Ordering::Relaxed) {
         return Verdict::Go;
     }
-    judge(block, number, a)
+    judge(block, a)
 }
 
 #[cold]
-fn judge(block: &mut Block, number: u64, a: [u64; 6]) -> Verdict {
+fn judge(block: &mut Block, a: [u64; 6]) -> Verdict {
     let place = block.registers.place();
     let mut call = [0; 16];
-    (call[0], call[1]) = (number as u32, FILTERS);
+    (call[0], call[1]) = (block.registers.number() as u32, FILTERS);
     for (i, value) in [place].into_iter().chain(a).enumerate() {
         call[2 + 2 * i] = value as u32;
         call[3 + 2 * i] = (value >> 32) as u32;
@@ -236,7 +236,7 @@ fn judge(block: &mut Block, number: u64, a: [u64; 6]) -> Verdict {
                 error: data.cast_signed(),
                 code: 1,
                 address: place,
-                value: number & 0xffff_ffff | u64::from(FILTERS) << 32,
+                value: block.registers.number() & 0xffff_ffff | u64::from(FILTERS) << 32,
             };
             let mut state = block.state();
             debug_assert_eq!(state.words[PC], place);

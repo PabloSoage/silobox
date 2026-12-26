@@ -35,6 +35,29 @@ struct Note {
 
 static WAITERS: [Mutex<Vec<Waiter>>; LISTS] = [const { Mutex::new(Vec::new()) }; LISTS];
 
+/// All the lists, so that a child does not start with one in the middle of a change.
+#[cfg(target_os = "macos")]
+pub struct Held(Vec<MutexGuard<'static, Vec<Waiter>>>);
+
+/// Takes all of them. Whoever has two takes the first one before.
+#[cfg(target_os = "macos")]
+pub fn hold() -> Held {
+    Held((0..LISTS).map(list).collect())
+}
+
+#[cfg(target_os = "macos")]
+impl Held {
+    /// In the child, where nobody waits: leaves all of them new.
+    pub fn forget(self) {
+        // They are of a thread of the parent.
+        self.0.into_iter().for_each(std::mem::forget);
+        for list in &WAITERS {
+            // SAFETY: there is only this thread, which has forgotten what it had of them.
+            unsafe { std::ptr::from_ref(list).cast_mut().write(Mutex::default()) };
+        }
+    }
+}
+
 fn place(address: u64) -> usize {
     ((address >> 2 ^ address >> 10) % LISTS as u64) as usize
 }
