@@ -243,9 +243,7 @@ fn lock() {
             nobody = if has == 0 { nobody + 1 } else { 0 };
             let gone = times % 100 == 0 && has != 0 && is_over(has);
             if nobody > 300 || gone && owner.load(Ordering::Relaxed) == has {
-                tell(&format!(
-                    "TMP {has} {nobody} a process ended while it changed the state"
-                ));
+                tell("a process ended while it changed the state");
                 give_up();
             }
         }

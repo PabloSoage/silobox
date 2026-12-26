@@ -318,13 +318,6 @@ struct Copied {
     key: Option<u64>,
 }
 
-/// Temporary.
-pub static BEGIN: std::sync::LazyLock<std::time::Instant> =
-    std::sync::LazyLock::new(std::time::Instant::now);
-/// Temporary.
-pub static TMP: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
 const WORDS: usize = low::WORDS;
 
 /// The instructions that are at an address, for `count` of them.
@@ -1494,24 +1487,6 @@ impl Memory {
     /// processor, if it is of those [below 4 GB](crate::low) and it is for that. Returns whether
     /// it was.
     pub fn mend(
-        &mut self,
-        words: &mut [u64; 34],
-        address: u64,
-        how: Access,
-        known: &mut Known,
-    ) -> Result<bool, Errno> {
-        let start = std::time::Instant::now();
-        let result = self.mend_it(words, address, how, known);
-        let which = usize::from(how != Access::Run);
-        TMP[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        TMP[which + 2].fetch_add(
-            start.elapsed().as_nanos() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        result
-    }
-
-    fn mend_it(
         &mut self,
         words: &mut [u64; 34],
         address: u64,

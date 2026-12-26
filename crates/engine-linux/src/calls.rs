@@ -52,16 +52,6 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
     let block = unsafe { &mut *block };
     loop {
         let (number, a) = block.registers.call();
-        #[cfg(target_os = "macos")]
-        if number == 231 && *FAULTS {
-            let all = crate::memory::TMP.each_ref();
-            let all = all.map(|a| a.load(std::sync::atomic::Ordering::Relaxed));
-            eprintln!(
-                "TMP {}: {all:?} in {:?}",
-                processes::current(),
-                crate::memory::BEGIN.elapsed()
-            );
-        }
         match filters::look(block, a) {
             Verdict::Go => {}
             Verdict::Done => return,

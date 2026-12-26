@@ -66,8 +66,6 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
             continue;
         };
         processes::set_current(number);
-        #[cfg(target_os = "macos")]
-        std::sync::LazyLock::force(&crate::memory::BEGIN);
         kernel(|k| {
             if let Some(process) = k.processes.get_mut(&number) {
                 process.usage.begin();
