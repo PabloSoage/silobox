@@ -1,0 +1,20 @@
+name: Spike
+on:
+  push:
+    branches: [macos]
+permissions:
+  contents: read
+jobs:
+  facts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: |
+          sw_vers; uname -a; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; diskutil info / | grep -i 'personality'
+          for sdk in 11.0 12.0 13.0 15.0; do
+            echo "== sdk $sdk"; clang -w -O1 -o facts spike/facts.c -Wl,-platform_version,macos,11.0,$sdk -Wl,-U,_none && ./facts
+          done
