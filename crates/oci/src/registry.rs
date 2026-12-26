@@ -502,6 +502,24 @@ fn parse_challenge(header: &str) -> Option<Challenge> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn keys_are_agreed_on_with_ml_kem() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let first = provider.kx_groups[0].name();
+        assert_eq!(first, rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    /// Asks a server that tells which one it was.
+    #[test]
+    #[ignore = "it needs the Internet"]
+    fn a_server_agrees() {
+        let mut text = String::new();
+        let mut page = download("https://pq.cloudflareresearch.com/cdn-cgi/trace").unwrap();
+        std::io::Read::read_to_string(&mut page, &mut text).unwrap();
+        assert!(text.contains("kex=X25519MLKEM768"), "{text}");
+        assert!(text.contains("tls=TLSv1.3"), "{text}");
+    }
+
     fn index() -> Index {
         let entry = |fill: &str, os: &str, version: &str| {
             format!(

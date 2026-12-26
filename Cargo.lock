@@ -649,6 +649,7 @@ name = "silobox-oci"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
