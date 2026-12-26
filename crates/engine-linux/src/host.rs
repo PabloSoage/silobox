@@ -24,6 +24,9 @@ use crate::tree::{Id, Kind, ROOT, Tree};
 use crate::users::User;
 use crate::{Program, processes};
 
+/// What tells Mesa which of its drivers to use.
+const OPENGL: &str = "GALLIUM_DRIVER=";
+
 /// Where the input of a program comes from, and where its output goes. The [guard](crate::guard)
 /// has the other ends.
 pub struct Streams {
@@ -233,6 +236,10 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
     let mut environment = program.environment.clone();
     if !environment.iter().any(|v| v.starts_with("HOME=")) {
         environment.push(format!("HOME={}", account.home));
+    }
+    // The OpenGL of Mesa can work on Vulkan, but only looks for it if somebody tells it.
+    if !k.vulkan.is_empty() && !environment.iter().any(|v| v.starts_with(OPENGL)) {
+        environment.push(format!("{OPENGL}zink"));
     }
     let name = program.arguments.first().cloned().unwrap_or_default();
     let job = Job::Exec {

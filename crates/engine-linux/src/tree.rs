@@ -163,9 +163,26 @@ pub fn now() -> (i64, u32) {
     (time.as_secs().cast_signed(), time.subsec_nanos())
 }
 
+/// What a path cannot do on its way, as `openat2` asks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// The directory that it starts from, which it cannot leave.
+    pub top: Option<Id>,
+    /// Whether that directory is as the root for it, instead of a mistake to try to leave it.
+    pub is_root: bool,
+    /// Whether it goes through links.
+    pub no_links: bool,
+    /// Whether it goes through those of `/proc` that lead to what a program has open.
+    pub no_live_links: bool,
+    /// The folder of Windows that it stays in, or 0 for the ones of the container.
+    pub only_in: Option<u32>,
+}
+
 /// The files of a container.
 #[derive(Debug)]
 pub struct Tree {
+    /// What the paths of the current call cannot do.
+    pub limits: Cell<Limits>,
     /// The terminals, by number.
     pub terminals: Vec<Option<Common<Terminal>>>,
     /// The directory where they are.
@@ -201,6 +218,7 @@ impl Default for Tree {
         root.names = 1;
         root.number = 1;
         Self {
+            limits: Cell::default(),
             nodes: vec![root],
             free: Vec::new(),
             last: 1,
@@ -612,7 +630,11 @@ impl Tree {
     fn child(&self, directory: Id, name: &str) -> Result<Id, Errno> {
         let entries = self.entries(directory)?;
         if name == ".." {
-            let is_top = directory == self.root;
+            let limits = self.limits.get();
+            let is_top = directory == self.root || limits.top == Some(directory);
+            if is_top && limits.top.is_some() && !limits.is_root {
+                return Err(Errno::XDEV);
+            }
             return Ok(if is_top {
                 directory
             } else {
@@ -634,11 +656,17 @@ impl Tree {
         if path.is_empty() {
             return Err(Errno::NOENT);
         }
-        let mut at = if path.starts_with('/') {
-            self.root
-        } else {
-            from
+        let limits = self.limits.get();
+        let stays = |id: Id| limits.only_in.is_none_or(|m| self.mount_of(id) == m);
+        let mut at = match limits.top {
+            _ if !path.starts_with('/') => from,
+            Some(top) if limits.is_root => top,
+            Some(_) => return Err(Errno::XDEV),
+            None => self.root,
         };
+        if !stays(at) {
+            return Err(Errno::XDEV);
+        }
         let mut left = parts(path).peekable();
         while let Some(part) = left.next() {
             let next = self.child(at, part)?;
@@ -649,6 +677,14 @@ impl Tree {
                     if *links > MOST_LINKS {
                         return Err(Errno::LOOP);
                     }
+                    let is_live =
+                        matches!(self.nodes[next].live, Some(Live::To(_) | Live::Open(_)));
+                    if limits.no_links || is_live && limits.no_live_links {
+                        return Err(Errno::LOOP);
+                    }
+                    if is_live && limits.top.is_some() {
+                        return Err(Errno::XDEV);
+                    }
                     match self.nodes[next].live {
                         Some(Live::To(id)) => id,
                         Some(Live::Open(_)) => next,
@@ -657,6 +693,9 @@ impl Tree {
                 }
                 _ => next,
             };
+            if !stays(at) {
+                return Err(Errno::XDEV);
+            }
         }
         if path.ends_with('/') {
             self.entries(at)?;

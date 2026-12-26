@@ -2282,6 +2282,9 @@ impl Memory {
         let Some(end) = address.checked_add(size) else {
             return false;
         };
+        if self.cards && is_lent(&(address..end), write) {
+            return true;
+        }
         let mut next = address;
         for (start, region) in self.overlapping(&(address..end.max(address + 1))) {
             // On this processor what can be written or run can also be read.
@@ -2292,6 +2295,37 @@ impl Memory {
         }
         size == 0 || next >= end
     }
+}
+
+/// Whether it is memory that the driver of a card has given to the program, which is where Windows
+/// has wanted: outside all that this engine gives.
+fn is_lent(range: &Range<u64>, write: bool) -> bool {
+    /// Where Windows puts things when nobody says where.
+    const BY_WINDOWS: Range<u64> = 0x42_0000_0000..0x4000_0000_0000;
+    const HIGHEST: Range<u64> = 0x7000_0000_0000..0x8000_0000_0000;
+    let inside = |all: &Range<u64>| all.start <= range.start && range.end <= all.end;
+    if !inside(&BY_WINDOWS) && !inside(&HIGHEST) {
+        return false;
+    }
+    let mut at = range.start;
+    while at < range.end {
+        let mut found = MEMORY_BASIC_INFORMATION::default();
+        let size = size_of_val(&found);
+        // SAFETY: `found` can be written, and any address can be asked about.
+        if unsafe { VirtualQuery(at as *const c_void, &mut found, size) } == 0 {
+            return false;
+        }
+        // How it is kept in the cache is said apart.
+        let rights = found.Protect & 0xff;
+        let good = found.State == MEM_COMMIT
+            && found.Protect & PAGE_GUARD == 0
+            && (rights == PAGE_READWRITE || rights == PAGE_READONLY && !write);
+        if !good {
+            return false;
+        }
+        at = found.BaseAddress as u64 + found.RegionSize as u64;
+    }
+    true
 }
 
 fn length(range: &Range<u64>) -> usize {

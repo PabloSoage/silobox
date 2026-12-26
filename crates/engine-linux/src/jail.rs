@@ -24,7 +24,7 @@ use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
+    INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -34,11 +34,12 @@ use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
 };
 use windows_sys::Win32::Security::{
-    CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, GetSecurityDescriptorDacl,
-    GetTokenInformation, PSID, RevertToSelf, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
-    SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ALL_ACCESS,
-    TOKEN_DEFAULT_DACL, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TOKEN_USER, TokenDefaultDacl,
-    TokenGroups, TokenImpersonation, TokenIntegrityLevel, TokenUser,
+    CreateRestrictedToken, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx,
+    GetSecurityDescriptorDacl, GetTokenInformation, PSID, RevertToSelf, SECURITY_ATTRIBUTES,
+    SID_AND_ATTRIBUTES, SecurityImpersonation, SetKernelObjectSecurity, SetTokenInformation,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ALL_ACCESS, TOKEN_DEFAULT_DACL, TOKEN_GROUPS,
+    TOKEN_MANDATORY_LABEL, TOKEN_USER, TokenDefaultDacl, TokenGroups, TokenImpersonation,
+    TokenIntegrityLevel, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, FILE_TYPE_CHAR, GetFileType};
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
@@ -46,8 +47,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WritePro
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DETACHED_PROCESS,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    OpenProcessToken, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+    GetCurrentProcessId, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_BASIC_INFORMATION,
     PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetThreadToken,
     TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
@@ -157,6 +158,8 @@ pub struct Cell {
 
 /// How some processes of a container are made.
 pub struct Jail {
+    /// The folder for the names of what they make, which goes away with these.
+    _names: Vec<Owned>,
     /// The token that they keep.
     token: Owned,
     /// The one of the first thread, until [`lock`].
@@ -293,7 +296,16 @@ impl Cell {
             Sid: sid,
             Attributes: 0,
         };
+        // The drivers for Vulkan open libraries, devices and settings that everybody can. With this
+        // Windows still asks that an application without any rights could do it.
+        let everybody = if graphics {
+            let all = ["S-1-5-32-545", "S-1-1-0", "S-1-5-12"].map(sid);
+            all.into_iter().collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         let mut only = vec![entry(self.programs.1.0)];
+        only.extend(everybody.iter().map(|s| entry(s.0)));
         if supervises {
             only.push(entry(self.supervisor.1.0));
         }
@@ -340,7 +352,11 @@ impl Cell {
                 let list = TOKEN_DEFAULT_DACL { DefaultDacl: list };
                 let size = size_of_val(&list) as u32;
                 let list = (&raw const list).cast();
-                SetTokenInformation(token.0, TokenDefaultDacl, list, size) != 0
+                // A process may look at its own token, as in the rest of Windows.
+                (!graphics
+                    || SetKernelObjectSecurity(token.0, DACL_SECURITY_INFORMATION, descriptor.0)
+                        != 0)
+                    && SetTokenInformation(token.0, TokenDefaultDacl, list, size) != 0
                     && SetTokenInformation(first.0, TokenDefaultDacl, list, size) != 0
             }
         };
@@ -368,7 +384,13 @@ impl Cell {
         }
         environment.extend([0, 0]);
         let program = std::env::current_exe().map_err(|e| e.to_string())?;
+        let names = if graphics {
+            folder_for_names(&self.package.0, &descriptor)
+        } else {
+            Vec::new()
+        };
         Ok(Jail {
+            _names: names,
             token,
             first,
             descriptor,
@@ -576,6 +598,71 @@ fn confine(token: &Owned, package: &Local) -> Result<Owned, String> {
         return Err(format!("the token cannot be confined: {status:#x}"));
     }
     Ok(Owned(out))
+}
+
+/// Makes the folder where an application container has the names of what it makes, as Windows does
+/// for the ones that it starts. The driver of AMD does not work without it, and only that.
+fn folder_for_names(package: &str, descriptor: &Local) -> Vec<Owned> {
+    windows_link::link!("kernel32.dll" "system" fn ProcessIdToSessionId(process: u32, session: *mut u32) -> i32);
+    windows_link::link!("ntdll.dll" "system" fn NtCreateDirectoryObject(out: *mut HANDLE, access: u32, attributes: *const OBJECT_ATTRIBUTES) -> i32);
+    windows_link::link!("ntdll.dll" "system" fn NtCreateSymbolicLinkObject(out: *mut HANDLE, access: u32, attributes: *const OBJECT_ATTRIBUTES, target: *const UNICODE_STRING) -> i32);
+    windows_link::link!("ntdll.dll" "system" fn NtCreateMutant(out: *mut HANDLE, access: u32, attributes: *const OBJECT_ATTRIBUTES, owned: u8) -> i32);
+    const ALL: u32 = 0xf_000f;
+    const ALL_OF_LINK: u32 = 0xf_0001;
+    const ALL_OF_LOCK: u32 = 0x1f_0001;
+    const ANY_CASE: u32 = 0x40;
+    let mut session = 0;
+    // SAFETY: the pointer can be written.
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+    let place = if session == 0 {
+        format!(r"\AppContainerNamedObjects\{package}")
+    } else {
+        format!(r"\Sessions\{session}\AppContainerNamedObjects\{package}")
+    };
+    let text = |text: &[u16]| UNICODE_STRING {
+        Length: ((text.len() - 1) * 2) as u16,
+        MaximumLength: (text.len() * 2) as u16,
+        Buffer: text.as_ptr().cast_mut(),
+    };
+    let about = |root: HANDLE, name: &UNICODE_STRING| OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: root,
+        ObjectName: name,
+        Attributes: ANY_CASE,
+        SecurityDescriptor: descriptor.0.cast(),
+        SecurityQualityOfService: null(),
+    };
+    let place = wide(place);
+    let place = text(&place);
+    let mut folder = null_mut();
+    // SAFETY: the structures and the texts last until it ends, and the pointer can be written.
+    if unsafe { NtCreateDirectoryObject(&mut folder, ALL, &about(null_mut(), &place)) } < 0 {
+        return Vec::new();
+    }
+    let mut all = vec![Owned(folder)];
+    for name in ["Local", "Global", "Session"] {
+        let name = wide(name);
+        let name = text(&name);
+        let mut link = null_mut();
+        // SAFETY: as above.
+        let made = unsafe {
+            NtCreateSymbolicLinkObject(&mut link, ALL_OF_LINK, &about(folder, &name), &place)
+        };
+        if made >= 0 {
+            all.push(Owned(link));
+        }
+    }
+    // If the driver of NVIDIA makes these, the one of AMD cannot open them.
+    for name in ["__DDrawExclMode__", "__DDrawCheckExclMode__"] {
+        let name = wide(name);
+        let name = text(&name);
+        let mut lock = null_mut();
+        // SAFETY: as above.
+        if unsafe { NtCreateMutant(&mut lock, ALL_OF_LOCK, &about(folder, &name), 0) } >= 0 {
+            all.push(Owned(lock));
+        }
+    }
+    all
 }
 
 /// Where to tell errors, if it is not a console: it can only be written.

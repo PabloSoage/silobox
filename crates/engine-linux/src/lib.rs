@@ -58,6 +58,7 @@ mod timers;
 mod tree;
 mod usage;
 mod users;
+mod vulkan;
 mod wire;
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -178,6 +179,9 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
     }
     if kernel(|k| k.graphics) {
         gpu::functions();
+        if kernel(|k| !k.vulkan.is_empty()) {
+            vulkan::prepare();
+        }
     }
     jail::lock()?;
     kernel(|k| {

@@ -253,6 +253,8 @@ pub struct Kernel {
     pub graphics: bool,
     /// Which ones, or nothing for all.
     pub cards: Vec<u32>,
+    /// The drivers for Vulkan of the cards, as files of Windows.
+    pub vulkan: Vec<String>,
     /// Last number given to a process.
     pub last: u32,
 }

@@ -154,7 +154,7 @@ pub fn functions() -> &'static [Option<Function>] {
 /// Lets this process use the graphics kernel. The first time that a thread does, Windows calls
 /// functions that `user32.dll` would have, for the thread to have windows. Here there is no such
 /// library, and none has them.
-fn prepare() {
+pub fn prepare() {
     extern "system" fn nothing(_: u64, _: u32) -> i32 {
         0
     }
@@ -433,6 +433,83 @@ unsafe fn make_old(function: Function, structure: u64) -> i32 {
     status
 }
 
+/// Asks something about a card.
+fn ask<const N: usize>(query: Function, adapter: u32, kind: u32) -> [u32; N] {
+    let mut out = [0; N];
+    let question = Query {
+        adapter,
+        kind,
+        data: out.as_mut_ptr() as u64,
+        size: size_of_val(&out) as u32,
+    };
+    // SAFETY: the structures last, and have the sizes that they say.
+    unsafe { query((&raw const question) as u64) };
+    out
+}
+
+/// Whether it is a real card, and not only a screen or a program.
+fn is_real(query: Function, adapter: u32) -> bool {
+    let kind = ask::<1>(query, adapter, KINDS[0])[0];
+    kind & RENDERS != 0 && kind & SOFTWARE == 0
+}
+
+/// What Windows calls the cards that the container has. Nothing if it has all of them.
+pub fn chosen() -> Option<&'static [[u32; 2]]> {
+    static CHOSEN: OnceLock<Option<Vec<[u32; 2]>>> = OnceLock::new();
+    CHOSEN
+        .get_or_init(|| {
+            /// Its place in the computer: bus, device and function.
+            const PLACE: u32 = 6;
+            /// Its number, and its maker, model and the like.
+            const MAKER: u32 = 31;
+            const NVIDIA: u32 = 0x10de;
+            const KNOWN: [u32; 3] = [NVIDIA, 0x1002, 0x8086];
+            const MOST: usize = 64;
+            let only = kernel(|k| k.cards.to_vec());
+            if only.is_empty() {
+                return None;
+            }
+            prepare();
+            let mut found = Vec::new();
+            if let (Some(list), Some(query), Some(close)) =
+                (function(ENUM), function(QUERY), function("CloseAdapter"))
+            {
+                let none = Card {
+                    adapter: 0,
+                    number: [0; 2],
+                    outputs: 0,
+                    precise: 0,
+                };
+                let mut cards = [none; MOST];
+                let mut listed = (MOST as u64, cards.as_mut_ptr() as u64);
+                // SAFETY: a count, that is read as 32 bits, and room for as many.
+                let status = unsafe { list((&raw mut listed) as u64) };
+                let count = if status < 0 {
+                    0
+                } else {
+                    listed.0 as u32 as usize
+                };
+                for card in &cards[..count] {
+                    let maker = ask::<7>(query, card.adapter, MAKER)[1];
+                    if is_real(query, card.adapter) && KNOWN.contains(&maker) {
+                        let place = ask::<3>(query, card.adapter, PLACE);
+                        found.push((maker != NVIDIA, place, card.number));
+                    }
+                    // SAFETY: the list has opened it.
+                    unsafe { close((&raw const card.adapter) as u64) };
+                }
+            }
+            // `nvidia-smi` numbers its own by their place. The others come after them.
+            found.sort_unstable();
+            let mut kept = found.iter().enumerate();
+            let kept = kept.by_ref().filter(|(i, _)| only.contains(&(*i as u32)));
+            let kept: Vec<_> = kept.map(|(_, f)| *f).collect();
+            let _ = BUSES.set(kept.iter().filter(|f| !f.0).map(|f| f.1[0]).collect());
+            Some(kept.into_iter().map(|f| f.2).collect())
+        })
+        .as_deref()
+}
+
 /// Lists the cards. Those that only are a screen, or a program, are of no use here, and the
 /// libraries do not expect them.
 unsafe fn list(list: Function, structure: u64) -> i32 {
@@ -451,50 +528,10 @@ unsafe fn list(list: Function, structure: u64) -> i32 {
     }
     // SAFETY: Windows has just written that many.
     let cards = unsafe { std::slice::from_raw_parts_mut(cards, *count as usize) };
-    /// Its place in the computer: bus, device and function.
-    const PLACE: u32 = 6;
-    /// Its number, and its maker, model and the like.
-    const MAKER: u32 = 31;
-    const NVIDIA: u32 = 0x10de;
-    fn ask<const N: usize>(query: Function, card: &Card, kind: u32) -> [u32; N] {
-        let mut out = [0; N];
-        let question = Query {
-            adapter: card.adapter,
-            kind,
-            data: out.as_mut_ptr() as u64,
-            size: size_of_val(&out) as u32,
-        };
-        // SAFETY: the structures last, and have the sizes that they say.
-        unsafe { query((&raw const question) as u64) };
-        out
-    }
-    let kinds: Vec<_> = cards
-        .iter()
-        .map(|c| ask::<1>(query, c, KINDS[0])[0])
-        .map(|kind| kind & RENDERS != 0 && kind & SOFTWARE == 0)
-        .collect();
-    let only = kernel(|k| k.cards.clone());
-    // `nvidia-smi` numbers them by their place.
-    let mut places: Vec<_> = std::iter::zip(&*cards, &kinds)
-        .filter(|&(c, &good)| good && ask::<7>(query, c, MAKER)[1] == NVIDIA)
-        .map(|(c, _)| (ask::<3>(query, c, PLACE), c.adapter))
-        .collect();
-    places.sort_unstable();
-    let chosen = |card: &Card| {
-        only.is_empty()
-            || places
-                .iter()
-                .position(|p| p.1 == card.adapter)
-                .is_some_and(|i| only.contains(&(i as u32)))
-    };
-    if !only.is_empty() {
-        let buses = places.iter().enumerate();
-        let buses = buses.filter(|(i, _)| only.contains(&(*i as u32)));
-        let _ = BUSES.set(buses.map(|(_, p)| p.0[0]).collect());
-    }
     let mut kept = 0;
     for i in 0..cards.len() {
-        if kinds[i] && chosen(&cards[i]) {
+        let is_ours = chosen().is_none_or(|c| c.contains(&cards[i].number));
+        if is_ours && is_real(query, cards[i].adapter) {
             cards[kept] = cards[i];
             kept += 1;
         } else {
@@ -563,7 +600,7 @@ fn call(i: usize, structure: u64) -> i32 {
 
 /// Where Windows keeps the libraries for Linux, and the packages of the drivers that have the
 /// rest.
-fn found() -> Result<(PathBuf, Vec<PathBuf>), String> {
+fn found() -> Option<(PathBuf, Vec<PathBuf>)> {
     let root = std::env::var_os("SystemRoot").map_or_else(|| r"C:\Windows".into(), PathBuf::from);
     let system = root.join("System32");
     let libraries = system.join(r"lxss\lib");
@@ -575,15 +612,15 @@ fn found() -> Result<(PathBuf, Vec<PathBuf>), String> {
         .map(|e| e.path())
         .filter(|p| p.join("libcuda.so.1.1").is_file())
         .collect();
-    if packages.is_empty() || !libraries.join("libcuda.so.1").is_file() {
-        return Err("there is no driver of NVIDIA with libraries for Linux".into());
-    }
-    Ok((libraries, packages))
+    let is_there = !packages.is_empty() && libraries.join("libcuda.so.1").is_file();
+    is_there.then_some((libraries, packages))
 }
 
 /// What a container needs of the driver.
-pub fn folders() -> Result<Vec<Folder>, String> {
-    let (libraries, packages) = found()?;
+pub fn folders() -> Vec<Folder> {
+    let Some((libraries, packages)) = found() else {
+        return Vec::new();
+    };
     let folder = |path: &Path, target: String| Folder {
         path: path.into(),
         target,
@@ -596,18 +633,20 @@ pub fn folders() -> Result<Vec<Folder>, String> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         all.push(folder(path, format!("{DRIVERS}/{name}")));
     }
-    Ok(all)
+    all
 }
 
-/// Puts the libraries where programs look for them.
-pub fn install(tree: &mut Tree) -> Result<(), String> {
-    let (libraries, _) = found()?;
+/// Puts the libraries of NVIDIA where programs look for them. They are for the C library of GNU.
+/// Returns whether they are there.
+pub fn install(tree: &mut Tree) -> Result<bool, String> {
     let bad = |e: Errno| format!("the driver cannot be put: {e:?}");
     // The first is the one of Debian, and the second the one of Red Hat.
     let folder = ["/usr/lib/x86_64-linux-gnu", "/usr/lib64"]
         .iter()
         .find_map(|p| tree.find(ROOT, p, true).ok());
-    let folder = folder.ok_or("--gpus all needs an image with glibc, such as debian")?;
+    let (Some(folder), Some((libraries, _))) = (folder, found()) else {
+        return Ok(false);
+    };
     let own = Node::new(Kind::File(library().into()), 0o755);
     tree.add(folder, "libdxcore.so", own).map_err(bad)?;
     for file in std::fs::read_dir(&libraries)
@@ -631,7 +670,7 @@ pub fn install(tree: &mut Tree) -> Result<(), String> {
     let devices = tree.make_path("/dev").map_err(bad)?;
     let device = Node::new(Kind::Device(Device::Graphics), 0o666);
     tree.add(devices, "dxg", device).map_err(bad)?;
-    Ok(())
+    Ok(true)
 }
 
 /// Makes `libdxcore.so`.

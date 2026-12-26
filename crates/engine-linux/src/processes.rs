@@ -890,8 +890,14 @@ fn add_thread(block: &mut Block, flags: u64, a: [u64; 6]) -> Answer {
         block.pointer()
     };
     let process = current();
+    // The drivers of cards use more. It only takes what is used.
+    let stack = if kernel(|k| k.vulkan.is_empty()) {
+        512 << 10
+    } else {
+        4 << 20
+    };
     let started = std::thread::Builder::new()
-        .stack_size(512 << 10)
+        .stack_size(stack)
         .spawn(move || {
             CURRENT.set(process);
             THREAD.set(number);

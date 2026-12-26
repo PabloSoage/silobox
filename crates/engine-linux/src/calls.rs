@@ -29,10 +29,10 @@ use crate::shared::kernel;
 use crate::signals::{Mask, Signals};
 use crate::terminal;
 use crate::thread::Block;
-use crate::tree::{Device, Id, Kind, Node, ROOT, Tree, now};
+use crate::tree::{Device, Id, Kind, Limits, Node, ROOT, Tree, now};
 use crate::usage::Usage;
 use crate::users::{RUN, User, WRITE};
-use crate::{Answer, gpu, notify, signals};
+use crate::{Answer, gpu, notify, signals, vulkan};
 
 /// The last thing that Linux may let a program do without being root.
 const LAST_CAPABILITY: u64 = 40;
@@ -64,6 +64,18 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
                 block.registers.rax = i64::from(-error.0).cast_unsigned();
                 return;
             }
+        }
+        if let Some((answer, look)) = vulkan::serve(block) {
+            block.registers.rax = answer;
+            if look && processes::has_signals() {
+                let state = block.state();
+                processes::deal_with_signals(block, state, None);
+            }
+            return;
+        }
+        if let Some(status) = gpu::serve(number, a[0]) {
+            block.registers.rax = status;
+            return;
         }
         // rt_sigreturn: the registers are the ones of before, and nothing else is to be done.
         if number == 15 {
@@ -97,10 +109,6 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
                 }
                 Err(_) => processes::finish(block, End::Signal(11)),
             }
-            return;
-        }
-        if let Some(status) = gpu::serve(number, a[0]) {
-            block.registers.rax = status;
             return;
         }
         let answer = answer(block, number, a);
@@ -315,7 +323,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             if answer == Err(Errno::INTR) && number == 72 {
                 kernel(|k| k.locks.stop_waiting(processes::current()));
             }
-            if answer == Err(Errno::INTR) && matches!(number, 2 | 257) {
+            if answer == Err(Errno::INTR) && matches!(number, 2 | 257 | 437) {
                 kernel(|k| {
                     me(k, |p| p.files.stop_opening());
                 });
@@ -763,6 +771,57 @@ impl Call<'_> {
         let from = self.from(from, &path)?;
         self.files
             .open(self.tree, from, &path, flags as u32, mode as u32)
+    }
+
+    /// `openat2`: the same, with what the path cannot do.
+    fn open_with(&mut self, from: u64, path: u64, how: u64, size: u64) -> Answer {
+        /// The flags that `openat` has.
+        const FLAGS: u64 = 0o37_777_703;
+        const MAKES: u64 = 0o20_000_100;
+        const NO_MOUNTS: u64 = 1;
+        const NO_LIVE_LINKS: u64 = 2;
+        const NO_LINKS: u64 = 4;
+        const BENEATH: u64 = 8;
+        const IN_ROOT: u64 = 0x10;
+        /// Only if nothing has to be waited for, which programs then try without this.
+        const IN_MEMORY: u64 = 0x20;
+        if size < 24 {
+            return Err(Errno::INVAL);
+        }
+        if size > 4096
+            || self
+                .memory
+                .read(how + 24, size - 24)?
+                .iter()
+                .any(|&b| b != 0)
+        {
+            return Err(Errno::TOOBIG);
+        }
+        let [flags, mode, resolve] = [0, 8, 16].map(|at| self.memory.number(how + at));
+        let (flags, mode, resolve) = (flags?, mode?, resolve?);
+        let makes = flags & MAKES != 0;
+        let is_wrong = flags & !FLAGS != 0
+            || resolve & !0x3f != 0
+            || resolve & (BENEATH | IN_ROOT) == BENEATH | IN_ROOT
+            || mode & !0o7777 != 0
+            || mode != 0 && !makes;
+        if is_wrong {
+            return Err(Errno::INVAL);
+        }
+        if resolve & IN_MEMORY != 0 {
+            return Err(Errno::AGAIN);
+        }
+        let start = self.from(from, "")?;
+        self.tree.limits.set(Limits {
+            top: (resolve & (BENEATH | IN_ROOT) != 0).then_some(start),
+            is_root: resolve & IN_ROOT != 0,
+            no_links: resolve & NO_LINKS != 0,
+            no_live_links: resolve & (NO_LINKS | NO_LIVE_LINKS) != 0,
+            only_in: (resolve & NO_MOUNTS != 0).then(|| self.tree.mount_of(start)),
+        });
+        let answer = self.open(from, path, flags, mode);
+        self.tree.limits.set(Limits::default());
+        answer
     }
 
     fn make(&mut self, from: u64, path: u64, kind: Option<Kind>, mode: u64) -> Answer {
@@ -1455,6 +1514,7 @@ impl Call<'_> {
             1 => self.write(a[0], a[1], a[2], None),
             2 => self.open(HERE, a[0], a[1], a[2]),
             257 => self.open(a[0], a[1], a[2], a[3]),
+            437 => self.open_with(a[0], a[1], a[2], a[3]),
             // creat: to write, from nothing.
             85 => self.open(HERE, a[0], 0o1101, a[1]),
             3 => self.files.close(self.tree, a[0]).map(|()| 0),

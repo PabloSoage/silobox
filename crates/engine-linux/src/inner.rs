@@ -19,7 +19,9 @@ use crate::kernel::{End, Key, SPARE, SUPERVISOR, Slot};
 use crate::shared::{self, EVENTS, SLOTS, kernel};
 use crate::tree::{Kind, Node, Tree};
 use crate::wire::{self, Command, Order, Reply, Start, Want};
-use crate::{Program, bridge, changes, folders, gpu, memory, net, pack, processes, thread, timers};
+use crate::{
+    Program, bridge, changes, folders, gpu, memory, net, pack, processes, thread, timers, vulkan,
+};
 
 /// Its first argument.
 pub const NAME: &str = "inner";
@@ -56,7 +58,15 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         k.cards.clone_from(&program.cards);
         pack::fill(k, start.steps)?;
         if program.graphics {
-            gpu::install(&mut k.tree)?;
+            let drivers = vulkan::drivers();
+            vulkan::install(&mut k.tree, &drivers).map_err(|e| format!("Vulkan: {e:?}"))?;
+            let drivers = drivers.iter().map(|d| d.to_string_lossy().into_owned());
+            k.vulkan = drivers.collect();
+            if !gpu::install(&mut k.tree)? && k.vulkan.is_empty() {
+                return Err(
+                    "there is no driver of a graphics card that Linux programs can use".into(),
+                );
+            }
         }
         for path in &program.empty {
             let made = k.tree.make_empty(path);

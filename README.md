@@ -42,11 +42,14 @@ It runs two kinds of images, side by side:
 - **Files**: shared folders and volumes, also read-only. Programs in Linux containers are told at once of what
   changes in them, also from Windows (`inotify`), so servers that reload on save do it.
 - **Graphics cards**: `--gpus all`, with the driver of the computer; the image needs none. CUDA has been tried
-  with two NVIDIA cards. Linux images need glibc, such as `debian` or `python:slim`: `nvidia-smi` and PyTorch,
+  with two NVIDIA cards. Linux images need glibc for it, such as `debian` or `python:slim`: `nvidia-smi` and PyTorch,
   with `DataLoader` and several processes, `llama.cpp`, and `ffmpeg` with NVENC and NVDEC, work in them, and
   `--gpus device=1` chooses the card. In Windows images, which have to be Server Core and not Nano Server, CUDA,
   `llama.cpp`, Vulkan, Direct3D 11, NVENC and the encoder of a Radeon have been tried. There `--gpus device=1` hides the
   other cards from the programs, but is not a barrier against one that wants to find them.
+  **Vulkan** and **OpenGL** work in any Linux image, also in Alpine, and with the cards of NVIDIA and AMD that Windows
+  has: the image needs the loader of Vulkan (`libvulkan1`), or Mesa for OpenGL 4.6. `llama.cpp` on Vulkan goes as fast
+  as the one for Windows. OpenGL also draws in windows of an X server; Vulkan does not yet.
   Some programs compile their CUDA code the first time, which can take a minute, and the driver keeps it in a folder
   that goes away with the container. A volume and `CUDA_CACHE_PATH` keep it, as in
   `-v nvcache:/nvcache -e CUDA_CACHE_PATH=/nvcache`: `llama.cpp` for Linux goes from 41 s to 1.4 s.
@@ -57,7 +60,7 @@ It runs two kinds of images, side by side:
   secrets, configs and builds. Tried with projects of
   [awesome-compose](https://github.com/docker/awesome-compose), such as WordPress, Gitea, Django, Spring, ASP.NET, MongoDB with Express, and Elasticsearch with Kibana. What a file asks for and silobox cannot do is refused, or reported and left out.
 
-Not there yet: Vulkan and OpenGL in Linux images.
+Not there yet: Vulkan in windows of an X server, and sharing memory between CUDA and Vulkan, in Linux images.
 
 ## Install
 
@@ -128,6 +131,9 @@ Do not run hostile code in them.
 The programs of a Linux container run in processes that Windows does not let open any file, registry
 key, network connection or program of the computer: they have a restricted token of an application
 container, the lowest integrity and no privileges. All they can use is what silobox does for them.
+
+With `--gpus` the driver of Windows runs in them too, and it needs more: then they can also read the files and the
+settings of Windows that any isolated application can, which are the ones of the system and not yours.
 
 They share memory with a process that serves them, so a program written to attack silobox could take
 that one over. It cannot open anything of the computer either, except the network. What it needs of

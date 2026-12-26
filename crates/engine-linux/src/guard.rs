@@ -682,7 +682,7 @@ pub fn run(
     let handles = shared::Handles::new()?;
     let mut program = program.clone();
     if program.graphics {
-        program.folders.extend(gpu::folders()?);
+        program.folders.extend(gpu::folders());
     }
     let places = places(&mut program.folders)?;
     disk::keep_to(places.iter().flat_map(|p| {
