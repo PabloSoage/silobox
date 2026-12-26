@@ -241,7 +241,8 @@ fn top() -> Option<Right> {
         let (mut ports, mut count) = (std::ptr::null_mut(), 0);
         // SAFETY: there is room for both, and the list has as many as it says.
         unsafe {
-            if mach_ports_lookup(own(), &mut ports, &mut count) != 0 || count == 0 {
+            let result = mach_ports_lookup(own(), &mut ports, &mut count);
+            if result != 0 || count == 0 || ports.is_null() {
                 return None;
             }
             Some(ports.read()).filter(|&p| p != 0 && p != u32::MAX)
