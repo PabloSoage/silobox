@@ -21,8 +21,7 @@ use crate::{
     Program, bridge, changes, folders, gpu, memory, net, pack, processes, thread, timers, vulkan,
 };
 
-#[cfg_attr(windows, path = "windows/workers.rs")]
-#[cfg_attr(target_os = "macos", path = "mac/workers.rs")]
+#[path = "workers.rs"]
 mod workers;
 
 use workers::Workers;

@@ -11,6 +11,7 @@ use std::sync::Once;
 
 use crate::data::{Pages, STORE};
 use crate::errno::Errno;
+use crate::ports::{self, Right};
 use crate::rewrite::{self, Codes, Image};
 use crate::shared;
 
@@ -146,8 +147,16 @@ pub struct Move {
     pub leaves: bool,
 }
 
-/// What a child still has to put in its memory: nothing, as macOS gives it all.
+/// What a child still has to put in its memory: nothing, as its parent does it all.
 pub struct Snapshot;
+
+impl Snapshot {
+    /// Nothing.
+    #[allow(clippy::unnecessary_wraps, reason = "in other systems it can fail")]
+    pub fn load(&self) -> Result<(), Errno> {
+        Ok(())
+    }
+}
 
 /// The address space.
 #[derive(Clone)]
@@ -217,13 +226,17 @@ fn leave(range: &Range<u64>) -> Result<(), Errno> {
 /// Puts at `to` the same pages that there are at `from`, or a copy that is only made of what
 /// changes.
 fn view(from: u64, to: &Range<u64>, copy: bool) -> Result<(), Errno> {
+    view_in(ports::own(), from, to, copy)
+}
+
+/// The same, in the memory of a process.
+fn view_in(process: Right, from: u64, to: &Range<u64>, copy: bool) -> Result<(), Errno> {
     /// `VM_FLAGS_FIXED`, over what there is: `VM_FLAGS_OVERWRITE`.
     const HERE: i32 = 0x4000;
     /// For the children, the same pages or a copy: `VM_INHERIT_SHARE` and `VM_INHERIT_COPY`.
     const SAME: u32 = 0;
     const COPY: u32 = 1;
     unsafe extern "C" {
-        static mach_task_self_: u32;
         #[allow(clippy::too_many_arguments, reason = "it is of macOS")]
         fn mach_vm_remap(
             to_task: u32,
@@ -242,15 +255,14 @@ fn view(from: u64, to: &Range<u64>, copy: bool) -> Result<(), Errno> {
     let (mut at, mut now, mut most) = (to.start, 0, 0);
     // SAFETY: as in `fill`, and the pages are there.
     let result = unsafe {
-        let me = mach_task_self_;
         let inherit = if copy { COPY } else { SAME };
         mach_vm_remap(
-            me,
+            process,
             &mut at,
             to.end - to.start,
             0,
             HERE,
-            me,
+            ports::own(),
             from,
             copy.into(),
             &mut now,
@@ -326,6 +338,41 @@ impl Memory {
     /// Another with nothing.
     pub fn empty(&self) -> Self {
         Self::new(false, false)
+    }
+
+    /// The same for a child, in a process of macOS that has nothing. What only this one sees, it
+    /// gets as a copy, that is only made of what changes.
+    pub fn for_child(&self, process: Right) -> Result<Self, Errno> {
+        let mut all = self.regions.iter().peekable();
+        while let Some((&start, region)) = all.next() {
+            let shared = region.kind == Contents::Shared;
+            let mut end = region.end;
+            // Each piece keeps its rights.
+            while let Some((_, next)) =
+                all.next_if(|&(&next, r)| next == end && (r.kind == Contents::Shared) == shared)
+            {
+                end = next.end;
+            }
+            view_in(process, start, &(start..end), !shared)?;
+        }
+        Ok(self.clone())
+    }
+
+    /// The files of macOS that it has: none, as they are copied.
+    pub fn files(&self) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
+
+    /// Whether the process has to be [watched](crate::deep).
+    pub fn is_deep(&self) -> bool {
+        false
+    }
+
+    /// Lets go of the pages of the files, for the rest to be done without the lock.
+    pub fn forget_pages(&mut self) {
+        for region in self.regions.values_mut() {
+            region.shared = None;
+        }
     }
 
     /// Takes everything back, also what others have left in this process.

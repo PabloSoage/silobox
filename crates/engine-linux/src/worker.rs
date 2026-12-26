@@ -1,12 +1,14 @@
-//! A process that runs programs: one after another, as Windows takes long to make them.
-
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+//! A process that runs programs: one after another, as the system takes long to make them.
 
 use crate::errno::Errno;
 use crate::kernel::{End, Job, Kernel, Key, SUPERVISOR};
+#[cfg(target_os = "macos")]
+use crate::ports;
 use crate::shared::kernel;
-use crate::{folders, gpu, inner, jail, memory, processes, rewrite, shared, thread, vulkan};
+use crate::wire::HANDLE;
+use crate::{folders, inner, jail, memory, processes, rewrite, shared, thread};
+#[cfg(windows)]
+use crate::{gpu, vulkan};
 
 /// Runs programs of the container that started this process, until it is ended. The arguments
 /// are the ones after [`WORKER`].
@@ -15,6 +17,8 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
         let argument = arguments.get(i).and_then(|a| a.parse::<usize>().ok());
         argument.ok_or("wrong arguments")
     };
+    // First of all, for all of them to get the same.
+    thread::take_slots()?;
     if arguments.first().is_some_and(|a| a == inner::NAME) {
         return inner::run(number(1)?);
     }
@@ -23,18 +27,24 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
     memory::reserve()?;
     shared::join(section)?;
     processes::set_slot(slot);
-    // SAFETY: takes no arguments.
-    let process = unsafe { GetCurrentProcessId() };
+    let process = std::process::id();
+    #[cfg(target_os = "macos")]
+    ports::keep(
+        ports::PROCESSES + slot as u64,
+        ports::own(),
+        [process.into(), 0],
+    );
     if kernel(|k| k.thread_slots) != thread::slot_numbers() {
-        return Err("Windows has not started two processes in the same way".into());
+        return Err("two processes have not started in the same way".into());
     }
+    #[cfg(windows)]
     if kernel(|k| k.graphics) {
         gpu::functions();
         if kernel(|k| !k.vulkan.is_empty()) {
             vulkan::prepare();
         }
     }
-    jail::lock()?;
+    jail::lock_programs()?;
     kernel(|k| {
         k.starting = k.starting.saturating_sub(1);
         k.slots[slot].process = process;

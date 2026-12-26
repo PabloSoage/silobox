@@ -73,6 +73,9 @@ mod packets;
 mod pe;
 mod pipe;
 mod poll;
+#[cfg(target_os = "macos")]
+#[path = "mac/ports.rs"]
+mod ports;
 mod proc;
 mod processes;
 mod queues;
@@ -96,8 +99,6 @@ mod users;
 #[cfg_attr(target_os = "macos", path = "mac/vulkan.rs")]
 mod vulkan;
 mod wire;
-#[cfg_attr(windows, path = "windows/worker.rs")]
-#[cfg_attr(target_os = "macos", path = "mac/worker.rs")]
 mod worker;
 
 pub use guard::{

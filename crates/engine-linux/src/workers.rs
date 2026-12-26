@@ -1,11 +1,10 @@
-//! The processes of Windows that run the programs of a container.
+//! The processes of the system that run the programs of a container.
 
 use crate::jail::Prisoner;
 use crate::kernel::{End, SPARE, Slot};
 use crate::shared::{self, SLOTS, kernel};
-use crate::wire::{self, Want};
 
-/// The processes of Windows of a container.
+/// The processes of the system of a container.
 pub struct Workers {
     children: Vec<Option<Prisoner>>,
     /// They are stopped where they were.
@@ -20,7 +19,7 @@ impl Workers {
                 continue;
             };
             if let Some(child) = child.take() {
-                shared::forget_process(child.handle());
+                child.forget();
             }
             if kernel(|k| k.slots[slot].process) == 0 {
                 return Err(format!(
@@ -51,10 +50,8 @@ impl Workers {
             let (false, Some(slot)) = (enough, free) else {
                 return Ok(());
             };
-            let child = wire::ask_file(&Want::Worker(slot))
-                .map_err(|_| "a process to run programs cannot be started")?;
-            let child = Prisoner::given(child);
-            shared::add_process(child.handle());
+            let child =
+                Prisoner::ask(slot).map_err(|_| "a process to run programs cannot be started")?;
             self.children[slot] = Some(child);
             kernel(|k| k.starting += 1);
         }

@@ -18,7 +18,7 @@ use crate::frame::{FLAGS, OWN_FLAGS, PC, SP, State};
 use crate::rewrite::{self, DETOUR};
 use crate::shared::EVENTS;
 use crate::signals::Info;
-use crate::{calls, memory, numbers, processes, shared, worker};
+use crate::{calls, memory, numbers, processes, shared};
 
 /// The vector registers, with `fpsr` and `fpcr`.
 const VECTORS: usize = 520;
@@ -30,8 +30,6 @@ pub struct Block {
     pub registers: Registers,
     /// Where system calls go.
     enter: unsafe extern "C" fn(),
-    /// For what follows to be at a multiple of 16.
-    pad: u64,
     vectors: [u8; VECTORS],
     /// The stack of macOS, to go on from.
     host_stack: u64,
@@ -63,6 +61,8 @@ pub struct Registers {
     place: u64,
     /// What x0 was at the call, as the answer takes its place.
     first: u64,
+    /// The vector registers to start with, if they are not zeros.
+    kept: Option<Box<[u8; VECTORS]>>,
 }
 
 /// Which one has the number of the call.
@@ -148,6 +148,15 @@ impl Registers {
 }
 
 impl Block {
+    /// The registers of a child, with this stack if it is not 0.
+    pub fn for_child(&self, stack: u64) -> Registers {
+        Registers {
+            // Functions expect some of them to stay as they were.
+            kept: Some(Box::new(self.vectors)),
+            ..self.registers.of_child(stack)
+        }
+    }
+
     /// Ends the program when the current system call is over.
     pub fn leave(&mut self) {
         self.way = LEAVE;
@@ -536,29 +545,19 @@ fn set_other_stack() {
     });
 }
 
-/// Gets a child that has just been made ready: it only has this thread.
-pub fn be_child() {
-    for thread in &THREADS {
-        thread.store(0, Ordering::Relaxed);
-    }
-    set_other_stack();
-    note(true);
-}
-
-/// Runs a program from the given registers, until it ends. In the first thread of its process, the
-/// process ends too.
-pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
+/// Runs a program from the given registers, until it ends.
+pub fn run(mut registers: Registers, pointer: u64) -> Result<(), String> {
     // SAFETY: only asks where the stack of this thread is.
     let host = unsafe {
         let me = libc::pthread_self();
         let top = libc::pthread_get_stackaddr_np(me) as u64;
         top - libc::pthread_get_stacksize_np(me) as u64..top
     };
+    let vectors = registers.kept.take().map_or([0; _], |v| *v);
     let mut block = Box::new(Block {
         registers,
         enter,
-        pad: 0,
-        vectors: [0; _],
+        vectors,
         host_stack: 0,
         way: BACK,
         found: None,
@@ -579,7 +578,6 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
         note(false);
         libc::pthread_setspecific(keys().0, std::ptr::null());
     }
-    worker::over();
     Ok(())
 }
 

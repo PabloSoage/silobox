@@ -1,17 +1,15 @@
 //! The processes and the threads of macOS that run those of Linux.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
-use super::{LENT, MANY};
-use std::sync::atomic::Ordering;
-
 use crate::errno::Errno;
-use crate::futex;
-use crate::kernel::{End, Job, Kernel, Process, Thread};
+use crate::kernel::{Process, Thread};
 use crate::memory::{Memory, Snapshot};
+use crate::ports::{self, PROCESSES, Right};
 use crate::shared::{self, kernel};
-use crate::thread::{self, Block, Registers};
-use crate::worker;
+use crate::thread::{self, Block};
 
 /// Takes back what this thread had of macOS: nothing.
 pub fn close() {}
@@ -27,29 +25,83 @@ pub fn interrupt((_, process): (usize, u32), known: &Thread, _may: impl Fn(u64) 
     thread::interrupt(process, known.event)
 }
 
-/// A process whose memory is read or written: only this one, as macOS wants more rights for
-/// others.
-pub struct Other;
+/// A process whose memory is read or written. Nothing if it is this one.
+pub struct Other(Option<Right>);
+
+unsafe extern "C" {
+    fn mach_vm_read_overwrite(task: Right, at: u64, size: u64, to: u64, out: *mut u64) -> i32;
+    fn mach_vm_write(task: Right, at: u64, from: usize, size: u32) -> i32;
+}
 
 impl Other {
     /// The one in a slot, or this one.
     pub fn new(which: Option<(usize, u32)>) -> Result<Self, Errno> {
-        which.map_or(Ok(Self), |_| Err(Errno::PERM))
+        let right = which.map(|(slot, process)| open(slot, process));
+        Ok(Self(right.transpose()?))
     }
 
     /// Reads what is at an address, which has to be of its program.
     pub fn read(&self, at: u64, bytes: &mut [u8]) -> Result<(), Errno> {
-        // SAFETY: whoever calls this knows that the program has it.
-        unsafe { std::ptr::copy(at as *const u8, bytes.as_mut_ptr(), bytes.len()) };
-        Ok(())
+        let (to, size, mut done) = (bytes.as_mut_ptr(), bytes.len(), 0);
+        // SAFETY: whoever calls this knows that the program has it, and there is room.
+        let result = unsafe {
+            match self.0 {
+                None => {
+                    std::ptr::copy(at as *const u8, to, size);
+                    0
+                }
+                Some(task) => mach_vm_read_overwrite(task, at, size as u64, to as u64, &mut done),
+            }
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(Errno::FAULT)
+        }
     }
 
     /// Writes at an address, which has to be of its program.
     pub fn write(&self, at: u64, bytes: &[u8]) -> Result<(), Errno> {
+        let (from, size) = (bytes.as_ptr(), bytes.len());
         // SAFETY: as in `read`.
-        unsafe { std::ptr::copy(bytes.as_ptr(), at as *mut u8, bytes.len()) };
-        Ok(())
+        let result = unsafe {
+            match self.0 {
+                None => {
+                    std::ptr::copy(from, at as *mut u8, size);
+                    0
+                }
+                Some(task) => mach_vm_write(task, at, from as usize, size as u32),
+            }
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(Errno::FAULT)
+        }
     }
+}
+
+/// The right to the process of macOS of another slot.
+fn open(slot: usize, process: u32) -> Result<Right, Errno> {
+    static KNOWN: Mutex<Option<HashMap<usize, (u32, Right)>>> = Mutex::new(None);
+    shared::privately(|| {
+        let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = known.get_or_insert_default();
+        if let Some(&(number, right)) = known.get(&slot) {
+            if number == process {
+                return Ok(right);
+            }
+            ports::drop_right(right);
+            known.remove(&slot);
+        }
+        let (right, [number, _]) = ports::ask(PROCESSES + slot as u64).ok_or(Errno::AGAIN)?;
+        if number != u64::from(process) {
+            ports::drop_right(right);
+            return Err(Errno::AGAIN);
+        }
+        known.insert(slot, (process, right));
+        Ok(right)
+    })
 }
 
 /// How the others call this thread.
@@ -71,9 +123,11 @@ pub fn stop_others(_process: &mut Process) -> Vec<usize> {
     Vec::new()
 }
 
-/// Ends this process of macOS, when it had several threads. Needs [`shared::be_the_last`] before.
+/// Ends this process of macOS, when it had several threads: it cannot be left as new. Needs
+/// [`shared::be_the_last`] before.
 pub fn vanish() -> ! {
-    worker::end()
+    // SAFETY: nothing of this process has to be done before.
+    unsafe { libc::_exit(0) }
 }
 
 /// What a child needs to start.
@@ -86,112 +140,22 @@ pub struct Made {
     pub snapshot: Option<Box<Snapshot>>,
 }
 
-/// Gets ready for a child, with the memory of this process.
+/// Gets a process ready for a child, with the memory of this one.
 pub fn make(_block: &Block) -> Result<Made, Errno> {
     let slot = super::take_worker()?;
-    let memory = kernel(|k| super::me(k, |p| p.memory.clone()));
+    let process = kernel(|k| k.slots[slot].process);
+    let memory = open(slot, process)
+        // With the lock no other thread changes what there is, though it may write in it.
+        .and_then(|to| kernel(|k| super::me(k, |p| p.memory.for_child(to))));
+    if memory.is_err() {
+        // What it has got is of no use. Another will take its place.
+        end(slot, process);
+    }
     Ok(Made {
         slot,
-        memory,
+        memory: memory?,
         snapshot: None,
     })
-}
-
-fn fork() -> i32 {
-    // SAFETY: the child only goes on with what is of this thread, and what could be in the middle
-    // of a change in others is held.
-    unsafe { libc::fork() }
-}
-
-/// Makes the child start, and tells whether this is the child.
-pub fn go(
-    slot: usize,
-    child: u32,
-    (registers, _): (&Registers, u64),
-    _memory: Option<Box<Snapshot>>,
-    number: Option<u64>,
-) -> bool {
-    let several = super::has_several();
-    // What other threads may be changing now.
-    let held = several.then(futex::hold);
-    let process = if several {
-        shared::fork_with(|k| {
-            // It may have changed since the child got it.
-            let memory = super::me(k, |p| p.memory.clone());
-            if let Some(new) = k.processes.get_mut(&child) {
-                new.memory = memory;
-            }
-            fork()
-        })
-    } else {
-        fork()
-    };
-    if process == 0 {
-        MANY.store(false, Ordering::Relaxed);
-        shared::be_child();
-        if let Some(held) = held {
-            held.forget();
-        }
-        LENT.with_borrow_mut(Vec::clear);
-        super::set_slot(slot);
-        super::set_current(child);
-        thread::be_child();
-        worker::be_first();
-        let me = std::process::id();
-        kernel(|k| {
-            take_slot(k, slot, child, me);
-            if let Some(new) = k.processes.get_mut(&child) {
-                new.usage.begin();
-                if let Some(place) = number {
-                    let _ = new.memory.put(place, &child.to_le_bytes());
-                }
-            }
-        });
-        if !super::begin(0, registers.stack()) {
-            worker::end();
-        }
-        return true;
-    }
-    drop(held);
-    kernel(|k| {
-        if process > 0 {
-            take_slot(k, slot, child, process.cast_unsigned());
-        } else {
-            k.slots[slot].taken = false;
-            k.idle.push(slot);
-            k.end(child, End::Signal(9));
-        }
-    });
-    false
-}
-
-/// Notes which process of macOS runs one of Linux, if it is still there.
-pub fn take_slot(k: &mut Kernel, slot: usize, number: u32, process: u32) {
-    let there = k.processes.get(&number);
-    if there.is_some_and(|p| p.slot == slot && p.ended.is_none()) {
-        k.slots[slot].process = process;
-    }
-}
-
-/// Makes another process of macOS run a program as this process of Linux, and tells whether this
-/// is that one, which here never is: a small one makes it, quicker than this one could.
-pub fn run_there(
-    slot: usize,
-    number: u32,
-    path: &str,
-    arguments: &[String],
-    environment: &[String],
-) -> bool {
-    kernel(|k| {
-        let job = Job::Exec {
-            path: path.to_owned(),
-            arguments: arguments.to_vec(),
-            environment: environment.to_vec(),
-        };
-        k.slots[slot].job = Some((number, job));
-    });
-    set_off(slot);
-    false
 }
 
 /// Makes sure that somebody takes care of the exceptions of this process, which is not needed.
@@ -209,9 +173,4 @@ pub fn end(_slot: usize, process: u32) -> bool {
         std::thread::yield_now();
     }
     true
-}
-
-/// Makes somebody see what there is to do in a slot.
-pub fn set_off(_slot: usize) {
-    shared::wake(worker::MAKER);
 }

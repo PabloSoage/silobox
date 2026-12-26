@@ -285,7 +285,7 @@ impl Guard {
             eprintln!("silobox: {error}");
             Errno::IO
         })?;
-        let given = self.give(&child)?;
+        let given = child.tell(|c| self.give(c))?;
         *place = Some(child);
         Ok(given)
     }

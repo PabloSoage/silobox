@@ -11,8 +11,9 @@ use std::ptr::null_mut;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use crate::limits;
-use crate::wire::{CHANNEL, HANDLE};
+use crate::errno::Errno;
+use crate::wire::{self, CHANNEL, HANDLE, Want};
+use crate::{limits, ports, shared};
 
 /// What makes jails.
 pub struct Cell;
@@ -21,16 +22,17 @@ pub struct Cell;
 pub struct Jail {
     /// What it has from the start.
     handles: Vec<HANDLE>,
+    /// Where the supervisor tells mistakes. The others tell them where the guard does.
     errors: Option<File>,
 }
 
 impl Cell {
-    #[allow(clippy::unnecessary_wraps, reason = "in other systems it can fail")]
     pub fn new() -> Result<Self, String> {
+        ports::serve()?;
         Ok(Self)
     }
 
-    /// For the programs, which here are made by the supervisor.
+    /// For the programs.
     #[allow(clippy::unnecessary_wraps, reason = "in other systems it can fail")]
     pub fn for_programs(
         &self,
@@ -80,8 +82,10 @@ impl Jail {
         let program = std::env::current_exe().map_err(failed)?;
         let errors = match &self.errors {
             Some(errors) => errors.try_clone().map_err(failed)?.into(),
-            None => Stdio::null(),
+            None => Stdio::inherit(),
         };
+        let leads = self.errors.is_some();
+        let group = limits::GROUP.load(Ordering::Relaxed);
         let mut given: Vec<RawFd> = self.handles.iter().map(|&h| h as RawFd).collect();
         given.push(theirs.as_raw_fd());
         let mut command = Command::new(program);
@@ -91,8 +95,14 @@ impl Jail {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(errors)
-            // Away from the terminal: `Ctrl+C` is for whoever looks after it.
-            .process_group(0);
+            // Away from the terminal: `Ctrl+C` is for whoever looks after it. The group is of the
+            // supervisor.
+            .process_group(if leads { 0 } else { group.cast_signed() });
+        if !leads {
+            // What the user has there is not for programs.
+            command.env_clear();
+            command.envs(std::env::vars_os().filter(|(name, _)| name == "SILOBOX_TRACE"));
+        }
         // SAFETY: only makes calls to the system that can be made there.
         unsafe {
             command.pre_exec(move || {
@@ -105,54 +115,115 @@ impl Jail {
             });
         }
         let child = command.spawn().map_err(failed)?;
-        limits::GROUP.store(child.id(), Ordering::Relaxed);
+        if leads {
+            limits::GROUP.store(child.id(), Ordering::Relaxed);
+        }
         Ok(Prisoner {
-            channel: own,
-            child: Mutex::new(child),
+            process: child.id(),
+            leads,
+            channel: Some(own),
+            child: Some(Mutex::new(child)),
         })
     }
 }
 
-/// A process of the container, as the guard knows it, and all those of its group.
+/// A process of the container.
 pub struct Prisoner {
-    /// Where files are given to it.
-    channel: OwnedFd,
-    child: Mutex<Child>,
+    process: u32,
+    /// Whether its group goes with it.
+    leads: bool,
+    /// Where the guard gives it files.
+    channel: Option<OwnedFd>,
+    /// What the guard has of it, which is who started it.
+    child: Option<Mutex<Child>>,
 }
 
 impl AsRawFd for Prisoner {
     fn as_raw_fd(&self) -> RawFd {
-        self.channel.as_raw_fd()
+        self.channel.as_ref().map_or(-1, AsRawFd::as_raw_fd)
     }
 }
 
 impl Prisoner {
-    fn child(&self) -> MutexGuard<'_, Child> {
-        self.child.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Asks the guard for one, to run programs.
+    pub fn ask(slot: usize) -> Result<Self, Errno> {
+        let process: usize = wire::ask(&Want::Worker(slot))?;
+        Ok(Self {
+            process: process as u32,
+            leads: false,
+            channel: None,
+            child: None,
+        })
     }
+
+    /// How the guard tells the other half which one it is.
+    #[allow(clippy::unnecessary_wraps, reason = "in other systems it can fail")]
+    pub fn tell(&self, _give: impl FnOnce(&Self) -> Result<usize, Errno>) -> Result<usize, Errno> {
+        Ok(self.process as usize)
+    }
+
+    /// Lets go of one that has ended.
+    pub fn forget(self) {}
 
     pub fn handle(&self) -> HANDLE {
-        self.channel.as_raw_fd() as HANDLE
+        self.as_raw_fd() as HANDLE
     }
 
-    /// How it ended, if it has.
+    fn child(&self) -> Option<MutexGuard<'_, Child>> {
+        let child = self.child.as_ref()?;
+        Some(child.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// How it ended, if it has. Only the guard knows how.
     pub fn status(&self) -> Option<u32> {
-        let status = self.child().try_wait().ok()??;
-        Some(status.into_raw().cast_unsigned())
+        match self.child() {
+            Some(mut child) => {
+                let status = child.try_wait().ok()??;
+                Some(status.into_raw().cast_unsigned())
+            }
+            None => shared::is_over(self.process).then_some(0),
+        }
     }
 
-    /// Ends all its group.
+    fn send(&self, signal: i32) {
+        // SAFETY: takes no pointers. While the guard has not waited for it, which it only does when
+        // it is asked for another in its place, its number is not of another.
+        unsafe { libc::kill(self.process.cast_signed(), signal) };
+    }
+
+    /// Stops it where it is, or lets it go on.
+    pub fn pause(&self, paused: bool) {
+        self.send(if paused { libc::SIGSTOP } else { libc::SIGCONT });
+    }
+
+    /// Ends it, and all its group if it leads it.
     pub fn kill(&self) {
-        let mut child = self.child();
-        // SAFETY: takes no pointers. While nobody has waited for it, its number is not of another.
-        unsafe { libc::killpg(child.id().cast_signed(), libc::SIGKILL) };
-        let _ = child.wait();
+        let child = self.child();
+        if self.leads {
+            // SAFETY: as in `send`.
+            unsafe { libc::killpg(self.process.cast_signed(), libc::SIGKILL) };
+        } else {
+            self.send(libc::SIGKILL);
+        }
+        if let Some(mut child) = child {
+            let _ = child.wait();
+        }
+    }
+
+    /// Waits for its end.
+    pub fn wait(&self) {
+        while !shared::is_over(self.process) {
+            std::thread::yield_now();
+        }
     }
 }
 
 impl Drop for Prisoner {
     fn drop(&mut self) {
-        self.kill();
+        // The guard ends all of them with the first.
+        if self.leads {
+            self.kill();
+        }
     }
 }
 
@@ -186,7 +257,7 @@ fn enter(profile: &str) -> Result<(), String> {
     }
 }
 
-/// For the process that makes those of the programs, and so for all of them.
+/// For those that run programs.
 pub fn lock_programs() -> Result<(), String> {
     enter(COMMON)
 }

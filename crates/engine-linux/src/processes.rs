@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::errno::Errno;
 use crate::folders::{Asking, settle};
 use crate::frame::{ANSWER, PC, SP, State};
-use crate::kernel::{End, Handle, Kernel, Key, News, Process, SUPERVISOR, Thread};
+use crate::kernel::{End, Handle, Job, Kernel, Key, News, Process, SUPERVISOR, Thread};
 use crate::memory::{Access, Memory, PAGE};
 use crate::pipe::common;
 use crate::shared::{self, SLOTS, kernel};
@@ -26,9 +26,7 @@ use crate::{Answer, elf, files, filters, futex, proc, rewrite, thread, usage};
 #[cfg_attr(target_os = "macos", path = "mac/body.rs")]
 mod body;
 
-#[cfg(target_os = "macos")]
-pub use body::take_slot;
-pub use body::{be_watched, set_off, sleep_until};
+pub use body::{be_watched, sleep_until};
 use body::{handle, stop_others, use_processors, vanish};
 
 /// The slot of this process.
@@ -200,12 +198,6 @@ pub fn set_current(process: u32) {
 /// Says which slot this process has.
 pub fn set_slot(slot: usize) {
     SLOT.store(slot, Ordering::Relaxed);
-}
-
-/// The slot of this process.
-#[cfg(target_os = "macos")]
-pub fn slot() -> usize {
-    SLOT.load(Ordering::Relaxed)
 }
 
 /// The number of this process.
@@ -472,7 +464,7 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     })?;
     let made = body::make(block)?;
     let slot = made.slot;
-    let registers = block.registers.of_child(stack);
+    let registers = block.for_child(stack);
     let pointer = if flags & SET_POINTER != 0 {
         a[4]
     } else {
@@ -526,13 +518,23 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
         kernel(|k| tell_handle(k, child, a[2]))?;
     }
     let number = (flags & CHILD_NUMBER != 0).then_some(a[3]);
-    if body::go(slot, child, (&registers, pointer), made.snapshot, number) {
-        // This one is already the child.
-        block.registers = registers;
-        block.set_pointer(pointer);
-        return Ok(0);
-    }
+    kernel(|k| {
+        let job = Job::Go {
+            registers: Box::new(registers.clone()),
+            pointer,
+            traps: rewrite::traps(),
+            memory: made.snapshot,
+            number,
+        };
+        k.slots[slot].job = Some((child, job));
+    });
+    set_off(slot);
     Ok(u64::from(child))
+}
+
+/// Makes a process of the system see what it has to do.
+pub fn set_off(slot: usize) {
+    shared::wake(slot);
 }
 
 /// `vfork`: this thread goes on as the child, in the memory of its parent, until it runs another
@@ -1087,9 +1089,15 @@ fn exec_elsewhere(
             k.events.extend(events.into_iter().filter(|&e| e >= SLOTS));
         }
     });
-    if body::run_there(slot, number, path, arguments, environment) {
-        return exec_here(block, path, arguments, environment);
-    }
+    kernel(|k| {
+        let job = Job::Exec {
+            path: path.to_owned(),
+            arguments: arguments.to_vec(),
+            environment: environment.to_vec(),
+        };
+        k.slots[slot].job = Some((number, job));
+    });
+    set_off(slot);
     if guest {
         go_back(block);
         return Ok(0);

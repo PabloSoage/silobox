@@ -54,7 +54,9 @@ use windows_sys::Win32::System::Threading::{
     TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-use crate::memory;
+use crate::errno::Errno;
+use crate::wire::{self, Want};
+use crate::{memory, shared};
 
 /// What `GetTokenInformation` tells about a group that only serves to deny.
 const DENY_ONLY: u32 = 0x10;
@@ -750,9 +752,22 @@ impl AsRawHandle for Prisoner {
 }
 
 impl Prisoner {
-    /// One that the guard has started for this process.
-    pub fn given(handle: std::fs::File) -> Self {
-        Self(Owned(handle.into_raw_handle()))
+    /// Asks the guard for one, to run programs.
+    pub fn ask(slot: usize) -> Result<Self, Errno> {
+        let child = wire::ask_file(&Want::Worker(slot))?;
+        let child = Self(Owned(child.into_raw_handle()));
+        shared::add_process(child.handle());
+        Ok(child)
+    }
+
+    /// How the guard tells the other half which one it is.
+    pub fn tell(&self, give: impl FnOnce(&Self) -> Result<usize, Errno>) -> Result<usize, Errno> {
+        give(self)
+    }
+
+    /// Lets go of one that has ended.
+    pub fn forget(self) {
+        shared::forget_process(self.handle());
     }
 
     pub fn handle(&self) -> HANDLE {
@@ -791,6 +806,11 @@ impl Prisoner {
         // SAFETY: the handle is valid.
         unsafe { WaitForSingleObject(self.0.0, INFINITE) };
     }
+}
+
+/// The same as [`lock`], in a process that runs programs.
+pub fn lock_programs() -> Result<(), String> {
+    lock()
 }
 
 /// Takes away from this process the rights that it needed to start. For ever.

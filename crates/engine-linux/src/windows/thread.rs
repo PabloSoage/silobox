@@ -163,6 +163,11 @@ impl Registers {
 }
 
 impl Block {
+    /// The registers of a child, with this stack if it is not 0.
+    pub fn for_child(&self, stack: u64) -> Registers {
+        self.registers.of_child(stack)
+    }
+
     /// Ends the program when the current system call is over.
     pub fn leave(&mut self) {
         self.way = LEAVE;

@@ -21,11 +21,10 @@ use windows_sys::Win32::System::Threading::{
 
 use super::{SLOT, THREAD, me, take_worker};
 use crate::errno::Errno;
-use crate::kernel::{Job, Process, SUPERVISOR, Thread};
+use crate::kernel::{Process, SUPERVISOR, Thread};
 use crate::memory::{Memory, Snapshot};
-use crate::rewrite;
 use crate::shared::{self, kernel};
-use crate::thread::{self, Block, Registers};
+use crate::thread::{self, Block};
 
 thread_local! {
     static TIMER: Cell<usize> = const { Cell::new(0) };
@@ -296,49 +295,6 @@ pub fn make(block: &Block) -> Result<Made, Errno> {
     })
 }
 
-/// Makes the child start, and tells whether this is the child, which here never is.
-pub fn go(
-    slot: usize,
-    child: u32,
-    (registers, pointer): (&Registers, u64),
-    memory: Option<Box<Snapshot>>,
-    number: Option<u64>,
-) -> bool {
-    kernel(|k| {
-        let job = Job::Go {
-            registers: Box::new(registers.clone()),
-            pointer,
-            traps: rewrite::traps(),
-            memory,
-            number,
-        };
-        k.slots[slot].job = Some((child, job));
-    });
-    shared::wake(slot);
-    false
-}
-
-/// Makes another process of Windows run a program as this process of Linux, and tells whether this
-/// is that one, which here never is.
-pub fn run_there(
-    slot: usize,
-    number: u32,
-    path: &str,
-    arguments: &[String],
-    environment: &[String],
-) -> bool {
-    kernel(|k| {
-        let job = Job::Exec {
-            path: path.to_owned(),
-            arguments: arguments.to_vec(),
-            environment: environment.to_vec(),
-        };
-        k.slots[slot].job = Some((number, job));
-    });
-    shared::wake(slot);
-    false
-}
-
 /// Makes sure that somebody takes care of the [exceptions](crate::deep) of this process.
 pub fn be_watched() {
     let slot = SLOT.load(Ordering::Relaxed);
@@ -365,9 +321,4 @@ pub fn end(slot: usize, process: u32) -> bool {
         unsafe { terminate(handle) };
     }
     handle.is_ok()
-}
-
-/// Makes a process of Windows see what it has to do.
-pub fn set_off(slot: usize) {
-    shared::wake(slot);
 }
