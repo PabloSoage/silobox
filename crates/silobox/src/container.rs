@@ -112,7 +112,9 @@ impl Home {
         if result.is_err() || self.container(&id).with_extension("json").exists() {
             // If the container is still there, somebody else is on it.
             if !self.container(&id).is_dir() {
-                self.discard(&id)?;
+                let discarded = self.discard(&id);
+                // Why it did not run matters more.
+                result.as_ref().map_or(Ok(()), |_| discarded)?;
             }
         }
         result

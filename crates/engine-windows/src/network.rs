@@ -99,6 +99,8 @@ impl Drop for Network {
     }
 }
 
+const NOT_SUPPORTED: i32 = 0x8007_0032_u32 as i32;
+
 /// Opens silobox's network, creating it if it is not there. Not for two callers at once.
 fn network() -> Result<Network, Error> {
     let mut handle = null_mut();
@@ -139,7 +141,14 @@ fn network() -> Result<Network, Error> {
             record,
         )
     })
-    .map_err(|(_, e)| e)?;
+    .map_err(|(code, e)| match code {
+        // `ERROR_NOT_SUPPORTED`, seen since the NAT service of Windows was restarted.
+        NOT_SUPPORTED => Error::Answer(format!(
+            "Windows cannot make networks with NAT now, which may take restarting it; \
+             containers without network (--network none) still work. It says: {e}"
+        )),
+        _ => e,
+    })?;
     Ok(Network(handle))
 }
 
