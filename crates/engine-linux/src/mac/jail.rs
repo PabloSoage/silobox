@@ -243,6 +243,9 @@ impl Prisoner {
             // SAFETY: there is room for it, and it is a child that nobody has waited for.
             let found = unsafe { libc::waitpid(self.process.cast_signed(), &mut status, how) };
             if found != 0 {
+                if libc::WIFSIGNALED(status) || libc::WEXITSTATUS(status) != 0 {
+                    eprintln!("TMP {} ended with {status:x} ({found})", self.process);
+                }
                 *ended = Some(status);
             }
         }
