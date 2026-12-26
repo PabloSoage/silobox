@@ -201,6 +201,11 @@ Windows base images come from Microsoft under their own license. silobox does no
 On Windows 11, Microsoft allows process-isolated containers
 [for development and testing only](https://learn.microsoft.com/en-us/virtualization/windowscontainers/about/faq).
 
+## Support
+
+This is made in spare time and given away. If it is useful to you, you can
+[buy me a coffee on Ko-fi](https://ko-fi.com/pablosoage). Nothing is locked behind it.
+
 ## License
 
 [GPL-3.0-or-later](LICENSE)
