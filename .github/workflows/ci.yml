@@ -68,7 +68,7 @@ jobs:
       - name: What silobox needs of Ubuntu
         run: |
           sudo apt-get update -q
-          sudo apt-get install -qy uidmap passt iperf3
+          sudo apt-get install -qy uidmap passt iperf3 xvfb xdotool imagemagick x11-xserver-utils libxkbcommon-x11-0 libgl1-mesa-dri libegl1
           # Ubuntu does not let programs without a profile have namespaces of their own.
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
           sudo loginctl enable-linger "$USER"
@@ -80,8 +80,37 @@ jobs:
         run: cargo test --workspace --exclude silobox-engine-linux --locked
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: unshare --map-root-user --map-auto
-      - run: cargo build --release --locked -p silobox
+      - run: cargo build --release --locked -p silobox -p silobox-gui
       - name: Containers
         run: tests/linux.sh target/release/silobox
       - name: Speed
         run: bash tests/speed.sh target/release/silobox docker
+      - name: They start with the computer
+        run: |
+          s=$PWD/target/release/silobox
+          $s run -d --name always --restart always alpine sleep 1000
+          $s run -d --name once alpine sleep 1000
+          pkill -9 -x silobox; sleep 1
+          test -z "$($s ps -q)"
+          $s startup on; test "$($s startup)" = on
+          systemctl --user start silobox.service || journalctl --user -u silobox.service
+          sleep 1; $s ps; test "$($s ps --format '{{.Names}}')" = always
+          $s exec always true
+          $s startup off; test "$($s startup)" = off
+          $s rm -f always once
+      - name: The window
+        run: |
+          s=$PWD/target/release/silobox
+          $s run -d --name shown alpine sh -c 'while :; do date; sleep 1; done'
+          export LIBGL_ALWAYS_SOFTWARE=1 WAYLAND_DISPLAY=
+          xvfb-run -a -s '-screen 0 1280x800x24' bash -c 'target/release/silobox-gui & p=$!; sleep 8; import -window root window.png; xdotool search --name "^silobox$" getwindowgeometry; kill $p'
+          $s rm -f shown
+          # Something has been drawn, and not a flat color.
+          test "$(identify -format %k window.png)" -gt 50
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        if: always()
+        with:
+          name: window
+          path: window.png
+      - name: Containers of root
+        run: sudo env -u XDG_RUNTIME_DIR PATH="$PATH" bash tests/linux.sh target/release/silobox
