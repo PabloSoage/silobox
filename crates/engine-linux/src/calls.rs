@@ -52,6 +52,35 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
     let block = unsafe { &mut *block };
     loop {
         let (number, a) = block.registers.call();
+        #[cfg(target_os = "macos")]
+        if number == 35 {
+            thread_local!(static TMP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+            TMP.set(TMP.get() + 1);
+            if TMP.get() == 150_000 {
+                let state = block.state();
+                eprintln!("TMP stuck {:x?}", state.words);
+                kernel(|k| {
+                    me(k, |p| {
+                        let mut at = state.words[29];
+                        for _ in 0..20 {
+                            let next = p.memory.number(at).unwrap_or_default();
+                            let from = p.memory.number(at + 8).unwrap_or_default();
+                            let what: Vec<_> = (2..40)
+                                .map(|i| p.memory.number(at + i * 8).unwrap_or(1))
+                                .collect();
+                            eprintln!("TMP {at:x}: {from:x} {what:x?}");
+                            if next == 0 {
+                                break;
+                            }
+                            at = next;
+                        }
+                        for at in p.threads.keys() {
+                            eprintln!("TMP thread {at}");
+                        }
+                    });
+                });
+            }
+        }
         match filters::look(block, a) {
             Verdict::Go => {}
             Verdict::Done => return,
