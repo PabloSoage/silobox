@@ -153,7 +153,7 @@ pub fn make(_block: &Block) -> Result<Made, Errno> {
         .and_then(|to| kernel(|k| super::me(k, |p| p.memory.for_child(to))));
     if memory.is_err() {
         // What it has got is of no use. Another will take its place.
-        end(slot, process);
+        kernel(|_| end(slot, process));
     }
     Ok(Made {
         slot,

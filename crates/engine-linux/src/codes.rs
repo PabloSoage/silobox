@@ -292,7 +292,11 @@ impl Codes {
             all.flat_map(|(o, images)| images.iter().map(move |i| (o, i)))
         };
         #[cfg(target_os = "macos")]
-        let (known, is_new) = last.then(|| self.known.save()).unwrap_or_default();
+        let (known, is_new) = if last {
+            self.known.save()
+        } else {
+            Default::default()
+        };
         #[cfg(not(target_os = "macos"))]
         let (known, is_new) = (Vec::new(), last && false);
         if !is_new && mine().all(|(_, image)| image.code.is_fixed()) {

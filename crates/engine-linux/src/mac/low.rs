@@ -139,7 +139,7 @@ impl Known {
     }
 
     fn all_old(&self) -> impl Iterator<Item = (u64, Marks)> {
-        self.old.chunks_exact(Self::SIZE).map(|one| {
+        self.old.as_chunks::<{ Self::SIZE }>().0.iter().map(|one| {
             let mut words = one.as_chunks().0.iter().map(|w| u64::from_le_bytes(*w));
             let key = words.next().unwrap_or_default();
             (

@@ -181,6 +181,7 @@ unsafe impl GlobalAlloc for Allocator {
             } else if locked() {
                 give_back(block, layout);
             } else {
+                let _inside = Inside::if_several();
                 lock();
                 give_back(block, layout);
                 unlock();
@@ -344,6 +345,11 @@ fn stay() -> ! {
 struct Inside;
 
 impl Inside {
+    /// Only with several threads can one end the process while another has the lock.
+    fn if_several() -> Option<Self> {
+        crate::processes::has_several().then(Self::new)
+    }
+
     fn new() -> Self {
         INSIDE.fetch_add(1, Ordering::SeqCst);
         let inside = Self;
@@ -367,7 +373,7 @@ pub fn kernel<T>(f: impl FnOnce(&mut Kernel) -> T) -> T {
         // A mistake in this engine. Going on would break the state of all the processes.
         std::process::abort();
     }
-    let _inside = crate::processes::has_several().then(Inside::new);
+    let _inside = Inside::if_several();
     lock();
     LOCKED.set(true);
     let guard = Guard;
