@@ -312,6 +312,9 @@ fn place(
     let low = elf.parts.iter().map(|p| down(p.address)).min().unwrap_or(0);
     let ends = elf.parts.iter().map(|p| up(p.address + p.size));
     let high = ends.max().unwrap_or(0);
+    if !elf.movable {
+        memory.be_low(&(low..high));
+    }
     let at = if elf.movable {
         memory.map_for_files(high - low)?
     } else if memory.is_free(&(low..high)) {

@@ -18,7 +18,7 @@ use crate::frame::{FLAGS, OWN_FLAGS, PC, SP, State};
 use crate::rewrite::{self, DETOUR};
 use crate::shared::EVENTS;
 use crate::signals::Info;
-use crate::{calls, memory, numbers, processes, shared};
+use crate::{calls, low, memory, numbers, processes, shared};
 
 /// The vector registers, with `fpsr` and `fpcr`.
 const VECTORS: usize = 520;
@@ -110,7 +110,7 @@ impl Registers {
         // What the detour does last is to jump there.
         let at = self.tail + 4;
         // SAFETY: the detour is there, as the program is in it.
-        rewrite::target(at, unsafe { (at as *const u32).read() })
+        low::to_program(rewrite::target(at, unsafe { (at as *const u32).read() }))
     }
 
     /// Changes where the program goes on.
@@ -150,11 +150,14 @@ impl Registers {
 impl Block {
     /// The registers of a child, with this stack if it is not 0.
     pub fn for_child(&self, stack: u64) -> Registers {
-        Registers {
-            // Functions expect some of them to stay as they were.
-            kept: Some(Box::new(self.vectors)),
-            ..self.registers.of_child(stack)
+        let mut new = self.registers.of_child(stack);
+        if low::is_active() {
+            // A child has to copy the code again, and the detours will be others.
+            new.set_place(new.place());
         }
+        // Functions expect some of them to stay as they were.
+        new.kept = Some(Box::new(self.vectors));
+        new
     }
 
     /// Ends the program when the current system call is over.
@@ -580,6 +583,7 @@ pub fn run(mut registers: Registers, pointer: u64) -> Result<(), String> {
         host,
     });
     block.set_pointer(pointer);
+    low::set(shared::kernel(|k| processes::me(k, |p| p.memory.is_low())));
     set_other_stack();
     let place = &raw mut *block;
     // SAFETY: the key is ours, and the block outlives the program, whose code is there.
@@ -732,10 +736,84 @@ fn explain(signal: i32, context: &Context) -> Info {
 /// Whether a thread cannot be stopped where it is, as a register has something of this engine: in a
 /// detour, which is told by what all of them have.
 fn is_in_detour(place: u64) -> bool {
+    if is_in_long_detour(place) {
+        return true;
+    }
     let start = place & !(DETOUR as u64 - 1);
     // SAFETY: the thread was running there, and it is all in the same page.
     let words = unsafe { (start as *const [u32; DETOUR / 4]).read() };
     words.into_iter().any(is_of_detour)
+}
+
+/// The same for those of programs [below 4 GB](low), which have their own pages.
+fn is_in_long_detour(place: u64) -> bool {
+    // SAFETY: the thread was running there, so there is something in the page.
+    low::is_active() && unsafe { ((place & !(memory::PAGE - 1)) as *const u32).read() } == low::MARK
+}
+
+/// The first of the instructions of [`call_code`].
+const CALL_START: u32 = 0xa93f_7bf0;
+/// The one of [`back`] that writes in the stack of the program: `stp x1, x2, [sp, #-16]`.
+const BACK_WRITES: u32 = 0xa93f_0be1;
+
+/// Whether a thread was at one of these.
+fn is_at(place: u64, word: u32) -> bool {
+    // SAFETY: only for instructions that have been run.
+    unsafe { (place as *const u32).read() == word }
+}
+
+/// Where a program that makes a call without a stack goes on after it. Threads take back their
+/// own before ending.
+fn call_without_stack(place: u64) -> Option<u64> {
+    if !is_at(place, CALL_START) {
+        return None;
+    }
+    let size = call_code().len();
+    // SAFETY: as in `is_at`, and those that start in the same way are detours, which are longer.
+    let (second, jump) = unsafe {
+        let words = place as *const u32;
+        (words.add(1).read(), words.add(size).read())
+    };
+    let end = place + size as u64 * 4;
+    is_of_detour(second).then(|| low::to_program(rewrite::target(end, jump)))
+}
+
+/// Leaves the registers, and what an exception tells, as the program has to see them.
+fn show_program(state: &mut State, info: Option<&mut Info>) {
+    /// More than what is left of any detour.
+    const REST: u64 = low::LONGEST as u64 * 4;
+    if !low::is_active() {
+        return;
+    }
+    let runs = info.as_ref().is_some_and(|i| i.error == 8);
+    let place = state.words[PC];
+    let end = (place & !(memory::PAGE - 1)) + memory::PAGE;
+    if !runs && info.is_some() && is_in_long_detour(place) {
+        let count = REST.min(end - place) as usize / 4;
+        // SAFETY: all of it is in the page where the thread was.
+        let words = unsafe { std::slice::from_raw_parts(place as *const u32, count) };
+        if let Some(undo) = low::undo(words, place) {
+            if let Some((register, was_kept)) = undo.register {
+                let value = &mut state.words[register as usize];
+                if was_kept {
+                    let at = state.words[SP].wrapping_sub(16);
+                    let kept = shared::kernel(|k| processes::me(k, |p| p.memory.number(at)));
+                    state.words[register as usize] = kept.unwrap_or_default();
+                } else {
+                    *value = low::from_there(*value);
+                }
+            }
+            state.words[PC] = undo.place;
+        }
+    }
+    state.words[PC] = low::to_program(state.words[PC]);
+    state.words[30] = low::to_program(state.words[30]);
+    if let Some(info) = info {
+        info.address = match runs {
+            true => low::to_program(info.address),
+            false => low::from_there(info.address),
+        };
+    }
 }
 
 /// Deals with the exceptions of the program, and with what others ask to its threads.
@@ -763,10 +841,12 @@ unsafe extern "C" fn exception(signal: i32, _info: *mut libc::siginfo_t, context
     let Some(block) = block else {
         return give_up(signal, context);
     };
-    if context.place == exact as *const () as u64 {
+    // Also if there is no stack to go back in the other way.
+    let is_exact = context.place == exact as *const () as u64;
+    if is_exact || is_own(context.place) && is_at(context.place, BACK_WRITES) {
         let r = &block.registers;
         context.x = r.x;
-        (context.stack, context.place) = (r.stack, r.place);
+        (context.stack, context.place) = (r.stack, low::to_real(r.place()));
         context.flags = r.flags as u32;
         context.vectors = block.vectors;
         return;
@@ -825,9 +905,35 @@ unsafe extern "C" fn deal(block: *mut Block) {
     const WAY_BACK: u64 = 139;
     // SAFETY: only `after_exception` calls here, with the block of this thread.
     let block = unsafe { &mut *block };
-    let Some((mut state, info)) = block.found.take() else {
+    let Some((mut state, mut info)) = block.found.take() else {
         std::process::abort();
     };
+    if let Some(info) = info.filter(|i| i.signal == 11) {
+        let how = match info.error {
+            8 => memory::Access::Run,
+            1 => memory::Access::Write,
+            _ => memory::Access::Read,
+        };
+        if how == memory::Access::Write
+            && let Some(after) = call_without_stack(state.words[PC])
+        {
+            state.words[PC] = after;
+            block.restore(&state);
+            block.go_back();
+            // SAFETY: as when it calls.
+            unsafe { calls::serve(block) };
+            return;
+        }
+        let mended = shared::kernel(|k| {
+            processes::me(k, |p| p.memory.mend(&mut state.words, info.address, how))
+        });
+        if mended.unwrap_or(false) {
+            state.words[PC] = low::to_program(state.words[PC]);
+            block.restore(&state);
+            return;
+        }
+    }
+    show_program(&mut state, info.as_mut());
     let place = state.words[PC];
     let is_way_back = info.is_some_and(|i| i.error == 8)
         && shared::kernel(|k| processes::me(k, |p| p.memory.is_way_back(place)));

@@ -57,7 +57,10 @@ fn find(address: u64) -> Result<(&'static AtomicU32, Option<u64>), Errno> {
         })
     })?;
     // SAFETY: aligned, and the program has it.
-    Ok((unsafe { &*(address as *const AtomicU32) }, place))
+    Ok((
+        unsafe { &*(crate::memory::there(address) as *const AtomicU32) },
+        place,
+    ))
 }
 
 fn word(address: u64) -> Result<&'static AtomicU32, Errno> {

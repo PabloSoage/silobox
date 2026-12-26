@@ -105,6 +105,8 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
     let first = host::launch(program, streams(start.streams), low)?;
     std::thread::spawn(move || obey(orders));
     let _ = wire::send(answers, &Reply::Started(first.number));
+    #[cfg(target_os = "macos")]
+    crate::limits::look_after(program);
     loop {
         workers.look_after()?;
         look_at_pause(&mut workers);
@@ -295,6 +297,8 @@ fn look_at_pause(workers: &mut Workers) {
     let Some((paused, answers)) = asked else {
         return;
     };
+    #[cfg(target_os = "macos")]
+    crate::limits::PAUSED.store(paused, std::sync::atomic::Ordering::SeqCst);
     workers.pause(paused);
     if let Some(mut answers) = answers {
         let _ = wire::send(&mut answers, &Reply::Done);

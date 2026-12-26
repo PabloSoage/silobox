@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use crate::errno::Errno;
 use crate::kernel::{Process, Thread};
-use crate::memory::{Memory, Snapshot};
+use crate::memory::{self, Memory, Snapshot};
 use crate::ports::{self, PROCESSES, Right};
 use crate::shared::{self, kernel};
 use crate::thread::{self, Block};
@@ -42,6 +42,7 @@ impl Other {
 
     /// Reads what is at an address, which has to be of its program.
     pub fn read(&self, at: u64, bytes: &mut [u8]) -> Result<(), Errno> {
+        let at = memory::there(at);
         let (to, size, mut done) = (bytes.as_mut_ptr(), bytes.len(), 0);
         // SAFETY: whoever calls this knows that the program has it, and there is room.
         let result = unsafe {
@@ -62,6 +63,7 @@ impl Other {
 
     /// Writes at an address, which has to be of its program.
     pub fn write(&self, at: u64, bytes: &[u8]) -> Result<(), Errno> {
+        let at = memory::there(at);
         let (from, size) = (bytes.as_ptr(), bytes.len());
         // SAFETY: as in `read`.
         let result = unsafe {

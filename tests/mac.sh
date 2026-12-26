@@ -25,7 +25,7 @@ $s doctor
 $s pull alpine 2>&1
 check hello 'Linux aarch64 0' '$s run alpine sh -c "echo \$(uname) \$(uname -m) \$(id -u)"'
 check code 7 '$s run alpine sh -c "exit 7"; echo $?'
-check signal 137 '$s run alpine sh -c "sh -c \"kill -9 \\\$\\\$\"; exit \$?"; echo $?'
+check signal 137 '$s run alpine sh -c "sh -c \"kill -9 \\\$\\\$\"; exit \$?" 2>/dev/null; echo $?'
 check missing "*not found*127" '$s run alpine nothing-like-this; echo $?'
 check forbidden "*126" '$s run alpine /etc/passwd; echo $?'
 check input HELLO 'echo hello | $s run -i alpine tr a-z A-Z'
@@ -37,7 +37,8 @@ check variable "b c" '$s run -e "A=b c" alpine sh -c "echo \$A"'
 check host nt.host '$s run --hostname nt.host alpine hostname'
 check owners "0 42" '$s run alpine stat -c "%u %g" /etc/shadow'
 check reads-image "*denied*" '$s run -u 1000 alpine cat /etc/shadow'
-check processes 3 '$s run alpine sh -c "ls /proc | grep -c ^[0-9]"'
+# Whether `grep` is there when `ls` looks depends on who is quicker.
+check processes '[23]' '$s run alpine sh -c "ls /proc | grep -c ^[0-9]"'
 # Folders and volumes.
 mkdir "$work/d"; echo one > "$work/d/f"
 check folder one '$s run -v "$work/d:/d" alpine cat /d/f'
@@ -85,7 +86,7 @@ check port-taken "*125" '$s run -p 18080:80 alpine true; echo $?'
 check to-the-computer one '(cd "$work/d" && exec python3 -m http.server 18081 --bind 127.0.0.1 >/dev/null 2>&1) & sleep 1; $s run alpine wget -T 5 -qO- http://host.docker.internal:18081/f; kill %1'
 check between one 'ip=$($s inspect nt2 | grep -m1 -oE "172\.30\.0\.[0-9]+"); $s run alpine wget -T 5 -qO- http://$ip/f'
 check ping "*0% packet loss*" 'ip=$($s inspect nt2 | grep -m1 -oE "172\.30\.0\.[0-9]+"); $s run alpine ping -c1 -W 2 $ip'
-check capture yes 'limit 5 $s capture -w "$work/p" nt2 & sleep 1; curl -s localhost:18080/f >/dev/null; wait $!; [ $(stat -f %z "$work/p") -gt 200 ] && echo yes'
+check capture yes 'limit 5 $s capture -w "$work/p" nt2 >/dev/null 2>&1 & sleep 1; curl -s localhost:18080/f >/dev/null; wait $!; [ $(stat -f %z "$work/p") -gt 200 ] && echo yes'
 check port-ends "" '$s rm -f nt2 >/dev/null; curl -s localhost:18080/f'
 # Terminal.
 check terminal "*/dev/pts/0*[0-9]* [0-9]*" 'script -q /dev/null $s run -it alpine sh -c "tty; stty size" </dev/null'

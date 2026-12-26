@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 pub use crate::codes::*;
-use crate::thread;
+use crate::{low, thread};
 
 /// Changes when code made by another silobox cannot be used.
 pub const VERSION: u32 = 1001;
@@ -26,6 +26,8 @@ enum Work {
     Get(u32),
     /// `msr tpidr_el0, xN`
     Set(u32),
+    /// One that may lead to a program that is [below 4 GB](low).
+    Leave(u32),
 }
 
 impl Work {
@@ -38,6 +40,32 @@ impl Work {
             _ => None,
         }
     }
+
+    /// The same for the code of libraries.
+    fn of_library(word: u32, is_low: bool) -> Option<Self> {
+        let leaves = is_low && low::from_library(word, 0, 0).is_some();
+        Self::of(word).or(leaves.then_some(Self::Leave(word)))
+    }
+
+    /// What does it, but for the jump back.
+    fn words(self, site: u64, detour: u64) -> Vec<u32> {
+        match self {
+            Self::Call => thread::call_code(),
+            Self::Get(register) => thread::get_pointer_code(register),
+            Self::Set(register) => thread::set_pointer_code(register),
+            Self::Leave(word) => low::from_library(word, site, detour).unwrap_or_default(),
+        }
+    }
+}
+
+/// Whether an instruction has to be changed in every program.
+pub fn changes(word: u32) -> bool {
+    Work::of(word).is_some()
+}
+
+/// What does the work of an instruction that has to be changed, but for the jump back.
+pub fn instead(word: u32) -> Option<Vec<u32>> {
+    Some(Work::of(word)?.words(0, 0))
 }
 
 /// What has to be changed in some code.
@@ -57,12 +85,13 @@ pub fn plan(
     _functions: impl FnOnce() -> Vec<Range<usize>>,
 ) -> Option<Plan> {
     let mut works = Vec::new();
+    let is_low = low::is_active();
     let all = 0..code.len();
     for part in parts.unwrap_or_else(|| vec![all]) {
         let start = part.start.next_multiple_of(4).min(code.len());
         let part = &code[start..part.end.clamp(start, code.len())];
         for (i, word) in part.as_chunks::<4>().0.iter().enumerate() {
-            if let Some(work) = Work::of(u32::from_le_bytes(*word)) {
+            if let Some(work) = Work::of_library(u32::from_le_bytes(*word), is_low) {
                 works.push((start + i * 4, work));
             }
         }
@@ -70,15 +99,6 @@ pub fn plan(
     works.sort_unstable_by_key(|w| w.0);
     works.dedup_by_key(|w| w.0);
     (!works.is_empty()).then_some(Plan { base, works })
-}
-
-/// `b`, from an address to another one.
-fn jump(from: u64, to: u64) -> Option<u32> {
-    let distance = to.wrapping_sub(from).cast_signed();
-    let reach = 1 << 27;
-    (-reach..reach)
-        .contains(&distance)
-        .then_some(0x1400_0000 | (distance >> 2) as u32 & 0x03ff_ffff)
 }
 
 /// Where a `b` at an address leads.
@@ -98,15 +118,15 @@ impl Plan {
         let mut out = Vec::with_capacity(self.room());
         for &(at, work) in &self.works {
             let (site, detour) = (self.base + at as u64, detours + out.len() as u64);
-            let mut words = match work {
-                Work::Call => thread::call_code(),
-                Work::Get(register) => thread::get_pointer_code(register),
-                Work::Set(register) => thread::set_pointer_code(register),
-            };
-            words.push(jump(detour + words.len() as u64 * 4, site + 4)?);
+            let mut words = work.words(site, detour);
+            words.push(low::jump(detour + words.len() as u64 * 4, site + 4)?);
             words.resize(DETOUR / 4, NOTHING);
+            if matches!(work, Work::Leave(_)) {
+                // A thread cannot be stopped in the middle.
+                words[DETOUR / 4 - 1] = low::MARK;
+            }
             out.extend(words.iter().flat_map(|w| w.to_le_bytes()));
-            code[at..at + 4].copy_from_slice(&jump(site, detour)?.to_le_bytes());
+            code[at..at + 4].copy_from_slice(&low::jump(site, detour)?.to_le_bytes());
         }
         Some(out)
     }
@@ -119,9 +139,9 @@ mod tests {
     #[test]
     fn jumps_lead_where_they_say() {
         for (from, to) in [(0x1000, 0x2000), (0x800_0000, 0x1000), (4, 4)] {
-            assert_eq!(target(from, jump(from, to).unwrap()), to);
+            assert_eq!(target(from, low::jump(from, to).unwrap()), to);
         }
-        assert!(jump(0, 1 << 28).is_none());
+        assert!(low::jump(0, 1 << 28).is_none());
     }
 
     #[test]

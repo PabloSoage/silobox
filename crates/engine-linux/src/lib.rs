@@ -54,6 +54,9 @@ mod kernel;
 mod limits;
 mod links;
 mod locks;
+#[cfg(target_os = "macos")]
+#[path = "mac/low.rs"]
+mod low;
 #[cfg_attr(windows, path = "windows/memory.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/memory.rs")]
 mod memory;

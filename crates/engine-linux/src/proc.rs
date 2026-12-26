@@ -721,10 +721,14 @@ impl Kernel {
                         let here = if rights == 0 { 0 } else { size };
                         let part = u128::from(here) * u128::from(resident) / u128::from(used);
                         let here = (part as u64) >> 12 << 2;
+                        // A child has the pages of its parent, until one of them changes them.
+                        let above = self.processes.get(&process.parent);
+                        let is_child = above.is_some_and(|p| Rc::ptr_eq(&p.info, &process.info));
+                        let is_shared = note == "shared" || is_child;
                         if each {
-                            pages(&mut out, size >> 10, here, note == "shared");
+                            pages(&mut out, size >> 10, here, is_shared);
                         }
-                        sums[usize::from(note == "shared")] += here;
+                        sums[usize::from(is_shared)] += here;
                     }
                 }
                 if !each {

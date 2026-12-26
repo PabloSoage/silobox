@@ -261,7 +261,9 @@ impl Codes {
         make: impl FnOnce() -> std::io::Result<File>,
     ) -> std::io::Result<bool> {
         let mine = || {
-            let all = self.images.iter().filter(|(o, _)| layer.contains(&o.0));
+            // Only what is as in any other program.
+            let is_common = |o: &Origin| layer.contains(&o.0) && o.2 >> 63 == 0;
+            let all = self.images.iter().filter(move |(o, _)| is_common(o));
             all.flat_map(|(o, images)| images.iter().map(move |i| (o, i)))
         };
         if mine().all(|(_, image)| image.code.is_fixed()) {

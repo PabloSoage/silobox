@@ -11,6 +11,8 @@ use std::sync::Once;
 
 use crate::data::{Pages, STORE};
 use crate::errno::Errno;
+pub use crate::low::there;
+use crate::low::{self, Change};
 use crate::ports::{self, Right};
 use crate::rewrite::{self, Codes, Image};
 use crate::shared;
@@ -60,9 +62,11 @@ impl Rights {
         self.0 & 6 == 6
     }
 
-    /// What macOS calls them. What can be written or run can also be read.
-    fn there(self) -> i32 {
+    /// What macOS calls them, for what is at an address. What can be written or run can also be
+    /// read.
+    fn there(self, address: u64) -> i32 {
         match self.0 & 7 {
+            4 | 5 if low::is_apart(address) => libc::PROT_READ,
             0 => libc::PROT_NONE,
             1 => libc::PROT_READ,
             4 | 5 => libc::PROT_READ | libc::PROT_EXEC,
@@ -106,6 +110,8 @@ enum Contents {
     /// Pages that may be written and run, but for macOS only one of the two at a time: so what
     /// they have is looked at before it runs. See [`Memory::turn`].
     Either,
+    /// Nothing: the detours of a [copy](crate::low) are where it would run.
+    Copies,
 }
 
 /// What an instruction wanted to do at an address.
@@ -172,6 +178,12 @@ pub struct Memory {
     with_room: BTreeSet<u64>,
     /// Where handlers of signals that do not say where to go back do it.
     way_back: u64,
+    /// Whether the program is [below 4 GB](crate::low).
+    low: bool,
+    /// The pages of it that have already run.
+    copies: BTreeMap<u64, Copied>,
+    /// The pages with room for more detours, and how many instructions they have.
+    rooms: BTreeMap<u64, usize>,
 }
 
 /// Rounds up to whole pages.
@@ -207,20 +219,21 @@ fn fill(range: &Range<u64>, rights: Rights) -> Result<(), Errno> {
     if rights == Rights::NONE {
         kind |= libc::MAP_NORESERVE;
     }
-    let at = range.start as *mut c_void;
+    let (at, rights) = (there(range.start) as *mut c_void, rights.there(range.start));
     // SAFETY: the addresses are of the program, which has given up what was there.
-    good(unsafe { libc::mmap(at, length(range), rights.there(), kind, -1, 0) } == at)
+    good(unsafe { libc::mmap(at, length(range), rights, kind, -1, 0) } == at)
 }
 
 fn set_rights(range: &Range<u64>, rights: Rights) -> Result<(), Errno> {
+    let (at, rights) = (there(range.start) as *mut c_void, rights.there(range.start));
     // SAFETY: the addresses are of the program, and there is something there.
-    good(unsafe { libc::mprotect(range.start as *mut c_void, length(range), rights.there()) } == 0)
+    good(unsafe { libc::mprotect(at, length(range), rights) } == 0)
 }
 
 /// Leaves nothing.
 fn leave(range: &Range<u64>) -> Result<(), Errno> {
     // SAFETY: as in `fill`.
-    good(unsafe { libc::munmap(range.start as *mut c_void, length(range)) } == 0)
+    good(unsafe { libc::munmap(there(range.start) as *mut c_void, length(range)) } == 0)
 }
 
 /// Puts at `to` the same pages that there are at `from`, or a copy that is only made of what
@@ -252,7 +265,7 @@ pub fn view_in(process: Right, from: u64, to: &Range<u64>, copy: bool) -> Result
             inherit: u32,
         ) -> i32;
     }
-    let (mut at, mut now, mut most) = (to.start, 0, 0);
+    let (mut at, mut now, mut most) = (there(to.start), 0, 0);
     // SAFETY: as in `fill`, and the pages are there.
     let result = unsafe {
         let inherit = if copy { COPY } else { SAME };
@@ -263,7 +276,7 @@ pub fn view_in(process: Right, from: u64, to: &Range<u64>, copy: bool) -> Result
             0,
             HERE,
             ports::own(),
-            from,
+            there(from),
             copy.into(),
             &mut now,
             &mut most,
@@ -289,12 +302,51 @@ fn length(range: &Range<u64>) -> usize {
     (range.end - range.start) as usize
 }
 
-fn is_inside(range: &Range<u64>) -> bool {
-    range.start < range.end
-        && range.start.is_multiple_of(PAGE)
-        && range.end.is_multiple_of(PAGE)
-        && ALL.start <= range.start
-        && range.end <= ALL.end
+fn is_in(range: &Range<u64>, all: &Range<u64>) -> bool {
+    all.start <= range.start && range.end <= all.end
+}
+
+/// A page of the program that runs in [another place](crate::low).
+#[derive(Clone)]
+struct Copied {
+    /// What it had, if it may change.
+    before: Option<Box<[u32]>>,
+    /// Whether it may have changed since then.
+    is_old: bool,
+}
+
+/// How many instructions a page has.
+const WORDS: usize = PAGE as usize / 4;
+
+/// The instructions that are at an address, for `count` of them.
+///
+/// # Safety
+/// They have to be there for as long as they are used, and nothing else can change them.
+unsafe fn words<'a>(at: u64, count: usize) -> &'a mut [u32] {
+    // SAFETY: as above.
+    unsafe { std::slice::from_raw_parts_mut(at as *mut u32, count) }
+}
+
+/// The pages with code that are being changed. They cannot be run until this ends.
+struct Opened(Vec<u64>);
+
+impl Opened {
+    fn open(&mut self, page: u64) -> Result<(), Errno> {
+        if !self.0.contains(&page) {
+            set_rights(&(page..page + PAGE), Rights::WRITE)?;
+            self.0.push(page);
+        }
+        Ok(())
+    }
+
+    fn close(self) -> Result<(), Errno> {
+        for page in self.0 {
+            let range = page..page + PAGE;
+            set_rights(&range, Rights::RUN)?;
+            settle_code(&range);
+        }
+        Ok(())
+    }
 }
 
 impl Memory {
@@ -308,12 +360,52 @@ impl Memory {
             stack: 0..0,
             with_room: BTreeSet::new(),
             way_back: 0,
+            low: false,
+            copies: BTreeMap::new(),
+            rooms: BTreeMap::new(),
         }
+    }
+
+    /// To be told where a program that cannot be moved goes, before anything else.
+    pub fn be_low(&mut self, range: &Range<u64>) {
+        if range.end <= low::END && self.regions.is_empty() {
+            self.low = true;
+            low::set(true);
+        }
+    }
+
+    /// Whether the program is there.
+    pub fn is_low(&self) -> bool {
+        self.low
+    }
+
+    /// Where what nobody has given a place to goes, and where files go.
+    fn places(&self) -> [Range<u64>; 2] {
+        if self.low {
+            [low::HIGH, low::FILES]
+        } else {
+            [HIGH, VIEWS]
+        }
+    }
+
+    fn is_inside(&self, range: &Range<u64>) -> bool {
+        /// Linux leaves nothing below.
+        const LEAST: u64 = 64 << 10;
+        let is_good = range.start < range.end
+            && range.start.is_multiple_of(PAGE)
+            && range.end.is_multiple_of(PAGE);
+        is_good
+            && if self.low {
+                let all = [LEAST..low::END, low::HIGH, low::FILES];
+                all.iter().any(|all| is_in(range, all))
+            } else {
+                is_in(range, &ALL)
+            }
     }
 
     /// Whether an address is where programs are.
     pub fn has(&self, address: u64) -> bool {
-        is_guest(address)
+        is_guest(address) || address < low::END
     }
 
     /// Fails if the program does not have all of these addresses.
@@ -343,7 +435,9 @@ impl Memory {
     /// The same for a child, in a process of macOS that has nothing. What only this one sees, it
     /// gets as a copy, that is only made of what changes.
     pub fn for_child(&self, process: Right) -> Result<Self, Errno> {
-        let mut all = self.regions.iter().peekable();
+        // What runs in another place is copied again when it does.
+        let all = self.regions.iter();
+        let mut all = all.filter(|(_, r)| r.kind != Contents::Copies).peekable();
         while let Some((&start, region)) = all.next() {
             let shared = region.kind == Contents::Shared;
             let mut end = region.end;
@@ -355,7 +449,11 @@ impl Memory {
             }
             view_in(process, start, &(start..end), !shared)?;
         }
-        Ok(self.clone())
+        let mut new = self.clone();
+        new.regions.retain(|_, r| r.kind != Contents::Copies);
+        new.rooms.retain(|&page, _| low::to_program(page) == page);
+        new.copies.clear();
+        Ok(new)
     }
 
     /// The files of macOS that it has: none, as they are copied.
@@ -378,6 +476,7 @@ impl Memory {
     /// Takes everything back, also what others have left in this process.
     pub fn clear(&mut self) -> Result<(), Errno> {
         leave(&ALL)?;
+        low::set(false);
         *self = self.empty();
         Ok(())
     }
@@ -396,7 +495,9 @@ impl Memory {
 
     /// All that the program has: where, the bits of its rights, and what it is.
     pub fn regions(&self) -> impl Iterator<Item = (Range<u64>, u32, &'static str)> {
-        self.regions.iter().map(|(&start, region)| {
+        let all = self.regions.iter();
+        let all = all.filter(|(_, r)| r.kind != Contents::Copies);
+        all.map(|(&start, region)| {
             let note = if self.stack.contains(&start) {
                 "[stack]"
             } else if start == HIGH.start && !self.heap.is_empty() {
@@ -466,7 +567,7 @@ impl Memory {
 
     /// Addresses for `size` bytes, that the program cannot use yet, where files go.
     pub fn map_nothing(&mut self, size: u64) -> Result<u64, Errno> {
-        let at = self.find_in(&VIEWS, pages(size)?)?;
+        let at = self.find_in(&self.places()[1], pages(size)?)?;
         self.map(Some(at), size, Rights::NONE)
     }
 
@@ -481,7 +582,11 @@ impl Memory {
     ) -> Result<u64, Errno> {
         let size = self::pages(size)?;
         let origin = match pages.stamp() {
-            Some(stamp) if rights.executes() && !rights.is_both() => {
+            Some(stamp)
+                if rights.executes() && !rights.is_both() && !at.is_some_and(low::is_apart) =>
+            {
+                // The code is not the same with these programs.
+                let stamp = stamp | u64::from(self.low) << 63;
                 (pages.offset() + offset, size as usize, stamp)
             }
             _ => {
@@ -492,7 +597,7 @@ impl Memory {
         };
         let start = match at {
             Some(at) => at,
-            None => self.find_in(&VIEWS, size)?,
+            None => self.find_in(&self.places()[1], size)?,
         };
         // Some libraries have more tables than code. Those are as in the file.
         let code = codes.around(size);
@@ -597,7 +702,7 @@ impl Memory {
         let size = self::pages(size)?;
         let start = match at {
             Some(at) => at,
-            None => self.find_in(&VIEWS, size)?,
+            None => self.find_in(&self.places()[1], size)?,
         };
         let range = start..start.checked_add(size).ok_or(Errno::NOMEM)?;
         self.check(&range)?;
@@ -625,7 +730,7 @@ impl Memory {
     }
 
     fn check(&self, range: &Range<u64>) -> Result<(), Errno> {
-        if is_inside(range) {
+        if self.is_inside(range) {
             Ok(())
         } else {
             Err(Errno::NOMEM)
@@ -695,6 +800,7 @@ impl Memory {
 
     /// Takes `range` out of the regions, cutting those that are only partly in it.
     fn cut(&mut self, range: &Range<u64>) {
+        self.forget_copies(range, true);
         let files: Vec<_> = self.files_in(range).map(|(part, _)| part).collect();
         for part in files {
             let Some((&start, &(end, file))) = self.files.range(..=part.start).next_back() else {
@@ -735,8 +841,9 @@ impl Memory {
     /// The same as [`Memory::cut`], but the files stay.
     fn cut_regions(&mut self, range: &Range<u64>) {
         let files = std::mem::take(&mut self.files);
+        let copies = std::mem::take(&mut self.copies);
         self.cut(range);
-        self.files = files;
+        (self.files, self.copies) = (files, copies);
     }
 
     /// Gives the program zeroed memory: at `at`, in the place of what was there, or where there
@@ -748,7 +855,7 @@ impl Memory {
         }
         let start = match at {
             Some(at) => at,
-            None => self.find_in(&HIGH, size)?,
+            None => self.find_in(&self.places()[0], size)?,
         };
         let range = start..start.checked_add(size).ok_or(Errno::NOMEM)?;
         self.check(&range)?;
@@ -779,7 +886,7 @@ impl Memory {
 
     /// Memory for a program, which will have files in it.
     pub fn map_for_files(&mut self, size: u64) -> Result<u64, Errno> {
-        let at = self.find_in(&VIEWS, pages(size)?)?;
+        let at = self.find_in(&self.places()[1], pages(size)?)?;
         self.map(Some(at), size, Rights::WRITE)
     }
 
@@ -795,7 +902,10 @@ impl Memory {
         for (part, region) in self.parts_in(&range) {
             match region.kind {
                 Contents::Nothing => fill(&part, region.rights)?,
-                Contents::Either => fill(&part, Rights::WRITE)?,
+                Contents::Either => {
+                    fill(&part, Rights::WRITE)?;
+                    self.forget_copies(&part, false);
+                }
                 _ => {}
             }
         }
@@ -893,7 +1003,7 @@ impl Memory {
                 let there = part.start - from.start + to;
                 // SAFETY: the old one is there and can be read, and there is room in the new one.
                 unsafe {
-                    let (from, to) = (part.start as *const u8, there as *mut u8);
+                    let (from, to) = (self::there(part.start) as *const u8, there as *mut u8);
                     std::ptr::copy_nonoverlapping(from, to, length(part));
                 }
             }
@@ -940,7 +1050,7 @@ impl Memory {
 
     /// Whether all of `range` is free.
     pub fn is_free(&self, range: &Range<u64>) -> bool {
-        is_inside(range) && self.overlapping(range).next().is_none()
+        self.is_inside(range) && self.overlapping(range).next().is_none()
     }
 
     /// The same as [`Memory::map`], with `contents` at its start. Code is made ready to run.
@@ -956,7 +1066,7 @@ impl Memory {
         let count = contents.len().min(size as usize);
         // SAFETY: just given, writable, and at least of that size.
         unsafe {
-            std::ptr::copy_nonoverlapping(contents.as_ptr(), start as *mut u8, count);
+            std::ptr::copy_nonoverlapping(contents.as_ptr(), there(start) as *mut u8, count);
         }
         if let Some(region) = self.regions.get_mut(&start) {
             region.kind = Contents::File;
@@ -975,7 +1085,7 @@ impl Memory {
         }
         // SAFETY: the program has it and may read it. Its other threads may change it meanwhile,
         // as on Linux; nothing here depends on it staying the same.
-        Ok(unsafe { std::slice::from_raw_parts(address as *const u8, size as usize) })
+        Ok(unsafe { std::slice::from_raw_parts(there(address) as *const u8, size as usize) })
     }
 
     /// The same, to write on it.
@@ -987,14 +1097,14 @@ impl Memory {
             return Err(Errno::FAULT);
         }
         let range = address & !(PAGE - 1)..pages(address + size)?;
-        for (start, region) in self.overlapping(&range) {
+        for (part, region) in self.parts_in(&range) {
             if region.kind == Contents::Either {
-                let part = start.max(range.start)..region.end.min(range.end);
                 set_rights(&part, Rights::WRITE)?;
+                self.forget_copies(&part, false);
             }
         }
         // SAFETY: as in `read`, and the program may write it.
-        Ok(unsafe { std::slice::from_raw_parts_mut(address as *mut u8, size as usize) })
+        Ok(unsafe { std::slice::from_raw_parts_mut(there(address) as *mut u8, size as usize) })
     }
 
     /// Copies `bytes` to `address`.
@@ -1082,7 +1192,11 @@ impl Memory {
             let is_either = rights.is_both() && !is_shared;
             let is_new = !region.rights.executes()
                 || matches!(region.kind, Contents::File | Contents::Either);
-            let is_code = rights.executes() && is_new && !is_shared && !is_either;
+            let is_apart = low::is_apart(part.start);
+            if is_apart {
+                self.forget_copies(&part, false);
+            }
+            let is_code = rights.executes() && is_new && !is_shared && !is_either && !is_apart;
             if is_code {
                 set_rights(&part, Rights::WRITE)?;
                 self.make_runnable(&part, part.start - range.start, codes)?;
@@ -1124,9 +1238,10 @@ impl Memory {
         }
         let page = address & !(PAGE - 1);
         let range = page..page + PAGE;
-        let is_either = self
-            .overlapping(&range)
-            .any(|(_, r)| r.kind == Contents::Either);
+        let is_either = !low::is_apart(page)
+            && self
+                .overlapping(&range)
+                .any(|(_, r)| r.kind == Contents::Either);
         if !is_either {
             return Ok(false);
         }
@@ -1149,6 +1264,239 @@ impl Memory {
         Ok(true)
     }
 
+    /// Forgets what runs in the place of what the program has in `range`. If it is `gone`, there
+    /// may be anything after.
+    fn forget_copies(&mut self, range: &Range<u64>, gone: bool) {
+        let pages: Vec<u64> = self.copies.range(range.clone()).map(|(&p, _)| p).collect();
+        for page in pages {
+            let real = low::to_real(page);
+            // If it is not there, nothing can run it either.
+            let _ = set_rights(&(real..real + PAGE), Rights::NONE);
+            match self.copies.get_mut(&page) {
+                Some(copied) if copied.before.is_some() && !gone => copied.is_old = true,
+                _ => {
+                    self.copies.remove(&page);
+                }
+            }
+        }
+    }
+
+    /// Somewhere for the longest detour, within reach of the code at `place`, and the page.
+    fn room(&mut self, place: u64, opened: &mut Opened) -> Result<(u64, u64), Errno> {
+        /// How many pages are taken at once.
+        const MANY: u64 = 16;
+        let around = place.saturating_sub(low::REACH)..place + low::REACH;
+        let mut near = self.rooms.range(around).map(|(&page, _)| page);
+        let page = match near.next_back() {
+            Some(page) => page,
+            None => {
+                let page = place & !(PAGE - 1);
+                // The program cannot have what is where they would run.
+                let program = low::to_program(page);
+                let size = MANY * PAGE;
+                let at = self.find_near(&(program..program + PAGE), size)?;
+                self.map(Some(at), size, Rights::NONE)?;
+                let first = if program == page {
+                    at
+                } else {
+                    low::to_real(at)
+                };
+                let is_same = first == at;
+                if let Some(region) = self.regions.get_mut(&at) {
+                    (region.kind, region.rights) = match is_same {
+                        true => (Contents::Detours, Rights::RUN),
+                        false => (Contents::Copies, Rights::NONE),
+                    };
+                }
+                fill(&(first..first + size), Rights::RUN)?;
+                for i in 0..MANY {
+                    self.rooms.insert(first + i * PAGE, 0);
+                }
+                first
+            }
+        };
+        opened.open(page)?;
+        let used = self.rooms.get_mut(&page).ok_or(Errno::NOMEM)?;
+        if *used == 0 {
+            // SAFETY: nothing is there yet, and it can be written.
+            unsafe { words(page, 1)[0] = low::MARK };
+            *used = 1;
+        }
+        Ok((page, page + *used as u64 * 4))
+    }
+
+    /// Leaves a detour where [`Memory::room`] has said.
+    fn use_room(&mut self, page: u64, detour: &[u32]) {
+        let Some(used) = self.rooms.get_mut(&page) else {
+            return;
+        };
+        // SAFETY: it is open, there is room, and nothing goes there yet.
+        unsafe { words(page + *used as u64 * 4, detour.len()) }.copy_from_slice(detour);
+        *used += detour.len();
+        if *used + low::LONGEST > WORDS {
+            self.rooms.remove(&page);
+        }
+    }
+
+    /// Makes the copy of a page of the program that runs.
+    fn copy(&mut self, page: u64, may_change: bool) -> Result<(), Errno> {
+        let (range, real) = (page..page + PAGE, low::to_real(page));
+        let mut opened = Opened(Vec::new());
+        // From here on, macOS tells if somebody writes.
+        set_rights(&range, Rights(1))?;
+        // SAFETY: it is there and can be read. If other threads were writing, they have not run it
+        // yet.
+        let now = shared::privately(|| unsafe { words(there(page), WORDS) }.to_vec());
+        let before = self.copies.remove(&page).and_then(|c| c.before);
+        if before.is_none() {
+            fill(&(real..real + PAGE), Rights::WRITE)?;
+        } else {
+            set_rights(&(real..real + PAGE), Rights::WRITE)?;
+        }
+        opened.0.push(real);
+        // SAFETY: just given, and it cannot be run.
+        let code = unsafe { words(real, WORDS) };
+        let is_other = |i: usize| before.as_ref().is_none_or(|b| b.get(i) != now.get(i));
+        let place = |i: usize| page + i as u64 * 4;
+        for (i, &word) in now.iter().enumerate() {
+            // Two may have been done at once.
+            let next = now.get(i + 1).copied();
+            let is_same = !is_other(i) && (low::stays(word) || !is_other(i + 1));
+            let read = low::reads(word, place(i));
+            // Most of them, and quickly.
+            let is_plain = read.is_none() && low::stays(word) && !rewrite::changes(word);
+            if is_plain && is_other(i) {
+                code[i] = word;
+            }
+            if is_plain {
+                continue;
+            }
+            if is_same && (read.is_none() || code[i] != word) {
+                continue;
+            }
+            let (room, detour) = self.room(place(i) | low::CODE, &mut opened)?;
+            let change = match rewrite::instead(word) {
+                Some(words) => {
+                    low::end_detour(words, detour, low::to_real(place(i)) + 4).map(Change::Detour)
+                }
+                None => low::change(word, next, place(i), detour, |from| {
+                    let first = from.wrapping_sub(page) / 4;
+                    let is_kept = |i: u64| {
+                        let word = now.get(i as usize);
+                        word.is_some_and(|&w| low::stays(w) && !rewrite::changes(w))
+                    };
+                    first < WORDS as u64 && (first..first + 4).all(is_kept)
+                }),
+            };
+            code[i] = match change.ok_or(Errno::NOEXEC)? {
+                Change::Stay => word,
+                Change::Word(word) => word,
+                Change::Detour(words) => {
+                    self.use_room(room, &words);
+                    low::jump(low::to_real(place(i)), detour).ok_or(Errno::NOEXEC)?
+                }
+            };
+        }
+        opened.close()?;
+        let before = may_change.then(|| match before {
+            Some(mut before) => {
+                before.copy_from_slice(&now);
+                before
+            }
+            None => now[..].into(),
+        });
+        let is_old = false;
+        self.copies.insert(page, Copied { before, is_old });
+        Ok(())
+    }
+
+    /// Lets the program do what it wanted when there was an exception, with the registers of the
+    /// processor, if it is of those [below 4 GB](crate::low) and it is for that. Returns whether
+    /// it was.
+    pub fn mend(
+        &mut self,
+        words: &mut [u64; 34],
+        address: u64,
+        how: Access,
+    ) -> Result<bool, Errno> {
+        use crate::frame::{PC, SP};
+        if !self.low {
+            return Ok(false);
+        }
+        let place = words[PC];
+        let region = |this: &Self, address: u64| {
+            let found = this.overlapping(&(address..address + 1)).next();
+            found.map(|(_, r)| (r.kind, r.rights))
+        };
+        let page = |address: u64| address & !(PAGE - 1);
+        if how == Access::Run {
+            let program = low::to_program(place);
+            let Some((kind, rights)) = region(self, program) else {
+                return Ok(false);
+            };
+            if kind == Contents::Copies {
+                // Somebody was changing it.
+                return Ok(true);
+            }
+            if !rights.executes() {
+                return Ok(false);
+            }
+            if low::is_apart(program) {
+                let copied = self.copies.get(&page(program));
+                if copied.is_none_or(|c| c.is_old) {
+                    let may_change = rights.0 & 2 != 0 || program >= low::END;
+                    self.copy(page(program), may_change)?;
+                }
+                words[PC] = low::to_real(program);
+            }
+            return Ok(true);
+        }
+        let program = low::from_there(address);
+        let Some((kind, rights)) = region(self, program) else {
+            return Ok(false);
+        };
+        let needs = if how == Access::Write { 2 } else { 7 };
+        if rights.0 & needs == 0 {
+            return Ok(false);
+        }
+        if address < low::END {
+            return self.reach_low(words, SP, place);
+        }
+        if kind != Contents::Either || !low::is_apart(program) {
+            return Ok(false);
+        }
+        let range = page(program)..page(program) + PAGE;
+        set_rights(&range, Rights::WRITE)?;
+        self.forget_copies(&range, false);
+        Ok(true)
+    }
+
+    /// Makes the instruction at `place` read or write where the contents are.
+    fn reach_low(&mut self, regs: &mut [u64; 34], sp: usize, place: u64) -> Result<bool, Errno> {
+        // SAFETY: the thread was running it.
+        let word = unsafe { words(place, 1)[0] };
+        if low::is_jump(word) {
+            // Another thread has done it.
+            return Ok(true);
+        }
+        if low::is_in_stack(word) && regs[sp] < low::END {
+            regs[sp] = there(regs[sp]);
+            return Ok(true);
+        }
+        let Some((detour, kind)) = low::access(word) else {
+            return Ok(false);
+        };
+        let mut opened = Opened(Vec::new());
+        let (room, at) = self.room(place, &mut opened)?;
+        let detour = low::end_access(detour, kind, at, place).ok_or(Errno::NOMEM)?;
+        self.use_room(room, &detour);
+        opened.open(place & !(PAGE - 1))?;
+        // SAFETY: it is open.
+        unsafe { words(place, 1)[0] = low::jump(place, at).ok_or(Errno::NOMEM)? };
+        opened.close()?;
+        Ok(true)
+    }
+
     /// Changes the code in `range`, which is writable, so that its system calls come here.
     /// `after` is how far it is from the start of what `codes` knows the parts of.
     fn make_runnable(
@@ -1159,12 +1507,13 @@ impl Memory {
     ) -> Result<(), Errno> {
         // SAFETY: writable, and no other thread runs it yet.
         let code = unsafe { std::slice::from_raw_parts_mut(range.start as *mut u8, length(range)) };
-        let reused = codes.reuse(code, range.start, |at, bytes| {
-            let Ok(size) = pages(bytes.len() as u64) else {
-                return false;
-            };
-            self.is_free(&(at..at.saturating_add(size))) && self.put_detours(at, bytes).is_ok()
-        });
+        let reused = !self.low
+            && codes.reuse(code, range.start, |at, bytes| {
+                let Ok(size) = pages(bytes.len() as u64) else {
+                    return false;
+                };
+                self.is_free(&(at..at.saturating_add(size))) && self.put_detours(at, bytes).is_ok()
+            });
         if reused {
             return Ok(());
         }
@@ -1178,7 +1527,9 @@ impl Memory {
         let at = self.find_near(range, pages(plan.room() as u64)?)?;
         let bytes = plan.apply(code, at).ok_or(Errno::NOEXEC)?;
         self.put_detours(at, &bytes)?;
-        codes.keep(before, code, range.start, at, &bytes);
+        if !self.low {
+            codes.keep(before, code, range.start, at, &bytes);
+        }
         Ok(())
     }
 
@@ -1198,7 +1549,7 @@ impl Memory {
         /// `mov x8, #139` and `svc #0`.
         const CODE: [u32; 2] = [0xd280_1168, 0xd400_0001];
         if self.way_back == 0 {
-            let at = self.find_in(&VIEWS, PAGE)?;
+            let at = self.find_in(&self.places()[1], PAGE)?;
             self.map(Some(at), PAGE, Rights::WRITE)?;
             self.put(at, &CODE.map(u32::to_le_bytes).concat())?;
             self.set_region(at, PAGE, Rights(1), Contents::File)?;
@@ -1237,6 +1588,7 @@ impl Memory {
 
     /// Whether the program has all of `size` bytes from `address`, to read or also to write.
     pub fn allows(&self, address: u64, size: u64, write: bool) -> bool {
+        let address = low::from_there(address);
         let Some(end) = address.checked_add(size) else {
             return false;
         };

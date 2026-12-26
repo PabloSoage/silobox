@@ -88,6 +88,21 @@ pub fn is_over(process: u32) -> bool {
     }
 }
 
+/// Whether a process does not run because somebody has stopped it.
+pub fn is_stopped(process: u32) -> bool {
+    /// `SSTOP`
+    const STOPPED: u32 = 4;
+    // SAFETY: as in `is_over`.
+    unsafe {
+        let mut facts: libc::proc_bsdshortinfo = std::mem::zeroed();
+        let size = size_of_val(&facts) as i32;
+        let to = (&raw mut facts).cast();
+        let what = libc::PROC_PIDT_SHORTBSDINFO;
+        let count = libc::proc_pidinfo(process.cast_signed(), what, 0, to, size);
+        count <= 0 || facts.pbsi_status == STOPPED
+    }
+}
+
 /// The ends of the pipe that makes the supervisor look at its connections.
 static PORT: [AtomicI32; 2] = [const { AtomicI32::new(-1) }; 2];
 
