@@ -1,10 +1,10 @@
-# Writes the licenses of the libraries that go inside silobox.exe to the file $Out.
+# Writes the licenses of the libraries that go inside the programs for this system to the file $Out.
 param([Parameter(Mandatory)][string]$Out)
 $ErrorActionPreference = 'Stop'
-$target = 'x86_64-pc-windows-msvc'
-$used = cargo tree -p silobox -e normal --target $target --prefix none --format '{p}' --locked |
+$target, $programs = if ($IsLinux) { 'x86_64-unknown-linux-gnu', @('silobox') } else { 'x86_64-pc-windows-msvc', @('silobox', 'silobox-gui') }
+$used = cargo tree ($programs | ForEach-Object { '-p', $_ }) -e normal --target $target --prefix none --format '{p}' --locked |
     ForEach-Object { ($_ -split ' ')[0, 1] -join ' ' } | Sort-Object -Unique
-$text = [Text.StringBuilder]::new("silobox.exe contains these libraries.`n")
+$text = [Text.StringBuilder]::new("$($programs -join ' and ') contain these libraries.`n")
 $packages = (cargo metadata --format-version 1 --locked --filter-platform $target | ConvertFrom-Json).packages
 foreach ($package in $packages | Where-Object { $_.source -and "$($_.name) v$($_.version)" -in $used }) {
     $folder = Split-Path $package.manifest_path

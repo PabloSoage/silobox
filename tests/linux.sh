@@ -1,7 +1,7 @@
 #!/bin/bash
 # Containers of Linux images in Linux: everything that silobox does, for real.
 # Usage: linux.sh SILOBOX
-s=$1; bad=0; good=0
+s=$(realpath "$1"); bad=0; good=0
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 check() { # name, wanted, got
     if [[ "$3" == $2 ]]; then good=$((good+1)); else bad=$((bad+1)); echo "FAIL $1: wanted [$2], got [$3]"; fi
