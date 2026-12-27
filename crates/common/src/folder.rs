@@ -6,8 +6,8 @@
 //! Layers come from anywhere, so each path is looked up by the kernel without leaving the folder,
 //! whatever the links in it say.
 
-use std::collections::HashMap;
-use std::ffi::{CStr, OsStr};
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Take};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -29,6 +29,8 @@ pub const FILES: &str = "files";
 /// What `overlayfs` needs beside the ones that it changes.
 pub const WORK: &str = "work";
 const LIST: &str = "list";
+/// It is there once [`settle`] has gone through the layer.
+const SETTLED: &str = "settled";
 /// What a directory has when nothing of the layers under it is to be seen.
 const OPAQUE: &str = "user.overlay.opaque";
 
@@ -674,6 +676,66 @@ pub fn copy(from: &Path, to: &Path, without: &[String]) -> io::Result<()> {
     writer.finish()
 }
 
+/// Whether [`settle`] has nothing to do.
+pub fn is_settled(path: &Path) -> bool {
+    path.join(SETTLED).exists()
+}
+
+/// Gives the folders that a layer has only for what is in them what they are in the layers under
+/// it, the nearest first, which have to be settled. The kernel would show how they are in this one.
+pub fn settle(path: &Path, under: &[&Path]) -> io::Result<()> {
+    let (items, pack) = Pack::open(path)?;
+    let mut implied = BTreeSet::new();
+    for item in &items {
+        let mut folder = above(&item.path).0;
+        while !folder.is_empty() && implied.insert(folder) {
+            folder = above(folder).0;
+        }
+    }
+    for item in items.iter().filter(|i| i.what == Piece::Directory) {
+        implied.remove(item.path.trim_matches('/'));
+    }
+    let under = under.iter().map(|u| folder(&u.join(FILES)));
+    let under = under.collect::<io::Result<Vec<_>>>()?;
+    let how = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for path in implied {
+        let (parent, last) = above(path);
+        let last = name(last);
+        let found = under.iter().find_map(|files| {
+            let at = open_in(files, &name(parent), how).ok()?;
+            Some((statat(&at, &last, AtFlags::SYMLINK_NOFOLLOW).ok()?, at))
+        });
+        let Some((status, at)) = found else {
+            continue;
+        };
+        if FileType::from_raw_mode(status.st_mode) != FileType::Directory {
+            continue;
+        }
+        let mut item = Item {
+            path: path.to_owned(),
+            mode: status.st_mode & 0o7777,
+            user: status.st_uid,
+            group: status.st_gid,
+            changed: (status.st_mtime, status.st_mtime_nsec as u32),
+            what: Piece::Directory,
+        };
+        let text = CString::new(last.as_os_str().as_bytes())?;
+        if let Some([user, group, mode]) = own_tag(&at, &text, status.st_mode) {
+            (item.user, item.group, item.mode) = (user, group, mode & 0o7777);
+        }
+        // Through a link it is another folder, which is not only for this.
+        let Ok(own) = open_in(&pack.files, &name(parent), how) else {
+            continue;
+        };
+        let is_folder = statat(&own, &last, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory);
+        if is_folder {
+            tag(&own, &last, &item)?;
+        }
+    }
+    fs::write(path.join(SETTLED), [])
+}
+
 /// Deletes one.
 pub fn discard(path: &Path) -> io::Result<()> {
     if path.is_dir() {
@@ -685,6 +747,61 @@ pub fn discard(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn folders_that_are_not_named_are_as_under() {
+        let top = std::env::temp_dir().join(format!("silobox-settle-{}", std::process::id()));
+        fs::create_dir_all(&top).unwrap();
+        let own = statat(CWD, &top, AtFlags::empty()).unwrap();
+        let item = |path: &str, mode, what| Item {
+            path: path.into(),
+            mode,
+            user: own.st_uid,
+            group: own.st_gid,
+            changed: (5, 0),
+            what,
+        };
+        let layer = |name: &str, items: Vec<Item>| {
+            let path = top.join(name);
+            let mut writer = Writer::create(&path).unwrap();
+            for item in items {
+                writer.put(item, &mut io::empty()).unwrap();
+            }
+            writer.finish().unwrap();
+            path
+        };
+        let base = layer(
+            "base",
+            vec![
+                item("tmp", 0o1777, Piece::Directory),
+                item("a", 0o700, Piece::Directory),
+                item("a/b", 0o711, Piece::Directory),
+            ],
+        );
+        let file = Piece::File(0, 0);
+        let one = layer("one", vec![item("tmp/f", 0o644, file.clone())]);
+        let two = layer(
+            "two",
+            vec![
+                item("a", 0o750, Piece::Directory),
+                item("a/b/f", 0o644, file.clone()),
+                item("tmp/new/f", 0o644, file),
+            ],
+        );
+        settle(&base, &[]).unwrap();
+        assert!(!is_settled(&one));
+        settle(&one, &[&base]).unwrap();
+        settle(&two, &[&one, &base]).unwrap();
+        assert!(is_settled(&two));
+        let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(one.join("files/tmp")), 0o1777);
+        assert_eq!(mode(two.join("files/tmp")), 0o1777);
+        assert_eq!(mode(two.join("files/a")), 0o750);
+        assert_eq!(mode(two.join("files/a/b")), 0o711);
+        assert_eq!(mode(two.join("files/tmp/new")), 0o755);
+        fs::remove_dir_all(top).unwrap();
+    }
 
     #[test]
     fn a_path_does_not_leave_its_folder() {

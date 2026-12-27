@@ -24,11 +24,12 @@ Usage: silobox app [OPTION...] FILE [ARGUMENT...]
 Those of Windows (.exe, .msi, .bat) run with Wine, on Linux and Android. The first time it is
 put in an image. Those of Linux run in Debian, or in the image that you say. Applications of
 Android (.apk) run with Android Translation Layer, which has only a part of what Android has:
-some work, and many do not yet. All have to be for the processor of this computer; with Wine on
+some work, and many do not yet. Those of macOS without windows run on Linux with Darling, if they
+are for Intel. All have to be for the processor of this computer; with Wine on
 x86-64, also those of 32 bits.
 
-What programs install and their settings stay in the volumes app-windows, app-linux and
-app-android: delete them to start again. Windows are shown in the X server or the Wayland of the
+What programs install and their settings stay in the volumes app-windows, app-linux, app-macos
+and app-android: delete them to start again. Windows are shown in the X server or the Wayland of the
 computer, or, if it has none, in a window of silobox.
 
       --image IMAGE    Use this one
@@ -58,13 +59,30 @@ RUN apk add -q --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/communit
     android-translation-layer dbus font-dejavu mesa-dri-gallium mesa-egl mesa-gles
 ";
 
+/// The image for the programs of macOS: Darling, with the libraries that it has written again. It is
+/// brought from where its authors publish it.
+const MAC: &str = "silobox-macos";
+const WITH_MAC: &str = "FROM ubuntu:24.04
+ADD https://github.com/darlinghq/darling/releases/download/v0.1.20260608/debs_20260608.zip /tmp/d.zip
+RUN echo '27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd  /tmp/d.zip' | sha256sum -c \\
+    && cd /tmp && apt-get update -qq && apt-get install -yqq unzip >/dev/null 2>&1 && unzip -q d.zip && cd debs_* \\
+    && apt-get install -yqq --no-install-recommends ./darling-core_*.deb ./darling-system_*.deb ./darling-cli_*.deb \\
+        ./darling-cli-gui-common_*.deb ./darling-cli-python2-common_*.deb >/dev/null 2>&1 \\
+    && rm -rf /tmp/d* /var/lib/apt/lists/*
+";
+/// Where its programs see the files of the container.
+const FROM_MAC: &str = "/Volumes/SystemRoot";
+/// Starts it before, as then it complains of limits that nobody can change here.
+const START_MAC: &str = "darling shell true 2>/dev/null; exec darling shell \"$@\"";
+
 /// The system and the processor that a program is for. The number is the one that its files have for
 /// the processor, or 0 if any is right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Windows(u16),
     Linux(u16),
-    Mac,
+    /// The number is the one that Linux has for the processor.
+    Mac(u16),
     Android(u16),
 }
 
@@ -111,6 +129,15 @@ fn libraries(file: &mut File) -> io::Result<u16> {
     Ok(one.copied().unwrap_or(0))
 }
 
+/// The number that Linux has for a processor of macOS, or 1, which nobody has.
+fn of_mac(processor: u32) -> u16 {
+    match processor {
+        0x0100_0007 => 62,
+        0x0100_000c => 183,
+        _ => 1,
+    }
+}
+
 /// Tells what a file is.
 fn kind(path: &Path) -> io::Result<Option<Kind>> {
     let mut file = File::open(path)?;
@@ -137,8 +164,23 @@ fn kind(path: &Path) -> io::Result<Option<Kind>> {
             Some(&[a, b]) => Kind::Linux(u16::from_le_bytes([a, b])),
             _ => return Ok(None),
         },
-        ([0xcf, 0xfa, 0xed, 0xfe, ..] | [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0..20, ..], _) => {
-            Kind::Mac
+        ([0xcf, 0xfa, 0xed, 0xfe, a, b, c, d, ..], _) => {
+            Kind::Mac(of_mac(u32::from_le_bytes([*a, *b, *c, *d])))
+        }
+        // Several in one. One of Java starts in the same way, with a larger number.
+        ([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, count @ 0..20, all @ ..], _) => {
+            let (all, _) = all.as_chunks::<20>();
+            let all = all.iter().take(usize::from(*count));
+            let all: Vec<_> = all
+                .map(|one| of_mac(u32::from_be_bytes([one[0], one[1], one[2], one[3]])))
+                .collect();
+            let own = if cfg!(target_arch = "aarch64") {
+                183
+            } else {
+                62
+            };
+            let one = all.iter().find(|m| **m == own).or(all.first());
+            Kind::Mac(one.copied().unwrap_or(1))
         }
         ([b'P', b'K', ..], "apk") => Kind::Android(libraries(&mut file)?),
         (_, "msi" | "bat" | "cmd") => Kind::Windows(0),
@@ -156,7 +198,13 @@ fn fits(kind: Kind) -> Result<(), String> {
             (machine, &[183])
         }
         Kind::Linux(machine) | Kind::Android(machine) => (machine, &[62]),
-        Kind::Mac => return Err("programs of macOS cannot be run yet".into()),
+        Kind::Mac(_) if cfg!(not(target_os = "linux")) => {
+            return Err("programs of macOS can only be run on Linux for now".into());
+        }
+        Kind::Mac(_) if cfg!(not(target_arch = "x86_64")) => {
+            return Err("programs of macOS can only be run on x86-64 for now".into());
+        }
+        Kind::Mac(machine) => (machine, &[62]),
     };
     if machine == 0 || own.contains(&machine) {
         return Ok(());
@@ -343,9 +391,13 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     if matches!(kind, Kind::Windows(_)) && cfg!(windows) {
         return Err(format!("{file} is of this system: run it by itself").into());
     }
+    if matches!(kind, Kind::Mac(_)) && cfg!(target_os = "macos") {
+        return Err(format!("{file} is of this system: run it by itself").into());
+    }
     fits(kind).map_err(|why| format!("{file}: {why}"))?;
     let is_wine = matches!(kind, Kind::Windows(_));
     let is_android = matches!(kind, Kind::Android(_));
+    let is_mac = matches!(kind, Kind::Mac(_));
 
     // Android Translation Layer fails with paths of fewer than 17 letters.
     let root = if is_android {
@@ -361,6 +413,8 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     let named = |path: String| {
         if is_wine {
             format!("Z:{}", path.replace('/', r"\"))
+        } else if is_mac {
+            format!("{FROM_MAC}{path}")
         } else {
             path
         }
@@ -373,6 +427,7 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         _ if is_android => ["dbus-run-session", "android-translation-layer"]
             .map(String::from)
             .into(),
+        _ if is_mac => ["sh", "-c", START_MAC, "sh"].map(String::from).into(),
         "sh" if matches!(kind, Kind::Linux(0)) => vec!["sh".into()],
         _ => Vec::new(),
     };
@@ -394,6 +449,7 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     let (home, usual) = match kind {
         Kind::Windows(_) => ("app-windows", WINE),
         Kind::Android(_) => ("app-android", ANDROID),
+        Kind::Mac(_) => ("app-macos", MAC),
         _ => ("app-linux", "debian:stable-slim"),
     };
     run.extend(["-v".into(), format!("{home}:/root")]);
@@ -404,6 +460,9 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         // The folder that it would use is in one that is not there, and it does not make it.
         let folder = "ANDROID_APP_DATA_DIR=/root".into();
         run.extend(["-e".into(), folder]);
+    } else if is_mac {
+        // It puts its folders over those of the container, in there.
+        run.extend(["--cap-add", "SYS_ADMIN"].map(String::from));
     } else if !is_wine {
         // They would need to mount themselves.
         run.extend(["-e", "APPIMAGE_EXTRACT_AND_RUN=1"].map(String::from));
@@ -450,6 +509,7 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         _ if image.is_some() => {}
         Kind::Windows(_) => make(WINE, WITH_WINE)?,
         Kind::Android(_) => make(ANDROID, WITH_ANDROID)?,
+        Kind::Mac(_) => make(MAC, WITH_MAC)?,
         _ => {}
     }
     let mut own = match own {
@@ -490,7 +550,12 @@ mod tests {
             ("c", b"#!/bin/sh\n", Some(Kind::Linux(0))),
             ("d.apk", b"PK\x03\x04", Some(Kind::Android(0))),
             ("d.zip", b"PK\x03\x04", None),
-            ("e", b"\xcf\xfa\xed\xfe", Some(Kind::Mac)),
+            ("e", b"\xcf\xfa\xed\xfe\x07\0\0\x01", Some(Kind::Mac(62))),
+            (
+                "both",
+                b"\xca\xfe\xba\xbe\0\0\0\x01\x01\0\0\x0c\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+                Some(Kind::Mac(183)),
+            ),
             // One of Java starts in the same way.
             ("e.class", b"\xca\xfe\xba\xbe\0\0\0\x34", None),
             ("f.bat", b"echo hello", Some(Kind::Windows(0))),

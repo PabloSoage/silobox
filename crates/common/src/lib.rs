@@ -31,7 +31,7 @@ pub use folder::{FILES, WORK, close, copy, flatten, lay, open_in, reopen};
 pub use image::{Change, Image, Kind as ImageKind, Layer, Tag, unpack};
 pub use item::{Device, Item, Piece};
 pub use program::{Folder, ProcessInfo, Program, Streams, Usage};
-pub use store::{Pack, Part, Writer, discard};
+pub use store::{Pack, Part, Writer, discard, is_settled, settle};
 pub use text::{decode, encode};
 
 /// Makes a pack at `target` with what there is in a tar.

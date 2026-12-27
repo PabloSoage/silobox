@@ -164,6 +164,17 @@ impl Pack {
     }
 }
 
+/// Whether [`settle`] has nothing to do. All the layers are read here, and what a folder is comes
+/// from the ones that name it.
+pub fn is_settled(_: &Path) -> bool {
+    true
+}
+
+/// See [`is_settled`].
+pub fn settle(_: &Path, _: &[&Path]) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Deletes one.
 pub fn discard(path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
