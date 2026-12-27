@@ -25,8 +25,8 @@ Those of Windows (.exe, .msi, .bat) run with Wine, on Linux and Android. The fir
 put in an image. Those of Linux run in Debian, or in the image that you say. Applications of
 Android (.apk) run with Android Translation Layer, which has only a part of what Android has:
 some work, and many do not yet. Those of macOS without windows run on Linux with Darling, if they
-are for Intel. All have to be for the processor of this computer; with Wine on
-x86-64, also those of 32 bits.
+are for Intel. All have to be for the processor of this computer; also those of 32 bits,
+but for Windows on ARM.
 
 What programs install and their settings stay in the volumes app-windows, app-linux, app-macos
 and app-android: delete them to start again. Windows are shown in the X server or the Wayland of the
@@ -53,6 +53,8 @@ RUN WINEDLLOVERRIDES='mscoree,mshtml=' wineboot -i >/dev/null 2>&1 && wineserver
 /// The image for the applications of Android, with its virtual machine for Java and what it has in
 /// place of its libraries.
 const ANDROID: &str = "silobox-android";
+/// The same for those that only have libraries of 32 bits.
+const NARROW_ANDROID: &str = "silobox-android-32";
 const WITH_ANDROID: &str = "FROM alpine:edge
 RUN apk add -q --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community \\
     -X https://dl-cdn.alpinelinux.org/alpine/edge/testing \\
@@ -189,11 +191,23 @@ fn kind(path: &Path) -> io::Result<Option<Kind>> {
     }))
 }
 
+/// The images that programs of 32 bits need, if this computer runs them, as `--platform` says them.
+fn narrow(kind: Kind) -> Option<&'static str> {
+    match (kind, crate::home::narrow()?) {
+        (Kind::Linux(3) | Kind::Android(3), "386") => Some("linux/386"),
+        (Kind::Linux(40) | Kind::Android(40), "arm") => Some("linux/arm/v7"),
+        _ => None,
+    }
+}
+
 /// Fails if this computer cannot run what is for the processor `machine`.
 fn fits(kind: Kind) -> Result<(), String> {
     let (machine, own): (u16, &[u16]) = match kind {
         Kind::Windows(machine) if cfg!(target_arch = "aarch64") => (machine, &[0xaa64]),
         Kind::Windows(machine) => (machine, &[0x8664, 0x14c]),
+        Kind::Linux(machine) | Kind::Android(machine) if narrow(kind).is_some() => {
+            (machine, &[3, 40])
+        }
         Kind::Linux(machine) | Kind::Android(machine) if cfg!(target_arch = "aarch64") => {
             (machine, &[183])
         }
@@ -309,7 +323,7 @@ fn known_screen() -> Vec<String> {
 }
 
 /// Makes one of the images of here, if it is not there.
-fn make(image: &str, how: &str) -> Result<(), Failure> {
+fn make(image: &str, how: &str, platform: &str) -> Result<(), Failure> {
     let own = std::env::current_exe()?;
     let mut look = Command::new(&own);
     look.args(["inspect", image]);
@@ -322,7 +336,7 @@ fn make(image: &str, how: &str) -> Result<(), Failure> {
     std::fs::write(folder.join("Dockerfile"), how)?;
     let mut build = Command::new(&own);
     let built = build
-        .args(["build", "-q", "-t", image])
+        .args(["build", "-q", "--platform", platform, "-t", image])
         .arg(&folder)
         .stdout(Stdio::null())
         .status();
@@ -443,10 +457,12 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         "--rm".to_owned(),
         if terminal { "-it" } else { "-i" }.into(),
     ];
-    run.extend(["--platform", "linux", "-w"].map(String::from));
+    let platform = narrow(kind).unwrap_or("linux");
+    run.extend(["--platform", platform, "-w"].map(String::from));
     run.push(here);
     let (home, usual) = match kind {
         Kind::Windows(_) => ("app-windows", WINE),
+        Kind::Android(_) if platform != "linux" => ("app-android-32", NARROW_ANDROID),
         Kind::Android(_) => ("app-android", ANDROID),
         Kind::Mac(_) => ("app-macos", MAC),
         _ => ("app-linux", "debian:stable-slim"),
@@ -486,7 +502,7 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
             return Err(why.into());
         }
         if !is_dry {
-            make(screen::IMAGE, screen::HOW)?;
+            make(screen::IMAGE, screen::HOW, "linux")?;
         }
         own = Some(path.file_stem().unwrap_or_default().to_string_lossy());
     } else {
@@ -506,9 +522,9 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     }
     match kind {
         _ if image.is_some() => {}
-        Kind::Windows(_) => make(WINE, WITH_WINE)?,
-        Kind::Android(_) => make(ANDROID, WITH_ANDROID)?,
-        Kind::Mac(_) => make(MAC, WITH_MAC)?,
+        Kind::Windows(_) => make(usual, WITH_WINE, platform)?,
+        Kind::Android(_) => make(usual, WITH_ANDROID, platform)?,
+        Kind::Mac(_) => make(usual, WITH_MAC, platform)?,
         _ => {}
     }
     let mut own = match own {
