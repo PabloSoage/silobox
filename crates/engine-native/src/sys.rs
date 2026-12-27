@@ -1,6 +1,6 @@
 //! What Linux is asked for and the standard library does not have.
 
-use std::ffi::{CStr, CString, OsStr, c_int, c_ulong};
+use std::ffi::{CStr, CString, OsStr, c_int, c_long, c_ulong};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -332,22 +332,25 @@ pub fn reset_signals() {
 /// Whether this processor runs programs of 32 bits itself. Nearly all those of ARM since 2023 do
 /// not.
 pub fn runs_narrow() -> bool {
-    const ASK: libc::c_ulong = 0xffff_ffff;
-    // SAFETY: takes numbers.
-    let old = unsafe { libc::personality(ASK) };
+    const ASK: c_long = 0xffff_ffff;
+    let old = personality(ASK);
     let can = be_narrow().is_ok();
-    if can && old != -1 {
-        // SAFETY: the same.
-        unsafe { libc::personality(old as libc::c_ulong) };
+    if can && let Ok(old) = old {
+        let _ = personality(old as c_long);
     }
     can
 }
 
+/// The kind of processor and system that this process sees, and before.
+fn personality(what: c_long) -> Result<i64> {
+    // SAFETY: takes a number.
+    check(unsafe { libc::syscall(libc::SYS_personality, what) })
+}
+
 /// Makes this process, and those that it starts, see a processor of 32 bits.
 pub fn be_narrow() -> Result {
-    const NARROW: libc::c_ulong = 8;
-    // SAFETY: takes numbers.
-    check(unsafe { libc::personality(NARROW) }).map(drop)
+    const NARROW: c_long = 8;
+    personality(NARROW).map(drop)
 }
 
 /// A copy of a program that nobody can change, whatever happens in the container that a process
