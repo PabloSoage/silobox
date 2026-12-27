@@ -335,6 +335,37 @@ print(seen > 25, good)
     Test 'a stack that overflows' 'recovered 3 times the child, 3 the threads, 12 without a handler, signal 11$' ($text -join ' ')
     sb run --rm -v "$PSScriptRoot\forks.c:/f.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -o /f /f.c && /f' | Out-Null
     Test 'children wherever Windows has its own' '^0$' $LASTEXITCODE
+    $text = sb run --rm -v "$PSScriptRoot\vectors.c:/v.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -pthread -o /v /v.c && /v'
+    Test 'vector registers' '^alone 0 0 signals 0 0 1 threads 0$' ($text -join ' ')
+    # Programs of 32 bits: in an image of them, and alone in one of 64.
+    New-Item -ItemType Directory "$folder\narrow" | Out-Null
+    Copy-Item "$PSScriptRoot\narrow.c", "$PSScriptRoot\vectors.c" "$folder\narrow"
+    Set-Content "$folder\narrow\Dockerfile" @(
+        'FROM debian:trixie-slim'
+        'RUN apt-get update -q && apt-get install -qy --no-install-recommends gcc libc6-dev'
+        'COPY *.c /'
+        'RUN gcc -O2 -pthread -o /narrow /narrow.c && gcc -O2 -static -pthread -o /alone /narrow.c'
+        'RUN gcc -O2 -static -pthread -o /vectors /vectors.c')
+    $log = sb build --platform linux/386 -t test-narrow "$folder\narrow"
+    if ($LASTEXITCODE) { $log }
+    Test 'an image of 32 bits' '^386$' (sb inspect -f '{{.Architecture}}' test-narrow)
+    $good = (Get-Content "$PSScriptRoot\narrow.txt") -join "`n"
+    sb run --rm -v "$folder\narrow:/to" test-narrow cp /alone /vectors /to | Out-Null
+    $own = '-v', "$folder\narrow:/n:ro"
+    foreach ($run in @('test-narrow', '/narrow'), @('test-narrow', '/alone'), ($own + 'alpine', '/n/alone')) {
+        $text = (sb run --rm @run) -join "`n"
+        Test "calls of 32 bits: $($run[-2..-1])" '^True$' ($text -eq $good)
+        if ($text -ne $good) { $text }
+    }
+    foreach ($run in @('test-narrow', '/vectors'), ($own + 'alpine', '/n/vectors')) {
+        Test "vector registers of 32 bits: $($run[-2])" '^alone 0 0 signals 0 0 1 threads 0$' ((sb run --rm @run) -join ' ')
+    }
+    # Go has very small stacks, and tells the system nothing about them.
+    sb run --rm -e GOARCH=386 -v "$PSScriptRoot\many.go:/many.go:ro" -v "$folder\narrow:/to" golang:1-alpine go build -o /to/many /many.go | Out-Null
+    foreach ($image in 'test-narrow', 'alpine') {
+        Test "Go of 32 bits: $image" '^386 19900 son <nil> true end$' ((sb run --rm @own $image /n/many) -join ' ')
+    }
+    sb rmi test-narrow | Out-Null
     # What was cut and grew again is zeros in the disk too, and not what it had.
     sb run --rm -v test-cut:/v alpine sh -c 'yes | head -c 700 > /v/a; sync; truncate -s 411 /v/a; truncate -s 2000 /v/a' | Out-Null
     Test 'a file that was cut and grew' '^2000 411$' ((sb run --rm -v test-cut:/v alpine sh -c 'cat /v/a | wc -c; tr -d "\0" < /v/a | wc -c') -join ' ')

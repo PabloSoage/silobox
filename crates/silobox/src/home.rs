@@ -822,6 +822,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn platforms_are_those_that_run_here() {
+        let parse = |text| Wanted::parse(text).map(|w| (w.os, w.processor));
+        assert_eq!(parse("linux"), Some((Os::Linux, None)));
+        let own = format!("linux/{}", architecture());
+        assert_eq!(parse(&own), Some((Os::Linux, Some(architecture()))));
+        let narrow = (architecture() == "amd64").then_some((Os::Linux, Some(NARROW)));
+        assert_eq!(parse("linux/386"), narrow);
+        for text in ["windows/386", "linux/s390x", "linux/arm/v7", "plan9", ""] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn a_container_in_use_cannot_be_locked_again() {
         let path = std::env::temp_dir().join(format!("silobox-lock-{}", std::process::id()));
         let lock = lock_container(&path).unwrap();

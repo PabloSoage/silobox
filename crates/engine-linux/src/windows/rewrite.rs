@@ -1247,6 +1247,90 @@ mod tests {
         (plan.sites[0].start() - BASE, plan.sites[0].end() - BASE)
     }
 
+    fn read_narrow(code: &[u8], at: u64) -> Instruction {
+        Decoder::with_ip(32, code, at, DecoderOptions::NONE).decode()
+    }
+
+    /// An instruction of 32 bits, with the changes for it to use a slot.
+    fn changed(code: &[u8]) -> Option<Instruction> {
+        let mut new = code.to_vec();
+        for (at, byte) in in_slot(&read_narrow(code, BASE), code)? {
+            new[(at - BASE) as usize] = byte;
+        }
+        Some(read_narrow(&new, BASE))
+    }
+
+    #[test]
+    fn the_address_of_the_thread_is_in_a_slot() {
+        // mov eax, gs:0; mov ecx, gs:0; add edx, gs:0
+        for code in [
+            &[0x65, 0xa1, 0, 0, 0, 0][..],
+            &[0x65, 0x8b, 0x0d, 0, 0, 0, 0],
+            &[0x65, 3, 0x15, 0, 0, 0, 0],
+        ] {
+            let new = changed(code).unwrap();
+            assert_eq!(new.segment_prefix(), Register::GS);
+            assert_eq!(new.memory_displacement32(), thread::pointer_slot());
+        }
+        // call gs:[0x10]
+        let new = changed(&[0x65, 0xff, 0x15, 0x10, 0, 0, 0]).unwrap();
+        assert_eq!(new.memory_segment(), Register::DS);
+        assert_eq!(new.memory_displacement32(), thread::door_place());
+        // mov eax, gs:0x14; mov gs:0, eax; mov eax, gs:[eax]
+        for code in [
+            &[0x65, 0xa1, 0x14, 0, 0, 0][..],
+            &[0x65, 0xa3, 0, 0, 0, 0],
+            &[0x65, 0x8b, 0],
+        ] {
+            assert!(changed(code).is_none());
+        }
+    }
+
+    #[test]
+    fn what_is_of_the_thread_is_found_without_a_segment() {
+        // sub eax, gs:0x14; mov gs:[ecx], eax; mov eax, gs:[eax+ecx*4-8]
+        for (code, count) in [
+            (&[0x65, 0x2b, 5, 0x14, 0, 0, 0][..], 4),
+            (&[0x65, 0x89, 1], 4),
+            (&[0x65, 0x8b, 0x44, 0x88, 0xf8], 5),
+        ] {
+            let old = read_narrow(code, BASE);
+            let new = without_segment_narrow(&old, BASE).unwrap();
+            let decoder = Decoder::with_ip(32, &new, BASE, DecoderOptions::NONE);
+            let all: Vec<_> = decoder.into_iter().collect();
+            assert_eq!(all.len(), count);
+            // One register that it does not use is kept, and comes back.
+            let free = all[1].op0_register();
+            assert_eq!(
+                [all[0].op1_register(), all[count - 1].op0_register()],
+                [free; 2]
+            );
+            for slot in [0, count - 1] {
+                assert_eq!(all[slot].memory_displacement32(), thread::scratch_slot());
+            }
+            let it = all[count - 2];
+            assert_eq!(it.mnemonic(), old.mnemonic());
+            assert_eq!(it.segment_prefix(), Register::None);
+            assert_eq!(it.memory_displacement32(), old.memory_displacement32());
+            assert!([it.memory_base(), it.memory_index()].contains(&free));
+        }
+        // jmp gs:[eax]
+        assert!(without_segment_narrow(&read_narrow(&[0x65, 0xff, 0x20], BASE), BASE).is_none());
+    }
+
+    #[test]
+    fn code_of_32_bits_uses_another_segment_beside_that_of_64() {
+        // mov eax, gs:0x14; mov eax, 20; int 0x80; ret
+        let mut code = [
+            0x65, 0xa1, 0x14, 0, 0, 0, 0xb8, 20, 0, 0, 0, 0xcd, 0x80, 0xc3,
+        ];
+        let plan = plan(&code, BASE, true, None, Vec::new).unwrap();
+        plan.apply(&mut code, 0x2000).unwrap();
+        assert_eq!(code[..6], [0x64, 0xa1, 0x14, 0, 0, 0]);
+        // The number of the call goes with it.
+        assert_eq!((code[6], code[13]), (0xe9, 0xc3));
+    }
+
     #[test]
     fn many_threads_find_the_same_as_one() {
         // mov eax, 39; syscall; mov rax, fs:0; and then instructions of all sizes.

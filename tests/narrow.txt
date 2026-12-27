@@ -1,0 +1,97 @@
+write 10
+stat 0 10 100600 1 4096
+stat64 0 10 same 1
+times 1
+pread 4 3456
+pwrite far 1
+far 5368709121 8
+cut 0 5368709121
+fallocate 0
+preadv 7 123 4567
+writev 7
+lock 0
+locked 0 1 2 5 1
+lock64 0
+utimens 0
+then 1000 5 2000 7
+utimes 0
+then 4000 7000
+statfs 0 1 1
+proc 0 9fa0
+readdir 100 4950
+getdents 100 4950
+rmdir 0
+sendfile 4 1
+threads 800000 68 5
+turns 4000
+wait 1
+signal 10
+old 1
+now 1 1 0
+info 10 1
+value 1234
+pending 0 200
+unblocked 10 200
+wrong 11 code 1 at 0x10 trap 14
+wrong 11 code 1 at 0x20 trap 14
+skipped 77
+altstack 0
+on it 1
+numbers 403.428672463 0.002478753 1000
+again 1 k
+status 3
+sleep -1 4 4
+sigtimedwait 10 99 1
+none -1 11
+signalfd 128 10
+select 0 0
+pselect 1 1
+poll 1
+ppoll 1 1
+epoll 1 1122334455667788
+timerfd 1 5000000
+eventfd 3
+timer 0 10
+slept 1
+time 1 0
+socketpair 0
+sendmsg 5
+recvmsg 5 hola 20 20 flags 0 fds 1
+creds 1 1 24
+limit 0
+limit 0 0 3 8
+late -1 11
+sendmmsg 3 3
+recvmmsg 3 a bc def 3
+connect 0 16
+tcp 3 tcp 3
+sem 0 3 5 600
+semop -1 11
+semtimedop -1 11
+shm Shared 0 10000 1 1
+msgsnd 0 1 1
+msgrcv 8 7 message
+setrlimit 0
+getrlimit 4096
+none ffffffff
+rusage 0 1
+sysinfo 0 1 1
+times 1 1
+affinity 0 1
+setaffinity 0
+ids 1 1 1
+waitid 0 1 9 1
+wait4 1 9
+12 x y
+execve 4
+spawn 0
+12 x y
+nice 3
+mremap 1 0
+madvise 0 1
+munmap 0
+mmap second
+old mmap second
+made 1 1
+big 1
+brk 1
