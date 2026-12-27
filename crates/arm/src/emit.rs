@@ -216,6 +216,7 @@ pub fn read(piece: &mut Piece, start: u32, block: u8, fetch: &dyn Fn(u32) -> Opt
         let Some(next) = walk.next(fetch) else {
             break;
         };
+        piece.ends[piece.count] = End::Goes;
         piece.all[piece.count] = next;
         piece.count += 1;
         if next.when == ALWAYS && is_end(&next.op) {
