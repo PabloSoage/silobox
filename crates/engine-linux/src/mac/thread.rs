@@ -1029,3 +1029,8 @@ unsafe extern "C" fn deal(block: *mut Block) {
         processes::after_end(block);
     }
 }
+
+/// Whether code of 32 bits gets to what the system knows of this thread. There is none.
+pub fn are_low() -> bool {
+    false
+}
