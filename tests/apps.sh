@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tries `silobox app` with programs that have windows, in an X server that nobody sees.
 # Usage: tests/apps.sh path/to/silobox
-# Needs xvfb, xdotool and imagemagick, silobox-gui beside silobox, and ANDROID_HOME for the application of Android.
+# Needs xvfb, xdotool and imagemagick, silobox-gui beside silobox, and for the application of Android,
+# ANDROID_HOME or aapt, dalvik-exchange and libandroid-23-java.
 set -euo pipefail
 if [ -z "${2:-}" ]; then
     exec xvfb-run -a -s '-screen 0 1024x768x24' "$0" "$1" inside
@@ -48,22 +49,42 @@ else
 fi
 "$s" ps -q | xargs -r "$s" rm -f >/dev/null; wait || true
 
-# The tools of Android are only for x86-64.
+# Those of Debian also are for ARM, but do not have the last platform.
 tools=$(ls -d "${ANDROID_HOME:-/none}"/build-tools/* 2>/dev/null | sort -V | tail -1) || true
 if [ -n "$tools" ] && "$tools/aapt2" version >/dev/null 2>&1; then
     platform=$(ls -d "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)
-    javac -nowarn --release 11 -cp "$platform" -d classes "$here/apk/Main.java"
-    "$tools/d8" --min-api 26 --lib "$platform" --output . $(find classes -name '*.class')
-    "$tools/aapt2" link -o hello.apk -I "$platform" --manifest "$here/apk/AndroidManifest.xml"
-    jar uf hello.apk classes.dex
-    "$s" app hello.apk > log 2>&1 </dev/null &
+    dex() { "$tools/d8" --min-api 26 --lib "$platform" --output . $(find classes -name '*.class'); }
+    link() { "$tools/aapt2" link -o "$1" -I "$platform" --manifest "$here/apk/AndroidManifest.xml"; }
+elif command -v aapt dalvik-exchange >/dev/null; then
+    platform=$(ls /usr/lib/android-sdk/platforms/android-*/android.jar | tail -1)
+    dex() { dalvik-exchange --dex --min-sdk-version=26 --output=classes.dex classes; }
+    link() { aapt package -f -F "$1" -I "$platform" -M "$here/apk/AndroidManifest.xml"; }
+else
+    platform=
+fi
+# Opens one, presses its button, and looks for what it has to say.
+application() {
+    "$s" app "$1" > log 2>&1 </dev/null &
     window dev.silobox.hello
     sleep 3; xdotool mousemove 100 110 click 1; sleep 2
-    for word in started "pressed 1"; do
+    for word in "$2" started "pressed 1"; do
         if grep -aq "hello .*: $word" log; then echo "ok    $word"; else echo "FAIL  $word"; bad=1; fi
     done
     [ $bad = 0 ] || tail -30 log
     "$s" ps -q | xargs -r "$s" rm -f >/dev/null; wait || true
+}
+if [ -n "$platform" ]; then
+    javac -nowarn --release 8 -cp "$platform" -d classes "$here/apk/Main.java"
+    dex; link hello.apk; jar uf hello.apk classes.dex
+    application hello.apk "without a library"
+    # One that only has libraries for ARM of 32 bits.
+    if [ "$(uname -m)" = aarch64 ] && command -v arm-linux-gnueabihf-gcc >/dev/null; then
+        mkdir -p lib/armeabi-v7a
+        echo 'int Java_dev_silobox_hello_Main_bits(void) { return 8 * sizeof(void *); }' > hello.c
+        arm-linux-gnueabihf-gcc -march=armv7-a -mfloat-abi=softfp -shared -fPIC -nostdlib hello.c -o lib/armeabi-v7a/libhello.so
+        cp hello.apk narrow.apk; jar uf narrow.apk lib
+        application narrow.apk "its library says 32"
+    fi
 else
     echo "      without an application of Android: there are no tools to make it"
 fi

@@ -117,8 +117,6 @@ jobs:
         with:
           name: window-${{ matrix.os }}
           path: window.png
-      - name: Programs of other systems
-        run: tests/apps.sh target/release/silobox
       - name: What loads the programs where nobody can have namespaces
         working-directory: crates/guest
         run: |
@@ -130,6 +128,8 @@ jobs:
         working-directory: crates/arm
         run: |
           sudo apt-get install -qy gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+          # Those of Google are only for x86-64.
+          sudo apt-get install -qy aapt dalvik-exchange libandroid-23-java
           cargo clippy --release --locked --all-targets -- -D warnings
           cargo test --locked
           cargo build --release --locked
@@ -140,6 +140,8 @@ jobs:
         run: |
           bash tests/arm.sh target/release/silobox
           SILOBOX_PLAIN=1 XDG_DATA_HOME="$RUNNER_TEMP/narrow" bash tests/arm.sh target/release/silobox
+      - name: Programs of other systems
+        run: tests/apps.sh target/release/silobox
       - name: Containers without namespaces, as in Android
         run: |
           # What the kernel does not give in Android is not to be given here either.
