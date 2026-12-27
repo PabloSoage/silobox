@@ -170,6 +170,8 @@ fn join(line: &UnixStream, first: i32, program: &Program) -> Result<(), Failure>
         | libc::CLONE_NEWUTS
         | libc::CLONE_NEWIPC
         | libc::CLONE_NEWCGROUP;
+    // From here on its programs see this process. Until it is one of them, none can look inside it.
+    let _ = sys::process_control(libc::PR_SET_DUMPABLE, 0);
     sys::setns(&container, all).map_err(gone)?;
     go_on(line, 0)?;
     let terminal = program

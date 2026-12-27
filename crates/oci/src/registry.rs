@@ -278,9 +278,10 @@ impl Registry {
                 let range = (have > 0 && have < blob.size).then(|| format!("bytes={have}-"));
                 let path = format!("blobs/{}", blob.digest);
                 let response = self.get(image, &path, "*/*", range.as_deref())?;
-                let start = if response.status() == 206 { have } else { 0 };
+                let is_rest = range.is_some() && response.status() == 206;
+                let start = if is_rest { have } else { 0 };
                 // One byte over the announced size is enough to make the digest fail.
-                let rest = (blob.size - start) + 1;
+                let rest = (blob.size - start).saturating_add(1);
                 Ok((start, response.into_body().into_reader().take(rest)))
             });
             match result {

@@ -122,6 +122,8 @@ check port-taken "*125" "$($s run -p 18080:80 alpine true 2>&1; echo $?)"
 (cd "$work/d" && exec python3 -m http.server 18081 --bind 127.0.0.1 >/dev/null 2>&1) & py=$!
 sleep 0.7
 check to-the-computer "one" "$($s run alpine wget -qO- http://host.docker.internal:18081/f)"
+check not-to-the-computer "no*" "$($s run --no-host alpine sh -c 'wget -T 3 -qO- http://host.docker.internal:18081/f || echo no' 2>/dev/null)"
+check but-out "*latest-stable*" "$($s run --no-host alpine wget -qO- https://dl-cdn.alpinelinux.org/alpine/)"
 kill $py
 ip=$($s inspect nt1 | grep -m1 -oE '172\.30\.0\.[0-9]+')
 check between "one" "$($s run alpine wget -qO- http://$ip/f)"

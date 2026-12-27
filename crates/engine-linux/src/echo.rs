@@ -70,7 +70,7 @@ pub fn ask(
         remote: SocketAddr::from((to, 0)),
     };
     let inside = net.is_inside(to.into());
-    if !inside && net.alone {
+    if !inside && net.is_closed(to.into()) {
         return Err(Errno::NETUNREACH);
     }
     flow.echo(true, bytes, &mut wakes);

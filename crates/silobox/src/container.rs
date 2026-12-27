@@ -356,6 +356,9 @@ impl Home {
             if !record.settings.empty.is_empty() {
                 return Err("--tmpfs is only for Linux images".into());
             }
+            if record.settings.extra.no_host {
+                return Err("--no-host is only for Linux images".into());
+            }
             if record.settings.ports.iter().any(|p| p.address.is_some()) {
                 return Err(
                     "Windows publishes the ports of its containers on every address".into(),

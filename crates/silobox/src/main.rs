@@ -173,6 +173,8 @@ with the same exit code.
                        The same as -v and --tmpfs, in more words
   --network nat|none   Connect it through this computer (default) or not at all;
                        in Linux also host: with the network of this computer
+  --no-host            Do not let it reach, as host.docker.internal, what only
+                       listens inside this computer (Linux images)
   --network NAME       The same as nat, and those with the same NAME find each
                        other by theirs; --network-alias adds one more
   -l, --label NAME=VALUE

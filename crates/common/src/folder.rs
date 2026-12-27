@@ -396,6 +396,10 @@ impl Writer {
         let gone: Vec<_> = self.items.iter().filter(|i| i.removes()).cloned().collect();
         for item in gone {
             let (folder, last) = above(&item.path);
+            if matches!(last, "" | "." | "..") {
+                // It would be the folder of the layer, or the one where it is.
+                continue;
+            }
             let last = name(last);
             let at = self.reach(folder)?;
             let kind = statat(at, &last, AtFlags::SYMLINK_NOFOLLOW)
