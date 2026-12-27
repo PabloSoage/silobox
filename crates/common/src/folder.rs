@@ -98,17 +98,17 @@ impl Pack {
 
 /// Opens what a path is with `root` as `/`, whatever its links say.
 #[cfg(not(target_os = "android"))]
-fn open_in(root: &OwnedFd, path: &Path, how: OFlags) -> rustix::io::Result<OwnedFd> {
+pub fn open_in(root: &OwnedFd, path: &Path, how: OFlags) -> rustix::io::Result<OwnedFd> {
     let inside = rustix::fs::ResolveFlags::IN_ROOT | rustix::fs::ResolveFlags::NO_MAGICLINKS;
     rustix::fs::openat2(root, path, how, Mode::empty(), inside)
 }
 #[cfg(target_os = "android")]
-use open_by_hand as open_in;
+pub use open_by_hand as open_in;
 
 /// The same where the kernel does not do it: Android ends whoever asks for it. Nobody else can be
 /// changing the folder meanwhile.
 #[cfg(any(target_os = "android", test))]
-fn open_by_hand(root: &OwnedFd, path: &Path, how: OFlags) -> rustix::io::Result<OwnedFd> {
+pub fn open_by_hand(root: &OwnedFd, path: &Path, how: OFlags) -> rustix::io::Result<OwnedFd> {
     let mut left: Vec<Vec<u8>> = Vec::new();
     let add = |left: &mut Vec<Vec<u8>>, path: &[u8]| {
         let parts = path.rsplit(|b| *b == b'/');

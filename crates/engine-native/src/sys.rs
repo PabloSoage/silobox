@@ -1,8 +1,10 @@
 //! What Linux is asked for and the standard library does not have.
 
-use std::ffi::{CStr, CString, c_int, c_ulong};
+use std::ffi::{CStr, CString, OsStr, c_int, c_ulong};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 
 pub type Result<T = ()> = io::Result<T>;
@@ -135,7 +137,13 @@ pub fn open_at(at: RawFd, path: &CStr, flags: c_int, mode: u32) -> Result<OwnedF
 }
 
 /// Opens what a path of the container is, seen from its root, whatever its links say.
-pub fn open_in(root: &impl AsRawFd, path: &CStr, flags: c_int) -> Result<OwnedFd> {
+pub fn open_in(root: &OwnedFd, path: &CStr, flags: c_int) -> Result<OwnedFd> {
+    if cfg!(target_os = "android") {
+        // It ends whoever asks for what is under here.
+        let flags = rustix::fs::OFlags::from_bits_retain((flags | libc::O_CLOEXEC) as u32);
+        let path = Path::new(OsStr::from_bytes(path.to_bytes()));
+        return Ok(silobox_common::open_in(root, path, flags)?);
+    }
     // SAFETY: zero is good for this structure.
     let mut how: crate::bionic::open_how = unsafe { std::mem::zeroed() };
     how.flags = (flags | libc::O_CLOEXEC) as u64;
