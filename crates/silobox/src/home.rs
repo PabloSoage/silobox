@@ -163,12 +163,7 @@ impl Home {
     pub fn pull(&self, reference: &Reference) -> Result<Image, Failure> {
         let platform = Platform {
             os: self.os.name().into(),
-            architecture: match std::env::consts::ARCH {
-                "x86_64" => "amd64",
-                "aarch64" => "arm64",
-                other => other,
-            }
-            .into(),
+            architecture: architecture().into(),
             max_build: (self.os == Os::Windows).then(Host::build_number),
         };
         let image = registry().pull(reference, &platform, &self.store()?, |layer| {
@@ -750,6 +745,15 @@ impl Read for Ahead {
                 Err(_) => return Ok(0),
             }
         }
+    }
+}
+
+/// How images call the processor of this computer, which is the only one they can be for.
+pub fn architecture() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
     }
 }
 

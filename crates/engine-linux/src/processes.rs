@@ -418,7 +418,7 @@ fn take_worker() -> Result<usize, Errno> {
 
 /// `fork`, `vfork`, and `clone` when it makes a process: the memory is copied to a process of
 /// Windows that was waiting, at the same addresses, and that one goes on as the child.
-pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
+pub fn fork(block: &mut Block, number: u64, mut a: [u64; 6]) -> Answer {
     const SHARE_THREAD: u64 = 0x1_0000;
     const SHARE_SIGNALS: u64 = 0x800;
     const NEW_SPACES: u64 = 0x7e02_0000;
@@ -430,8 +430,24 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     const CLEAR: u64 = 0x20_0000;
     const CHILD_NUMBER: u64 = 0x100_0000;
     const SAME_PARENT: u64 = 0x8000;
+    // Those of `clone3`, that has more room: this one leaves the handlers as for a new program.
+    const NEW_TIME: u64 = 0x80;
+    const NO_HANDLERS: u64 = 0x1_0000_0000;
+    // The old one has a place for two things, of which it can only do one.
+    a[5] = a[2];
+    let mut no_handlers = false;
+    if number == 435 {
+        a = asked(a[0], a[1])?;
+        no_handlers = a[0] & NO_HANDLERS != 0;
+        if no_handlers && a[0] & SHARE_SIGNALS != 0 {
+            return Err(Errno::INVAL);
+        }
+        if a[0] & NEW_TIME != 0 {
+            return Err(Errno::PERM);
+        }
+    }
     let (flags, stack) = match number {
-        56 => (a[0], a[1]),
+        56 | 435 => (a[0], a[1]),
         58 => (VFORK, 0),
         _ => (0, 0),
     };
@@ -450,9 +466,13 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     }
     if number == 58 || flags & (VFORK | SHARE_MEMORY) == VFORK | SHARE_MEMORY {
         let pointer = (flags & SET_POINTER != 0).then_some(a[4]);
-        let handle = (flags & HANDLE != 0).then_some(a[2]);
+        let handle = (flags & HANDLE != 0).then_some(a[5]);
         let number = (flags & PARENT_NUMBER != 0).then_some(a[2]);
-        return Ok(lend(block, stack, pointer, [handle, number]));
+        let answer = lend(block, stack, pointer, [handle, number]);
+        if no_handlers {
+            kernel(|k| me(k, |p| p.signals.exec()));
+        }
+        return Ok(answer);
     }
     kernel(|k| {
         let (user, most) = me(k, |p| (p.user.real.0, p.files.limits[files::PROCESSES][0]));
@@ -509,14 +529,17 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             handle: None,
             borrowed: false,
         });
-        k.processes.insert(child, new);
+        let new = k.processes.entry(child).or_insert(new);
+        if no_handlers {
+            new.signals.exec();
+        }
         child
     });
     if flags & PARENT_NUMBER != 0 {
         kernel(|k| me(k, |p| p.memory.put(a[2], &child.to_le_bytes())))?;
     }
     if flags & HANDLE != 0 {
-        kernel(|k| tell_handle(k, child, a[2]))?;
+        kernel(|k| tell_handle(k, child, a[5]))?;
     }
     let number = (flags & CHILD_NUMBER != 0).then_some(a[3]);
     kernel(|k| {
@@ -531,6 +554,65 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     });
     set_off(slot);
     Ok(u64::from(child))
+}
+
+/// What `clone3` is asked for, in the order of `clone`: how, the stack, where to leave the number
+/// for the parent and for the child, and the pointer of the thread. The last is where its
+/// descriptor goes.
+fn asked(at: u64, size: u64) -> Result<[u64; 6], Errno> {
+    const FIRST: u64 = 64;
+    const KNOWN: usize = 88;
+    const FLAGS: u64 = 0x1_ffff_ffff;
+    // The signal of the old one goes apart, and what `CLONE_DETACHED` was has no meaning.
+    const NOT_HERE: u64 = 0x40_007f;
+    const NO_SIGNAL: u64 = 0x1_8000;
+    if size < FIRST {
+        return Err(Errno::INVAL);
+    }
+    if size > 4096 {
+        return Err(Errno::TOOBIG);
+    }
+    let mut text = kernel(|k| me(k, |p| p.memory.read(at, size).map(<[u8]>::to_vec)))?;
+    if text.iter().skip(KNOWN).any(|&b| b != 0) {
+        return Err(Errno::TOOBIG);
+    }
+    text.resize(KNOWN, 0);
+    let words: Vec<u64> = text
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|w| u64::from_le_bytes(*w))
+        .collect();
+    let [
+        flags,
+        handle,
+        child,
+        parent,
+        signal,
+        stack,
+        room,
+        pointer,
+        numbers,
+        count,
+        _,
+    ] = words[..]
+    else {
+        return Err(Errno::INVAL);
+    };
+    if flags & !FLAGS != 0
+        || flags & NOT_HERE != 0
+        || signal > 64
+        || signal != 0 && flags & NO_SIGNAL != 0
+        || (stack == 0) != (room == 0)
+    {
+        return Err(Errno::INVAL);
+    }
+    // Only an administrator of the computer chooses numbers.
+    if numbers != 0 || count != 0 {
+        return Err(Errno::PERM);
+    }
+    let end = stack.checked_add(room).ok_or(Errno::INVAL)?;
+    Ok([flags, end, parent, child, pointer, handle])
 }
 
 /// Makes a process of the system see what it has to do.
@@ -1866,6 +1948,10 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
             })
         }
         202 => futex::serve(a, crate::calls::time_at, |clock| {
+            let (seconds, nanoseconds) = crate::calls::clock_time(clock)?;
+            Ok(Duration::new(seconds.cast_unsigned(), nanoseconds))
+        }),
+        449 => futex::wait_any(a, crate::calls::time_at, |clock| {
             let (seconds, nanoseconds) = crate::calls::clock_time(clock)?;
             Ok(Duration::new(seconds.cast_unsigned(), nanoseconds))
         }),

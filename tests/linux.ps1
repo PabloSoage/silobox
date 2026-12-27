@@ -320,6 +320,8 @@ print(seen > 25, good)
     # None of its threads may keep the state of the container.
     $text = sb run --rm -v "$PSScriptRoot\ends.go:/ends.go:ro" golang:1-alpine sh -c 'go build -o /ends /ends.go && /ends 2>&1'
     Test 'processes that end while their threads start' 'done$' ($text -join ' ')
+    $text = sb run --rm -v "$PSScriptRoot\newer.c:/newer.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -pthread -o /newer /newer.c && /newer'
+    Test 'newer calls' "^$([regex]::Escape((Get-Content "$PSScriptRoot\newer.txt") -join ' '))$" ($text -join ' ')
     $text = sb run --rm -v "$PSScriptRoot\overflow.c:/overflow.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O1 -pthread -o /overflow /overflow.c && /overflow'
     Test 'a stack that overflows' 'recovered 3 times the child, 3 the threads, 12 without a handler, signal 11$' ($text -join ' ')
     # What was cut and grew again is zeros in the disk too, and not what it had.

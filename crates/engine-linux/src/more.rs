@@ -419,6 +419,32 @@ impl Call<'_> {
                     _ => Ok(0),
                 }
             }),
+            // cachestat: all of a file is in memory, or as good as there.
+            451 => self.files.what(a[0]).and_then(|what| {
+                let (What::Node(id) | What::Text(id, _)) = what else {
+                    return Err(Errno::OPNOTSUPP);
+                };
+                if a[3] != 0 {
+                    return Err(Errno::INVAL);
+                }
+                let (from, count) = (self.memory.number(a[1])?, self.memory.number(a[1] + 8)?);
+                let size = match &self.tree.node(id).kind {
+                    Kind::File(contents) => contents.size(),
+                    _ => 0,
+                };
+                let end = match count {
+                    0 => size,
+                    _ => size.min(from.saturating_add(count)),
+                };
+                let there = if from < end {
+                    end.div_ceil(4096) - from / 4096
+                } else {
+                    0
+                };
+                let mut out = [0; 40];
+                out[..8].copy_from_slice(&there.to_le_bytes());
+                self.memory.put(a[2], &out).map(|()| 0)
+            }),
             // personality
             135 => {
                 let old = self.user.likes;
