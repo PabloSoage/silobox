@@ -655,7 +655,13 @@ impl Thread {
             crate::counts::count(state.reason, state.regs[15]);
             // What is left of an `it` around the instruction, and after it.
             let block = match state.reason {
-                why::SYSTEM | why::SLOW | why::TRAP => run::block_before(state),
+                // To look for it takes longer than many calls.
+                why::SYSTEM if state.extra & emit::IN_BLOCK == 0 => 0,
+                why::SYSTEM => {
+                    state.extra &= !emit::IN_BLOCK;
+                    run::block_before(state)
+                }
+                why::SLOW | why::TRAP if state.regs[15] & 1 != 0 => run::block_before(state),
                 _ => 0,
             };
             let after = |is_done: bool| match is_done {

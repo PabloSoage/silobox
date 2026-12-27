@@ -138,8 +138,21 @@ fn publish(from: *const u32, count: usize) {
     }
 }
 
+/// The piece that is being made, that is too large to be made again for each one.
+struct Work(UnsafeCell<Piece>);
+
+// SAFETY: only who has the lock uses it.
+unsafe impl Sync for Work {}
+
+static WORK: Work = Work(UnsafeCell::new(Piece::EMPTY));
+
+/// Where the index starts to look for an address. Those that are near go together, for them to be in
+/// few pages of memory.
 fn hash(start: u32) -> usize {
-    (start.wrapping_mul(0x9e37_79b1) >> 14) as usize & (INDEX - 1)
+    const NEAR: u32 = 9;
+    let at = start >> 1;
+    let page = (at >> NEAR).wrapping_mul(0x9e37_79b1) >> 14 << NEAR;
+    (page | at & ((1 << NEAR) - 1)) as usize & (INDEX - 1)
 }
 
 /// `b` and `bl` from one instruction to another.
@@ -272,7 +285,11 @@ impl Cache {
     /// Makes the code of an address. The lock has to be taken, and there has to be room.
     fn make_piece(&self, start: u32, block: u8) -> Option<u32> {
         let fetch = |at: u32| raw::peek(at);
-        let mut piece = emit::read(start, block, &fetch);
+        #[cfg(feature = "counts")]
+        let _time = crate::counts::Time::new();
+        // SAFETY: only who has the lock uses it.
+        let piece = unsafe { &mut *WORK.0.get() };
+        emit::read(piece, start, block, &fetch);
         if piece.count == 0 {
             return None;
         }
@@ -282,19 +299,11 @@ impl Cache {
             unsafe { core::slice::from_raw_parts_mut(self.base().add(first as usize), LARGEST) };
         // SAFETY: they do not change once it has started.
         let stubs = unsafe { *self.stubs.get() };
-        if !emit::write(
-            &mut piece,
-            code,
-            first,
-            stubs,
-            start,
-            self.is_strict(),
-            &fetch,
-        ) {
+        if !emit::write(piece, code, first, stubs, start, self.is_strict(), &fetch) {
             raw::fail("a piece of code is too large");
         }
         publish(code.as_ptr(), piece.size);
-        self.keep(&piece, start, first, block);
+        self.keep(piece, start, first, block);
         Some(first)
     }
 

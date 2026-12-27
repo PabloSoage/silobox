@@ -101,6 +101,9 @@ impl End {
 /// How many instructions there are to go to an address that is in a register.
 pub const LEAVES: usize = 7;
 
+/// What a call to the system says besides its number if it is in an `it`, that is not usual.
+pub const IN_BLOCK: u32 = 1 << 31;
+
 /// Which vectors of here have a float of the program, alone at the start. The program has two doubles
 /// or four singles in each of its vectors, and to use one that is not the first it has to be taken out.
 /// What is written goes to both, so that these can be forgotten at any time.
@@ -169,6 +172,8 @@ struct Maker<'a> {
     thumb: u32,
     /// See [`write`].
     is_strict: bool,
+    /// Whether the instruction is in an `it`.
+    in_block: bool,
     /// The jumps that go out if a condition holds, and where to.
     leaves: [(usize, u32, bool); MOST],
     count: usize,
@@ -180,24 +185,30 @@ struct Maker<'a> {
     changed: u8,
 }
 
-/// Reads the instructions of a piece, until one that never goes on to the next.
-pub fn read(start: u32, block: u8, fetch: &dyn Fn(u32) -> Option<u16>) -> Piece {
-    let nothing = Instruction {
-        at: 0,
-        size: 0,
-        when: ALWAYS,
-        op: Op::Nothing,
-    };
-    let mut piece = Piece {
-        all: [nothing; MOST],
+impl Piece {
+    /// One with nothing.
+    pub const EMPTY: Self = Self {
+        all: [Instruction {
+            at: 0,
+            size: 0,
+            when: ALWAYS,
+            op: Op::Nothing,
+        }; MOST],
         count: 0,
         starts: [0; MOST + 1],
         size: 0,
         blocks: [0; MOST],
         ends: [End::Goes; MOST],
-        apart: Apart::default(),
+        apart: Apart::NONE,
         is_apart: [0; 2],
     };
+}
+
+/// Reads the instructions of a piece, until one that never goes on to the next. What `piece` had
+/// before does not matter.
+pub fn read(piece: &mut Piece, start: u32, block: u8, fetch: &dyn Fn(u32) -> Option<u16>) {
+    (piece.count, piece.size) = (0, 0);
+    (piece.apart, piece.is_apart) = (Apart::NONE, [0; 2]);
     let mut walk = Walk::new(start);
     walk.block = block;
     while piece.count < MOST {
@@ -216,7 +227,6 @@ pub fn read(start: u32, block: u8, fetch: &dyn Fn(u32) -> Option<u16>) -> Piece 
         let is_out = |&i: &usize| piece.blocks[i] & 15 == 0;
         piece.count = (1..MOST).rev().find(is_out).unwrap_or(MOST);
     }
-    piece
 }
 
 /// Goes through instructions one after another.
@@ -394,6 +404,7 @@ pub fn write(
         stubs,
         thumb: start & 1,
         is_strict,
+        in_block: false,
         leaves: [(0, 0, false); MOST],
         count: 0,
         end: End::Goes,
@@ -500,6 +511,7 @@ pub fn write(
             .get(i + 1)
             .filter(|_| i + 1 < count && limits >> (i + 1) & 1 == 0);
         maker.end = End::Goes;
+        maker.in_block = piece.blocks[i] & 15 != 0;
         is_done = maker.one(&instruction, after[i], following);
         piece.ends[i] = maker.end;
     }
@@ -1580,7 +1592,8 @@ impl Maker<'_> {
             Op::System(which) => {
                 let next = at.wrapping_add(i.size.into()) | self.thumb;
                 self.out.number(A, next);
-                self.out.number(B, which);
+                let block = if self.in_block { IN_BLOCK } else { 0 };
+                self.out.number(B, which | block);
                 self.call(self.stubs.system);
                 self.end = End::Again;
             }

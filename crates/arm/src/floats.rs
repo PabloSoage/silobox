@@ -62,6 +62,18 @@ pub struct Apart {
 }
 
 impl Apart {
+    /// None.
+    pub const NONE: Self = Self {
+        first: 0,
+        end: 0,
+        count: 0,
+        units: [Unit {
+            n: 0,
+            double: false,
+        }; UNITS],
+        written: 0,
+    };
+
     /// Whether an instruction is in it.
     pub fn has(&self, i: usize) -> bool {
         (usize::from(self.first)..self.end.into()).contains(&i)
@@ -197,6 +209,21 @@ pub fn choose(
     ends: &dyn Fn(&Op) -> bool,
     jump: &dyn Fn(usize) -> Option<usize>,
 ) -> Option<Apart> {
+    // Nearly no code has them.
+    let has_floats = |i: &Instruction| {
+        !matches!(
+            i.op,
+            Op::Data(..)
+                | Op::Load(..)
+                | Op::Store(..)
+                | Op::Jump(_)
+                | Op::JumpIf(..)
+                | Op::Nothing
+        ) && uses(&i.op).is_some_and(|u| u.writes[0].is_some())
+    };
+    if !all.iter().any(has_floats) {
+        return None;
+    }
     let mut each = [None; MOST];
     let mut has_any = false;
     for (one, i) in each.iter_mut().zip(all) {

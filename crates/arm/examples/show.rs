@@ -3,7 +3,7 @@
 
 use std::io::Write;
 
-use silobox_arm::emit::{self, MOST, Stubs};
+use silobox_arm::emit::{self, MOST, Piece, Stubs};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -18,7 +18,8 @@ fn main() {
     };
     let mut out = Vec::new();
     for _ in 0..args.get(5).map_or(1, |n| n.parse().expect("how many")) {
-        let mut piece = emit::read(at, 0, &fetch);
+        let mut piece = Piece::EMPTY;
+        emit::read(&mut piece, at, 0, &fetch);
         let mut code = vec![0; MOST * 64];
         let stubs = Stubs::default();
         assert!(emit::write(

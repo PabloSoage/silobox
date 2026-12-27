@@ -596,7 +596,7 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         assert_eq!(kind(&path).unwrap(), Some(Kind::Android(40)));
         std::fs::remove_dir_all(&folder).unwrap();
-        assert!(fits(Kind::Linux(40)).is_err());
+        assert!(fits(Kind::Linux(8)).is_err());
         assert!(fits(Kind::Linux(0)).is_ok());
     }
 

@@ -59,6 +59,7 @@ pub fn say(name: &str, value: u64, base: u64) {
 
 /// Tells all.
 pub fn tell() {
+    tell_made();
     let names = [
         "find", "link", "system", "slow", "trap", "signal", "stale", "?",
     ];
@@ -75,4 +76,41 @@ pub fn tell() {
         say(name, key & 0xffff_ffff, 16);
         say("  times", TIMES[i].swap(0, Ordering::Relaxed).into(), 10);
     }
+}
+
+/// How long it takes to make pieces, and how many.
+static MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Counts from when it is made until it goes.
+pub struct Time(u64);
+
+fn now() -> u64 {
+    let at: u64;
+    // SAFETY: only reads the clock.
+    unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) at) };
+    at
+}
+
+impl Time {
+    /// Starts.
+    pub fn new() -> Self {
+        Self(now())
+    }
+}
+
+impl Drop for Time {
+    fn drop(&mut self) {
+        MADE[0].fetch_add(now() - self.0, Ordering::Relaxed);
+        MADE[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Tells it, in microseconds.
+pub fn tell_made() {
+    let rate: u64;
+    // SAFETY: only reads how quick the clock is.
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) rate) };
+    let all = MADE[0].load(Ordering::Relaxed);
+    say("us to make pieces", all * 1_000_000 / rate, 10);
+    say("pieces", MADE[1].load(Ordering::Relaxed), 10);
 }
