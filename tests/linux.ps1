@@ -402,7 +402,12 @@ print(seen > 25, good)
         'RUN apk add -q --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community wine')
     $log = sb build -q -t test-wine "$folder\wine"
     $wine = 'wine cmd /c echo 64; wine C:\\windows\\syswow64\\cmd.exe /c echo 32'
-    Test 'wine' '\b64\s+32\b' (& $program run --rm -e WINEDEBUG=-all test-wine sh -c $wine 2>$null)
+    $env:SILOBOX_TIMINGS = 1
+    $said = & $program run --rm -e WINEDEBUG=-all test-wine sh -c $wine 2>"$folder\wine\said"
+    Remove-Item env:SILOBOX_TIMINGS
+    Test 'wine' '\b64\s+32\b' $said
+    # It has failed once without anybody knowing why.
+    if ("$said" -notmatch '\b64\s+32\b') { Get-Content "$folder\wine\said" -Tail 40 }
     if ($failed) { $log }
     sb rmi test-wine | Out-Null
     # A program of Linux by itself, with a file of another folder.
