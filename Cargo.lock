@@ -3252,6 +3252,7 @@ name = "silobox-android"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "jni",
  "silobox-gui",
  "winit",
 ]

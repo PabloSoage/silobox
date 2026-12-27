@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use eframe::egui::epaint::MarginF32;
 use eframe::egui::{Context, RawInput, SafeAreaInsets, Ui, UiBuilder};
+use jni::errors::ThrowRuntimeExAndDefault;
+use jni::objects::{JClass, JObject, JString};
+use jni::sys::jobject;
+use jni::{EnvUnowned, JavaVM, jni_sig, jni_str};
 use silobox_gui::{App, Place, set_place};
 use winit::platform::android::activity::AndroidApp;
 
@@ -21,6 +25,7 @@ fn android_main(android: AndroidApp) {
     let files = android.internal_data_path().unwrap_or_default();
     let cache = files.with_file_name("cache");
     let _ = fs::create_dir_all(&cache);
+    let own = android.clone();
     set_place(Place {
         program: libraries().join("libsilobox.so"),
         environment: vec![
@@ -29,6 +34,7 @@ fn android_main(android: AndroidApp) {
             ("XDG_RUNTIME_DIR", cache.clone()),
             ("TMPDIR", cache),
         ],
+        choose: Some(Box::new(move || choose(&own))),
     });
     let options = eframe::NativeOptions {
         android_app: Some(android),
@@ -48,6 +54,37 @@ fn android_main(android: AndroidApp) {
             Ok(Box::new(Phone(App::new(&context.egui_ctx))))
         }),
     );
+}
+
+/// Has `Main.java` ask for a file.
+fn choose(android: &AndroidApp) {
+    // SAFETY: the pointer is the one that Android has given, which lasts as long as the process.
+    let machine = unsafe { JavaVM::from_raw(android.vm_as_ptr().cast()) };
+    let window = android.activity_as_ptr() as jobject;
+    // If it cannot be, nothing is asked: there is nobody else to tell.
+    let _ = machine.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // SAFETY: the window lasts while `android` does, and this does not free it.
+        let window = unsafe { env.as_cast_raw::<JObject>(&window)? };
+        env.call_method(&*window, jni_str!("choose"), jni_sig!(() -> void), &[])?;
+        Ok(())
+    });
+}
+
+/// What `Main.java` calls when it has a copy of the file.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_silobox_Main_offer<'a>(
+    mut env: EnvUnowned<'a>,
+    _class: JClass<'a>,
+    path: JString<'a>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        silobox_gui::offer(path.try_to_string(env)?.into());
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>();
+    if let Some(window) = WINDOW.get() {
+        window.request_repaint();
+    }
 }
 
 /// Where the libraries of the application are, which is where this one is.

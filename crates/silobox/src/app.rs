@@ -539,8 +539,10 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     };
     if let Some(own) = &mut own {
         run.splice(0..0, own.options.drain(..));
-        // There is no card in it.
-        run.splice(0..0, ["-e", "LIBGL_ALWAYS_SOFTWARE=1"].map(String::from));
+        // There is no card in it. Without one, GTK leaves empty what a window grows if it draws with
+        // OpenGL.
+        let how = ["-e", "LIBGL_ALWAYS_SOFTWARE=1", "-e", "GSK_RENDERER=cairo"];
+        run.splice(0..0, how.map(String::from));
     }
     Ok(Some(Run {
         arguments: run,

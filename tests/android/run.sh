@@ -12,14 +12,18 @@ adb uninstall dev.silobox >/dev/null 2>&1 || true
 adb install "$1" | tail -1
 as() { MSYS_NO_PATHCONV=1 adb shell "run-as dev.silobox $1"; }
 MSYS_NO_PATHCONV=1 adb shell "run-as dev.silobox sh -c 'mkdir -p files; cat > files/script'" < "$script"
+hello=$(dirname "$1")/hello.apk
+# As text: adb for Windows ends what it reads at the first byte 26.
+[ ! -f "$hello" ] || base64 "$hello" |
+    MSYS_NO_PATHCONV=1 adb shell "run-as dev.silobox sh -c 'base64 -d > files/hello.apk'"
 MSYS_NO_PATHCONV=1 adb shell am start -n dev.silobox/.Test --es script script >/dev/null
-for _ in $(seq 300); do
+for _ in $(seq 450); do
     sleep 2
     [ -n "$(as 'cat files/done' 2>/dev/null)" ] && break
 done
 as "cat files/out"
 code=$(as "cat files/done" | tr -d '\r')
-echo "it has ended with ${code:-nothing in ten minutes}"
+echo "it has ended with ${code:-nothing in fifteen minutes}"
 [ "$code" = 0 ] && exit
 # What Android says of the programs that it has ended.
 adb logcat -d -b crash,main | grep -E "seccomp|Cmdline|signal [0-9]+ \(|#0[0-5] pc" | tail -40

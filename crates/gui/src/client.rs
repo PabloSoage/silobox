@@ -1,10 +1,10 @@
 //! The `silobox` program, as seen from the window.
 
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::mpsc::Sender;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -45,6 +45,8 @@ pub struct Place {
     pub program: PathBuf,
     /// Variables for it.
     pub environment: Vec<(&'static str, PathBuf)>,
+    /// Asks for a file of the system, that comes with [`offer`].
+    pub choose: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 static PLACE: OnceLock<Place> = OnceLock::new();
@@ -52,6 +54,24 @@ static PLACE: OnceLock<Place> = OnceLock::new();
 /// Says it. Only the first time counts.
 pub fn set_place(place: Place) {
     let _ = PLACE.set(place);
+}
+
+/// How to ask for a file, where there is a way.
+pub fn chooser() -> Option<&'static (dyn Fn() + Send + Sync)> {
+    PLACE.get()?.choose.as_deref()
+}
+
+static OFFERED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Gives the window a program of another system, for it to ask whether to run it.
+pub fn offer(path: PathBuf) {
+    let mut all = OFFERED.lock().unwrap_or_else(PoisonError::into_inner);
+    all.push(path);
+}
+
+/// The next one that has been offered.
+pub fn offered() -> Option<PathBuf> {
+    OFFERED.lock().unwrap_or_else(PoisonError::into_inner).pop()
 }
 
 /// The program: the one that has been said, the one beside this, or else the one of the path.
@@ -69,6 +89,13 @@ fn command(arguments: &[String]) -> Command {
     command.args(arguments);
     if let Some(place) = PLACE.get() {
         command.envs(place.environment.iter().map(|(name, value)| (name, value)));
+    }
+    // A program sees the current folder, and the one where this has started may be any.
+    if let [first, path, ..] = arguments
+        && first == "app"
+        && let Some(folder) = Path::new(path).parent()
+    {
+        command.current_dir(folder);
     }
     command
 }

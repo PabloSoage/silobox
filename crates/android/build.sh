@@ -63,6 +63,16 @@ javac -nowarn -source 11 -target 11 -cp "$platform" -d "$out/classes" \
 java -cp "$tools/lib/d8.jar" com.android.tools.r8.D8 --release --min-api $least --lib "$platform" \
     --output "$out" $(find "$out/classes" -name '*.class')
 (cd "$out" && jar uf base.zip classes.dex lib)
+if [ -n "$SILOBOX_TEST" ]; then
+    # Another one, to be run inside.
+    mkdir -p "$out/hello/classes"
+    "$tools/aapt2$exe" link -o "$out/hello.apk" -I "$platform" --manifest tests/apk/AndroidManifest.xml
+    javac -nowarn -source 11 -target 11 -cp "$platform" -d "$out/hello/classes" tests/apk/Main.java 2>/dev/null
+    # shellcheck disable=SC2046
+    java -cp "$tools/lib/d8.jar" com.android.tools.r8.D8 --min-api 26 --lib "$platform" \
+        --output "$out/hello" $(find "$out/hello/classes" -name '*.class')
+    jar uf "$out/hello.apk" -C "$out/hello" classes.dex
+fi
 apk=$out/silobox-v$version-android.apk
 "$tools/zipalign$exe" -f -P 16 4 "$out/base.zip" "$apk"
 key=${SILOBOX_KEY:-test}; export SILOBOX_KEY_PASSWORD=${SILOBOX_KEY_PASSWORD:-for-tests}

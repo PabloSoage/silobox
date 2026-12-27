@@ -1,6 +1,7 @@
 //! What the window shows.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 
 use eframe::egui::{
@@ -153,6 +154,29 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Asks whether to run a program of another system.
+    fn propose(&mut self, path: &Path) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        // What it can do where nothing closes it has to be known before.
+        let risk = if cfg!(target_os = "android") {
+            "Android does not let containers be closed: it can do all that this application can, \
+             also with the files of the other containers. Do not run what you would not install."
+        } else {
+            "It sees the folder that it is in and what it has kept other times, and has network."
+        };
+        let question = format!(
+            "{name} will run in a container. {risk} The first time, what it needs is downloaded."
+        );
+        let action = Action {
+            key: 'r',
+            name: "Run",
+            arguments: vec!["app".into(), path.to_string_lossy().into_owned()],
+            question: Some(question),
+            is_terminal: true,
+        };
+        self.question = Some((name.into_owned(), action));
     }
 
     /// Does something, after asking if it loses anything.
@@ -371,6 +395,14 @@ impl App {
             );
             if ui.button("New").clicked() {
                 self.new = Some(New::default());
+            }
+            if let Some(choose) = client::chooser()
+                && ui
+                    .button("Open")
+                    .on_hover_text("Run a program of another system")
+                    .clicked()
+            {
+                choose();
             }
             ui.menu_button("Free space", |ui| {
                 for action in cleaning() {
@@ -672,7 +704,7 @@ impl App {
         };
         let mut answer = None;
         egui::Modal::new(egui::Id::unique("new")).show(context, |ui| {
-            ui.set_max_width(420.0);
+            ui.set_max_width(fitting(ui, 420.0));
             ui.heading("New container");
             egui::Grid::new("new").num_columns(2).show(ui, |ui| {
                 for (name, value, hint) in [
@@ -724,7 +756,7 @@ impl App {
         if let Some((of, mut action)) = self.question.take() {
             let mut answer = None;
             egui::Modal::new(egui::Id::unique("question")).show(context, |ui| {
-                ui.set_max_width(420.0);
+                ui.set_max_width(fitting(ui, 420.0));
                 ui.heading(action.name);
                 ui.label(action.question.as_deref().unwrap_or_default());
                 ui.add_space(8.0);
@@ -752,7 +784,7 @@ impl App {
         if let Some(why) = self.mistake.take() {
             let mut is_seen = false;
             egui::Modal::new(egui::Id::unique("mistake")).show(context, |ui| {
-                ui.set_max_width(560.0);
+                ui.set_max_width(fitting(ui, 560.0));
                 ui.heading("It could not be done");
                 ui.label(&why);
                 ui.add_space(8.0);
@@ -770,8 +802,19 @@ impl eframe::App for App {
         while let Ok(message) = self.receive.try_recv() {
             self.hear(message);
         }
+        let dropped = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
+        if self.question.is_none()
+            && let Some(path) = dropped.or_else(client::offered)
+        {
+            self.propose(&path);
+        }
         self.show(ui);
     }
+}
+
+/// A width for something over the rest, for it not to be wider than the window of a telephone.
+fn fitting(ui: &Ui, width: f32) -> f32 {
+    width.min(ui.ctx().content_rect().width() - 32.0)
 }
 
 fn color(c: &Container) -> Color32 {
@@ -922,6 +965,24 @@ mod tests {
         Harness::builder()
             .with_size([1100.0, 700.0])
             .build_ui_state(|ui, app: &mut App| app.show(ui), app)
+    }
+
+    #[test]
+    fn programs_are_not_run_without_asking() {
+        let mut window = harness();
+        window
+            .state_mut()
+            .propose(Path::new("/some/where/tool.apk"));
+        window.run_steps(3);
+        assert!(
+            window
+                .query_by_label_contains("tool.apk will run")
+                .is_some()
+        );
+        window.get_by_label("No").click();
+        window.run_steps(3);
+        assert!(window.state().question.is_none() && window.state().doing.is_empty());
+        assert!(window.query_by_label_contains("tool.apk").is_none());
     }
 
     #[test]

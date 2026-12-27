@@ -52,6 +52,13 @@ $s rm -f pt2 pt3 >/dev/null
 # Programs of Windows.
 mkdir $work/e; printf 'type %%1\r\ncd\r\nexit 5\r\n' > $work/e/a.bat; echo of-windows > $work/e/f.txt
 check windows "*of-windows*files*5" "$(cd $work/e; $s app a.bat f.txt 2>&1 </dev/null; echo $?)"
+# One of Android, in a screen that nobody looks at.
+if [ -f hello.apk ]; then
+    ($s app hello.apk; echo "ended with $?") >$work/apk 2>&1 </dev/null &
+    i=0; while [ $i -lt 400 ] && ! grep -aqE 'hello .*: started|^ended with' $work/apk; do sleep 1; i=$((i+1)); done
+    check apk "*: started*" "$(grep -a hello $work/apk)"; [ $bad = 0 ] || tail -20 $work/apk
+    for c in $($s ps -q); do $s rm -f $c >/dev/null; done; wait
+fi
 # What Android does not let applications see.
 check hidden "cpu *Linux version*" "$($s run --rm alpine sh -c 'cat /proc/stat /proc/loadavg /proc/version' 2>&1)"
 check tools "*load average*" "$($s run --rm alpine uptime 2>&1)"
