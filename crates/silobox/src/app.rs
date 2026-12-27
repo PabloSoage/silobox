@@ -21,11 +21,14 @@ files that it is given
 Usage: silobox app [OPTION...] FILE [ARGUMENT...]
 
 Those of Windows (.exe, .msi, .bat) run with Wine, on Linux and Android. The first time it is
-put in an image. Those of Linux run in Debian, or in the image that you say. They have to be for
-the processor of this computer; with Wine on x86-64, also those of 32 bits.
+put in an image. Those of Linux run in Debian, or in the image that you say. Applications of
+Android (.apk) run with Android Translation Layer, which has only a part of what Android has:
+some work, and many do not yet. All have to be for the processor of this computer; with Wine on
+x86-64, also those of 32 bits.
 
-What programs install and their settings stay in the volumes app-windows and app-linux: delete
-them to start again. Windows are shown in the X server or the Wayland of the computer, if any.
+What programs install and their settings stay in the volumes app-windows, app-linux and
+app-android: delete them to start again. Windows are shown in the X server or the Wayland of the
+computer, if any.
 
       --image IMAGE    Use this one
   -e, -v, -p, --gpus, --network
@@ -43,6 +46,15 @@ ENV WINEDEBUG=-all WINEPREFIX=/root/.wine
 RUN WINEDLLOVERRIDES='mscoree,mshtml=' wineboot -i >/dev/null 2>&1 && wineserver -w
 ";
 
+/// The image for the applications of Android, with its virtual machine for Java and what it has in
+/// place of its libraries.
+const ANDROID: &str = "silobox-android";
+const WITH_ANDROID: &str = "FROM alpine:edge
+RUN apk add -q --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community \\
+    -X https://dl-cdn.alpinelinux.org/alpine/edge/testing \\
+    android-translation-layer dbus font-dejavu mesa-dri-gallium mesa-egl mesa-gles
+";
+
 /// The system and the processor that a program is for. The number is the one that its files have for
 /// the processor, or 0 if any is right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +62,50 @@ enum Kind {
     Windows(u16),
     Linux(u16),
     Mac,
-    Android,
+    Android(u16),
+}
+
+/// The processor that an application of Android has libraries for: the one of this computer if it
+/// is one of them, and 0 if it has none.
+fn libraries(file: &mut File) -> io::Result<u16> {
+    // What it has is told at the end, before a note that can take this.
+    let size = file.seek(SeekFrom::End(0))?;
+    file.seek(SeekFrom::Start(size.saturating_sub(22 + 0xffff)))?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end)?;
+    let Some(at) = end.windows(4).rposition(|w| w == b"PK\x05\x06") else {
+        return Ok(0);
+    };
+    let number = |bytes: &[u8], at: usize| {
+        let bytes = bytes.get(at..at + 4).and_then(|b| b.try_into().ok());
+        u32::from_le_bytes(bytes.unwrap_or_default())
+    };
+    file.seek(SeekFrom::Start(number(&end, at + 16).into()))?;
+    let mut list = Vec::new();
+    let most = u64::from(number(&end, at + 12)).min(64 << 20);
+    file.take(most).read_to_end(&mut list)?;
+    let mut left = &*list;
+    let mut found = Vec::new();
+    while left.starts_with(b"PK\x01\x02") && left.len() >= 46 {
+        let length = |at| usize::from(u16::from_le_bytes([left[at], left[at + 1]]));
+        let name = left.get(46..46 + length(28)).unwrap_or_default();
+        found.extend(match name.strip_prefix(b"lib/") {
+            Some(rest) if rest.starts_with(b"x86_64/") => Some(62),
+            Some(rest) if rest.starts_with(b"arm64-v8a/") => Some(183),
+            Some(rest) if rest.starts_with(b"x86/") => Some(3),
+            Some(rest) if rest.starts_with(b"armeabi") => Some(40),
+            _ => None,
+        });
+        let next = 46 + length(28) + length(30) + length(32);
+        left = left.get(next..).unwrap_or_default();
+    }
+    let own = if cfg!(target_arch = "aarch64") {
+        183
+    } else {
+        62
+    };
+    let one = found.iter().find(|m| **m == own).or(found.first());
+    Ok(one.copied().unwrap_or(0))
 }
 
 /// Tells what a file is.
@@ -82,7 +137,7 @@ fn kind(path: &Path) -> io::Result<Option<Kind>> {
         ([0xcf, 0xfa, 0xed, 0xfe, ..] | [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0..20, ..], _) => {
             Kind::Mac
         }
-        ([b'P', b'K', ..], "apk") => Kind::Android,
+        ([b'P', b'K', ..], "apk") => Kind::Android(libraries(&mut file)?),
         (_, "msi" | "bat" | "cmd") => Kind::Windows(0),
         ([b'#', b'!', ..], _) | (_, "sh") => Kind::Linux(0),
         _ => return Ok(None),
@@ -94,10 +149,11 @@ fn fits(kind: Kind) -> Result<(), String> {
     let (machine, own): (u16, &[u16]) = match kind {
         Kind::Windows(machine) if cfg!(target_arch = "aarch64") => (machine, &[0xaa64]),
         Kind::Windows(machine) => (machine, &[0x8664, 0x14c]),
-        Kind::Linux(machine) if cfg!(target_arch = "aarch64") => (machine, &[183]),
-        Kind::Linux(machine) => (machine, &[62]),
+        Kind::Linux(machine) | Kind::Android(machine) if cfg!(target_arch = "aarch64") => {
+            (machine, &[183])
+        }
+        Kind::Linux(machine) | Kind::Android(machine) => (machine, &[62]),
         Kind::Mac => return Err("programs of macOS cannot be run yet".into()),
-        Kind::Android => return Err("applications of Android cannot be run yet".into()),
     };
     if machine == 0 || own.contains(&machine) {
         return Ok(());
@@ -106,6 +162,7 @@ fn fits(kind: Kind) -> Result<(), String> {
         0x8664 | 62 => "x86-64",
         0x14c | 3 => "x86 of 32 bits",
         0xaa64 | 183 => "arm64",
+        40 => "arm of 32 bits",
         _ => "another processor",
     };
     Err(format!(
@@ -114,24 +171,24 @@ fn fits(kind: Kind) -> Result<(), String> {
     ))
 }
 
-/// The folders of the computer that the program sees.
-#[derive(Default)]
-struct Folders(Vec<PathBuf>);
+/// The folders of the computer that the program sees, and where.
+struct Folders(Vec<PathBuf>, &'static str);
 
 impl Folders {
     /// Where the container has a folder.
     fn add(&mut self, folder: &Path) -> String {
+        let root = self.1;
         // One inside of another is already there.
         for (i, known) in self.0.iter().enumerate() {
             if let Ok(rest) = folder.strip_prefix(known) {
                 let rest = rest.components().map(|c| c.as_os_str().to_string_lossy());
-                let parts = [format!("/files/{i}")].into_iter();
+                let parts = [format!("{root}/{i}")].into_iter();
                 let parts = parts.chain(rest.map(|r| r.into_owned()));
                 return parts.collect::<Vec<_>>().join("/");
             }
         }
         self.0.push(folder.to_owned());
-        format!("/files/{}", self.0.len() - 1)
+        format!("{root}/{}", self.0.len() - 1)
     }
 
     /// Where the container has a file.
@@ -161,6 +218,7 @@ fn screen() -> Vec<String> {
         }
         return out;
     }
+    let mut host = None;
     let variable = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
     let mut bring = |from: PathBuf, to: &str, variable: String| {
         if from.exists() {
@@ -169,6 +227,9 @@ fn screen() -> Vec<String> {
         }
     };
     if let Some(display) = variable("DISPLAY") {
+        // The keys are for a computer with this name.
+        let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+        host = (!name.trim().is_empty()).then(|| name.trim().to_owned());
         bring(
             "/tmp/.X11-unix".into(),
             "/tmp/.X11-unix",
@@ -190,25 +251,28 @@ fn screen() -> Vec<String> {
         let to = "PULSE_SERVER=unix:/run/pulse".into();
         bring(folder.join("pulse/native"), "/run/pulse", to);
     }
+    if let Some(host) = host {
+        out.extend(["--hostname".into(), host]);
+    }
     out
 }
 
-/// Makes the image with Wine, if it is not there.
-fn make_wine() -> Result<(), Failure> {
+/// Makes one of the images of here, if it is not there.
+fn make(image: &str, how: &str) -> Result<(), Failure> {
     let own = std::env::current_exe()?;
     let mut look = Command::new(&own);
-    look.args(["inspect", WINE]);
+    look.args(["inspect", image]);
     look.stdout(Stdio::null()).stderr(Stdio::null());
     if look.status()?.success() {
         return Ok(());
     }
-    eprintln!("silobox: making the image {WINE}, only this time");
-    let folder = std::env::temp_dir().join(format!("silobox-wine-{}", std::process::id()));
+    eprintln!("silobox: making the image {image}, only this time");
+    let folder = std::env::temp_dir().join(format!("{image}-{}", std::process::id()));
     std::fs::create_dir_all(&folder)?;
-    std::fs::write(folder.join("Dockerfile"), WITH_WINE)?;
+    std::fs::write(folder.join("Dockerfile"), how)?;
     let mut build = Command::new(&own);
     let built = build
-        .args(["build", "-q", "-t", WINE])
+        .args(["build", "-q", "-t", image])
         .arg(&folder)
         .stdout(Stdio::null())
         .status();
@@ -216,7 +280,7 @@ fn make_wine() -> Result<(), Failure> {
     if built?.success() {
         Ok(())
     } else {
-        Err(format!("the image {WINE} could not be made").into())
+        Err(format!("the image {image} could not be made").into())
     }
 }
 
@@ -245,8 +309,15 @@ pub fn app(arguments: &[String]) -> Result<Option<Vec<String>>, Failure> {
     }
     fits(kind).map_err(|why| format!("{file}: {why}"))?;
     let is_wine = matches!(kind, Kind::Windows(_));
+    let is_android = matches!(kind, Kind::Android(_));
 
-    let mut folders = Folders::default();
+    // Android Translation Layer fails with paths of fewer than 17 letters.
+    let root = if is_android {
+        "/files/android"
+    } else {
+        "/files"
+    };
+    let mut folders = Folders(Vec::new(), root);
     let program = folders.file(&path).ok_or("it is not a file")?;
     let here = whole(".").ok_or("the current folder is not there")?;
     let here = folders.add(&here);
@@ -263,6 +334,9 @@ pub fn app(arguments: &[String]) -> Result<Option<Vec<String>>, Failure> {
         "msi" if is_wine => ["wine", "msiexec", "/i"].map(String::from).into(),
         "bat" | "cmd" if is_wine => ["wine", "cmd", "/c"].map(String::from).into(),
         _ if is_wine => vec!["wine".into()],
+        _ if is_android => ["dbus-run-session", "android-translation-layer"]
+            .map(String::from)
+            .into(),
         "sh" if matches!(kind, Kind::Linux(0)) => vec!["sh".into()],
         _ => Vec::new(),
     };
@@ -281,12 +355,20 @@ pub fn app(arguments: &[String]) -> Result<Option<Vec<String>>, Failure> {
     ];
     run.extend(["--platform", "linux", "-w"].map(String::from));
     run.push(here);
-    let home = if is_wine { "app-windows" } else { "app-linux" };
+    let (home, usual) = match kind {
+        Kind::Windows(_) => ("app-windows", WINE),
+        Kind::Android(_) => ("app-android", ANDROID),
+        _ => ("app-linux", "debian:stable-slim"),
+    };
     run.extend(["-v".into(), format!("{home}:/root")]);
     for (i, folder) in folders.0.iter().enumerate() {
-        run.extend(["-v".into(), format!("{}:/files/{i}", folder.display())]);
+        run.extend(["-v".into(), format!("{}:{root}/{i}", folder.display())]);
     }
-    if !is_wine {
+    if is_android {
+        // The folder that it would use is in one that is not there, and it does not make it.
+        let folder = "ANDROID_APP_DATA_DIR=/root".into();
+        run.extend(["-e".into(), folder]);
+    } else if !is_wine {
         // They would need to mount themselves.
         run.extend(["-e", "APPIMAGE_EXTRACT_AND_RUN=1"].map(String::from));
     }
@@ -297,15 +379,17 @@ pub fn app(arguments: &[String]) -> Result<Option<Vec<String>>, Failure> {
         }
     }
     let image = options.value("--image");
-    let usual = if is_wine { WINE } else { "debian:stable-slim" };
     run.push(image.unwrap_or(usual).into());
     run.extend(command);
     if options.has("--dry-run") {
         crate::print_line(&format!("silobox run {}", run.join(" ")));
         return Ok(None);
     }
-    if is_wine && image.is_none() {
-        make_wine()?;
+    match kind {
+        _ if image.is_some() => {}
+        Kind::Windows(_) => make(WINE, WITH_WINE)?,
+        Kind::Android(_) => make(ANDROID, WITH_ANDROID)?,
+        _ => {}
     }
     Ok(Some(run))
 }
@@ -331,7 +415,7 @@ mod tests {
             ("a", &linux, Some(Kind::Linux(183))),
             ("b", b"\x7fELF", None),
             ("c", b"#!/bin/sh\n", Some(Kind::Linux(0))),
-            ("d.apk", b"PK\x03\x04", Some(Kind::Android)),
+            ("d.apk", b"PK\x03\x04", Some(Kind::Android(0))),
             ("d.zip", b"PK\x03\x04", None),
             ("e", b"\xcf\xfa\xed\xfe", Some(Kind::Mac)),
             // One of Java starts in the same way.
@@ -342,6 +426,22 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             assert_eq!(kind(&path).unwrap(), wanted, "{name}");
         }
+        // One with a library: what it is told at the end is enough.
+        let name = b"lib/armeabi-v7a/a.so";
+        let mut list = b"PK\x01\x02".to_vec();
+        list.resize(46, 0);
+        list[28] = name.len() as u8;
+        list.extend(name);
+        let mut bytes = b"PK\x03\x04".to_vec();
+        let (at, size) = (bytes.len() as u32, list.len() as u32);
+        bytes.extend(list);
+        bytes.extend(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+        bytes.extend(size.to_le_bytes());
+        bytes.extend(at.to_le_bytes());
+        bytes.extend([0, 0]);
+        let path = folder.join("g.apk");
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(kind(&path).unwrap(), Some(Kind::Android(40)));
         std::fs::remove_dir_all(&folder).unwrap();
         assert!(fits(Kind::Linux(40)).is_err());
         assert!(fits(Kind::Linux(0)).is_ok());
@@ -349,7 +449,7 @@ mod tests {
 
     #[test]
     fn a_folder_is_there_once() {
-        let mut folders = Folders::default();
+        let mut folders = Folders(Vec::new(), "/files");
         assert_eq!(folders.file(Path::new("/a/b/c")).unwrap(), "/files/0/c");
         assert_eq!(folders.add(Path::new("/a/b/d/e")), "/files/0/d/e");
         assert_eq!(folders.add(Path::new("/a")), "/files/1");

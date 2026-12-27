@@ -66,8 +66,10 @@ them, nor images for x86-64.
   `-v nvcache:/nvcache -e CUDA_CACHE_PATH=/nvcache`: `llama.cpp` for Linux goes from 41 s to 1.4 s.
 - **`app`**: a program of another system, by itself: `silobox app setup.exe` on Linux and Android, with Wine, or
   `silobox app ./tool` for one of Linux on Windows. It sees its folder, the current one and those of the files that it is given, and keeps
-  its settings in a volume. It has to be for the processor of the computer. Programs of macOS and applications of Android are
-  not run yet.
+  its settings in a volume. It has to be for the processor of the computer. Applications of
+  Android (`.apk`) are run by [Android Translation Layer](https://gitlab.com/android_translation_layer/android_translation_layer), which
+  is young: simple ones work, and most of those of the shops ask for something that it does not have yet. Programs of macOS are not
+  run yet.
 - **`ui`**: everything at a glance in the terminal, in the manner of [lazydocker](https://github.com/jesseduffield/lazydocker):
   projects, containers, images, volumes and networks, with logs, graphs of CPU and memory, programs and settings, and
   keys or the mouse to stop, start, open a shell, delete or free space. `watch` prints the same as JSON, a line each second.

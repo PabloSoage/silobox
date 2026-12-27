@@ -117,6 +117,8 @@ jobs:
         with:
           name: window-${{ matrix.os }}
           path: window.png
+      - name: Programs of other systems
+        run: tests/apps.sh target/release/silobox
       - name: What loads the programs where nobody can have namespaces
         working-directory: crates/guest
         run: |
@@ -159,7 +161,7 @@ jobs:
           api-level: ${{ matrix.version }}
           arch: x86_64
           target: google_apis
-          disk-size: 6G
+          disk-size: 14G
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -dns-server 8.8.8.8,1.1.1.1
           script: bash tests/android/run.sh target/android/silobox-v*.apk
 
