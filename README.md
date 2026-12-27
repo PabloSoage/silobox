@@ -23,7 +23,7 @@ It runs two kinds of images, side by side:
 
 - **Linux images** (x86-64), without being an administrator or turning anything on. Tried with Alpine,
   Debian, nginx, PostgreSQL, MariaDB, Redis, SQL Server, Java, Python, Node.js, Go and Wine, for
-  Windows programs of 64 and 32 bits. Programs of Linux of 32 bits (i386) only run on Linux
+  Windows programs of 64 and 32 bits. Images of 32 bits too, with `--platform linux/386`
   ([test](tests/linux.ps1)).
 - **Windows images**, for which Windows asks for an administrator and its `Containers` feature.
 
