@@ -124,6 +124,7 @@ const fn step(code: u32, k: u32, yes: u8, no: u8) -> sock_filter {
 
 const LOAD: u32 = BPF_LD | BPF_W | BPF_ABS;
 const EQUAL: u32 = BPF_JMP | BPF_JEQ | BPF_K;
+const HAS: u32 = BPF_JMP | BPF_JSET | BPF_K;
 const ANSWER: u32 = BPF_RET | BPF_K;
 const NUMBER: u32 = 0;
 const FIRST: u32 = 16;
@@ -143,6 +144,7 @@ const BPF_W: u32 = 0;
 const BPF_ABS: u32 = 0x20;
 const BPF_JMP: u32 = 5;
 const BPF_JEQ: u32 = 0x10;
+const BPF_JSET: u32 = 0x40;
 const BPF_K: u32 = 0;
 const BPF_RET: u32 = 6;
 const ALLOW: u32 = 0x7fff_0000;
@@ -169,6 +171,11 @@ pub fn start() -> Result<()> {
         add(step(ANSWER, ALLOW, 0, 0));
     }
     let all = STOPPED.len() + OLD.len();
+    // For code, and then only if it is not of here: that is looked at after all the others.
+    add(step(EQUAL, __NR_mprotect, 0, 3));
+    add(step(LOAD, FIRST + 2 * 8, 0, 0));
+    add(step(HAS, PROT_EXEC, all as u8 + 2, 0));
+    add(step(ANSWER, ALLOW, 0, 0));
     for (i, number) in STOPPED.iter().chain(OLD).enumerate() {
         // Over those left and the answer for the others.
         add(step(EQUAL, *number, (all - i) as u8, 0));
