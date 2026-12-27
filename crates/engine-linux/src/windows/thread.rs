@@ -555,7 +555,7 @@ pub fn write_call(out: &mut Vec<u8>) {
 /// In the [door](door): where there is code of 64 bits, the address of the start for the code that
 /// has been changed, and where handlers of signals that do not say otherwise go back to.
 const WIDE_DOOR: usize = 0x10;
-const DOOR_PLACE: usize = 0x30;
+pub const DOOR_PLACE: usize = 0x30;
 const RETURN_DOOR: usize = 0x40;
 const LONG_RETURN_DOOR: usize = 0x50;
 

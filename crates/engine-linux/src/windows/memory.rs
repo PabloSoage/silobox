@@ -80,6 +80,8 @@ const TOLD_APART: Range<u64> = 0x6fff_0000..0x7000_0000;
 /// Where programs of 32 bits have what makes their calls, always the same for their code to be used
 /// again.
 pub const DOOR: u64 = 0x6ffe_f000;
+/// And before it, what tells the time to them.
+pub const QUICK: u64 = DOOR - PAGE;
 
 /// Where the contents of an address are, for this program.
 pub fn there(address: u64) -> u64 {
@@ -1619,7 +1621,7 @@ impl Memory {
 
     fn find_in(&self, all: &Range<u64>, size: u64) -> Result<u64, Errno> {
         match self.narrow {
-            true => self.find_only_in(&(low_range().start..DOOR), size),
+            true => self.find_only_in(&(low_range().start..QUICK), size),
             false => self.find_only_in(all, size),
         }
     }
@@ -1827,15 +1829,19 @@ impl Memory {
         self.map(Some(at), size, Rights::WRITE)
     }
 
-    /// To be told, before anything else, that the program is of 32 bits. Returns where it can call.
-    pub fn be_narrow(&mut self, has_short_stacks: bool) -> Result<u64, Errno> {
+    /// To be told, before anything else, that the program is of 32 bits. Returns where it can call, and
+    /// where it has the functions that need no call.
+    pub fn be_narrow(&mut self, has_short_stacks: bool) -> Result<[u64; 2], Errno> {
         if !self.low {
             return Err(Errno::NOEXEC);
         }
         self.narrow = true;
         self.has_short_stacks = has_short_stacks;
-        self.put_detours(DOOR, PAGE, &crate::thread::door())?;
-        Ok(DOOR)
+        let mut all = crate::vdso::narrow().to_vec();
+        all.resize(PAGE as usize, 0);
+        all.extend(crate::thread::door());
+        self.put_detours(QUICK, 2 * PAGE, &all)?;
+        Ok([DOOR, QUICK])
     }
 
     /// Makes the heap of a program of 32 bits start here.

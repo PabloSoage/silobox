@@ -1260,7 +1260,7 @@ impl Memory {
 
     /// To be told that the program is of 32 bits. These processors do not run them.
     #[expect(clippy::unused_self, reason = "as in Windows")]
-    pub fn be_narrow(&self, _has_short_stacks: bool) -> Result<u64, Errno> {
+    pub fn be_narrow(&self, _has_short_stacks: bool) -> Result<[u64; 2], Errno> {
         Err(Errno::NOEXEC)
     }
 

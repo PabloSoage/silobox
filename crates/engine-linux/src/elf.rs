@@ -574,8 +574,8 @@ pub fn load(
     words.extend(environment);
     words.push(0);
     match door {
-        // How to make a call.
-        Some(door) => words.extend([32, door]),
+        // How to make a call, and the functions for the time.
+        Some([door, quick]) => words.extend([32, door, 33, quick]),
         None => words.extend(vdso::start().into_iter().flat_map(|quick| [33, quick])),
     }
     for (key, value) in [
