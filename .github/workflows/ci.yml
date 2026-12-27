@@ -160,6 +160,7 @@ jobs:
           arch: x86_64
           target: google_apis
           disk-size: 6G
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -dns-server 8.8.8.8,1.1.1.1
           script: bash tests/android/run.sh target/android/silobox-v*.apk
 
   # The one that the rules of `main` ask for: all the others of Linux.

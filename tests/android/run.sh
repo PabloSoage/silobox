@@ -3,6 +3,11 @@
 # run.sh APK [SCRIPT]. It needs adb and only one device, or the one of ANDROID_SERIAL.
 set -eo pipefail
 here=$(dirname "$0"); script=${2:-$here/containers.sh}
+# An emulator that has just started takes a while to have a network.
+for _ in $(seq 60); do
+    adb shell ping -c 1 -W 2 registry-1.docker.io >/dev/null 2>&1 && break
+    sleep 2
+done
 adb uninstall dev.silobox >/dev/null 2>&1 || true
 adb install "$1" | tail -1
 as() { MSYS_NO_PATHCONV=1 adb shell "run-as dev.silobox $1"; }
