@@ -17,6 +17,7 @@ mod context;
 mod control;
 mod copy;
 mod describe;
+mod distro;
 mod dockerfile;
 mod events;
 mod gzip;
@@ -59,6 +60,8 @@ Usage: silobox <command>
 Containers:
   run      Run a command in a new container
   app      Run a program of another system: a .exe on Linux, one of Linux on Windows
+  linux    Run a command of Linux in the current folder, or a shell, in a system
+           that stays
   create   Make a container without starting it, with the options of run
   ps       List running containers; -a, all; -q, only identifiers; --filter
            name=TEXT, only those whose name has it, status=running or
@@ -349,6 +352,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 None => Ok(ExitCode::SUCCESS),
             };
         }
+        "linux" => return distro::linux(rest),
         "exec" => {
             let exec = parse_exec(rest)?;
             return Home::having(&exec.container)?.0.exec(&exec);
@@ -725,6 +729,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         "help" | "--help" | "-h" => print_line(match rest.first().map(String::as_str) {
             Some("run") => RUN_USAGE,
             Some("app") => app::USAGE,
+            Some("linux") => distro::USAGE,
             Some("exec") => EXEC_USAGE,
             Some("build") => BUILD_USAGE,
             Some("compose") => COMPOSE_USAGE,

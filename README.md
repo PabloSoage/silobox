@@ -140,6 +140,9 @@ options. Some things differ from Docker:
   only a shortcut in your Startup folder. For those of Windows images it is a scheduled task, with
   `--platform windows`; it runs a copy of silobox that only administrators can change, so turn it on again after updating.
   On Linux it is a unit of systemd, of your user, and on macOS an agent of your user.
+- **`silobox linux`** runs commands of Linux in the current folder, from any terminal: `silobox linux grep -r text .`,
+  `dir | silobox linux sort`, or a shell with nothing more. It is a Debian (`--distro` for another image) that stays, so
+  what you install with `apt` is there the next time. It sees your disks, with your rights.
 - **On Linux**, `run` also takes `--cap-add`, `--cap-drop`, `--privileged`, `--read-only`, `--init`, `--device`,
   `--ulimit`, `--pids-limit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
   and it is said. As root it also works, with its files in `/var/lib/silobox`. `--gpus` has only been tried in WSL so
