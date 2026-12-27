@@ -64,9 +64,22 @@ $s run --rm --name pt1 alpine sh -c 'setsid sleep 101 & sleep 0.2'
 check nothing-lost "" "$(pgrep -f '^sleep 101$')"
 # Building.
 mkdir "$work/b"; printf 'FROM alpine\nRUN apk add --no-cache gcc musl-dev && adduser -D me\nCOPY --chown=me a.c /\nRUN gcc -O2 /a.c -o /usr/bin/a && chmod 4755 /usr/bin/a && rm /a.c\nUSER me\nCMD ["a"]\n' > "$work/b/Dockerfile"
-printf '#include <stdio.h>\n#include <unistd.h>\nint main(){printf("built %%d %%d\\n",getuid(),geteuid());}\n' > "$work/b/a.c"
+cat > "$work/b/a.c" <<'END'
+#include <stdio.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+int main() {
+    struct sockaddr_un to = {AF_UNIX, "/tmp/socket"};
+    char got[8] = "";
+    int a = socket(AF_UNIX, SOCK_DGRAM, 0), b = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (bind(a, (void *)&to, sizeof to) || sendto(b, "sent", 4, 0, (void *)&to, sizeof to) != 4 || recv(a, got, 7, 0) != 4)
+        perror("socket");
+    printf("built %d %d %s\n", getuid(), geteuid(), got);
+}
+END
 $s build -t pt-build "$work/b" >"$work/log" 2>&1 || tail -5 "$work/log"
-check built "built 1000 0" "$($s run --rm pt-build)"
+check built "built 1000 0 sent" "$($s run --rm pt-build)"
 check built-without "*No such file*" "$($s run --rm pt-build ls /a.c 2>&1)"
 # Linux seen from inside. Those that are not said are not the same as with namespaces.
 if gcc -O2 -static -pthread "$here/stopped.c" -o "$work/d/stopped" 2>/dev/null; then

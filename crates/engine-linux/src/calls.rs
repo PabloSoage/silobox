@@ -40,11 +40,18 @@ pub use silobox_common::MAP_FROM;
 const COPY_UP_TO: u64 = 16 << 20;
 
 /// Whether to tell every call on the standard error, to look for mistakes in this engine.
-pub static TRACE: LazyLock<bool> =
-    LazyLock::new(|| *FAULTS && std::env::var_os("SILOBOX_TRACE").is_none_or(|v| v != "faults"));
+pub static TRACE: LazyLock<bool> = LazyLock::new(|| {
+    let what = std::env::var_os("SILOBOX_TRACE");
+    what.is_some_and(|v| v != "faults" && v != "memory")
+});
+
+/// The same for those that do not get memory. With `memory`, it is only this.
+static MEMORY: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("SILOBOX_TRACE").is_some_and(|v| v == "memory"));
 
 /// The same for what programs do wrong. With `faults`, it is only this.
-pub static FAULTS: LazyLock<bool> = LazyLock::new(|| std::env::var_os("SILOBOX_TRACE").is_some());
+pub static FAULTS: LazyLock<bool> =
+    LazyLock::new(|| *TRACE || std::env::var_os("SILOBOX_TRACE").is_some_and(|v| v == "faults"));
 
 /// Serves the system call in the registers of `block`.
 pub unsafe extern "C" fn serve(block: *mut Block) {
@@ -114,7 +121,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             return;
         }
         let answer = answer(block, number, a);
-        if *TRACE {
+        if *TRACE || *MEMORY && matches!(answer, Err(Errno::NOMEM)) {
             {
                 let (s, n) = clock_time(1).unwrap_or_default();
                 // Those that take a path say which one.
