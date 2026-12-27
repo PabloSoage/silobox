@@ -62,6 +62,7 @@ mod low;
 #[cfg_attr(target_os = "macos", path = "mac/memory.rs")]
 mod memory;
 mod more;
+mod mounts;
 #[cfg(windows)]
 #[path = "windows/narrow.rs"]
 mod narrow;
@@ -119,8 +120,8 @@ pub use guard::{
     share_volumes, signal, stop, usage,
 };
 pub use silobox_common::{
-    Change, Extra, Folder, Image, ImageKind, Layer, ProcessInfo, Program, Streams, Tag, Usage,
-    discard, is_settled, limit, pack, private_folder, rights, settle, unpack,
+    Change, Extra, Folder, Image, ImageKind, Layer, MOUNTS, ProcessInfo, Program, Streams, Tag,
+    Usage, discard, is_settled, limit, pack, private_folder, rights, settle, unpack,
 };
 
 pub use worker::worker;

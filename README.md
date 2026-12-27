@@ -75,8 +75,8 @@ them, nor images for x86-64.
   is young: simple ones work, and most of those of the shops ask for something that it does not have yet. Windows are shown
   in the screen of the computer on Linux, and in one of silobox where programs of Linux do not know the screen, or with `--screen`:
   then the program does not see the other windows, nor what is written in them. There is no sound there yet. Programs
-  of macOS for Intel, without windows, are run on Linux by [Darling](https://www.darlinghq.org), as `silobox app ./jq-macos-amd64 . a.json`: each
-  takes about 1.3 s to start.
+  of macOS for Intel, without windows, are run on Linux and Windows by [Darling](https://www.darlinghq.org), as `silobox app ./jq-macos-amd64 . a.json`: each
+  takes about 1 s to start.
 - **`ui`**: everything at a glance in the terminal, in the manner of [lazydocker](https://github.com/jesseduffield/lazydocker):
   projects, containers, images, volumes and networks, with logs, graphs of CPU and memory, programs and settings, and
   keys or the mouse to stop, start, open a shell, delete or free space. `watch` prints the same as JSON, a line each second.
@@ -151,7 +151,9 @@ options. Some things differ from Docker:
 - **`silobox linux`** runs commands of Linux in the current folder, from any terminal: `silobox linux grep -r text .`,
   `dir | silobox linux sort`, or a shell with nothing more. It is a Debian (`--distro` for another image) that stays, so
   what you install with `apt` is there the next time. It sees your disks, with your rights.
-- **On Linux**, `run` also takes `--cap-add`, `--cap-drop`, `--privileged`, `--read-only`, `--init`, `--device`,
+- `--cap-add SYS_ADMIN` lets the programs of a Linux image mount `tmpfs`, `proc`, `overlay` and other folders of the
+  container, and make spaces of names, which on Windows and macOS are only seen inside it.
+- **On Linux**, `run` also takes the other `--cap-add`, `--cap-drop`, `--privileged`, `--read-only`, `--init`, `--device`,
   `--ulimit`, `--pids-limit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
   and it is said. As root it also works, with its files in `/var/lib/silobox`. `--gpus` has only been tried in WSL so
   far, with NVIDIA.

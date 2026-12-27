@@ -400,6 +400,10 @@ impl Kernel {
             let Some(id) = self.tree.wanted.take() else {
                 return Err(Errno::IO);
             };
+            if self.tree.below.contains_key(&id) {
+                self.tree.lay_over(id)?;
+                continue;
+            }
             self.refresh(id);
             self.tree.fresh.push(id);
         }
@@ -509,14 +513,24 @@ impl Kernel {
                 let _ = self.tree.add_live(new, name, node);
             }
             let spaces = self.tree.add_live(new, "ns", directory(Live::Thread));
-            for (i, name) in ["ipc", "uts", "pid", "user", "cgroup", "mnt", "net", "time"]
-                .iter()
-                .enumerate()
-            {
+            const SPACES: [&str; 8] = ["ipc", "uts", "pid", "user", "cgroup", "mnt", "net", "time"];
+            if self.tree.spaces.is_empty() {
+                for _ in SPACES {
+                    let id = self
+                        .tree
+                        .add_unnamed(Node::new(Kind::File(Vec::new().into()), 0o444));
+                    self.tree.hold(id);
+                    self.tree.spaces.push(id);
+                }
+            }
+            for (i, name) in SPACES.iter().enumerate() {
                 // They have the number that Linux gives to the first ones, or one near.
                 let target = format!("{name}:[{}]", 4_026_531_835 + i);
+                let to = self.tree.spaces[i];
                 if let Ok(spaces) = spaces {
-                    let _ = self.tree.add_live(spaces, name, link(target, None));
+                    let _ = self
+                        .tree
+                        .add_live(spaces, name, link(target, Some(Live::To(to))));
                 }
             }
             let net = link("../net".into(), None);
@@ -786,6 +800,9 @@ impl Kernel {
                     let how = if writes { "rw" } else { "ro" };
                     let _ = writeln!(out, "windows {at} ntfs3 {how},relatime 0 0");
                 }
+                for m in &self.tree.mounted {
+                    let _ = writeln!(out, "{} {} {} rw,relatime 0 0", m.what, m.at, m.kind);
+                }
                 Ok(())
             }
             Topic::MountInfo => {
@@ -803,6 +820,14 @@ impl Kernel {
                     let _ = writeln!(
                         out,
                         "{number} 100 0:{number} / {at} {how},relatime - ntfs3 windows {how}"
+                    );
+                }
+                for (i, m) in self.tree.mounted.iter().enumerate() {
+                    let number = 300 + i;
+                    let (what, at, kind) = (&m.what, &m.at, &m.kind);
+                    let _ = writeln!(
+                        out,
+                        "{number} 100 0:{number} / {at} rw,relatime - {kind} {what} rw"
                     );
                 }
                 Ok(())
@@ -1005,6 +1030,11 @@ const MOUNTS: &[(&str, &str, &str)] = &[
         "ro,nosuid,nodev,noexec,relatime",
     ),
 ];
+
+/// Whether something seems to be mounted at a path.
+pub fn is_mounted(at: &str) -> bool {
+    MOUNTS.iter().any(|m| m.1 == at)
+}
 
 /// The number of a pipe or of a socket, which no other has at the same time.
 pub fn number(of: Key) -> usize {

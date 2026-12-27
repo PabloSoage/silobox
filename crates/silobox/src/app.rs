@@ -24,8 +24,8 @@ Usage: silobox app [OPTION...] FILE [ARGUMENT...]
 Those of Windows (.exe, .msi, .bat) run with Wine, on Linux and Android. The first time it is
 put in an image. Those of Linux run in Debian, or in the image that you say. Applications of
 Android (.apk) run with Android Translation Layer, which has only a part of what Android has:
-some work, and many do not yet. Those of macOS without windows run on Linux with Darling, if they
-are for Intel. All have to be for the processor of this computer; also those of 32 bits,
+some work, and many do not yet. Those of macOS without windows run with Darling, on Linux and
+Windows, if they are for Intel. All have to be for the processor of this computer; also those of 32 bits,
 but for Windows on ARM.
 
 What programs install and their settings stay in the volumes app-windows, app-linux, app-macos
@@ -75,7 +75,13 @@ RUN echo '27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd  /tmp
 /// Where its programs see the files of the container.
 const FROM_MAC: &str = "/Volumes/SystemRoot";
 /// Starts it before, as then it complains of limits that nobody can change here.
-const START_MAC: &str = "darling shell true 2>/dev/null; exec darling shell \"$@\"";
+/// The first one starts all the rest, and only looks once each second whether it is there.
+const START_MAC: &str = "s=/root/.darling/var/run/shellspawn.sock
+rm -f $s
+darling shell true >/dev/null 2>&1 &
+while [ ! -S $s ] && kill -0 $! 2>/dev/null; do sleep 0.01; done
+sleep 0.01
+exec darling shell \"$@\"";
 
 /// The system and the processor that a program is for. The number is the one that its files have for
 /// the processor, or 0 if any is right.
@@ -212,8 +218,8 @@ fn fits(kind: Kind) -> Result<(), String> {
             (machine, &[183])
         }
         Kind::Linux(machine) | Kind::Android(machine) => (machine, &[62]),
-        Kind::Mac(_) if cfg!(not(target_os = "linux")) => {
-            return Err("programs of macOS can only be run on Linux for now".into());
+        Kind::Mac(_) if cfg!(not(any(target_os = "linux", windows))) => {
+            return Err("programs of macOS can only be run on Linux and Windows for now".into());
         }
         Kind::Mac(_) if cfg!(not(target_arch = "x86_64")) => {
             return Err("programs of macOS can only be run on x86-64 for now".into());

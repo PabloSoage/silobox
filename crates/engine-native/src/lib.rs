@@ -36,8 +36,8 @@ pub use guard::{
 };
 pub use plain::{build_in, built, is_on as is_plain, make_whole, shares_files, whole};
 pub use silobox_common::{
-    Change, Extra, Folder, Image, ImageKind, Layer, ProcessInfo, Program, Streams, Tag, Usage,
-    close, copy, discard, is_settled, limit, pack, private_folder, rights, settle, unpack,
+    Change, Extra, Folder, Image, ImageKind, Layer, MOUNTS, ProcessInfo, Program, Streams, Tag,
+    Usage, close, copy, discard, is_settled, limit, pack, private_folder, rights, settle, unpack,
 };
 
 /// First argument of the processes that start programs. Who uses this engine has to call

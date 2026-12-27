@@ -558,9 +558,19 @@ impl Call<'_> {
                 }
                 _ => Err(Errno::INVAL),
             },
-            // mount, umount2, pivot_root, unshare, setns, ptrace, reboot, sethostname,
+            // pivot_root, unshare, setns, ptrace, reboot, sethostname,
             // setdomainname, swapon, swapoff, clock_settime, settimeofday, bpf
-            165 | 166 | 155 | 272 | 308 | 101 | 169 | 170 | 171 | 167 | 168 | 227 | 164 | 321 => {
+            165 => self.mount(a),
+            166 => self.unmount(a),
+            // sethostname
+            170 if self.may_mount().is_ok() => {
+                let name = self.memory.read(a[0], a[1].min(64));
+                name.map(|name| {
+                    self.net.name = String::from_utf8_lossy(name).into_owned();
+                    0
+                })
+            }
+            155 | 272 | 308 | 101 | 169 | 170 | 171 | 167 | 168 | 227 | 164 | 321 => {
                 Err(Errno::PERM)
             }
             // syslog, vhangup, adjtimex, acct, iopl, ioperm, create_module and its family,

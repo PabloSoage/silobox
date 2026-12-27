@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::data::Data;
 use crate::errno::Errno;
 use crate::folders::{Answers, Ask, Folders, Host};
+use crate::mounts::Mounted;
 use crate::notify::{self, Watches};
 use crate::pipe::{Common, Pipe, common};
 use crate::proc::Live;
@@ -158,6 +159,13 @@ pub struct Tree {
     pub answers: Answers,
     /// Who watches what.
     pub watches: Watches,
+    /// What programs have mounted, and whether root may do it.
+    pub mounted: Vec<Mounted>,
+    pub may_mount: bool,
+    /// The directories whose entries also have to be in another, once somebody looks at it.
+    pub below: BTreeMap<Id, Vec<Id>>,
+    /// What the names in `/proc/PID/ns` lead to, which is the same for all of them.
+    pub spaces: Vec<Id>,
 }
 
 impl Default for Tree {
@@ -181,6 +189,10 @@ impl Default for Tree {
             watches: Watches::default(),
             terminals: Vec::new(),
             pts: None,
+            mounted: Vec::new(),
+            may_mount: false,
+            below: BTreeMap::new(),
+            spaces: Vec::new(),
         }
     }
 }
@@ -590,7 +602,7 @@ impl Tree {
             });
         }
         self.allow(directory, RUN)?;
-        let found = entries.get(name).copied();
+        let found = entries.get(name).map(|&id| self.seen(id));
         found.ok_or_else(|| check_name(name).err().unwrap_or(Errno::NOENT))
     }
 
@@ -846,10 +858,15 @@ impl Tree {
         let mut names = Vec::new();
         while id != ROOT && id != top {
             let parent = self.parent(id);
+            let id_there = self.hidden_by(id).filter(|_| {
+                let own = self.entries(parent);
+                !own.is_ok_and(|all| all.values().any(|child| *child == id))
+            });
+            let id_there = id_there.unwrap_or(id);
             let name = self
                 .entries(parent)
                 .ok()
-                .and_then(|all| all.iter().find(|(_, child)| **child == id));
+                .and_then(|all| all.iter().find(|(_, child)| **child == id_there));
             let Some((name, _)) = name else { break };
             names.push(name.as_str());
             id = parent;

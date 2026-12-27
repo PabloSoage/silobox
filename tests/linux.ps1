@@ -327,6 +327,11 @@ print(seen > 25, good)
     Test 'first stack and clocks' '^stack 1 1 child 1 1 clock 0: 0 clock 1: 0 clock 7: 0 clock 2: 0 clock 3: 0$' ($text -join ' ')
     $text = sb run --rm -v "$PSScriptRoot\newer.c:/newer.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -pthread -o /newer /newer.c && /newer'
     Test 'newer calls' "^$([regex]::Escape((Get-Content "$PSScriptRoot\newer.txt") -join ' '))$" ($text -join ' ')
+    # What it can mount if it is let, and nothing if it is not.
+    $text = sb run --rm --cap-add SYS_ADMIN -v "$PSScriptRoot\spaces.c:/spaces.c:ro" alpine sh -c 'apk add -q gcc musl-dev linux-headers && gcc -o /spaces /spaces.c && /spaces'
+    Test 'spaces' '^spaces: 0 wrong$' ($text -join ' ')
+    $text = sb run --rm -v "$PSScriptRoot\spaces.c:/spaces.c:ro" alpine sh -c 'apk add -q gcc musl-dev linux-headers && gcc -o /spaces /spaces.c && /spaces no'
+    Test 'no spaces' '^refused: 0 wrong$' ($text -join ' ')
     $text = sb run --rm -v "$PSScriptRoot\stopped.c:/s.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -pthread -o /s /s.c && /s'
     Test 'signals at new pages' '^19200 pages, many signals$' $text
     $text = sb run --rm -v "$PSScriptRoot\zeros.c:/z.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -pthread -o /z /z.c && /z'
@@ -459,6 +464,12 @@ print(seen > 25, good)
     [IO.File]::WriteAllText("$folder\tool\count", "#!/bin/sh`nwc -c < `"`$1`"; exit 4`n")
     [IO.File]::WriteAllText("$folder\five.txt", '12345')
     Test 'app' '(^| )5 4$' "$(sb app "$folder\tool\count" "$folder\five.txt") $LASTEXITCODE"
+    # One of macOS, as its authors publish it.
+    $jq = "$folder\tool\jq"
+    curl.exe -sSfL -o $jq https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-macos-amd64
+    if ((Get-FileHash $jq).Hash -ne 'e80dbe0d2a2597e3c11c404f03337b981d74b4a8504b70586c354b7697a7c27f') { throw 'jq is not the one that was expected' }
+    [IO.File]::WriteAllText("$folder\a.json", '{"a": [1, 2]}')
+    Test 'app of macOS' '(^| )3 0$' "$(sb app $jq '.a | add' "$folder\a.json") $LASTEXITCODE"
     Set-Content "$folder\compose.yaml" @(
         'name: silobox-test'
         'services:'

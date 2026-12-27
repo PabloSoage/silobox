@@ -141,13 +141,15 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
                     let process = k.processes.get(&processes::current())?;
                     process.memory.text(path).ok()
                 });
-                eprintln!(
-                    "{}.{:06} {} [{number}] {a:x?} = {answer:x?} {}",
+                let line = format!(
+                    "{}.{:06} {} [{number}] {a:x?} = {answer:x?} {}\n",
                     s % 1000,
                     n / 1000,
                     processes::current(),
                     path.unwrap_or_default()
                 );
+                // At once, for those of several processes not to be mixed.
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
             }
         }
         if block.is_set() {
@@ -1251,7 +1253,10 @@ impl Call<'_> {
         let end = crate::memory::pages(size)?
             .checked_add(address)
             .ok_or(Errno::NOMEM)?;
-        if flags & (FIXED | NO_REPLACE) != 0 {
+        // Who names an address so high counts on having it, as Darling with the page that macOS gives
+        // to all its programs. The others are content with any.
+        const HIGH: u64 = 0x7000_0000_0000;
+        if flags & (FIXED | NO_REPLACE) != 0 || address >= HIGH {
             self.memory.reach(&(address..end));
         }
         let at = if flags & NO_REPLACE != 0 {

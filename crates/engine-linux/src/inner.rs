@@ -67,6 +67,7 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         k.net.alone = program.alone;
         k.net.no_host = program.extra.no_host;
         k.net.address = program.address;
+        k.tree.may_mount = program.extra.rights() & silobox_common::MOUNTS != 0;
         shared::taps().own = Some(k.net.own());
         k.graphics = program.graphics;
         k.cards.clone_from(&program.cards);

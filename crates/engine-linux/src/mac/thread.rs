@@ -616,7 +616,7 @@ fn set_other_stack() {
 }
 
 /// Runs a program from the given registers, until it ends.
-pub fn run(mut registers: Registers, pointer: u64) -> Result<(), String> {
+pub fn run(mut registers: Registers, [pointer, _]: [u64; 2]) -> Result<(), String> {
     // SAFETY: only asks where the stack of this thread is.
     let host = unsafe {
         let me = libc::pthread_self();

@@ -205,6 +205,7 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
     };
     files.current = directory;
     let process = Process {
+        first: 0,
         memory: Memory::new(low, k.graphics),
         files,
         signals: Signals::default(),

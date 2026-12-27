@@ -53,6 +53,8 @@ const RIGHTS: [&str; 41] = [
 /// `FSETID`, `KILL`, `SETGID`, `SETUID`, `SETPCAP`, `NET_BIND_SERVICE`, `NET_RAW`, `SYS_CHROOT`,
 /// `MKNOD`, `AUDIT_WRITE` and `SETFCAP`.
 const USUAL: u64 = 0xa804_25fb;
+/// `SYS_ADMIN`, that among other things may mount.
+pub const MOUNTS: u64 = 1 << 21;
 const ALL: u64 = (1 << RIGHTS.len()) - 1;
 
 /// The names of the limits of a process, by their number.

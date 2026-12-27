@@ -83,7 +83,7 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
                 arguments,
                 environment,
             } => match processes::exec(&path, &arguments, &environment) {
-                Ok(registers) => thread::run(registers, 0)?,
+                Ok(registers) => thread::run(registers, [0; 2])?,
                 Err(error) => {
                     let (code, why) = match error {
                         Errno::NOENT => (127, "not found".to_owned()),
@@ -104,7 +104,7 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
             },
             Job::Go {
                 registers,
-                pointer,
+                pointers,
                 traps,
                 memory,
                 number: place,
@@ -134,7 +134,7 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
                     });
                 }
                 rewrite::set_traps(&traps);
-                thread::run((*registers).clone(), pointer)?;
+                thread::run((*registers).clone(), pointers)?;
             }
         }
         processes::wait_for_threads();

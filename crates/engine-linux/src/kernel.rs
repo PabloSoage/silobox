@@ -110,7 +110,7 @@ pub enum Job {
         /// Where from.
         registers: Box<Registers>,
         /// Address of what belongs to the thread.
-        pointer: u64,
+        pointers: [u64; 2],
         /// Where each `int3` leads.
         traps: Vec<(u64, u64)>,
         /// The memory, if it is not there yet.
@@ -175,6 +175,8 @@ pub struct Process {
     pub slot: usize,
     /// Its threads.
     pub threads: BTreeMap<u32, Thread>,
+    /// The process that it sees as number 1, if it is not that of the container. If not, 0.
+    pub first: u32,
     /// The time of the processor that it has used.
     pub usage: Usage,
     /// Its clocks.

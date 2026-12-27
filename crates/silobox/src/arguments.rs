@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Duration;
 
-use silobox_engine_linux::{Extra, limit, rights};
+use silobox_engine_linux::{Extra, MOUNTS, limit, rights};
 use silobox_engine_windows::Folder;
 
 use crate::ports::parse_ports;
@@ -317,7 +317,10 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
             | "--device" | "--dns" | "--memory-swap" | "--pids-limit" | "--cpuset-cpus"
             | "--sysctl" | "--group-add") => {
                 let (name, value) = (name[2..].to_owned(), reader.value()?.to_owned());
-                if cfg!(any(target_os = "linux", target_os = "android")) {
+                // To mount is the only right that the other engines tell apart.
+                let is_known =
+                    name.starts_with("cap-") && rights(&value).is_some_and(|r| r & MOUNTS != 0);
+                if cfg!(any(target_os = "linux", target_os = "android")) || is_known {
                     add_extra(&mut settings.extra, &name, &value)?;
                 } else {
                     reader.leave_out();

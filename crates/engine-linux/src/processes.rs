@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::errno::Errno;
@@ -40,7 +40,8 @@ struct Lent {
     parent: u32,
     thread: u32,
     state: State,
-    pointer: u64,
+    /// That of the thread, and the one that it has in `gs`.
+    pointers: [u64; 2],
 }
 
 thread_local! {
@@ -187,9 +188,33 @@ fn processors_of(number: u32, size: u64, at: u64) -> Answer {
     Ok(mask.len() as u64)
 }
 
+/// The process that this one sees as the first, if it is not that of the container. The others keep
+/// their numbers, that are of nobody else anyway.
+static FIRST: AtomicU32 = AtomicU32::new(0);
+
+/// A number as this process sees it.
+fn seen(number: u32) -> u64 {
+    match number == FIRST.load(Ordering::Relaxed) {
+        true if number != 0 => 1,
+        _ => number.into(),
+    }
+}
+
+/// The spaces of names that a program can ask for if it may mount: `NEWNS`, `NEWCGROUP`, `NEWUTS` and
+/// `NEWIPC`. They are all the same one: nobody else is in the container.
+const SPACES: u64 = 0x0e02_0000;
+const NEW_NUMBERS: u64 = 0x2000_0000;
+
+/// Whether this process may ask for them.
+fn may_have_spaces(k: &mut Kernel) -> bool {
+    k.tree.may_mount && me(k, |p| p.user.effective.0 == 0)
+}
+
 /// Says which process this one runs from now on.
 pub fn set_current(process: u32) {
     filters::forget();
+    let first = kernel(|k| k.processes.get(&process).map_or(0, |p| p.first));
+    FIRST.store(first, Ordering::Relaxed);
     CURRENT.set(process);
     THREAD.set(process);
     EVENT.set(SLOT.load(Ordering::Relaxed));
@@ -347,34 +372,31 @@ fn copy_between(writes: bool, a: [u64; 6]) -> Answer {
                     }
                     continue;
                 }
-                // Never over the end of a page, to know how far it can go.
-                let page = 4096 - at % 4096;
-                let size = wanted.min(left).min(page);
-                // Only what the program has there: nothing of ours.
-                let other = k.processes.get(&number);
-                if !other.is_some_and(|p| p.memory.allows(at, size, writes)) {
-                    fails = true;
-                    break 'all;
-                }
-                let mut bytes = vec![0; size as usize];
-                let copied: Result<(), Errno> = me(k, |p| {
-                    if writes {
-                        bytes = p.memory.read(to, size)?.to_vec();
+                // A lot at once if all of it is right. If not, never over the end of a page, to know
+                // how far it can go.
+                const MOST: u64 = 1 << 20;
+                let mut copy = |size: u64| -> Result<u64, Errno> {
+                    // Only what the program has there: nothing of ours.
+                    let other = k.processes.get(&number);
+                    if !other.is_some_and(|p| p.memory.allows(at, size, writes)) {
+                        return Err(Errno::FAULT);
                     }
-                    if writes {
-                        process.write(at, &bytes)?;
-                    } else {
+                    me(k, |p| {
+                        if writes {
+                            return process.write(at, p.memory.read(to, size)?);
+                        }
+                        let mut bytes = vec![0; size as usize];
                         process.read(at, &mut bytes)?;
-                    }
-                    if !writes {
-                        p.memory.put(to, &bytes)?;
-                    }
-                    Ok(())
-                });
-                if copied.is_err() {
+                        p.memory.put(to, &bytes)
+                    })?;
+                    Ok(size)
+                };
+                let size = wanted.min(left).min(MOST);
+                let page = size.min(4096 - at % 4096);
+                let Ok(size) = copy(size).or_else(|_| copy(page)) else {
                     fails = true;
                     break 'all;
-                }
+                };
                 done += size;
                 (to, wanted, at, left) = (to + size, wanted - size, at + size, left - size);
             }
@@ -458,7 +480,12 @@ pub fn fork(block: &mut Block, number: u64, mut a: [u64; 6]) -> Answer {
         return Err(Errno::INVAL);
     }
     // To see another container inside this one is not for a container.
-    if flags & NEW_SPACES != 0 {
+    let is_first = flags & NEW_NUMBERS != 0;
+    if flags & NEW_SPACES != 0
+        && (flags & NEW_SPACES & !(SPACES | NEW_NUMBERS) != 0
+            || is_first && flags & (VFORK | SHARE_MEMORY | SHARE_THREAD) != 0
+            || !kernel(may_have_spaces))
+    {
         return Err(Errno::PERM);
     }
     if flags & SHARE_THREAD != 0 {
@@ -490,6 +517,7 @@ pub fn fork(block: &mut Block, number: u64, mut a: [u64; 6]) -> Answer {
     } else {
         block.pointer()
     };
+    let pointers = [pointer, crate::thread::other_pointer()];
     let child = kernel(|k| {
         let child = k.number();
         let new = me(k, |p| Process {
@@ -521,6 +549,7 @@ pub fn fork(block: &mut Block, number: u64, mut a: [u64; 6]) -> Answer {
                     ..Thread::default()
                 },
             )]),
+            first: if is_first { child } else { p.first },
             usage: Usage::default(),
             timers: Timers::default(),
             ended: None,
@@ -545,7 +574,7 @@ pub fn fork(block: &mut Block, number: u64, mut a: [u64; 6]) -> Answer {
     kernel(|k| {
         let job = Job::Go {
             registers: Box::new(registers.clone()),
-            pointer,
+            pointers,
             traps: rewrite::traps(),
             memory: made.snapshot,
             number,
@@ -656,6 +685,7 @@ fn lend(
                 session: p.session,
                 slot: p.slot,
                 threads: BTreeMap::from([(child, new)]),
+                first: p.first,
                 usage: Usage::default(),
                 timers: Timers::default(),
                 ended: None,
@@ -683,7 +713,7 @@ fn lend(
             parent,
             thread,
             state,
-            pointer: block.pointer(),
+            pointers: [block.pointer(), crate::thread::other_pointer()],
         });
     });
     CURRENT.set(child);
@@ -784,7 +814,8 @@ fn go_back(block: &mut Block) {
     };
     CURRENT.set(lent.parent);
     THREAD.set(lent.thread);
-    block.set_pointer(lent.pointer);
+    block.set_pointer(lent.pointers[0]);
+    crate::thread::set_other_pointer(lent.pointers[1]);
     block.restore(&lent.state);
     kernel(|k| set_waits(k, Vec::new()));
     LOOK.set(true);
@@ -826,6 +857,7 @@ fn add_thread(block: &mut Block, flags: u64, a: [u64; 6]) -> Answer {
     } else {
         block.pointer()
     };
+    let pointers = [pointer, crate::thread::other_pointer()];
     let process = current();
     // The drivers of cards use more. It only takes what is used.
     let stack = if kernel(|k| k.vulkan.is_empty()) {
@@ -839,7 +871,7 @@ fn add_thread(block: &mut Block, flags: u64, a: [u64; 6]) -> Answer {
             CURRENT.set(process);
             THREAD.set(number);
             EVENT.set(event);
-            let _ = thread::run(registers, pointer);
+            let _ = thread::run(registers, pointers);
             body::close();
         });
     if started.is_err() {
@@ -1967,7 +1999,15 @@ fn processor_clock(k: &mut Kernel, clock: i32) -> Option<Result<Duration, Errno>
 }
 
 /// Serves the calls of this file, or says that it is another one.
-pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
+pub fn serve(number: u64, mut a: [u64; 6]) -> Option<Answer> {
+    let first = FIRST.load(Ordering::Relaxed);
+    if first != 0 && matches!(number, 62 | 109 | 129 | 200 | 234 | 297 | 310 | 311 | 434) {
+        // Who is the first for it is another for the rest.
+        let count = if matches!(number, 234 | 297) { 2 } else { 1 };
+        for one in a[..count].iter_mut().filter(|n| **n as u32 == 1) {
+            *one = first.into();
+        }
+    }
     let answer = match number {
         // The ones about how to share the processor, for one that is not there. The number may be
         // of a thread.
@@ -2059,7 +2099,7 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
                 Some(me(k, |p| p.memory.put(a[1], &time)).map(|()| 0))
             });
         }
-        39 => Ok(u64::from(current())),
+        39 => Ok(seen(current())),
         // getrusage, times
         98 => kernel(|k| {
             me(k, |p| {
@@ -2085,13 +2125,19 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
             }
             Ok(seconds.cast_unsigned() * 100 + u64::from(nanoseconds) / 10_000_000)
         }),
-        186 => Ok(u64::from(THREAD.get())),
+        186 => Ok(seen(THREAD.get())),
         // set_tid_address
         218 => {
             kernel(|k| me(k, |p| split(p).0.clear = a[0]));
-            Ok(u64::from(THREAD.get()))
+            Ok(seen(THREAD.get()))
         }
-        110 => kernel(|k| me(k, |p| Ok(u64::from(p.parent)))),
+        110 => kernel(|k| {
+            me(k, |p| match p.first == current() && p.first != 0 {
+                // It does not see who made it.
+                true => Ok(0),
+                false => Ok(seen(p.parent)),
+            })
+        }),
         61 => wait_child(a[0] as i32, a[1], a[2], a[3]),
         247 => wait_id(a),
         434 => {
@@ -2124,6 +2170,11 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
             .is_ok_and(|n| (n >> 32) as i32 > 0 && !has_thread(n >> 32)) =>
         {
             Err(Errno::SRCH)
+        }
+        // unshare, setns
+        272 if a[0] & !SPACES == 0 && a[0] & SPACES != 0 && kernel(may_have_spaces) => Ok(0),
+        308 if a[1] & !SPACES == 0 && kernel(may_have_spaces) => {
+            kernel(|k| me(k, |p| p.files.what(a[0]).map(|_| 0)))
         }
         // unshare, of what a process with one thread does not share, or the counters
         272 if a[0] & !0x7e07_1f80 != 0 => Err(Errno::INVAL),

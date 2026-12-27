@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 pub use account::{Account, Pair, account};
 pub use below::{Below, below, direct, remove};
-pub use extra::{Extra, limit, rights};
+pub use extra::{Extra, MOUNTS, limit, rights};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use file::{MAP_FROM, list, read_list};
 #[cfg(any(target_os = "linux", target_os = "android"))]

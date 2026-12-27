@@ -1235,7 +1235,7 @@ unsafe extern "C" fn leave() {
 }
 
 /// Runs a program from the given registers, until it ends.
-pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
+pub fn run(registers: Registers, [pointer, other]: [u64; 2]) -> Result<(), String> {
     let mut block = Box::new(Block {
         vectors: [0; _],
         low_vectors: [[0; 16]; 6],
@@ -1261,6 +1261,7 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
         block.segments[0] = pointer;
     }
     block.set_pointer(pointer);
+    set_other_pointer(other);
     let canary = crate::shared::kernel(|k| k.canary);
     let place = &raw mut *block;
     // SAFETY: the slots are ours, and the block outlives the program, whose code is loaded.

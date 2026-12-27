@@ -385,7 +385,7 @@ impl Tree {
         {
             self.ask(Ask::List(id, self.there(id)?))?;
         }
-        Ok(())
+        self.need_below(id)
     }
 
     /// The pages of a file that Windows has put in memory.
