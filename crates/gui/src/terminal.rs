@@ -42,7 +42,9 @@ struct Screen {
 
 impl Terminal {
     pub fn new(name: String, mut command: Command, context: &Context) -> io::Result<Self> {
-        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
+        // macOS cannot be asked for it when it is opened.
+        rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC)?;
         grantpt(&master)?;
         unlockpt(&master)?;
         let size = (24, 80);
