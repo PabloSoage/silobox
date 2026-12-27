@@ -309,11 +309,30 @@ fn ports(ports: &[(SocketAddr, u16)]) -> Vec<String> {
     all
 }
 
+/// The way from the containers to this computer. Those of before the summer of 2024, as the one of
+/// Ubuntu 24.04, do not have it, but do the same with the address of the gateway, which is the same.
+const TO_COMPUTER: &str = "--map-host-loopback";
+
 fn start_pasta(
     network: &str,
     address: Ipv4Addr,
     program: &Program,
     folder: &Path,
+) -> Result<OwnedFd, String> {
+    match start_this_pasta(network, address, program, folder, true) {
+        Err(why) if why.contains(TO_COMPUTER) => {
+            start_this_pasta(network, address, program, folder, false)
+        }
+        done => done,
+    }
+}
+
+fn start_this_pasta(
+    network: &str,
+    address: Ipv4Addr,
+    program: &Program,
+    folder: &Path,
+    is_new: bool,
 ) -> Result<OwnedFd, String> {
     let note = folder.join("pasta.pid");
     let _ = fs::remove_file(&note);
@@ -323,7 +342,6 @@ fn start_pasta(
         .args(["--quiet", "--ipv4-only", "--ns-ifname", "eth0"])
         .args(["--address", &address.to_string(), "--netmask", "24"])
         .args(["--gateway", &HOST.to_string()])
-        .args(["--map-host-loopback", &HOST.to_string()])
         .args(["--dns-forward", &NAMES.to_string()])
         // Nothing of the container is seen in the ports of this computer unless it is asked for.
         .args(["-T", "none", "-U", "none"])
@@ -331,6 +349,9 @@ fn start_pasta(
         .arg(if is_root { Path::new(LENT_NOTE) } else { &note })
         .stdin(Stdio::null())
         .current_dir("/");
+    if is_new {
+        pasta.args([TO_COMPUTER, &HOST.to_string()]);
+    }
     if is_root {
         lend_network(&mut pasta, network, folder)?;
     } else {
