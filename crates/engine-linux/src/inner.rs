@@ -50,9 +50,16 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
     thread::prepare()?;
     let low = memory::reserve()?;
     shared::start(&start.handles)?;
+    let mut canary = [0; 8];
+    // The first one is zero, as in Linux: texts that are too long stop there.
+    if !crate::facts::random(&mut canary[1..]) {
+        return Err("there are no random numbers".into());
+    }
+    let canary = u64::from_le_bytes(canary);
     kernel(|k| {
         k.slots.resize_with(SLOTS, Slot::default);
         k.thread_slots = thread::slot_numbers();
+        k.canary = canary;
         k.events = (SLOTS..EVENTS).collect();
         k.net.alone = program.alone;
         k.net.address = program.address;

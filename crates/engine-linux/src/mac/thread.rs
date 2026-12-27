@@ -272,9 +272,9 @@ pub fn take_slots() -> Result<(), String> {
 }
 
 /// The keys, which are in the code of the programs.
-pub fn slot_numbers() -> [u64; 5] {
+pub fn slot_numbers() -> [u64; 7] {
     let (block, pointer) = keys();
-    [block, pointer, 0, 0, 0]
+    [block, pointer, 0, 0, 0, 0, 0]
 }
 
 /// There is only one of those.

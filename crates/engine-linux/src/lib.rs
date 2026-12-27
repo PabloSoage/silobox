@@ -101,6 +101,9 @@ mod timers;
 mod tree;
 mod usage;
 mod users;
+#[cfg_attr(windows, path = "windows/vdso.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/vdso.rs")]
+mod vdso;
 #[cfg_attr(windows, path = "windows/vulkan.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/vulkan.rs")]
 mod vulkan;

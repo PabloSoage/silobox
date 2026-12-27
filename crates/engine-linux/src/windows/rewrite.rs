@@ -4,7 +4,7 @@
 //! to a detour near the code, which ends by jumping back. Where not even that is possible the
 //! `syscall` becomes an `int3`, a hundred times slower, that also leads to a detour.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -25,7 +25,7 @@ const AROUND: usize = 4;
 /// How many to look at before a call that is in no function that is known.
 const LOOK: usize = 12;
 /// To be changed each time that this file makes code in another way.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 18;
 /// The most a detour can take: a few instructions, larger when they move, and the way out.
 const DETOUR: usize = 160;
 
@@ -54,7 +54,23 @@ pub struct Plan {
     sites: Vec<Site>,
     /// Loads of the thread pointer, which are changed in their place.
     pointers: Vec<u64>,
+    /// The same for the number that watches over the stack.
+    canaries: Vec<u64>,
+    /// Calls and jumps to what is in a place of `gs`.
+    leaps: Vec<Leap>,
 }
+
+/// A call, or a jump, to where a place of `gs` says.
+#[derive(Clone, Copy)]
+struct Leap {
+    at: u64,
+    size: usize,
+    place: u32,
+    is_call: bool,
+}
+
+/// The most that what does the work of one takes.
+const LEAP: usize = 64;
 
 /// Finds what has to change in `code`, which is at `base`. Nothing if it can run as it is.
 ///
@@ -72,26 +88,45 @@ pub fn plan(
     // Reading a whole program is slow, and much of what is mapped to run has nothing to change.
     // `e` is in all texts, but not before these.
     let is_other = |w: &[u8]| w[0] == 0x65 && (w[1] >= 0x80 || w[1] >> 4 == 4);
+    // With an address of 32 bits.
+    let is_short = |w: &[u8]| w[0] == 0x65 && w[1] == 0x67 && (w[2] >= 0x80 || w[2] >> 4 == 4);
     let suspicious =
         |w: &[u8]| w[0] == 0x0f && matches!(w[1], 0x05 | 0xae) || w[0] == 0x64 || is_other(w);
     parts.retain_mut(|part| {
         *part = part.start.min(code.len())..part.end.min(code.len());
-        code[part.clone()].windows(2).any(suspicious)
+        let code = &code[part.clone()];
+        code.windows(2).any(suspicious) || code.windows(3).any(is_short)
     });
     if parts.is_empty() {
         return None;
     }
+    let functions = functions();
+    // Some files only tell a few, those that are not in C.
+    let length = |all: &[Range<usize>]| all.iter().map(|r| r.len()).sum::<usize>();
+    let tells_all = length(&functions) > length(&parts) / 2;
     let reader = Reader {
         code,
         base,
-        functions: functions(),
+        functions,
+        tells_all,
         targets: (0..code.len().div_ceil(64))
             .map(|_| AtomicU64::new(0))
             .collect(),
     };
-    let (calls, pointers) = reader.read_all(&parts);
+    let Found {
+        calls,
+        pointers,
+        mut canaries,
+        leaps,
+        ..
+    } = reader.read_all(&parts);
     let targets = &reader.targets;
-    if calls.is_empty() && pointers.is_empty() {
+    // What a function puts is what it finds at its end. If one of them may stay as it was, all do.
+    if canaries.iter().any(Option::is_none) {
+        canaries.clear();
+    }
+    let canaries: Vec<_> = canaries.into_iter().flatten().collect();
+    if calls.is_empty() && pointers.is_empty() && canaries.is_empty() && leaps.is_empty() {
         return None;
     }
     let is_target = |i: &Instruction| {
@@ -116,6 +151,8 @@ pub fn plan(
         base,
         sites,
         pointers,
+        canaries,
+        leaps,
     })
 }
 
@@ -132,6 +169,8 @@ struct Reader<'a> {
     base: u64,
     /// The functions that are known, in order.
     functions: Vec<Range<usize>>,
+    /// Whether those are almost all that there are.
+    tells_all: bool,
     /// Where jumps lead: a bit for each byte.
     targets: Vec<AtomicU64>,
 }
@@ -141,6 +180,9 @@ struct Reader<'a> {
 struct Found {
     calls: Calls,
     pointers: Vec<u64>,
+    /// `None` for one that cannot be changed.
+    canaries: Vec<Option<u64>>,
+    leaps: Vec<Leap>,
     /// What was read just before and after its two ends.
     start: Edge,
     end: Edge,
@@ -153,7 +195,7 @@ impl Reader<'_> {
     const BEFORE: usize = 1 << 10;
 
     /// Reads all the parts, large ones with several threads.
-    fn read_all(&self, parts: &[Range<usize>]) -> (Calls, Vec<u64>) {
+    fn read_all(&self, parts: &[Range<usize>]) -> Found {
         let pieces: Vec<_> = parts
             .iter()
             .flat_map(|part| {
@@ -189,12 +231,14 @@ impl Reader<'_> {
             // One started in the middle of an instruction, and did not notice.
             found = parts.iter().map(|part| self.read(part, part)).collect();
         }
-        let (mut calls, mut pointers) = (Vec::new(), Vec::new());
+        let mut all = Found::default();
         for mut piece in found {
-            calls.append(&mut piece.calls);
-            pointers.append(&mut piece.pointers);
+            all.calls.append(&mut piece.calls);
+            all.pointers.append(&mut piece.pointers);
+            all.canaries.append(&mut piece.canaries);
+            all.leaps.append(&mut piece.leaps);
         }
-        (calls, pointers)
+        all
     }
 
     /// Whether what is at `at` is in a function that is known.
@@ -229,7 +273,7 @@ impl Reader<'_> {
             let is_text = bytes.iter().all(|b| matches!(b, 0 | b' '..=b'~'));
             // Without changing it, it only is slower. So if the file tells its functions, that is
             // all that counts.
-            if !self.functions.is_empty()
+            if self.tells_all
                 || is_text
                 || !is_near
                 || i.memory_base() != Register::None && !is_whole
@@ -285,7 +329,7 @@ impl Reader<'_> {
             && (prefixes.iter().enumerate().any(is_twice)
                 || prefixes
                     .iter()
-                    .any(|p| matches!(p, 0x26 | 0x36 | 0x67) || *p == 0x65 && !is_other(i)))
+                    .any(|p| matches!(p, 0x26 | 0x36) || matches!(p, 0x65 | 0x67) && !is_other(i)))
         {
             return false;
         }
@@ -392,6 +436,19 @@ impl Reader<'_> {
                     }
                 } else if loads_pointer(&instruction) && self.is_sure(&instruction, &last) {
                     out.pointers.push(here);
+                } else if let Some(leap) = leap(&instruction)
+                    && self.is_sure(&instruction, &last)
+                {
+                    out.leaps.push(leap);
+                } else if instruction.segment_prefix() == Register::FS
+                    && loads_canary(&instruction)
+                    && !instruction.is_invalid()
+                    // The library of C puts the one that Linux gives. It can.
+                    && !(instruction.mnemonic() == Mnemonic::Mov
+                        && instruction.op0_kind() == OpKind::Memory)
+                {
+                    let is_good = self.is_known(at) && can_have_canary(&instruction);
+                    out.canaries.push(is_good.then_some(here));
                 }
             }
             if last.len() == LOOK {
@@ -426,6 +483,36 @@ fn loads_canary(i: &Instruction) -> bool {
     i.memory_base() == Register::None
         && i.memory_index() == Register::None
         && i.memory_displacement64() == 0x28
+}
+
+/// The call or jump that it is, if it goes where a fixed place of `gs` says. The machine for Java of
+/// Android has there what its code calls.
+fn leap(i: &Instruction) -> Option<Leap> {
+    let is_call = match i.code() {
+        Code::Call_rm64 => true,
+        Code::Jmp_rm64 => false,
+        _ => return None,
+    };
+    let is_fixed = i.memory_base() == Register::None && i.memory_index() == Register::None;
+    let is_one = i.op0_kind() == OpKind::Memory && is_fixed && is_other(i) && i.len() >= 8;
+    // The libraries of Windows have what is of Windows there.
+    (is_one && !has_libraries(i.ip())).then(|| Leap {
+        at: i.ip(),
+        size: i.len(),
+        place: i.memory_displacement32(),
+        is_call,
+    })
+}
+
+/// Whether that is a load or a comparison, of the size that all of them have.
+fn can_have_canary(i: &Instruction) -> bool {
+    i.len() == 9
+        && i.op0_register().is_gpr64()
+        && i.op1_kind() == OpKind::Memory
+        && matches!(
+            i.mnemonic(),
+            Mnemonic::Mov | Mnemonic::Sub | Mnemonic::Cmp | Mnemonic::Xor
+        )
 }
 
 /// Whether it uses what is in `gs`, that programs of Linux leave alone. Those with code of
@@ -533,7 +620,7 @@ fn direct(i: &Instruction) -> Option<Vec<u8>> {
 /// put it right, but Windows writes some kilobytes on the stack for it, and programs in Go have
 /// stacks with less than that.
 fn uses_thread(i: &Instruction) -> bool {
-    let is_wide = |r: Register| r == Register::None || r.is_gpr64();
+    let is_wide = |r: Register| r == Register::None || r.is_gpr64() || r.is_gpr32();
     if moves_pointer(i) {
         return true;
     }
@@ -555,7 +642,7 @@ fn without_segment(i: &Instruction, address: u64) -> Option<Vec<u8>> {
         .iter()
         .map(|r| r.register().full_register())
         .collect();
-    let free = [
+    let mut free = [
         Register::RAX,
         Register::RCX,
         Register::RDX,
@@ -567,25 +654,44 @@ fn without_segment(i: &Instruction, address: u64) -> Option<Vec<u8>> {
         Register::R11,
     ]
     .into_iter()
-    .find(|r| !used.contains(r))?;
-    let slot = |out: &mut Vec<u8>, operation: u8, place: u32| {
-        let number = free.number() as u8;
+    .filter(|r| !used.contains(r));
+    let (free, other) = (free.next()?, free.next()?);
+    let slot = |out: &mut Vec<u8>, register: Register, operation: u8, place: u32| {
+        let number = register.number() as u8;
         out.extend([0x65, 0x48 | (number >> 3) << 2, operation]);
         out.extend([0x04 | (number & 7) << 3, 0x25]);
         out.extend(place.to_le_bytes());
     };
     let mut out = Vec::new();
-    slot(&mut out, 0x89, thread::scratch_slot());
+    slot(&mut out, free, 0x89, thread::scratch_slot());
     let from = match i.segment_prefix() {
         Register::GS => thread::other_slot(),
         _ => thread::pointer_slot(),
     };
-    slot(&mut out, 0x8b, from);
+    slot(&mut out, free, 0x8b, from);
     let mut list = Vec::new();
     let mut new = *i;
     new.set_segment_prefix(Register::None);
     let base = i.memory_base();
-    if base != Register::None {
+    // An address of 32 bits, which is over when it gets to 4 GB. Only then is it added.
+    let is_narrow = base.is_gpr32() || i.memory_index().is_gpr32();
+    if is_narrow {
+        slot(&mut out, other, 0x89, thread::second_slot());
+        let place = MemoryOperand::new(
+            base,
+            i.memory_index(),
+            i.memory_index_scale(),
+            i.memory_displacement64() as i64,
+            i.memory_displ_size(),
+            false,
+            Register::None,
+        );
+        let short = other.full_register32();
+        list.push(Instruction::with2(Code::Lea_r32_m, short, place).ok()?);
+        new.set_memory_index(other);
+        new.set_memory_index_scale(1);
+        new.set_memory_displacement64(0);
+    } else if base != Register::None {
         let both = MemoryOperand::with_base_index(free, base);
         let both = if base == Register::RSP {
             MemoryOperand::with_base_index(base, free)
@@ -600,7 +706,10 @@ fn without_segment(i: &Instruction, address: u64) -> Option<Vec<u8>> {
     list.push(new);
     // Relative addresses are not possible with this segment, so the place does not matter.
     out.extend(moved(&list, address + out.len() as u64)?);
-    slot(&mut out, 0x8b, thread::scratch_slot());
+    if is_narrow {
+        slot(&mut out, other, 0x8b, thread::second_slot());
+    }
+    slot(&mut out, free, 0x8b, thread::scratch_slot());
     Some(out)
 }
 
@@ -661,7 +770,8 @@ impl Plan {
     /// Room to give to the detours, if there are any.
     pub fn room(&self) -> usize {
         let is_far = |s: &&Site| direct(&s.call).is_none();
-        self.sites.iter().filter(is_far).count() * DETOUR
+        let places: BTreeSet<_> = self.leaps.iter().map(|l| l.place).collect();
+        self.sites.iter().filter(is_far).count() * DETOUR + places.len() * LEAP
     }
 
     /// Changes `code`, and returns the detours, to be put at `detours`. `None` if they are out
@@ -715,6 +825,28 @@ impl Plan {
             // From fs:0 to gs:SLOT. The register does not change.
             code[offset] = 0x65;
             code[offset + 5..offset + 9].copy_from_slice(&thread::pointer_slot().to_le_bytes());
+        }
+        let mut leaps = BTreeMap::new();
+        for leap in &self.leaps {
+            // All those to the same place share it.
+            let to = *leaps.entry(leap.place).or_insert_with(|| {
+                let start = detours + out.len() as u64;
+                thread::write_leap(&mut out, leap.place);
+                start
+            });
+            let offset = (leap.at - self.base) as usize;
+            let place = &mut code[offset..offset + leap.size];
+            place.fill(0x90);
+            // A call goes at the end, for whoever looks at where it goes back to: it is the same.
+            let start = if leap.is_call { leap.size - JUMP } else { 0 };
+            place[start] = if leap.is_call { 0xe8 } else { 0xe9 };
+            let end = leap.at + (start + JUMP) as u64;
+            place[start + 1..start + JUMP].copy_from_slice(&distance(end, to)?);
+        }
+        for &canary in &self.canaries {
+            let offset = (canary - self.base) as usize;
+            code[offset] = 0x65;
+            code[offset + 5..offset + 9].copy_from_slice(&thread::canary_slot().to_le_bytes());
         }
         Some(out)
     }
@@ -805,14 +937,15 @@ mod tests {
             code: &code,
             base: BASE,
             functions: Vec::new(),
+            tells_all: false,
             targets: (0..code.len().div_ceil(64))
                 .map(|_| AtomicU64::new(0))
                 .collect(),
         };
         let one = reader.read(&part, &part);
-        let (calls, pointers) = reader.read_all(std::slice::from_ref(&part));
-        assert!(calls.len() > 100_000 && calls == one.calls);
-        assert_eq!(pointers, one.pointers);
+        let all = reader.read_all(std::slice::from_ref(&part));
+        assert!(all.calls.len() > 100_000 && all.calls == one.calls);
+        assert_eq!(all.pointers, one.pointers);
     }
 
     #[test]
@@ -960,6 +1093,78 @@ mod tests {
         assert_eq!(list[2].memory_displacement64(), -8_i64 as u64);
         assert_eq!(list[2].op0_register(), Register::RCX);
         assert_eq!(list[4].near_branch64(), BASE + 9);
+    }
+
+    #[test]
+    fn calls_to_what_is_in_the_other_segment_go_back_to_the_same_place() {
+        // call gs:[0x1d8]; call gs:[0x1d8]; jmp gs:[0x1e0]
+        let mut code = [
+            0x65, 0xff, 0x14, 0x25, 0xd8, 1, 0, 0, 0x65, 0xff, 0x14, 0x25, 0xd8, 1, 0, 0, 0x65,
+            0xff, 0x24, 0x25, 0xe0, 1, 0, 0,
+        ];
+        let base = 0x50_0000;
+        let plan = plan(&code, base, None, Vec::new).unwrap();
+        let out = plan.apply(&mut code, base + 0x4000).unwrap();
+        assert!(out.len() <= plan.room() && plan.room() == 2 * LEAP);
+        let list: Vec<_> = Decoder::with_ip(64, &code, base, DecoderOptions::NONE)
+            .iter()
+            .filter(|i| i.code() != Code::Nopd && i.mnemonic() != Mnemonic::Nop)
+            .collect();
+        assert_eq!(
+            (list[0].next_ip(), list[1].next_ip()),
+            (base + 8, base + 16)
+        );
+        assert_eq!(list[0].near_branch64(), base + 0x4000);
+        assert_eq!(list[1].near_branch64(), base + 0x4000);
+        assert_eq!(list[2].ip(), base + 16);
+        assert_eq!(
+            list[2].near_branch64(),
+            base + 0x4000 + out.len() as u64 / 2
+        );
+    }
+
+    #[test]
+    fn the_canary_changes_in_whole_functions() {
+        // mov rax, fs:0x28; sub rdx, fs:0x28; ret
+        let code = [
+            0x64, 0x48, 0x8b, 4, 0x25, 0x28, 0, 0, 0, 0x64, 0x48, 0x2b, 0x14, 0x25, 0x28, 0, 0, 0,
+            0xc3,
+        ];
+        let known = |end| plan(&code, BASE, None, || std::iter::once(0..end).collect());
+        let mut new = code;
+        assert!(
+            known(19)
+                .unwrap()
+                .apply(&mut new, 0x5000)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!((new[0], new[9]), (0x65, 0x65));
+        assert_eq!(new[5..9], new[14..18]);
+        // The second may be something else.
+        assert!(known(9).is_none());
+    }
+
+    #[test]
+    fn an_address_of_32_bits_does_not_take_what_is_over() {
+        // mov r10, gs:[r10d]; cmp rbx, r10; ret
+        let mut code = [0x65, 0x67, 0x4d, 0x8b, 0x12, 0x4c, 0x39, 0xd3, 0xc3];
+        let plan = plan(&code, BASE, None, || std::iter::once(0..9).collect()).unwrap();
+        let out = plan.apply(&mut code, 0x5000).unwrap();
+        assert_eq!(code[0], 0xe9);
+        let list: Vec<_> = Decoder::with_ip(64, &out, 0x5000, DecoderOptions::NONE)
+            .iter()
+            .collect();
+        // Two are kept and one is loaded, and then:
+        assert_eq!(list[3].code(), Code::Lea_r32_m);
+        assert_eq!(list[3].memory_base(), Register::R10D);
+        assert_eq!(list[4].memory_base(), Register::RAX);
+        assert_eq!(
+            list[4].memory_index(),
+            list[3].op0_register().full_register()
+        );
+        assert_eq!(list[4].op0_register(), Register::R10);
+        assert_eq!(list[4].segment_prefix(), Register::None);
     }
 
     #[test]

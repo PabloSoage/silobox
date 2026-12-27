@@ -372,7 +372,18 @@ pub fn app(arguments: &[String]) -> Result<Option<Vec<String>>, Failure> {
         // They would need to mount themselves.
         run.extend(["-e", "APPIMAGE_EXTRACT_AND_RUN=1"].map(String::from));
     }
-    run.extend(screen());
+    let screen = screen();
+    // One of Android is nothing without a window.
+    let has_display = options.all("-e").iter().any(|v| v.starts_with("DISPLAY="));
+    if is_android && screen.is_empty() && !has_display && !options.has("--dry-run") {
+        return Err(if cfg!(target_os = "linux") {
+            "there is no screen for its window: neither DISPLAY nor WAYLAND_DISPLAY say where"
+        } else {
+            "its window needs an X server at port 6000 of this computer, such as VcXsrv or XQuartz"
+        }
+        .into());
+    }
+    run.extend(screen);
     for option in &VALUES[1..] {
         for value in options.all(option) {
             run.extend([option.to_string(), value.clone()]);

@@ -220,8 +220,8 @@ impl Codes {
 
     /// Which code can be used again by another container: the one made for the same slots.
     pub fn mark() -> String {
-        let [block, pointer, scratch, other, _] = thread::slot_numbers();
-        format!("{VERSION}-{block}-{pointer}-{scratch}-{other}")
+        let [block, pointer, scratch, other, second, canary, _] = thread::slot_numbers();
+        format!("{VERSION}-{block}-{pointer}-{scratch}-{other}-{second}-{canary}")
     }
 
     /// Whether a mark is of another silobox, which made code in another way.

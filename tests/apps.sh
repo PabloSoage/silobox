@@ -7,7 +7,7 @@ if [ -z "${2:-}" ]; then
     exec xvfb-run -a -s '-screen 0 1024x768x24' "$0" "$1" inside
 fi
 s=$(realpath "$1"); here=$(realpath "$(dirname "$0")"); work=$(mktemp -d); bad=0
-trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$work"' EXIT
+trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$work"' EXIT
 export LIBGL_ALWAYS_SOFTWARE=1; unset WAYLAND_DISPLAY
 # Waits for a window, or says what the program has said.
 window() {
@@ -25,8 +25,9 @@ printf 'start /wait notepad.exe\r\n' > a.bat
 window Notepad
 "$s" ps -q | xargs -r "$s" rm -f >/dev/null; wait || true
 
-if [ -n "${ANDROID_HOME:-}" ]; then
-    tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+# The tools of Android are only for x86-64.
+tools=$(ls -d "${ANDROID_HOME:-/none}"/build-tools/* 2>/dev/null | sort -V | tail -1) || true
+if [ -n "$tools" ] && "$tools/aapt2" version >/dev/null 2>&1; then
     platform=$(ls -d "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)
     javac -nowarn --release 11 -cp "$platform" -d classes "$here/apk/Main.java"
     "$tools/d8" --min-api 26 --lib "$platform" --output . $(find classes -name '*.class')
@@ -40,5 +41,7 @@ if [ -n "${ANDROID_HOME:-}" ]; then
     done
     [ $bad = 0 ] || tail -30 log
     "$s" ps -q | xargs -r "$s" rm -f >/dev/null; wait || true
+else
+    echo "      without an application of Android: there are no tools to make it"
 fi
 exit $bad

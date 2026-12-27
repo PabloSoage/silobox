@@ -251,6 +251,8 @@ struct Slots {
     pointer: u32,
     other: u32,
     scratch: u32,
+    second: u32,
+    canary: u32,
 }
 
 static SLOTS: OnceLock<Slots> = OnceLock::new();
@@ -282,7 +284,7 @@ pub fn other_slot() -> u32 {
 pub fn is_slot(at: u64) -> bool {
     let slots = SLOTS.get();
     slots.is_some_and(|s| {
-        [s.block, s.pointer, s.other, s.scratch]
+        [s.block, s.pointer, s.other, s.scratch, s.second, s.canary]
             .iter()
             .any(|&s| u64::from(place(s)) == at)
     })
@@ -377,6 +379,16 @@ pub fn scratch_slot() -> u32 {
     SLOTS.get().map_or(place(0), |s| place(s.scratch))
 }
 
+/// Where it can keep another one.
+pub fn second_slot() -> u32 {
+    SLOTS.get().map_or(place(0), |s| place(s.second))
+}
+
+/// Where the number with which functions watch over the stack is, in `gs`.
+pub fn canary_slot() -> u32 {
+    SLOTS.get().map_or(place(0), |s| place(s.canary))
+}
+
 /// Takes the slots where each thread has its state. They have to be the same in all the processes
 /// of a container, so this has to come before anything that may take others.
 pub fn take_slots() -> Result<(), String> {
@@ -395,7 +407,7 @@ pub fn take_slots() -> Result<(), String> {
         }
     }
     let mut mine: Vec<_> = all.iter().copied().filter(|&s| s < 64).collect();
-    let mine = mine.split_off(mine.len().saturating_sub(4));
+    let mine = mine.split_off(mine.len().saturating_sub(6));
     for &slot in all.iter().filter(|s| !mine.contains(s)) {
         // SAFETY: just taken, and nobody knows.
         unsafe { TlsFree(slot) };
@@ -410,6 +422,8 @@ pub fn take_slots() -> Result<(), String> {
         pointer: slot()?,
         other: slot()?,
         scratch: slot()?,
+        second: slot()?,
+        canary: slot()?,
     };
     SLOTS.set(slots).map_err(|_| "prepared twice".into())
 }
@@ -444,6 +458,29 @@ pub fn write_call(out: &mut Vec<u8>) {
     out.extend((ENTER as u32).to_le_bytes());
 }
 
+/// Makes a system call from a function of here that a program has called, in its stack.
+///
+/// # Safety
+/// As the call. Only in a thread of a program.
+pub unsafe fn call(number: u64, first: u64, second: u64) -> i64 {
+    let answer;
+    // SAFETY: as [`write_call`]; the slot has the block of this thread.
+    unsafe {
+        asm!(
+            "lea rcx, [rip + 2f]",
+            "jmp [r11 + {enter}]",
+            "2:",
+            enter = const offset_of!(Block, enter),
+            inout("rax") number.cast_signed() => answer,
+            in("rdi") first,
+            in("rsi") second,
+            inout("r11") TlsGetValue(slots().block) => _,
+            out("rcx") _,
+        );
+    }
+    answer
+}
+
 /// Writes, at the end of `out`, what does the work of `wrfsbase REGISTER`, or of `rdfsbase` if it
 /// does not change it, as [`Block::set_pointer`] and [`Block::pointer`]. The flags, the stack and
 /// the other registers stay.
@@ -476,6 +513,23 @@ pub fn write_pointer(out: &mut Vec<u8>, register: u8, changes: bool) {
     // wrfsbase REGISTER
     out.extend([0xf3, 0x48 | register >> 3, 0x0f, 0xae]);
     out.push(0xd0 | register & 7);
+}
+
+/// Writes, at the end of `out`, what goes where a place of what the program believes that `gs` is
+/// says. The registers, the flags and the stack stay.
+pub fn write_leap(out: &mut Vec<u8>, at: u32) {
+    let mut slot = |start: &[u8], place: u32| {
+        out.extend(start);
+        out.extend(place.to_le_bytes());
+    };
+    // mov gs:[SCRATCH], rax; mov rax, gs:[OTHER]; mov rax, [rax + AT]
+    slot(&[0x65, 0x48, 0x89, 0x04, 0x25], scratch_slot());
+    slot(&[0x65, 0x48, 0x8b, 0x04, 0x25], other_slot());
+    slot(&[0x48, 0x8b, 0x80], at);
+    // mov gs:[SECOND], rax; mov rax, gs:[SCRATCH]; jmp gs:[SECOND]
+    slot(&[0x65, 0x48, 0x89, 0x04, 0x25], second_slot());
+    slot(&[0x65, 0x48, 0x8b, 0x04, 0x25], scratch_slot());
+    slot(&[0x65, 0xff, 0x24, 0x25], second_slot());
 }
 
 const REGISTERS: usize = offset_of!(Block, registers);
@@ -841,9 +895,11 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
         found: None,
     });
     block.set_pointer(pointer);
+    let canary = crate::shared::kernel(|k| k.canary);
     let place = &raw mut *block;
-    // SAFETY: the slot is ours, and the block outlives the program, whose code is loaded.
+    // SAFETY: the slots are ours, and the block outlives the program, whose code is loaded.
     unsafe {
+        TlsSetValue(slots().canary, canary as *const _);
         if TlsSetValue(slots().block, place.cast()) == 0 {
             return Err("the state of the thread could not be set".into());
         }
@@ -859,12 +915,14 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
 
 /// The slots, which have to be the same in all the processes of a container, as they are in the
 /// code of the programs.
-pub fn slot_numbers() -> [u64; 5] {
+pub fn slot_numbers() -> [u64; 7] {
     let slots = slots();
     [
         u64::from(slots.block),
         u64::from(slots.pointer),
         u64::from(slots.scratch),
+        u64::from(slots.second),
+        u64::from(slots.canary),
         u64::from(slots.other),
         stop as *const () as u64,
     ]

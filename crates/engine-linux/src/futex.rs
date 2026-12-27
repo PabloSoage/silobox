@@ -14,6 +14,8 @@ use crate::processes;
 use crate::shared::{self, kernel};
 
 const LISTS: usize = 256;
+/// How many times it looks before it sleeps.
+const SPINS: u32 = 200;
 const WAITING: u32 = 0;
 const WOKEN: u32 = 1;
 
@@ -141,9 +143,22 @@ fn place_of(address: u64, operation: u64) -> Result<Option<u64>, Errno> {
 }
 
 fn wait(address: u64, value: u32, bits: u32, until: Option<Instant>) -> Answer {
-    let word = word(address)?;
+    // The lock of the container would be one more thing to wait for.
+    let word = if address.is_multiple_of(4) && crate::memory::is_there(address) {
+        // SAFETY: aligned, and it has just been read.
+        unsafe { &*(crate::memory::there(address) as *const AtomicU32) }
+    } else {
+        word(address)?
+    };
     if bits == 0 {
         return Err(Errno::INVAL);
+    }
+    // Many times the other is about to finish, and sleeping takes longer.
+    for _ in 0..SPINS {
+        if word.load(Ordering::SeqCst) != value {
+            return Err(Errno::AGAIN);
+        }
+        std::hint::spin_loop();
     }
     let first = place(address);
     let note = Note {
@@ -161,8 +176,7 @@ fn wait(address: u64, value: u32, bits: u32, until: Option<Instant>) -> Answer {
         note: &raw const note,
     });
     drop(waiters);
-    // Many times the other is about to finish, and sleeping takes longer.
-    for _ in 0..200 {
+    for _ in 0..SPINS {
         if note.state.load(Ordering::Acquire) == WOKEN {
             return Ok(0);
         }

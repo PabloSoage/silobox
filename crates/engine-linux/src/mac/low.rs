@@ -69,6 +69,11 @@ pub fn there(address: u64) -> u64 {
     }
 }
 
+/// Whether there is a word at an address, if it can be known without asking for the lock.
+pub fn is_there(_address: u64) -> bool {
+    false
+}
+
 /// The address of the program whose contents are at one.
 pub fn from_there(place: u64) -> u64 {
     match place.checked_sub(DATA) {
