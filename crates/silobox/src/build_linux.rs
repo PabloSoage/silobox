@@ -24,7 +24,7 @@ use crate::context::{Plan, matches, plan};
 use crate::control;
 use crate::dockerfile::{Copy, Line};
 use crate::gzip::Gzip;
-use crate::home::{Home, Made, NARROW};
+use crate::home::{self, Home, Made};
 use crate::linux::{PATH, shell};
 use crate::unzip;
 
@@ -644,7 +644,7 @@ impl Builder<'_> {
             alone,
         ))?);
         let on: Vec<_> = on.iter().map(String::as_str).collect();
-        let narrow = made.is_for(NARROW);
+        let narrow = home::narrow().is_some_and(|name| made.is_for(name));
         self.layer(made, &on, |builder, layers| {
             let save = folder.0.join("layer");
             let run = Run {

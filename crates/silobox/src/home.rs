@@ -68,18 +68,24 @@ impl Wanted {
             None => None,
             Some("amd64" | "x86_64" | "x86-64") => Some("amd64"),
             Some("arm64" | "arm64/v8" | "aarch64") => Some("arm64"),
-            Some("386" | "i386" | "i686") => Some(NARROW),
+            Some("386" | "i386" | "i686") => Some("386"),
+            Some("arm" | "arm/v7" | "arm/v6" | "arm/v5" | "armhf") => Some("arm"),
             Some(_) => return None,
         };
-        let runs = processor.is_none_or(|p| {
-            p == architecture() || p == NARROW && os == Os::Linux && architecture() == "amd64"
-        });
+        let runs =
+            processor.is_none_or(|p| p == architecture() || os == Os::Linux && Some(p) == narrow());
         runs.then_some(Self { os, processor })
     }
 }
 
-/// The processor of the programs of 32 bits that those of 64 also run.
-pub const NARROW: &str = "386";
+/// The processor of the programs of 32 bits that this one also runs, as images call it.
+pub fn narrow() -> Option<&'static str> {
+    match architecture() {
+        "amd64" => Some("386"),
+        "arm64" if cfg!(any(target_os = "linux", target_os = "android")) => Some("arm"),
+        _ => None,
+    }
+}
 
 /// Where silobox keeps everything of one kind of images.
 #[derive(Clone)]
@@ -221,10 +227,10 @@ impl Home {
         let own = architecture();
         let image = match pull(self.processor.unwrap_or(own)) {
             // Some images are only for programs of 32 bits.
-            Err(silobox_oci::Error::Platform(_))
-                if self.processor.is_none() && self.os == Os::Linux && own == "amd64" =>
+            Err(e @ silobox_oci::Error::Platform(_))
+                if self.processor.is_none() && self.os == Os::Linux =>
             {
-                pull(NARROW)?
+                pull(narrow().ok_or(e)?)?
             }
             other => other?,
         };
@@ -827,9 +833,11 @@ mod tests {
         assert_eq!(parse("linux"), Some((Os::Linux, None)));
         let own = format!("linux/{}", architecture());
         assert_eq!(parse(&own), Some((Os::Linux, Some(architecture()))));
-        let narrow = (architecture() == "amd64").then_some((Os::Linux, Some(NARROW)));
-        assert_eq!(parse("linux/386"), narrow);
-        for text in ["windows/386", "linux/s390x", "linux/arm/v7", "plan9", ""] {
+        for (text, name) in [("linux/386", "386"), ("linux/arm/v7", "arm")] {
+            let is = (narrow() == Some(name)).then_some((Os::Linux, Some(name)));
+            assert_eq!(parse(text), is);
+        }
+        for text in ["windows/386", "linux/s390x", "linux/arm/v9", "plan9", ""] {
             assert_eq!(parse(text), None, "{text}");
         }
     }

@@ -42,6 +42,16 @@ pub fn is_program(first: &[u8]) -> bool {
         && u16::from_le_bytes(word(first, 18)) == MACHINE
 }
 
+/// Whether they are of one for ARM of 32 bits, that something can run here.
+pub fn is_translated(first: &[u8]) -> bool {
+    const ARM: u16 = 40;
+    !crate::state::state().translator.is_empty()
+        && first.len() >= 52
+        && first.starts_with(b"\x7fELF\x01\x01")
+        && matches!(u16::from_le_bytes(word(first, 16)), 2 | 3)
+        && u16::from_le_bytes(word(first, 18)) == ARM
+}
+
 fn map(at: u64, size: u64, how: u32, flags: u32, file: i32, place: u64) -> Result<u64> {
     // SAFETY: only what has no owner yet, or what this same code has asked for.
     let done = unsafe {
@@ -60,10 +70,26 @@ fn map(at: u64, size: u64, how: u32, flags: u32, file: i32, place: u64) -> Resul
     crate::raw::result(done).map(|at| at as u64)
 }
 
-/// Loads the one that is at a path of the container.
-pub fn load(path: &Path, page: u64) -> Result<Loaded> {
+/// Loads the one that is at a path of the container, or the one that runs it, and says whether it is
+/// that one.
+pub fn load(path: &Path, page: u64) -> Result<(Loaded, bool)> {
     let found = resolve(AT_FDCWD, path, true)?;
     let file = File::open(&found.real, O_RDONLY, 0)?;
+    let mut head = [0_u8; 64];
+    // SAFETY: there is room.
+    let size = unsafe {
+        let [to, size] = [head.as_mut_ptr() as u64, head.len() as u64];
+        own(__NR_pread64, [file.0 as u64, to, size, 0, 0])?
+    };
+    if !is_translated(&head[..size]) {
+        return Ok((load_file(&file, page)?, false));
+    }
+    let real = Path::of(crate::state::state().translator)?;
+    let file = File::open(&real, O_RDONLY, 0)?;
+    Ok((load_file(&file, page)?, true))
+}
+
+fn load_file(file: &File, page: u64) -> Result<Loaded> {
     let mut head = [0_u8; 64];
     let read = |to: &mut [u8], at: u64| {
         let [to, size] = [to.as_mut_ptr() as u64, to.len() as u64];

@@ -35,6 +35,9 @@ use linux_raw_sys::prctl::PR_SET_NAME;
 use path::Path;
 use raw::{fail, own};
 
+/// What tells `silobox-arm` that the program is the one that the kernel would say, and that who
+/// starts others is this code.
+const HOSTED: u64 = 0x5342;
 /// How the variable starts the first time, when there is no filter yet.
 const FIRST: &[u8] = b"SILOBOX_FIRST=";
 
@@ -232,14 +235,14 @@ unsafe fn start(program: &Path, stack: *mut u64, mut auxiliary: *mut [u64; 2]) -
     };
     let page = find(AT_PAGESZ).max(4096);
     serve::PAGE.store(page as u32, core::sync::atomic::Ordering::Relaxed);
-    let loaded = match elf::load(program, page) {
+    let (loaded, is_translated) = match elf::load(program, page) {
         Ok(loaded) => loaded,
         Err(_) => fail("cannot be run: ", program.text()),
     };
     let (mut entry, mut base) = (loaded.entry, 0);
     if let Some(loader) = &loaded.loader {
         match elf::load(loader, page) {
-            Ok(loader) => (entry, base) = (loader.entry, loader.base),
+            Ok((loader, _)) => (entry, base) = (loader.entry, loader.base),
             Err(_) => fail(
                 "what the program needs to start is not there: ",
                 loader.text(),
@@ -255,6 +258,7 @@ unsafe fn start(program: &Path, stack: *mut u64, mut auxiliary: *mut [u64; 2]) -
                 AT_PHNUM => loaded.count,
                 AT_ENTRY => loaded.entry,
                 AT_BASE => base,
+                AT_FLAGS if is_translated => HOSTED,
                 AT_EXECFN => state::state().program.as_ptr() as u64,
                 AT_UID => state::user(0).into(),
                 AT_EUID => state::user(1).into(),

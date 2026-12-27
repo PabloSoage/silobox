@@ -329,9 +329,30 @@ pub fn reset_signals() {
     }
 }
 
-/// A copy of this program that nobody can change, whatever happens in the container that a process
+/// Whether this processor runs programs of 32 bits itself. Nearly all those of ARM since 2023 do
+/// not.
+pub fn runs_narrow() -> bool {
+    const ASK: libc::c_ulong = 0xffff_ffff;
+    // SAFETY: takes numbers.
+    let old = unsafe { libc::personality(ASK) };
+    let can = be_narrow().is_ok();
+    if can && old != -1 {
+        // SAFETY: the same.
+        unsafe { libc::personality(old as libc::c_ulong) };
+    }
+    can
+}
+
+/// Makes this process, and those that it starts, see a processor of 32 bits.
+pub fn be_narrow() -> Result {
+    const NARROW: libc::c_ulong = 8;
+    // SAFETY: takes numbers.
+    check(unsafe { libc::personality(NARROW) }).map(drop)
+}
+
+/// A copy of a program that nobody can change, whatever happens in the container that a process
 /// that runs it goes in.
-pub fn own_program() -> Result<OwnedFd> {
+pub fn sealed(path: &std::path::Path) -> Result<OwnedFd> {
     /// `MFD_CLOEXEC | MFD_ALLOW_SEALING`, and that it is to be run, which the oldest ones do not
     /// know.
     const HOW: u32 = 0x1 | 0x2;
@@ -342,7 +363,7 @@ pub fn own_program() -> Result<OwnedFd> {
     };
     let copy = make(HOW | RUNS).or_else(|_| make(HOW))?;
     let mut to = std::fs::File::from(copy);
-    let mut from = std::fs::File::open("/proc/self/exe")?;
+    let mut from = std::fs::File::open(path)?;
     io::copy(&mut from, &mut to)?;
     let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
     // SAFETY: takes numbers.

@@ -32,13 +32,26 @@ pub fn is_on() -> bool {
     *ON.get_or_init(|| cfg!(target_os = "android") || std::env::var_os(ASKED).is_some())
 }
 
-/// The program, which is beside this one.
-pub fn guest() -> Result<PathBuf, String> {
+/// The same for the one that runs programs for ARM of 32 bits.
+const ARM_NAMES: [&str; 2] = ["silobox-arm", "libsilobox-arm.so"];
+
+/// A program that is beside this one.
+fn beside(names: [&str; 2]) -> Result<PathBuf, String> {
     let own = std::env::current_exe().map_err(|e| e.to_string())?;
     let folder = own.parent().unwrap_or(Path::new("/"));
-    let mut all = NAMES.iter().map(|n| folder.join(n));
+    let mut all = names.iter().map(|n| folder.join(n));
     all.find(|p| p.is_file())
-        .ok_or_else(|| format!("{} is not beside silobox", NAMES[0]))
+        .ok_or_else(|| format!("{} is not beside silobox", names[0]))
+}
+
+/// What loads the programs of a container of this kind.
+pub fn guest() -> Result<PathBuf, String> {
+    beside(NAMES)
+}
+
+/// What runs programs for ARM of 32 bits where the processor does not.
+pub fn translator() -> Result<PathBuf, String> {
+    beside(ARM_NAMES)
 }
 
 /// Where the steps of a build have their files together.
@@ -410,6 +423,12 @@ impl View {
         state.extend(users.bytes());
         state.extend(self.places.join(&2));
         state.extend(format!("\x01{}\x01", self.network).bytes());
+        if cfg!(target_arch = "aarch64")
+            && let Ok(translator) = translator()
+        {
+            state.extend(translator.as_os_str().as_bytes());
+        }
+        state.push(1);
         state.extend(&*encode(name));
         state.push(1);
         state.extend(&*encode(&program.directory));

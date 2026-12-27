@@ -18,7 +18,7 @@ use silobox_oci::{Descriptor, Healthcheck, Image, RunConfig};
 use crate::Failure;
 use crate::container::{Request, Session};
 use crate::control::{self, Command};
-use crate::home::{Home, NARROW, Os, is_attended};
+use crate::home::{Home, Os, is_attended, narrow};
 use crate::manage::GRACE;
 use crate::quote;
 use crate::record::{Health, Record, Status, now};
@@ -127,7 +127,7 @@ pub fn fill(record: &mut Record, request: &Request, image: &Image) -> Result<(),
         arguments,
         environment,
         stop_signal,
-        narrow: image.config.architecture == NARROW,
+        narrow: narrow().is_some_and(|name| image.config.architecture == name),
     });
     Ok(())
 }

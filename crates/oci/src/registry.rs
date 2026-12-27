@@ -48,15 +48,21 @@ struct IndexEntry {
 struct EntryPlatform {
     os: String,
     architecture: String,
+    /// Which one of those of the same name: `v7`.
+    variant: Option<String>,
     #[serde(rename = "os.version")]
     os_version: Option<String>,
 }
 
 impl Platform {
-    /// The entry to use: right system and processor and, on Windows, the newest build that is
-    /// not newer than the host.
+    /// The entry to use: right system and processor, the newest one of those for `arm` and, on
+    /// Windows, the newest build that is not newer than the host.
     fn choose(&self, index: Index) -> Option<Digest> {
         let build = |p: &EntryPlatform| -> u32 {
+            if self.architecture == "arm" {
+                let variant = p.variant.as_deref().and_then(|v| v.strip_prefix('v'));
+                return variant.and_then(|v| v.parse().ok()).unwrap_or(0);
+            }
             p.os_version
                 .as_deref()
                 .and_then(|v| v.split('.').nth(2)?.parse().ok())

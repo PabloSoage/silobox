@@ -149,7 +149,7 @@ static void thumb(int in_block) {
 
 extern void go(struct state *, uint32_t);
 __asm__(".arm\n.type go,%function\ngo: push {r4-r11,lr}\n vpush {d8-d15}\n sub sp,sp,#4\n mov r12,r0\n mov r11,r1\n"
-        "mov r3,#0\n vmsr fpscr,r3\n add r0,r12,#64\n vldm r0!,{d0-d15}\n vldm r0,{d16-d31}\n ldm r12,{r0-r8}\n push {r12}\n blx r11\n"
+        "mov r3,#0\n vmsr fpscr,r3\n msr cpsr_fs,r3\n add r0,r12,#64\n vldm r0!,{d0-d15}\n vldm r0,{d16-d31}\n ldm r12,{r0-r8}\n push {r12}\n blx r11\n"
         "pop {r12}\n stm r12,{r0-r8}\n add r0,r12,#64\n vstm r0!,{d0-d15}\n vstm r0,{d16-d31}\n mov r0,#0\n vmsr fpscr,r0\n"
         "add sp,sp,#4\n vpop {d8-d15}\n pop {r4-r11,pc}\n");
 

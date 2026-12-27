@@ -30,6 +30,9 @@ jobs:
       - run: cargo build --release --locked -p silobox
       - run: cargo build --release --locked
         working-directory: crates/guest
+      - run: cargo build --release --locked
+        if: matrix.processor == 'aarch64'
+        working-directory: crates/arm
       - name: Package
         shell: pwsh
         run: |
@@ -37,6 +40,7 @@ jobs:
           $name = "silobox-v$version-${{ matrix.processor }}-linux"
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item target/release/silobox, crates/guest/target/release/silobox-guest, LICENSE, README.md, THIRD_PARTY.md, SECURITY.md $name
+          if ('${{ matrix.processor }}' -eq 'aarch64') { Copy-Item crates/arm/target/release/silobox-arm $name }
           .github/scripts/licenses.ps1 -Out "$name/THIRD-PARTY.txt"
           tar --owner 0 --group 0 -czf "$name.tar.gz" $name
           $hash = (Get-FileHash "$name.tar.gz").Hash.ToLower()

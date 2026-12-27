@@ -125,6 +125,21 @@ jobs:
           cargo clippy --release --locked -- -D warnings
           cargo build --release --locked
           cp target/release/silobox-guest ../../target/release/
+      - name: What runs programs for ARM of 32 bits
+        if: runner.arch == 'ARM64'
+        working-directory: crates/arm
+        run: |
+          sudo apt-get install -qy gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+          cargo clippy --release --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --release --locked
+          tests/run.sh target/release/silobox-arm
+          cp target/release/silobox-arm ../../target/release/
+      - name: Containers for ARM of 32 bits
+        if: runner.arch == 'ARM64'
+        run: |
+          bash tests/arm.sh target/release/silobox
+          SILOBOX_PLAIN=1 XDG_DATA_HOME="$RUNNER_TEMP/narrow" bash tests/arm.sh target/release/silobox
       - name: Containers without namespaces, as in Android
         run: |
           # What the kernel does not give in Android is not to be given here either.

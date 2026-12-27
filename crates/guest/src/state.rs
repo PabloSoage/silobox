@@ -3,7 +3,8 @@
 //!
 //! `SILOBOX_GUEST=` and, each one ending in the byte 1: the folder of what the container changes,
 //! the one of its image, its users as `uid:euid:suid:gid:egid:sgid`, its name, its places as
-//! `path=real path` in the bytes 2, how it is in the network, and at the end the path of the program.
+//! `path=real path` in the bytes 2, how it is in the network, the real path of what runs programs for
+//! ARM of 32 bits, if there is one, and at the end the path of the program.
 //! The first time, the program as it was asked for, and then the folder where it starts.
 
 use crate::path::Path;
@@ -91,12 +92,14 @@ pub struct State {
     pub places: [Option<Place>; PLACES],
     /// Its network.
     pub network: Network,
+    /// What runs programs for ARM of 32 bits, outside, or nothing.
+    pub translator: &'static [u8],
     /// The path of the program that runs, inside.
     pub program: &'static [u8],
     /// The folder where it starts, the first time.
     pub folder: &'static [u8],
     /// The text of all but the users and the program, as it came.
-    pub common: [&'static [u8]; 5],
+    pub common: [&'static [u8]; 6],
 }
 
 struct Cell(UnsafeCell<State>);
@@ -110,9 +113,10 @@ static STATE: Cell = Cell(UnsafeCell::new(State {
     name: b"",
     places: [None; PLACES],
     network: Network::Same,
+    translator: b"",
     program: b"",
     folder: b"",
-    common: [b""; 5],
+    common: [b""; 6],
 }));
 
 /// `uid`, `euid`, `suid`, `gid`, `egid` and `sgid`, as the program believes, and after them how many
@@ -145,7 +149,8 @@ pub fn state() -> &'static State {
 pub unsafe fn read(text: &'static [u8]) -> Result<()> {
     let mut parts = text.split(|b| *b == 1);
     let mut next = || parts.next().ok_or(EINVAL as i32);
-    let (upper, lower, users, name, places, net, program) = (
+    let (upper, lower, users, name, places, net, translator, program) = (
+        next()?,
         next()?,
         next()?,
         next()?,
@@ -177,8 +182,9 @@ pub unsafe fn read(text: &'static [u8]) -> Result<()> {
     }
     (state.upper, state.lower, state.name) = (upper, lower, name);
     (state.program, state.folder) = (program, folder);
+    state.translator = translator;
     state.network = network(net).ok_or(EINVAL as i32)?;
-    state.common = [upper, lower, name, places, net];
+    state.common = [upper, lower, name, places, net, translator];
     Ok(())
 }
 
@@ -193,7 +199,7 @@ pub fn write(program: &Path, users: &[u32], out: &mut [u8]) -> Result {
         size = end;
         Ok::<_, i32>(())
     };
-    let [upper, lower, name, places, net] = state.common;
+    let [upper, lower, name, places, net, translator] = state.common;
     for part in [NAME, upper, b"\x01", lower, b"\x01"] {
         add(part)?;
     }
@@ -208,6 +214,8 @@ pub fn write(program: &Path, users: &[u32], out: &mut [u8]) -> Result {
         places,
         b"\x01",
         net,
+        b"\x01",
+        translator,
         b"\x01",
         program.text(),
         b"\0",

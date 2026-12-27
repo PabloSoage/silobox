@@ -99,6 +99,11 @@ fn try_replace(program: u32, arguments: u32, environment: u32) -> Result<i32, i3
     }
     let (mut list, mut variables) = (List::new()?, List::new()?);
     variables.add(environment, 0)?;
+    if load::is_hosted() {
+        // Who loads them knows of all kinds.
+        list.add(arguments, 0)?;
+        return Err(start(first.as_ptr() as u64, &list, &variables));
+    }
     let mut head = [0; HEAD];
     let mut line = [0; HEAD];
     // Whether it can be started at all is for the kernel to say, as it knows who may.

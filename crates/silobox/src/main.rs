@@ -161,7 +161,8 @@ with the same exit code.
   -h, --hostname NAME  Name of the computer inside
   --add-host NAME:IP   Add a name to its hosts file
   --platform SYSTEM    The kind of image: linux or windows. Without it, linux if
-                       the image has both. linux/386, for programs of 32 bits
+                       the image has both. linux/386, for programs of 32 bits,
+                       or linux/arm/v7 in processors of ARM
   -v FOLDER:PATH[:ro]  Share a folder, seen as PATH inside; :ro, only to read
   -v NAME:PATH[:ro]    The same with a volume kept by silobox
   -v PATH              The same with one only for this container (Linux)
@@ -237,8 +238,8 @@ Usage: silobox build -t NAME [OPTIONS] FOLDER
   --target STAGE          Build only up to this stage
   --no-cache              Do again even what was done before
   --network nat|none      Network for the RUN steps (nat)
-  --platform SYSTEM       linux, linux/386 or windows, if what it starts from has
-                          several
+  --platform SYSTEM       linux, linux/386, linux/arm/v7 or windows, if what it
+                          starts from has several
   --secret id=NAME,src=FILE
                           A file for RUN --mount=type=secret
 

@@ -89,6 +89,8 @@ struct Running {
     changes: PathBuf,
     made: Vec<String>,
     address: Ipv4Addr,
+    /// Whether its image is for 32 bits.
+    narrow: bool,
     /// What it was started with, if it has no namespaces.
     plain: Option<Start>,
 }
@@ -214,6 +216,25 @@ impl From<String> for Problem {
     }
 }
 
+/// What runs the programs of a container, if they are for ARM of 32 bits and the processor does not.
+fn translator(order: &Order) -> Result<Option<OwnedFd>, String> {
+    let program = match order {
+        Order::Start(start) if start.guest.is_none() => &start.program,
+        Order::Join(_, program) => program,
+        // There it is what loads them that knows.
+        Order::Start(_) | Order::Enter(_) => return Ok(None),
+    };
+    // To try it, or to measure it, where there is no need of it.
+    let is_asked = std::env::var_os("SILOBOX_TRANSLATE").is_some();
+    let is_native = !cfg!(target_arch = "aarch64") || !is_asked && sys::runs_narrow();
+    if !program.narrow || is_native {
+        return Ok(None);
+    }
+    let path = plain::translator()?;
+    let bad = |e: io::Error| format!("{}: {e}", path.display());
+    sys::sealed(&path).map(Some).map_err(bad)
+}
+
 impl Coming {
     /// Starts one, up to where it can be found.
     fn new(order: &Order, terminal: bool, streams: Streams) -> Result<Self, String> {
@@ -228,12 +249,13 @@ impl Coming {
                         .and_then(File::open)
                         .map(OwnedFd::from)
                 } else {
-                    sys::own_program()
+                    sys::sealed(Path::new("/proc/self/exe"))
                 };
                 let made = made.map_err(bad)?;
                 PROGRAM.get_or_init(|| made)
             }
         };
+        let translator = translator(order)?;
         let (line, theirs) = UnixStream::pair().map_err(bad)?;
         let path = format!("/proc/self/fd/{}", program.as_raw_fd());
         let mut process = Command::new(path);
@@ -260,7 +282,7 @@ impl Coming {
         // With it go our copies of its ends of the pipes.
         drop(process);
         drop(theirs);
-        send(&line, order, None).map_err(bad)?;
+        send(&line, order, translator.as_ref()).map_err(bad)?;
         let mut said = None;
         let number = loop {
             match receive::<Reply>(&line) {
@@ -365,7 +387,11 @@ impl Started {
 pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
     let running = running()?;
     let order = match &running.plain {
-        None => Order::Join(running.first, Box::new(program.clone())),
+        None => {
+            let mut program = program.clone();
+            program.narrow = running.narrow;
+            Order::Join(running.first, Box::new(program))
+        }
         Some(start) => {
             let mut start = start.clone();
             let all = std::mem::replace(&mut start.program, program.clone());
@@ -843,6 +869,7 @@ pub fn run(
             changes: changes.clone(),
             made,
             address,
+            narrow: program.narrow,
             plain,
         };
         let copy = terminal.as_ref().map(OwnedFd::try_clone).transpose();

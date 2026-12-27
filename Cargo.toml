@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*"]
 # It is made without a standard library, by itself.
-exclude = ["crates/guest"]
+exclude = ["crates/arm", "crates/guest"]
 
 [workspace.package]
 version = "0.1.0"

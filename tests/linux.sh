@@ -72,6 +72,7 @@ check setting-of-all "*whole computer*" "$($s run --sysctl kernel.panic=1 alpine
 check groups "*2000*" "$($s run --group-add 2000 alpine id)"
 check device "crw*" "$($s run --device /dev/fuse alpine ls -l /dev/fuse)"
 check dns "nameserver 9.9.9.9" "$($s run --dns 9.9.9.9 alpine grep nameserver /etc/resolv.conf)"
+$s run -d --network host --name same alpine sleep 1000 >/dev/null; check same-network-exec in "$($s exec same echo in)"; $s rm -f same >/dev/null
 check same-network "$(ls /sys/class/net | tr '\n' ' ')" "$($s run --network host alpine ls /sys/class/net | tr '\n' ' ')"
 # With another program first, nobody is left dead and it can be ended.
 check first "1 0" "$($s run --init alpine sh -c 'sh -c "sleep 0.1 & exit" ; sleep 0.4; echo $(ps | grep -c "^ *1 root") $(ps | grep -c "\[sleep\]")')"

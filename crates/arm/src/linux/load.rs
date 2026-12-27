@@ -1,5 +1,7 @@
 //! Puts a program in memory, as the kernel would.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use linux_raw_sys::auxvec::*;
 use linux_raw_sys::errno::{EINVAL, ENOENT, ENOEXEC, ENOMEM};
 use linux_raw_sys::general::*;
@@ -83,6 +85,20 @@ pub fn kind(head: &[u8]) -> Kind {
         program: (first + 2, after + 2),
         argument,
     }
+}
+
+/// Whether other code of this process starts the programs, and knows which one this is, as
+/// `silobox-guest` does.
+static IS_HOSTED: AtomicBool = AtomicBool::new(false);
+
+/// Leaves to the other code of this process what has to do with starting programs.
+pub fn be_hosted() {
+    IS_HOSTED.store(true, Ordering::Relaxed);
+}
+
+/// Whether that has been said.
+pub fn is_hosted() -> bool {
+    IS_HOSTED.load(Ordering::Relaxed)
 }
 
 /// Where the program is: a path that ends in zero.

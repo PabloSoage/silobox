@@ -1,8 +1,9 @@
 #!/bin/bash
 # Makes the application: build.sh [aarch64] [x86_64]
 # Needs the SDK (ANDROID_HOME) with an NDK, a JDK, and rust for aarch64-linux-android and
-# x86_64-linux-android. The program that loads the others, crates/guest, is for Linux, and is built
-# here too: in Windows, give its folder in SILOBOX_GUEST, with one for each processor.
+# x86_64-linux-android. The program that loads the others, crates/guest, and the one for ARM of 32
+# bits, crates/arm, are for Linux, and are built here too: in Windows, give their folder in
+# SILOBOX_GUEST, with one for each processor.
 # It is signed with SILOBOX_KEYSTORE, its key SILOBOX_KEY and its password SILOBOX_KEY_PASSWORD, or
 # else with one that is only for tests. With SILOBOX_TEST=1 it also runs scripts, for tests/android.
 set -eo pipefail
@@ -30,12 +31,18 @@ for processor in "$@"; do
     cp "target/$target/release/silobox" "$out/lib/$folder/libsilobox.so"
     cp "target/$target/release/libsilobox_android.so" "$out/lib/$folder/"
     if [ -n "$SILOBOX_GUEST" ]; then
-        cp "$SILOBOX_GUEST/$processor/silobox-guest" "$out/lib/$folder/libsilobox-guest.so"
+        for one in guest arm; do
+            [ $one = arm ] && [ "$processor" != aarch64 ] && continue
+            cp "$SILOBOX_GUEST/$processor/silobox-$one" "$out/lib/$folder/libsilobox-$one.so"
+        done
     else
         linux=$processor-unknown-linux-gnu
-        (cd crates/guest && CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=${AARCH64_LINKER:-aarch64-linux-gnu-gcc} \
-            cargo build --release --locked --target "$linux")
-        cp "crates/guest/target/$linux/release/silobox-guest" "$out/lib/$folder/libsilobox-guest.so"
+        for one in guest arm; do
+            [ $one = arm ] && [ "$processor" != aarch64 ] && continue
+            (cd crates/$one && CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=${AARCH64_LINKER:-aarch64-linux-gnu-gcc} \
+                cargo build --release --locked --target "$linux")
+            cp "crates/$one/target/$linux/release/silobox-$one" "$out/lib/$folder/libsilobox-$one.so"
+        done
     fi
 done
 version=$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)

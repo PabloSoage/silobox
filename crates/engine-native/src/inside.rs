@@ -5,7 +5,7 @@
 //! container, and leaves there a process that takes away from itself all the rights that a container
 //! does not have, and becomes the program.
 
-use std::ffi::{CString, c_int};
+use std::ffi::{CStr, CString, c_int};
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -37,12 +37,12 @@ pub fn run() -> Result<(), String> {
     // SAFETY: takes numbers.
     unsafe { libc::fcntl(LINE, libc::F_SETFD, libc::FD_CLOEXEC) };
     let order = receive::<Order>(&line).map_err(|e| e.to_string())?;
-    let Some((order, _)) = order else {
+    let Some((order, translator)) = order else {
         return Ok(());
     };
     let done = match &order {
-        Order::Start(start) => begin(&line, start),
-        Order::Join(first, program) => join(&line, *first, program),
+        Order::Start(start) => begin(&line, start, translator.as_ref()),
+        Order::Join(first, program) => join(&line, *first, program, translator.as_ref()),
         Order::Enter(start) => go_on(&line, 0).and_then(|()| {
             let mut view = View::new(start).map_err(about("the files of the container"))?;
             view.made.clear();
@@ -65,7 +65,7 @@ fn go_on(line: &UnixStream, namespaces: c_int) -> Result<(), Failure> {
     Ok(())
 }
 
-fn begin(line: &UnixStream, start: &Start) -> Result<(), Failure> {
+fn begin(line: &UnixStream, start: &Start, translator: Option<&OwnedFd>) -> Result<(), Failure> {
     if start.guest.is_some() {
         return begin_plain(line, start);
     }
@@ -129,7 +129,7 @@ fn begin(line: &UnixStream, start: &Start) -> Result<(), Failure> {
     wait_for_the_word(line);
     // Now that it is in its group.
     files::see_groups(!extra.privileged);
-    become_program(program, terminal, true)
+    become_program(program, terminal, true, translator)
 }
 
 /// The same without namespaces.
@@ -161,15 +161,24 @@ fn enter(
     view.enter(program).map_err(|why| (why, None))
 }
 
-fn join(line: &UnixStream, first: i32, program: &Program) -> Result<(), Failure> {
+fn join(
+    line: &UnixStream,
+    first: i32,
+    program: &Program,
+    translator: Option<&OwnedFd>,
+) -> Result<(), Failure> {
     let gone = |_| ("the container has ended".to_owned(), None);
     let container = sys::open_process(first).map_err(gone)?;
-    let all = libc::CLONE_NEWNS
+    let mut all = libc::CLONE_NEWNS
         | libc::CLONE_NEWPID
-        | libc::CLONE_NEWNET
         | libc::CLONE_NEWUTS
         | libc::CLONE_NEWIPC
         | libc::CLONE_NEWCGROUP;
+    // It may have the network of the computer, and Linux does not let this process in where it is.
+    let network = |process: &str| fs::read_link(format!("/proc/{process}/ns/net"));
+    if network(&first.to_string()).map_err(gone)? != network("self").map_err(gone)? {
+        all |= libc::CLONE_NEWNET;
+    }
     // From here on its programs see this process. Until it is one of them, none can look inside it.
     let _ = sys::process_control(libc::PR_SET_DUMPABLE, 0);
     sys::setns(&container, all).map_err(gone)?;
@@ -182,7 +191,7 @@ fn join(line: &UnixStream, first: i32, program: &Program) -> Result<(), Failure>
     let master = terminal.as_ref().map(|t| &t.0);
     send(line, &Reply::Ready(Vec::new()), master).map_err(about("what looks after it"))?;
     wait_for_the_word(line);
-    become_program(program, terminal, false)
+    become_program(program, terminal, false, translator)
 }
 
 /// Waits until all that others do for this process is done. If they have gone, it goes too.
@@ -268,6 +277,7 @@ fn become_program(
     program: &Program,
     terminal: Option<(OwnedFd, OwnedFd)>,
     is_first: bool,
+    translator: Option<&OwnedFd>,
 ) -> Result<(), Failure> {
     let who = account(&read("/etc/passwd"), &read("/etc/group"), &program.user);
     let Account {
@@ -343,11 +353,16 @@ fn become_program(
     std::env::set_current_dir(directory).map_err(about(directory))?;
     // SAFETY: takes a number.
     unsafe { libc::umask(0o022) };
-    execute(&program.arguments, &environment)
+    execute(&program.arguments, &environment, program.narrow, translator)
 }
 
-/// Becomes the program.
-fn execute(arguments: &[String], environment: &[String]) -> Result<(), Failure> {
+/// Becomes the program, or a translator that runs it.
+fn execute(
+    arguments: &[String],
+    environment: &[String],
+    narrow: bool,
+    translator: Option<&OwnedFd>,
+) -> Result<(), Failure> {
     let texts = |all: &[String]| all.iter().map(|a| text(a)).collect::<Result<Vec<_>, _>>();
     let pointers = |all: &[CString]| -> Vec<_> {
         let all = all.iter().map(|a| a.as_ptr());
@@ -366,6 +381,10 @@ fn execute(arguments: &[String], environment: &[String]) -> Result<(), Failure> 
     };
     let (arguments, environment) = (texts(arguments)?, texts(environment)?);
     let (arguments, environment) = (pointers(&arguments), pointers(&environment));
+    if narrow && translator.is_none() {
+        // For `uname` to say what their programs expect. It does not matter if it cannot.
+        let _ = sys::be_narrow();
+    }
     sys::reset_signals();
     // What this process still has open goes away with it.
     // SAFETY: takes numbers.
@@ -381,7 +400,30 @@ fn execute(arguments: &[String], environment: &[String]) -> Result<(), Failure> 
     for path in paths {
         let path = text(&path)?;
         // SAFETY: the texts end in NUL and the lists in a null, and they live until the end.
-        unsafe { libc::execve(path.as_ptr(), arguments.as_ptr(), environment.as_ptr()) };
+        unsafe {
+            match translator {
+                None => {
+                    libc::execve(path.as_ptr(), arguments.as_ptr(), environment.as_ptr());
+                }
+                // Whether it can be run, which the translator would not tell so well.
+                Some(_) if libc::access(path.as_ptr(), libc::X_OK) != 0 => {}
+                Some(translator) => {
+                    // It takes the program after how it is called.
+                    let first = [c"silobox-arm", c"--named"].map(CStr::as_ptr);
+                    let mut all = first.to_vec();
+                    all.extend([arguments[0], path.as_ptr()]);
+                    all.extend(&arguments[1..]);
+                    libc::syscall(
+                        libc::SYS_execveat,
+                        translator.as_raw_fd(),
+                        c"".as_ptr(),
+                        all.as_ptr(),
+                        environment.as_ptr(),
+                        libc::AT_EMPTY_PATH,
+                    );
+                }
+            }
+        }
         let found = io::Error::last_os_error();
         if !matches!(found.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) {
             error = found;

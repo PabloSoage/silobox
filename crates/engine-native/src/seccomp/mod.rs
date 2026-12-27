@@ -22,6 +22,8 @@ struct Table {
     clone3: u32,
     socket: u32,
     personality: u32,
+    /// Those that only this processor has: the first and the last.
+    private: Option<(u32, u32)>,
 }
 
 /// The right to do almost anything, `CAP_SYS_ADMIN`.
@@ -98,6 +100,11 @@ fn rules(table: &Table, rights: u64) -> Vec<libc::sock_filter> {
     checks.extend(among(&SOCKETS, REFUSED));
     answer(table.socket, &checks);
 
+    if let Some((first, last)) = table.private {
+        for number in first..=last {
+            answer(number, &[step(ANSWER, ALLOWED, 0, 0)]);
+        }
+    }
     let mut numbers: Vec<_> = table.always.to_vec();
     for (_, more) in table.with_right.iter().filter(|(right, _)| has(*right)) {
         numbers.extend(*more);
@@ -129,8 +136,9 @@ fn program(rights: u64) -> Vec<libc::sock_filter> {
     const AMD64: u32 = 0xc000_003e;
     const X86: u32 = 0x4000_0003;
     const ARM64: u32 = 0xc000_00b7;
+    const ARM: u32 = 0x4000_0028;
     let all: &[(u32, &Table)] = if cfg!(target_arch = "aarch64") {
-        &[(ARM64, &table::ARM64)]
+        &[(ARM64, &table::ARM64), (ARM, &table::ARM)]
     } else {
         &[(AMD64, &table::AMD64), (X86, &table::X86)]
     };

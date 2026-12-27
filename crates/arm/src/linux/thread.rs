@@ -40,6 +40,12 @@ fn of_code() -> u64 {
         .fold(0, |all, s| all | bit(s))
 }
 
+/// Those that this engine needs, whatever the program wants: the ones of its code, and the one that
+/// `silobox-guest` answers calls with.
+fn kept() -> u64 {
+    of_code() | bit(SIGSYS)
+}
+
 /// What a program wants for a signal, as it says it.
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -169,7 +175,7 @@ fn tell(signal: u32, handler: u64, flags: u32) -> i64 {
         handler,
         flags: flags.into(),
         restorer: 0,
-        mask: EVERY & !of_code(),
+        mask: EVERY & !kept(),
     };
     let at = (&raw const action) as u64;
     // SAFETY: it is there, and the function is good for any signal.
@@ -280,7 +286,7 @@ unsafe extern "C" fn on_signal(signal: u32, info: *const [u64; 16], context: *mu
             (*thread).pending = info;
             let mask = context.add(context::MASK);
             (*thread).mask = mask.read() | (*thread).hidden;
-            mask.write(EVERY & !of_code());
+            mask.write(EVERY & !kept());
             (&raw mut (*state).waits).write_volatile(1);
         }
         match found {
@@ -392,7 +398,7 @@ impl Thread {
         if self.state.waits != 0 {
             return;
         }
-        self.mask = set_mask(EVERY & !of_code()) | self.hidden;
+        self.mask = set_mask(EVERY & !kept()) | self.hidden;
         self.pending = [0; 16];
         self.pending[0] = signal.into();
         self.pending[1] = code.into();
@@ -402,13 +408,13 @@ impl Thread {
 
     /// Changes which signals the program does not want now.
     fn set_mask(&mut self, mask: u64) {
-        self.hidden = mask & of_code();
-        set_mask(mask & !of_code());
+        self.hidden = mask & kept();
+        set_mask(mask & !kept());
     }
 
     /// The same, as the program asks for it. Gives those of before.
     pub fn change_mask(&mut self, how: u32, change: Option<u64>) -> Result<u64, i32> {
-        let old = set_mask(EVERY & !of_code()) | self.hidden;
+        let old = set_mask(EVERY & !kept()) | self.hidden;
         let new = match (change, how) {
             (None, _) => Ok(old),
             (Some(change), SIG_BLOCK) => Ok(old | change),
@@ -813,7 +819,7 @@ impl Thread {
         let new = top as *mut Self;
         run::share(&self.state);
         // Signals wait until the other one knows which it is.
-        let mask = set_mask(EVERY & !of_code());
+        let mask = set_mask(EVERY & !kept());
         // SAFETY: there is room, and it is of the other one, that takes its own mask from there.
         let out = unsafe {
             new.write(Self {

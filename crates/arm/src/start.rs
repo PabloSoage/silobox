@@ -3,6 +3,7 @@
 
 use core::arch::naked_asm;
 
+use linux_raw_sys::auxvec::{AT_EXECFN, AT_FLAGS, AT_SYSINFO_EHDR};
 use linux_raw_sys::errno::ENOENT;
 use silobox_arm::clock;
 use silobox_arm::exec::NAMED;
@@ -63,6 +64,10 @@ unsafe fn settle(mut dynamic: *const [u64; 2], base: u64) {
     }
 }
 
+/// What `silobox-guest` says in `AT_FLAGS`: that the program is the one of `AT_EXECFN`, and the
+/// arguments are all of it.
+const HOSTED: u64 = 0x5342;
+
 unsafe extern "C" fn begin(stack: *const *const u8, dynamic: *const [u64; 2], base: u64) -> ! {
     // SAFETY: this is the first thing.
     unsafe { settle(dynamic, base) };
@@ -82,31 +87,48 @@ unsafe extern "C" fn begin(stack: *const *const u8, dynamic: *const [u64; 2], ba
     // SAFETY: they are texts of the kernel.
     let text = |at: *const u8| unsafe { core::ffi::CStr::from_ptr(at.cast()) }.to_bytes_with_nul();
     let mut first = [core::ptr::null(); 1];
+    // What the kernel tells goes after the environment.
+    let tells = |what: u32| {
+        // SAFETY: it leaves it so, and it ends in a zero.
+        unsafe {
+            let mut pair = environment
+                .as_ptr()
+                .add(environment.len() + 1)
+                .cast::<[u64; 2]>();
+            while pair.read()[0] != 0 {
+                if pair.read()[0] == u64::from(what) {
+                    return Some(pair.read()[1]);
+                }
+                pair = pair.add(1);
+            }
+        }
+        None
+    };
+    if tells(AT_FLAGS) == Some(HOSTED) {
+        load::be_hosted();
+    }
     let (path, own, rest) = match arguments {
+        [name, rest @ ..] if load::is_hosted() => {
+            let path = tells(AT_EXECFN).unwrap_or(0) as *const u8;
+            (path, *name, rest)
+        }
         [_, how, name, path, rest @ ..] if text(*how) == NAMED => (*path, *name, rest),
         [_, path, rest @ ..] => (*path, *path, rest),
         _ => fail("which program?"),
     };
     first[0] = own;
-    // SAFETY: after the environment, the kernel tells about itself so.
-    unsafe {
-        let mut pair = environment
-            .as_ptr()
-            .add(environment.len() + 1)
-            .cast::<[u64; 2]>();
-        while pair.read()[0] != 0 {
-            if pair.read()[0] == u64::from(linux_raw_sys::auxvec::AT_SYSINFO_EHDR) {
-                clock::find(pair.read()[1]);
-            }
-            pair = pair.add(1);
-        }
+    if let Some(at) = tells(AT_SYSINFO_EHDR) {
+        // SAFETY: it is there, as the kernel says.
+        unsafe { clock::find(at) };
     }
     let mut thread = Thread::NEW;
     let loaded = load::load(&mut thread.state, text(path), [&first, rest], environment);
     match loaded {
         Ok(()) => {
-            // SAFETY: they have been copied.
-            unsafe { told::hide(arguments, [&first, rest]) };
+            if !load::is_hosted() {
+                // SAFETY: they have been copied.
+                unsafe { told::hide(arguments, [&first, rest]) };
+            }
             thread.start()
         }
         Err(error) if error == ENOENT as i32 => fail("there is no such program, or what loads it"),

@@ -29,6 +29,10 @@ It runs two kinds of images, side by side:
 
 On Linux it runs Linux images with the kernel itself, with the same commands, those for the processor of the computer. What follows is for both unless it says otherwise.
 
+On processors of ARM it also runs images for 32 bits (`--platform linux/arm/v7`), even on the newest ones, which can no longer run
+those programs themselves: `silobox-arm` turns their code into that of the processor as it goes, without emulating a computer.
+Tried with Alpine and Debian, and with Python, Perl, Node.js, Go and gcc in them ([test](tests/arm.sh)).
+
 On **macOS** it runs Linux images for arm64, straight on the processor, without being an administrator. Tried with Alpine,
 Debian, Ubuntu, nginx, PostgreSQL, Redis, Java, Python, Node.js and Go ([test](tests/mac.sh)). There are no graphics cards in
 them, nor images for x86-64.
@@ -113,6 +117,8 @@ programs without a profile make containers without being root, and `doctor` prin
 
 Where nobody can have namespaces, `SILOBOX_PLAIN=1` makes containers without them, as on Android. It needs
 `silobox-guest` beside `silobox`: `cargo build --release` in `crates/guest`. They are not closed, as [SECURITY.md](SECURITY.md) says.
+
+For images of 32 bits on ARM, put `silobox-arm` there too: `cargo build --release` in `crates/arm`.
 
 ### On Android
 

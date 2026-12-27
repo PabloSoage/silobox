@@ -1537,7 +1537,7 @@ fn run(mut found: Found, name: u64, arguments: u64, environment: u64) -> Result 
             own(__NR_pread64, [file.0 as u64, at, size, 0, 0])?
         };
         let first = &first[..size];
-        if crate::elf::is_program(first) {
+        if crate::elf::is_program(first) || crate::elf::is_translated(first) {
             break;
         }
         let Some(line) = first.strip_prefix(b"#!") else {
