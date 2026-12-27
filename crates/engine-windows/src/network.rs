@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::io;
 use std::net::Ipv4Addr;
-use std::ptr::null_mut;
+use std::ptr::{NonNull, null_mut};
 
 use serde_json::json;
 use windows_sys::Win32::Foundation::{HCN_E_ENDPOINT_NOT_FOUND, HCN_E_NETWORK_NOT_FOUND};
@@ -186,18 +186,19 @@ fn free_subnet(routes: &[Subnet]) -> Option<Subnet> {
 }
 
 fn routes() -> Result<Vec<Subnet>, Error> {
-    let mut table: *mut MIB_IPFORWARD_TABLE2 = null_mut();
+    // For Windows it is as any pointer, and here it cannot be used without looking at it.
+    let mut table: Option<NonNull<MIB_IPFORWARD_TABLE2>> = None;
     // SAFETY: `table` is writable.
-    let code = unsafe { GetIpForwardTable2(AF_INET, &mut table) };
+    let code = unsafe { GetIpForwardTable2(AF_INET, (&raw mut table).cast()) };
     if code != 0 {
         return Err(Error::Windows {
             call: "GetIpForwardTable2".into(),
             source: io::Error::from_raw_os_error(code as i32),
         });
     }
-    if table.is_null() {
+    let Some(table) = table.map(NonNull::as_ptr) else {
         return Ok(Vec::new());
-    }
+    };
     // SAFETY: on success the table holds `NumEntries` rows, all for IPv4 as asked, and it is
     // freed once, after copying what is needed.
     unsafe {

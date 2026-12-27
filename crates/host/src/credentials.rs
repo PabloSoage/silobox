@@ -2,7 +2,7 @@
 //! who runs silobox.
 
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::ptr::null_mut;
+use std::ptr::{NonNull, null_mut};
 
 use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
 use windows_sys::Win32::Security::Credentials::{
@@ -59,22 +59,24 @@ impl Credentials {
 
     /// Those kept for `registry`.
     pub fn load(registry: &str) -> io::Result<Option<Self>> {
-        let mut found: *mut CREDENTIALW = null_mut();
+        // For Windows it is as any pointer, and here it cannot be used without looking at it.
+        let mut found: Option<NonNull<CREDENTIALW>> = None;
+        let to = (&raw mut found).cast();
         // SAFETY: the name is NUL-terminated and `found` writable.
-        if unsafe { CredReadW(target(registry).as_ptr(), CRED_TYPE_GENERIC, 0, &mut found) } == 0 {
+        if unsafe { CredReadW(target(registry).as_ptr(), CRED_TYPE_GENERIC, 0, to) } == 0 {
             let error = io::Error::last_os_error();
             return match error.raw_os_error() {
                 Some(code) if code == ERROR_NOT_FOUND as i32 => Ok(None),
                 _ => Err(error),
             };
         }
-        if found.is_null() {
+        let Some(found) = found else {
             return Ok(None);
-        }
+        };
         // SAFETY: Windows returned a valid credential, whose name may be null and whose password
         // has the size it says. Both are copied before it is freed, once.
         let (user, password) = unsafe {
-            let credential = &*found;
+            let credential = found.as_ref();
             let (at, size) = (credential.CredentialBlob, credential.CredentialBlobSize);
             let password = match at.is_null() {
                 true => Vec::new(),
@@ -86,7 +88,7 @@ impl Credentials {
                 user.push(*next);
                 next = next.add(1);
             }
-            CredFree(found.cast());
+            CredFree(found.as_ptr().cast());
             (user, password)
         };
         Ok(Some(Self {
