@@ -13,7 +13,7 @@ silobox build -t my-app .
 silobox compose up -d
 ```
 
-> **Early work.** silobox has been tried on one Windows 11 PC, on Windows Server 2025, on Ubuntu 24.04 and 26.04, and on the
+> **Early work.** silobox has been tried on one Windows 11 PC, on Windows Server 2025, on Ubuntu 24.04 and 26.04, also on ARM, and on the
 > Macs that GitHub lends, with macOS 15 and 26. Windows images also with Hyper-V, the virtual machine platform and WSL all turned off
 > ([how](.github/workflows/without-hyper-v.yml)).
 
@@ -27,7 +27,7 @@ It runs two kinds of images, side by side:
   ([test](tests/linux.ps1)).
 - **Windows images**, for which Windows asks for an administrator and its `Containers` feature.
 
-On Linux it runs Linux images with the kernel itself, with the same commands. What follows is for both unless it says otherwise.
+On Linux it runs Linux images with the kernel itself, with the same commands, those for the processor of the computer. What follows is for both unless it says otherwise.
 
 On **macOS** it runs Linux images for arm64, straight on the processor, without being an administrator. Tried with Alpine,
 Debian, Ubuntu, nginx, PostgreSQL, Redis, Java, Python, Node.js and Go ([test](tests/mac.sh)). There are no graphics cards in
@@ -97,7 +97,7 @@ For Windows images, which only administrators can run:
 
 ### On Linux
 
-You need an x86-64 Linux with kernel 5.13 or later, systemd, and two packages: in Debian and Ubuntu,
+You need Linux for x86-64 or arm64 with kernel 5.13 or later, systemd, and two packages: in Debian and Ubuntu,
 `sudo apt install uidmap passt`. Build silobox with `cargo build --release -p silobox` and put
 `target/release/silobox` in your `PATH`. `silobox doctor` tells what is missing. Ubuntu 24.04 and later do not let
 programs without a profile make containers without being root, and `doctor` prints the profile to add.
