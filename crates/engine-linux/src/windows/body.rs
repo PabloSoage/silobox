@@ -13,10 +13,10 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess,
-    GetCurrentThread, INFINITE, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, ResumeThread,
-    SetThreadAffinityMask, SetWaitableTimer, SuspendThread, TIMER_ALL_ACCESS, TerminateProcess,
-    WaitForMultipleObjects, WaitForSingleObject,
+    GetCurrentThread, INFINITE, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
+    PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_OPERATION,
+    PROCESS_VM_READ, PROCESS_VM_WRITE, ResumeThread, SetThreadAffinityMask, SetWaitableTimer,
+    SuspendThread, TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 use super::{SLOT, THREAD, me, take_worker};
@@ -56,6 +56,8 @@ pub fn interrupt((slot, process): (usize, u32), known: &Thread, may: impl Fn(u64
 /// A process whose memory is read or written.
 pub struct Other(HANDLE);
 
+windows_link::link!("ntdll.dll" "system" fn NtSuspendProcess(process: HANDLE) -> i32);
+
 impl Other {
     /// The one in a slot, or this one.
     pub fn new(which: Option<(usize, u32)>) -> Result<Self, Errno> {
@@ -80,6 +82,12 @@ impl Other {
         // SAFETY: as in `read`.
         let good = unsafe { WriteProcessMemory(self.0, at as _, from, size, &mut moved) };
         if good == 0 { Err(Errno::FAULT) } else { Ok(()) }
+    }
+
+    /// Stops all its threads, for it to be ended after that.
+    pub fn stop(&self) -> bool {
+        // SAFETY: the handle has the right to do it.
+        unsafe { NtSuspendProcess(self.0) >= 0 }
     }
 }
 
@@ -160,6 +168,7 @@ fn open(slot: usize, process: u32) -> Result<HANDLE, Errno> {
         | PROCESS_VM_READ
         | PROCESS_VM_WRITE
         | PROCESS_QUERY_INFORMATION
+        | PROCESS_SUSPEND_RESUME
         | PROCESS_TERMINATE;
     let handle = shared::open_process(process, rights);
     if handle.is_null() {

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::Answer;
 use crate::errno::Errno;
-use crate::kernel::Key;
+use crate::kernel::{Kernel, Key};
 use crate::processes;
 use crate::shared::{self, kernel};
 
@@ -104,33 +104,42 @@ fn wait_shared(
 
 /// The same as `move_on`, for a word that several processes share.
 fn wake_shared(place: u64, wakes: u32, bits: u32, moves: Option<(u64, u32)>) -> u64 {
-    kernel(|k| {
-        let (mut woken, mut moved) = (0, 0);
-        for thread in k
-            .processes
-            .values_mut()
-            .flat_map(|p| p.threads.values_mut())
+    kernel(|k| wake_in(k, place, wakes, bits, moves))
+}
+
+/// The same, with the lock of the container.
+pub fn wake_in(
+    k: &mut Kernel,
+    place: u64,
+    wakes: u32,
+    bits: u32,
+    moves: Option<(u64, u32)>,
+) -> u64 {
+    let (mut woken, mut moved) = (0, 0);
+    for thread in k
+        .processes
+        .values_mut()
+        .flat_map(|p| p.threads.values_mut())
+    {
+        let mut words = thread.words.iter_mut();
+        let Some(word) = words.find(|w| w.0 == place && w.1 & bits != 0) else {
+            continue;
+        };
+        if woken < wakes {
+            woken += 1;
+            thread.words.clear();
+            thread.woken = Some(place);
+            shared::wake(thread.event);
+        } else if let Some((to, most)) = moves
+            && moved < most
         {
-            let mut words = thread.words.iter_mut();
-            let Some(word) = words.find(|w| w.0 == place && w.1 & bits != 0) else {
-                continue;
-            };
-            if woken < wakes {
-                woken += 1;
-                thread.words.clear();
-                thread.woken = Some(place);
-                shared::wake(thread.event);
-            } else if let Some((to, most)) = moves
-                && moved < most
-            {
-                moved += 1;
-                word.0 = to;
-            } else {
-                break;
-            }
+            moved += 1;
+            word.0 = to;
+        } else {
+            break;
         }
-        u64::from(woken + moved)
-    })
+    }
+    u64::from(woken + moved)
 }
 
 /// The same as [`find`], but it only tells the place if the program says that it is shared.
@@ -446,6 +455,109 @@ fn wake_after_change(a: [u64; 6]) -> Answer {
         done += wake(a[4], a[3] as u32, u32::MAX);
     }
     Ok(done)
+}
+
+/// Where a thread has its list of locks (`set_robust_list`), for those that wait for one to know that
+/// it ended without leaving it.
+#[derive(Debug, Clone, Copy)]
+pub struct Locks {
+    /// Its address.
+    pub at: u64,
+    is_narrow: bool,
+}
+
+impl Locks {
+    /// What the program says, that is only looked at when the thread ends.
+    pub fn new(at: u64, size: u64, is_narrow: bool) -> Result<Self, Errno> {
+        if size != if is_narrow { 12 } else { 24 } {
+            return Err(Errno::INVAL);
+        }
+        Ok(Self { at, is_narrow })
+    }
+
+    /// The addresses of all the locks. `read` reads some bytes of the program that has them.
+    pub fn all(self, read: impl Fn(u64, &mut [u8]) -> Option<()>) -> Vec<u64> {
+        // The same as Linux: the list may be wrong, and never end.
+        const MOST: usize = 2048;
+        let size = if self.is_narrow { 4 } else { 8 };
+        let number = |at| {
+            let mut bytes = [0; 8];
+            read(at, &mut bytes[..size])?;
+            Some(u64::from_le_bytes(bytes))
+        };
+        let part = |i| number(self.at.wrapping_add(i * size as u64));
+        let mut out = Vec::new();
+        let (Some(first), Some(far), Some(last)) = (part(0), part(1), part(2)) else {
+            return out;
+        };
+        let place = |lock: u64| match self.is_narrow {
+            true => u64::from((lock as u32 & !1).wrapping_add(far as u32)),
+            false => (lock & !1).wrapping_add(far),
+        };
+        let mut at = first;
+        while at & !1 != self.at && out.len() < MOST {
+            if at != last {
+                out.push(place(at));
+            }
+            let Some(next) = number(at & !1) else {
+                break;
+            };
+            at = next;
+        }
+        // The one that it was taking or leaving.
+        if last != 0 {
+            out.push(place(last));
+        }
+        out
+    }
+
+    /// Leaves all those that the thread `own` of this process still has, and wakes one that waits
+    /// for each.
+    pub fn leave(self, own: u32) {
+        let read = |at, bytes: &mut [u8]| {
+            kernel(|k| {
+                processes::me(k, |p| {
+                    bytes.copy_from_slice(p.memory.read(at, bytes.len() as u64).ok()?);
+                    Some(())
+                })
+            })
+        };
+        for lock in self.all(read) {
+            leave_one(lock, own);
+        }
+    }
+}
+
+/// What a lock says when the thread `own`, that had it, has ended.
+pub fn left(old: u32, own: u32) -> Option<u32> {
+    (old & !(DIED | WAITED) == own).then_some(old & WAITED | DIED)
+}
+
+const DIED: u32 = 0x4000_0000;
+/// Somebody waits for the lock.
+pub const WAITED: u32 = 0x8000_0000;
+
+/// Says in a lock that the thread `own`, that had it, has ended.
+fn leave_one(address: u64, own: u32) {
+    let Ok((lock, shared)) = find(address) else {
+        return;
+    };
+    let mut old = lock.load(Ordering::Acquire);
+    loop {
+        let Some(new) = left(old, own) else {
+            return;
+        };
+        match lock.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(other) => old = other,
+        }
+    }
+    if old & WAITED != 0 {
+        match shared {
+            Some(place) => wake_shared(place, 1, u32::MAX, None),
+            None => wake(address, 1, u32::MAX),
+        };
+    }
 }
 
 /// The system call. `time` tells the one at an address, and `now` the one of a clock.

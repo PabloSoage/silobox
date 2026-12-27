@@ -33,6 +33,7 @@ pub struct Other(Option<Right>);
 unsafe extern "C" {
     fn mach_vm_read_overwrite(task: Right, at: u64, size: u64, to: u64, out: *mut u64) -> i32;
     fn mach_vm_write(task: Right, at: u64, from: usize, size: u32) -> i32;
+    fn task_suspend(task: Right) -> i32;
 }
 
 impl Other {
@@ -82,6 +83,13 @@ impl Other {
         } else {
             Err(Errno::FAULT)
         }
+    }
+
+    /// Stops all its threads, for it to be ended after that.
+    pub fn stop(&self) -> bool {
+        // SAFETY: takes no pointers.
+        self.0
+            .is_some_and(|task| unsafe { task_suspend(task) } == 0)
     }
 }
 

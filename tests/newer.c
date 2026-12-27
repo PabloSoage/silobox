@@ -36,6 +36,14 @@ static void *wake_own(void *which) {
     return 0;
 }
 
+// Not `pthread_exit`, that leaves them itself in some libraries.
+static void *end_with(void *lock) {
+    pthread_mutex_lock(lock);
+    usleep(300000);
+    syscall(SYS_exit, 0);
+    return 0;
+}
+
 int main(void) {
     // A child, with its descriptor, its number in both, and no handlers.
     signal(SIGUSR1, (void (*)(int))abort);
@@ -84,6 +92,34 @@ int main(void) {
     int status;
     wait(&status);
     printf("shared %ld %d\n", one, status);
+    // Locks that a thread or a process has when it ends: who waits has to know.
+    static pthread_mutex_t *lock;
+    lock = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pthread_mutexattr_t how_locks;
+    pthread_mutexattr_init(&how_locks);
+    pthread_mutexattr_setrobust(&how_locks, PTHREAD_MUTEX_ROBUST);
+    pthread_mutexattr_setpshared(&how_locks, PTHREAD_PROCESS_SHARED);
+    pthread_mutex_init(lock, &how_locks);
+    for (int kind = 0; kind < 3; kind++) {
+        int other = -1;
+        if (kind == 0)
+            pthread_create(&thread, 0, end_with, lock);
+        else if ((other = fork()) == 0) {
+            pthread_mutex_lock(lock);
+            usleep(300000);
+            _exit(0);
+        }
+        usleep(100000);
+        if (kind == 2 && fork() == 0) {
+            usleep(50000);
+            _exit(kill(other, SIGKILL) != 0);
+        }
+        int got = pthread_mutex_lock(lock);
+        printf("lock of one that ended: %s\n", got == EOWNERDEAD ? "told" : strerror(got));
+        pthread_mutex_consistent(lock);
+        pthread_mutex_unlock(lock);
+        while (kind && wait(0) > 0) {}
+    }
     // How much of a file is in memory.
     FILE *file = tmpfile();
     for (int i = 0; i < 5000; i++) fputs("text", file);

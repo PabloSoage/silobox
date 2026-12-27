@@ -865,6 +865,9 @@ pub fn has_several() -> bool {
 
 /// `exit`: ends this thread, and the process if it was the last.
 pub fn end_thread(block: &mut Block, code: u8) {
+    if let Some(locks) = kernel(|k| me(k, |p| split(p).0.locks.take())) {
+        locks.leave(THREAD.get());
+    }
     let clear = kernel(|k| {
         let (last, clear) = me(k, |p| {
             let (thread, _, memory) = split(p);
@@ -979,6 +982,7 @@ fn exec_in(
     elf::check(tree, &path)?;
     // From here on nothing of `/proc` is needed, so this is not going to be done twice.
     process.memory.clear()?;
+    split(process).0.locks = None;
     (process.user.able, process.user.keeps) = (false, false);
     process.user.is_closed = false;
     let program = tree.node(tree.find(ROOT, &path, true)?);
@@ -1473,6 +1477,7 @@ pub fn signal(k: &mut Kernel, number: u32, thread: Option<u32>, signal: u32) {
         // It may be calculating, and never look. As this thread has the lock, that one is not
         // in the middle of a change.
         let slot = process.slot;
+        leave_locks(k, number);
         if body::end(slot, k.slots[slot].process) {
             k.end(number, End::Signal(signal));
             return;
@@ -1483,6 +1488,53 @@ pub fn signal(k: &mut Kernel, number: u32, thread: Option<u32>, signal: u32) {
     LOOK.set(true);
 }
 
+/// Leaves the locks that another process, that is about to be ended, shares with others.
+fn leave_locks(k: &mut Kernel, number: u32) {
+    let Some(process) = k.processes.get(&number) else {
+        return;
+    };
+    let all: Vec<_> = process.threads.iter().collect();
+    let all: Vec<_> = all
+        .iter()
+        .filter_map(|(n, t)| Some((**n, t.locks?)))
+        .collect();
+    let slot = process.slot;
+    let which = Some((slot, k.slots[slot].process));
+    let Some(other) = body::Other::new(which).ok().filter(|_| !all.is_empty()) else {
+        return;
+    };
+    let read = |at, bytes: &mut [u8]| {
+        let is_there = process.memory.allows(at, bytes.len() as u64, false);
+        is_there.then(|| other.read(at, bytes).ok()).flatten()
+    };
+    // Nearly none has any, and to stop it takes time.
+    if all.iter().all(|(_, locks)| locks.all(read).is_empty()) || !other.stop() {
+        return;
+    }
+    let mut wakes = Vec::new();
+    for (thread, locks) in all {
+        for lock in locks.all(read) {
+            let mut word = [0; 4];
+            if !lock.is_multiple_of(4) || read(lock, &mut word).is_none() {
+                continue;
+            }
+            // Those of its own go with it.
+            let place = process.memory.place(lock);
+            let new = futex::left(u32::from_le_bytes(word), thread);
+            if let (Some(place), Some(new)) = (place, new) {
+                // Another may be saying just now that it waits, and this would forget it.
+                let new = new | futex::WAITED;
+                if other.write(lock, &new.to_le_bytes()).is_ok() {
+                    wakes.push(place);
+                }
+            }
+        }
+    }
+    for place in wakes {
+        futex::wake_in(k, place, 1, u32::MAX, None);
+    }
+}
+
 /// Ends a process at once, whichever it is, as Linux does when there is no memory left. Not for
 /// one of the threads of the program.
 #[cfg(target_os = "macos")]
@@ -1490,6 +1542,7 @@ pub fn end_now(k: &mut Kernel, number: u32) {
     let Some(slot) = k.processes.get(&number).map(|p| p.slot) else {
         return;
     };
+    leave_locks(k, number);
     if body::end(slot, k.slots[slot].process) {
         k.end(number, End::Signal(9));
     }
@@ -1864,6 +1917,16 @@ fn end_all(end: End) {
 
 /// Ends this process.
 pub fn finish(block: &mut Block, end: End) {
+    let all: Vec<_> = kernel(|k| {
+        me(k, |p| {
+            let each = p.threads.iter_mut();
+            each.filter_map(|(&n, t)| Some((n, t.locks.take()?)))
+                .collect()
+        })
+    });
+    for (thread, locks) in all {
+        locks.leave(thread);
+    }
     end_all(end);
     after_end(block);
 }

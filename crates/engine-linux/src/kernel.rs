@@ -145,6 +145,8 @@ pub struct Thread {
     pub rules: crate::filters::Rules,
     /// Address to clear when it ends.
     pub clear: u64,
+    /// The list of the locks that others have to know that it had, if it ends with them.
+    pub locks: Option<crate::futex::Locks>,
     /// Its name, if it has given itself one.
     pub name: Option<String>,
     /// The processors that it may use, a bit for each, if they are not all.

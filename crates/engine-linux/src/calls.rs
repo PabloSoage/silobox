@@ -217,6 +217,30 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
         }
         56..=58 | 435 => processes::fork(block, number, a),
         59 | 322 => processes::exec_call(block, number, a),
+        // set_robust_list
+        273 => {
+            let is_narrow = frame::is_narrow(block);
+            let locks = crate::futex::Locks::new(a[0], a[1], is_narrow)?;
+            kernel(|k| me(k, |p| processes::split(p).0.locks = Some(locks)));
+            Ok(0)
+        }
+        // get_robust_list
+        274 => kernel(|k| {
+            let is_narrow = frame::is_narrow(block);
+            me(k, |p| {
+                let own = processes::split(p).0.locks;
+                let locks = match a[0] as u32 {
+                    0 => own,
+                    thread => p.threads.get(&thread).ok_or(Errno::SRCH)?.locks,
+                };
+                let size = if is_narrow { 4 } else { 8 };
+                let at = locks.map_or(0, |l| l.at);
+                p.memory
+                    .put(a[2], &(3 * size as u64).to_le_bytes()[..size])?;
+                p.memory.put(a[1], &at.to_le_bytes()[..size])
+            })
+        })
+        .map(|()| 0),
         131 => kernel(|k| {
             me(k, |p| {
                 let (thread, _, memory) = processes::split(p);
@@ -1825,8 +1849,6 @@ impl Call<'_> {
                 let close = a[2] as u32 & CLOSE_ON_EXEC != 0;
                 self.files.copy_to(self.tree, a[0], a[1], close)
             }
-            // set_robust_list
-            273 => Ok(0),
             63 => self.names(a[0]),
             72 => self.control(a),
             76 | 77 if a[1] > i64::MAX as u64 => Err(Errno::INVAL),
