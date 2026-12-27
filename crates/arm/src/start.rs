@@ -4,6 +4,7 @@
 use core::arch::naked_asm;
 
 use linux_raw_sys::errno::ENOENT;
+use silobox_arm::clock;
 use silobox_arm::exec::NAMED;
 use silobox_arm::load;
 use silobox_arm::raw::fail;
@@ -86,6 +87,19 @@ unsafe extern "C" fn begin(stack: *const *const u8, dynamic: *const [u64; 2], ba
         _ => fail("which program?"),
     };
     first[0] = own;
+    // SAFETY: after the environment, the kernel tells about itself so.
+    unsafe {
+        let mut pair = environment
+            .as_ptr()
+            .add(environment.len() + 1)
+            .cast::<[u64; 2]>();
+        while pair.read()[0] != 0 {
+            if pair.read()[0] == u64::from(linux_raw_sys::auxvec::AT_SYSINFO_EHDR) {
+                clock::find(pair.read()[1]);
+            }
+            pair = pair.add(1);
+        }
+    }
     let mut thread = Thread::NEW;
     let loaded = load::load(&mut thread.state, text(path), [&first, rest], environment);
     match loaded {

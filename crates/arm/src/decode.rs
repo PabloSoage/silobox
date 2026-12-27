@@ -105,14 +105,12 @@ fn always(at: u32, w: u32) -> Op {
         }
         0b0010 | 0b0011 => vector(w),
         0b0100 if !has(w, 20) => vector_memory(w),
-        0b0100 | 0b0101 | 0b0110 | 0b0111 if w & 0xffff_ff00 == 0xf57f_f000 => {
-            match bits(w, 4, 4) {
-                1 => Op::Clear,
-                4 | 5 => Op::Barrier(false),
-                6 => Op::Barrier(true),
-                _ => Op::Bad,
-            }
-        }
+        0b0100..=0b0111 if w & 0xffff_ff00 == 0xf57f_f000 => match bits(w, 4, 4) {
+            1 => Op::Clear,
+            4 | 5 => Op::Barrier(false),
+            6 => Op::Barrier(true),
+            _ => Op::Bad,
+        },
         // It may be needed soon.
         0b0101 | 0b0111 if bits(w, 20, 2) == 1 => Op::Nothing,
         0b0100 | 0b0110 if bits(w, 20, 3) == 5 => Op::Nothing,

@@ -4,6 +4,7 @@ use linux_raw_sys::auxvec::*;
 use linux_raw_sys::errno::{EINVAL, ENOENT, ENOEXEC, ENOMEM};
 use linux_raw_sys::general::*;
 
+use crate::clock;
 use crate::raw::{ask, put};
 use crate::space::{self, PAGE};
 use crate::state::State;
@@ -314,6 +315,9 @@ fn image(path: &[u8], wanted: u32, loader: Option<&mut [u8; LONGEST]>) -> Result
     Ok((image, loader_size))
 }
 
+/// Where the way back from signals is, in the last page.
+const BACK: u32 = 0xe00;
+
 /// What the kernel gives to all programs, at the end of their memory: some functions, and how to
 /// come back from signals.
 fn helpers() -> Result<()> {
@@ -327,8 +331,8 @@ fn helpers() -> Result<()> {
     }
     let words: [(u32, &[u32]); 7] = [
         // Back from a signal, in both ways: mov r7, 119; svc 0, and with 173.
-        (0x500, &[0xe3a0_7077, 0xef00_0000]),
-        (0x508, &[0xe3a0_70ad, 0xef00_0000]),
+        (BACK, &[0xe3a0_7077, 0xef00_0000]),
+        (BACK + 8, &[0xe3a0_70ad, 0xef00_0000]),
         // Changes 64 bits: r0 what there was, r1 what goes, r2 where.
         (
             0xf60,
@@ -369,6 +373,9 @@ fn helpers() -> Result<()> {
         // How many of them there are.
         (0xffc, &[5]),
     ];
+    for (i, byte) in clock::library().iter().enumerate() {
+        put(AT + i as u32, byte);
+    }
     for (at, code) in words {
         for (i, word) in code.iter().enumerate() {
             put(AT + at + i as u32 * 4, word);
@@ -384,7 +391,7 @@ fn helpers() -> Result<()> {
 
 /// How a program goes back from a signal, if it does not say: whether it is of the new ones.
 pub fn back_from_signal(is_new: bool) -> u32 {
-    space::END + if is_new { 0x508 } else { 0x500 }
+    space::END + if is_new { BACK + 8 } else { BACK }
 }
 
 /// Goes down in the stack to put things there.
@@ -458,6 +465,7 @@ pub fn load(
     // SAFETY: none of them needs anything.
     let own = |number: u32| unsafe { ask(number, [0; 6]) } as u32;
     let auxiliary = [
+        (AT_SYSINFO_EHDR, space::END),
         (AT_HWCAP, CAN),
         (AT_PAGESZ, PAGE),
         (AT_CLKTCK, 100),

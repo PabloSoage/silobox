@@ -22,7 +22,8 @@ pub const SIGNALS: usize = 64;
 /// All of them.
 pub const EVERY: u64 = u64::MAX;
 /// How much memory the engine needs for each thread.
-const STACK: u64 = 256 * 1024;
+const STACK: u64 = 320 * 1024;
+const PAGE: u64 = 4096;
 
 const SIG_DFL: u32 = 0;
 const SIG_IGN: u32 = 1;
@@ -244,6 +245,11 @@ unsafe extern "C" fn on_signal(signal: u32, info: *const [u64; 16], context: *mu
             return;
         }
         let state = &raw mut (*thread).state;
+        if is_fault && returns_end(&*state, info[2]) {
+            // Too many functions inside others: those that are noted start again.
+            reg(25).write((*state).returns_top);
+            return;
+        }
         let found = run::found(&*state, pc.read(), reg(16).read() as u32, is_fault);
         if is_fault && matches!(found, Found::Outside) {
             tell(signal, SIG_DFL.into(), 0);
@@ -275,6 +281,27 @@ unsafe extern "C" fn on_signal(signal: u32, info: *const [u64; 16], context: *mu
                 }
             }
         }
+    }
+}
+
+/// How much memory there is for where functions go back to.
+const RETURNS: u64 = 64 * 1024;
+
+/// Whether an address is in the page after all that memory.
+fn returns_end(state: &State, at: u64) -> bool {
+    let end = state.returns_top.wrapping_sub(RETURNS);
+    state.returns_top != 0 && (end.wrapping_sub(PAGE)..end).contains(&at)
+}
+
+/// Gets it ready at the start of some memory.
+fn start_returns(state: &mut State, memory: u64) {
+    // SAFETY: it is new memory, for this.
+    unsafe {
+        ask(__NR_mprotect, [memory, PAGE, PROT_NONE.into(), 0, 0, 0]);
+        let top = memory + PAGE + RETURNS;
+        // No function goes back there.
+        (top as *mut u64).write(1);
+        (state.returns, state.returns_top) = (top, top);
     }
 }
 
@@ -567,7 +594,7 @@ impl Thread {
                 // SAFETY: it is the code for where this one is.
                 unsafe { run::enter(state, code) };
                 let next = match state.reason {
-                    why::LINK => run::link_of(state),
+                    why::LINK | why::CALL => run::link_of(state),
                     why::STALE => run::stale_of(state),
                     _ => break,
                 };
@@ -578,6 +605,8 @@ impl Thread {
                 }
                 run::join_call(state, code);
             }
+            #[cfg(feature = "counts")]
+            crate::counts::count(state.reason, state.regs[15]);
             match state.reason {
                 why::SYSTEM => self.system(),
                 why::SLOW => self.slow_all(),
@@ -751,6 +780,7 @@ impl Thread {
                 memory,
             });
             (*new).state.slot = slot;
+            start_returns(&mut (*new).state, memory);
             (*new).start_child(flags, stack, tls);
             clone_thread(a.as_ptr(), top)
         };
@@ -784,6 +814,15 @@ impl Thread {
     /// Starts with a program that is in memory.
     pub fn start(&mut self) -> ! {
         self.state.slot = run::take_slot().unwrap_or(0);
+        let how = u64::from(PROT_READ | PROT_WRITE);
+        let kind = u64::from(MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE);
+        let size = PAGE * 2 + RETURNS;
+        // SAFETY: it is new memory.
+        let memory = unsafe { ask(__NR_mmap, [0, size, how, kind, u64::MAX, 0]) };
+        if memory < 1 << 32 {
+            raw::fail("no memory");
+        }
+        start_returns(&mut self.state, memory.cast_unsigned());
         set_current(self);
         start_signals();
         self.run()

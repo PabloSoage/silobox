@@ -20,6 +20,10 @@ name = "silobox-arm"
 test = false
 bench = false
 
+[features]
+# Counts how many times the code stops, and tells it at the end.
+counts = []
+
 [dependencies]
 linux-raw-sys = { version = "0.12.1", default-features = false, features = ["general", "errno", "no_std", "auxvec", "prctl"] }
 

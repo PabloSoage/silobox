@@ -7,6 +7,7 @@ use linux_raw_sys::errno::*;
 use linux_raw_sys::general::*;
 use linux_raw_sys::prctl;
 
+use crate::clock;
 use crate::exec;
 use crate::load;
 use crate::numbers::{self as n, SAME};
@@ -218,12 +219,20 @@ fn joined(low: u32, high: u32) -> u64 {
 pub fn call(thread: &mut Thread) -> After {
     let regs = thread.state.regs;
     let a: [u32; 6] = [regs[0], regs[1], regs[2], regs[3], regs[4], regs[5]];
-    let number = regs[7];
+    let number = match thread.state.extra.wrapping_sub(clock::QUICK) {
+        // The functions of the library with the time.
+        0 => n::CLOCK_GETTIME,
+        1 => n::GETTIMEOFDAY,
+        2 => n::CLOCK_GETTIME64,
+        _ => regs[7],
+    };
     match number {
         n::RT_SIGRETURN | n::SIGRETURN => {
             thread.back(number == n::RT_SIGRETURN);
             return After::Nothing;
         }
+        #[cfg(feature = "counts")]
+        248 => crate::counts::tell(),
         n::EXIT => thread.end(a[0]),
         _ => {}
     }
@@ -743,10 +752,17 @@ fn other(thread: &mut Thread, number: u32, a: [u32; 6]) -> Answer {
             }
             out
         }
-        n::CLOCK_GETTIME | n::CLOCK_GETRES | n::SCHED_RR_GET_INTERVAL => {
+        n::CLOCK_GETTIME => {
+            give_words(a[1], &clock::time(a[0])?)?;
+            Ok(0)
+        }
+        n::CLOCK_GETTIME64 => {
+            give(a[1], &clock::time(a[0])?)?;
+            Ok(0)
+        }
+        n::CLOCK_GETRES | n::SCHED_RR_GET_INTERVAL => {
             let mut time = [0_u64; 2];
             let call = match number {
-                n::CLOCK_GETTIME => __NR_clock_gettime,
                 n::CLOCK_GETRES => __NR_clock_getres,
                 _ => __NR_sched_rr_get_interval,
             };
@@ -759,12 +775,11 @@ fn other(thread: &mut Thread, number: u32, a: [u32; 6]) -> Answer {
             now(__NR_clock_settime, [w[0], pointer(&time), 0, 0, 0, 0])
         }
         n::GETTIMEOFDAY => {
-            let mut time = [0_u64; 2];
-            now(
-                __NR_gettimeofday,
-                [time.as_mut_ptr() as u64, w[1], 0, 0, 0, 0],
-            )?;
-            give_words(a[0], &time)?;
+            if a[1] != 0 {
+                now(__NR_gettimeofday, [0, w[1], 0, 0, 0, 0])?;
+            }
+            let [first, rest] = clock::time(CLOCK_REALTIME)?;
+            give_words(a[0], &[first, rest / 1000])?;
             Ok(0)
         }
         n::SETTIMEOFDAY => {

@@ -42,6 +42,11 @@ pub struct State {
     pub code: u64,
     /// Where to find the code of an address.
     pub table: u64,
+    /// Where the functions that are running go back to: pairs of the address of the program and of its
+    /// code. The last one, and the first one.
+    pub returns: u64,
+    /// See above.
+    pub returns_top: u64,
 }
 
 impl State {
@@ -65,6 +70,8 @@ impl State {
         from: 0,
         code: 0,
         table: 0,
+        returns: 0,
+        returns_top: 0,
     };
 }
 
@@ -80,6 +87,7 @@ pub mod why {
     pub const SIGNAL: u32 = 5;
     /// The code of the program has changed, and this one is no longer right.
     pub const STALE: u32 = 6;
+    pub const CALL: u32 = 7;
 }
 
 /// Where each thing is.
@@ -102,4 +110,6 @@ pub mod place {
     pub const STACK: u32 = offset_of!(State, stack) as u32;
     pub const CODE: u32 = offset_of!(State, code) as u32;
     pub const TABLE: u32 = offset_of!(State, table) as u32;
+    pub const RETURNS: u32 = offset_of!(State, returns) as u32;
+    pub const RETURNS_TOP: u32 = offset_of!(State, returns_top) as u32;
 }

@@ -22,6 +22,9 @@ pub mod state;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod linux {
     pub mod calls;
+    pub mod clock;
+    #[cfg(feature = "counts")]
+    pub mod counts;
     pub mod exec;
     pub mod load;
     pub mod numbers;

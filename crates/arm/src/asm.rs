@@ -221,7 +221,7 @@ impl Out<'_> {
 
     /// Puts the first bits of `m` in `d`, from one on. The rest stays.
     pub fn insert(&mut self, d: X, m: X, first: u32, count: u32) {
-        self.put(0x3300_0000 | (32 - first) % 32 << 16 | (count - 1) << 10 | m << 5 | d);
+        self.put(0x3300_0000 | ((32 - first) % 32) << 16 | (count - 1) << 10 | m << 5 | d);
     }
 
     /// Puts bits of `m`, from one on, at the start of `d`.

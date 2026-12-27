@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use linux_raw_sys::general::*;
 
-use crate::emit::{self, End, LEAVES, MOST, Piece, Stubs, TABLE_BITS};
+use crate::emit::{self, End, MOST, Piece, Stubs, TABLE_BITS};
 use crate::raw::{self, Lock};
 use crate::state::{State, place, why};
 
@@ -175,6 +175,7 @@ impl Cache {
             why::TRAP,
             why::SIGNAL,
             why::STALE,
+            why::CALL,
         ];
         const EACH: usize = 4;
         const FAR: usize = 48;
@@ -195,6 +196,7 @@ impl Cache {
             *self.stubs.get() = Stubs {
                 link: stub(why::LINK),
                 find: stub(why::FIND),
+                call: stub(why::CALL),
                 system: stub(why::SYSTEM),
                 slow: stub(why::SLOW),
                 trap: stub(why::TRAP),
@@ -487,6 +489,8 @@ pub fn leave_cache(state: &mut State) {
         }
     }
     state.code = 0;
+    // They were in it.
+    state.returns = state.returns_top;
 }
 
 /// Another thread that starts with the state of this one.
@@ -544,7 +548,13 @@ fn keep_near(cache: &Cache, start: u32, code: u32) -> *const u32 {
 /// The address of the program that goes after a call to the stub that links.
 pub fn link_of(state: &State) -> u32 {
     // SAFETY: the code leaves it there, and does not change.
-    unsafe { (state.from as *const u32).read() }
+    unsafe {
+        let after = state.from as *const u32;
+        match state.reason {
+            why::CALL => after.add(2).read(),
+            _ => after.read(),
+        }
+    }
 }
 
 /// Where a piece that is no longer right starts in the program.
@@ -566,7 +576,7 @@ pub fn join_call(state: &State, code: *const u32) {
         return;
     };
     // It may be wrong already: then it goes to where it would be made again.
-    cache.patch(from, branch(false, from, to));
+    cache.patch(from, branch(state.reason == why::CALL, from, to));
 }
 
 /// What was left of the last `it` after the instruction that a thread had to end.
@@ -641,11 +651,12 @@ pub fn found(state: &State, pc: u64, target: u32, is_fault: bool) -> Found {
     if is_fault || step.end == End::Again {
         return boundary;
     }
-    let goes = step.end == End::Leaves;
-    if goes && inside >= end - LEAVES {
+    let leaves = step.end.leaves();
+    let goes = leaves > 0;
+    if goes && inside >= end - leaves {
         return Found::Between(target, 0);
     }
-    let until = if goes { end - LEAVES } else { end };
+    let until = end - leaves;
     let (next, next_block) = at_step(after);
     // SAFETY: each thread has its own, and is not in it.
     let own = unsafe {
@@ -697,6 +708,7 @@ pub unsafe extern "C" fn enter(state: *mut State, code: *const u32) {
         "mov x17, x1",
         "mov x2, sp",
         "str x2, [x28, #{stack}]",
+        "ldr x25, [x28, #{returns}]",
         "ldr x26, [x28, #{code}]",
         "ldr x27, [x28, #{table}]",
         "add x3, x28, #{vectors}",
@@ -732,6 +744,7 @@ pub unsafe extern "C" fn enter(state: *mut State, code: *const u32) {
         "b {leave}",
         stack = const place::STACK,
         code = const place::CODE,
+        returns = const place::RETURNS,
         table = const place::TABLE,
         vectors = const place::VECTORS,
         flags = const place::FLAGS,
@@ -756,6 +769,7 @@ pub unsafe extern "C" fn leave() {
         "str w15, [x28, #{reason}]",
         "str w17, [x28, #{extra}]",
         "str x30, [x28, #{from}]",
+        "str x25, [x28, #{returns}]",
         "mrs x15, nzcv",
         "str w15, [x28, #{flags}]",
         "add x3, x28, #{vectors}",
@@ -783,6 +797,7 @@ pub unsafe extern "C" fn leave() {
         reason = const place::REASON,
         extra = const place::EXTRA,
         from = const place::FROM,
+        returns = const place::RETURNS,
         flags = const place::FLAGS,
         vectors = const place::VECTORS,
         stack = const place::STACK,
