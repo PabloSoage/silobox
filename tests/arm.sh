@@ -13,6 +13,8 @@ is() { # NAME WANTED COMMAND...
 }
 musl="$run alpine"
 glibc="$run debian:stable-slim"
+# What it says while it brings them is not of the programs.
+$musl true; $glibc true
 is "a program" "armv7" $musl cat /etc/apk/arch
 is "the processor" "armv[78]l" $musl uname -m
 is "a word has 32 bits" "32" $musl getconf LONG_BIT
