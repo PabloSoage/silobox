@@ -197,9 +197,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
     fn what_is_asked_gets_the_right_answer() {
-        const AMD64: u32 = 0xc000_003e;
+        const THIS: u32 = if cfg!(target_arch = "aarch64") {
+            0xc000_00b7
+        } else {
+            0xc000_003e
+        };
         for (number, first, answer) in [
             (libc::SYS_read, 0, ALLOWED),
             (libc::SYS_execve, 0, ALLOWED),
@@ -221,13 +224,15 @@ mod tests {
             (5000, 0, UNKNOWN),
             (0x4000_0000, 0, UNKNOWN),
         ] {
-            assert_eq!(run(0, AMD64, number as u32, first), answer, "{number}");
+            assert_eq!(run(0, THIS, number as u32, first), answer, "{number}");
         }
         let admin = 1 << ADMIN;
-        assert_eq!(run(admin, AMD64, libc::SYS_mount as u32, 0), ALLOWED);
-        // `write` and `mount` of 32 bits, and a processor of another kind.
-        assert_eq!(run(0, 0x4000_0003, 4, 0), ALLOWED);
-        assert_eq!(run(0, 0x4000_0003, 21, 0), REFUSED);
+        assert_eq!(run(admin, THIS, libc::SYS_mount as u32, 0), ALLOWED);
+        // A processor of another kind, and `write` and `mount` of 32 bits.
         assert_eq!(run(0, 0x1234, 4, 0), KILLED);
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(run(0, 0x4000_0003, 4, 0), ALLOWED);
+            assert_eq!(run(0, 0x4000_0003, 21, 0), REFUSED);
+        }
     }
 }
