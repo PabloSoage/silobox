@@ -56,7 +56,7 @@ jobs:
           tests\linux.ps1
 
   # silobox on Linux itself, for real, and its speed next to that of Docker.
-  linux:
+  linux-containers:
     strategy:
       fail-fast: false
       matrix:
@@ -119,3 +119,13 @@ jobs:
           path: window.png
       - name: Containers of root
         run: sudo env -u XDG_RUNTIME_DIR PATH="$PATH" bash tests/linux.sh target/release/silobox
+
+  # The one that the rules of `main` ask for: all the others of Linux.
+  linux:
+    if: always()
+    needs: linux-containers
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.linux-containers.result }}
