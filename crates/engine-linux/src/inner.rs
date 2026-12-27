@@ -48,6 +48,9 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
     let program = &start.program;
     wire::start(start.line);
     thread::prepare()?;
+    if program.narrow {
+        memory::be_for_narrow();
+    }
     let low = memory::reserve()?;
     shared::start(&start.handles)?;
     let mut canary = [0; 8];

@@ -42,6 +42,10 @@ pub struct Program {
     pub graphics: bool,
     /// Only these ones, as `nvidia-smi` numbers them. Nothing for all.
     pub cards: Vec<u32>,
+    /// Whether its programs are of 32 bits, as those of an image for `linux/386`. In others they can
+    /// run too, but slower.
+    #[serde(default)]
+    pub narrow: bool,
     /// Folders and files of this computer that it uses.
     pub folders: Vec<Folder>,
     /// What only Linux itself can do.

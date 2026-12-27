@@ -104,6 +104,11 @@ impl Stand {
         }
     }
 
+    /// Whether it is for a processor.
+    pub fn is_for(&self, processor: &str) -> bool {
+        self.document["architecture"] == processor
+    }
+
     /// Says who made it.
     pub fn sign(&mut self, author: &str) {
         self.document["author"] = json!(author);

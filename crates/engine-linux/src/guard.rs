@@ -30,7 +30,9 @@ use crate::outside::{Held, echo, hold_place, name_servers};
 use crate::pack::{self, codes_of};
 use crate::shared::{self, SLOTS};
 use crate::wire::{self, Command, Echoed, HANDLE, Order, Raw, Reply, Section, Start, Step, Want};
-use crate::{Folder, ProcessInfo, Program, Streams, Usage, WORKER, again, gpu, limits, thread};
+use crate::{
+    Folder, ProcessInfo, Program, Streams, Usage, WORKER, again, gpu, limits, memory, thread,
+};
 
 fn hold<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
@@ -622,6 +624,10 @@ pub fn run(
 ) -> Result<i32, String> {
     let bad = |e: std::io::Error| format!("the container cannot be started: {e}");
     thread::take_slots()?;
+    if program.narrow {
+        // The code of the layers is of another kind.
+        memory::be_for_narrow();
+    }
     let mut setup = Setup::default();
     fill(&mut setup)?;
     let handles = shared::Handles::new()?;
@@ -642,7 +648,7 @@ pub fn run(
     let place = program.address.map(to_windows);
     let place = place.map(|a| (a, hold_place(a)));
     let job = limits::job(&program)?;
-    let jail = cell.for_programs(job, all.clone(), program.graphics)?;
+    let jail = cell.for_programs(job, all.clone(), program.graphics, program.narrow)?;
 
     // What the other half has from the start. The rest is given to it later.
     let (their_orders, mut orders) = wire::pipe().map_err(bad)?;

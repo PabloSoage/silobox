@@ -79,7 +79,7 @@ impl Wanted {
 }
 
 /// The processor of the programs of 32 bits that those of 64 also run.
-const NARROW: &str = "386";
+pub const NARROW: &str = "386";
 
 /// Where silobox keeps everything of one kind of images.
 #[derive(Clone)]

@@ -203,6 +203,14 @@ pub fn pages(size: u64) -> Result<u64, Errno> {
     clippy::unnecessary_wraps,
     reason = "the other systems have to reserve"
 )]
+/// To be told that the programs are of 32 bits, which never happens.
+pub fn be_for_narrow() {}
+
+/// Whether that was said.
+pub fn is_for_narrow() -> bool {
+    false
+}
+
 pub fn reserve() -> Result<bool, String> {
     Ok(false)
 }

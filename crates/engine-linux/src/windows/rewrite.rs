@@ -17,7 +17,7 @@ use iced_x86::{
 
 pub use crate::codes::*;
 use crate::memory::{has_libraries, is_apart};
-use crate::thread;
+use crate::{memory, thread};
 
 const JUMP: usize = 5;
 /// How many instructions at each side of a call may be needed for a jump to fit.
@@ -25,7 +25,7 @@ const AROUND: usize = 4;
 /// How many to look at before a call that is in no function that is known.
 const LOOK: usize = 12;
 /// To be changed each time that this file makes code in another way.
-pub const VERSION: u32 = 22;
+pub const VERSION: u32 = 23;
 /// The most a detour can take: a few instructions, larger when they move, and the way out.
 const DETOUR: usize = 160;
 
@@ -53,8 +53,9 @@ impl Site {
 /// What has to change in a piece of code.
 pub struct Plan {
     base: u64,
-    /// Code of 32 bits uses `gs` for what is of the thread, and here that is of Windows. So it uses
-    /// `fs`: where a byte changes, and to what.
+    /// Code of 32 bits uses `gs` for what is of the thread, and here that is of Windows. If it gets to
+    /// what Windows has there, it finds the address in a [slot](thread::pointer_slot), as code of 64
+    /// bits. If not, it uses `fs`. This is where a byte changes, and to what.
     segments: Vec<(u64, u8)>,
     sites: Vec<Site>,
     /// Loads of the thread pointer, which are changed in their place.
@@ -134,7 +135,7 @@ pub fn plan(
         pointers,
         mut canaries,
         leaps,
-        segments,
+        mut segments,
         ..
     } = reader.read_all(&parts);
     let targets = &reader.targets;
@@ -165,6 +166,12 @@ pub fn plan(
             // Too short to change. The processor does it, as long as Windows does not forget. And a
             // call of 32 bits is an exception.
             if site.call.code() != Code::Syscall && ((site.end() - site.start()) as usize) < JUMP {
+                let place = (site.call.ip() - base) as usize;
+                segments.extend(
+                    is_narrow
+                        .then(|| segment(&site.call, &code[place..]))
+                        .flatten(),
+                );
                 return None;
             }
             taken = site.end();
@@ -494,9 +501,22 @@ impl Reader<'_> {
                             missing = AROUND;
                         }
                     } else if let Some(change) = segment(&instruction, &self.code[at..])
-                        && self.is_sure_narrow(&instruction, &last)
+                        && (is_fixed(&instruction) || self.is_sure_narrow(&instruction, &last))
                     {
-                        out.segments.push(change);
+                        let code = &self.code[at..at + instruction.len()];
+                        if !memory::is_for_narrow() {
+                            out.segments.push(change);
+                        } else if let Some(changes) = in_slot(&instruction, code) {
+                            out.segments.extend(changes);
+                        } else if without_segment_narrow(&instruction, self.base).is_some() {
+                            let near = last.len().saturating_sub(AROUND);
+                            let mut list: Vec<_> = last.iter().skip(near).copied().collect();
+                            list.push(instruction);
+                            out.calls.push((list, last.len() - near));
+                            missing = AROUND;
+                        } else {
+                            out.segments.push(change);
+                        }
                     }
                 } else if instruction.code() == Code::Syscall || uses_thread(&instruction) {
                     if self.is_sure(&instruction, &last) {
@@ -601,6 +621,111 @@ fn segment(i: &Instruction, code: &[u8]) -> Option<(u64, u8)> {
         Code::Popw_GS | Code::Popd_GS => Some((at(1), 0xa1)),
         _ => None,
     }
+}
+
+/// Whether it uses a place of `gs`, near its start, that is always the same. No text has these bytes.
+fn is_fixed(i: &Instruction) -> bool {
+    let far = i.memory_displacement32().cast_signed();
+    i.segment_prefix() == Register::GS
+        && i.memory_base() == Register::None
+        && i.memory_index() == Register::None
+        && (-0x10_0000..0x2000).contains(&far)
+        && !i.is_invalid()
+}
+
+/// What changes in an instruction of 32 bits for it to find in what Windows has of the thread the
+/// same that the program has in its own: the address of that, which has to be its first word, or
+/// what makes system calls. `code` is the instruction.
+fn in_slot(i: &Instruction, code: &[u8]) -> Option<Vec<(u64, u8)>> {
+    const DOOR: u32 = 0x10;
+    if i.memory_base() != Register::None || i.memory_index() != Register::None {
+        return None;
+    }
+    let place = i.memory_displacement32();
+    let is_load = place == 0
+        && i.op_count() == 2
+        && i.op0_register().is_gpr32()
+        && i.op1_kind() == OpKind::Memory
+        && !matches!(i.mnemonic(), Mnemonic::Xchg | Mnemonic::Bound);
+    let is_door = place == DOOR && matches!(i.code(), Code::Call_rm32 | Code::Jmp_rm32);
+    let to = if is_load {
+        thread::pointer_slot()
+    } else if is_door {
+        thread::door_place()
+    } else {
+        return None;
+    };
+    // The address is what there is at the end.
+    let start = i.len().checked_sub(4)?;
+    if code.get(start..)? != place.to_le_bytes() {
+        return None;
+    }
+    let at = |n: usize| i.ip() + n as u64;
+    let mut out: Vec<_> = (0..4)
+        .map(|n| (at(start + n), to.to_le_bytes()[n]))
+        .collect();
+    if is_door {
+        // That one is not in `gs`.
+        out.push((segment(i, code)?.0, 0x3e));
+    }
+    Some(out)
+}
+
+/// The same instruction of 32 bits, with the address of the thread from its slot. Neither the flags
+/// nor the stack can change.
+fn without_segment_narrow(i: &Instruction, address: u64) -> Option<Vec<u8>> {
+    if i.flow_control() != FlowControl::Next
+        || i.is_vsib()
+        || (0..i.op_count()).all(|n| i.op_kind(n) != OpKind::Memory)
+        || i.memory_displ_size() == 2
+        || i.memory_base().is_gpr16()
+    {
+        return None;
+    }
+    let mut factory = InstructionInfoFactory::new();
+    let info = factory.info(i);
+    let used: Vec<_> = info
+        .used_registers()
+        .iter()
+        .map(|r| r.register().full_register32())
+        .collect();
+    let free = [
+        Register::EAX,
+        Register::ECX,
+        Register::EDX,
+        Register::EBX,
+        Register::ESI,
+        Register::EDI,
+    ]
+    .into_iter()
+    .find(|r| !used.contains(r))?;
+    let slot = |out: &mut Vec<u8>, operation: u8, place: u32| {
+        out.extend([0x65, operation, 0x05 | (free.number() as u8) << 3]);
+        out.extend(place.to_le_bytes());
+    };
+    let mut out = Vec::new();
+    slot(&mut out, 0x89, thread::scratch_slot());
+    slot(&mut out, 0x8b, thread::pointer_slot());
+    let mut list = Vec::new();
+    let mut new = *i;
+    new.set_segment_prefix(Register::None);
+    let base = i.memory_base();
+    if base == Register::None {
+        new.set_memory_base(free);
+    } else if i.memory_index() == Register::None {
+        new.set_memory_index(free);
+        new.set_memory_index_scale(1);
+    } else {
+        let both = MemoryOperand::with_base_index(base, free);
+        list.push(Instruction::with2(Code::Lea_r32_m, free, both).ok()?);
+        new.set_memory_base(free);
+    }
+    new.set_memory_displ_size(4);
+    // The one of the thread is not in another segment, whatever the base is.
+    list.push(new);
+    out.extend(moved(&list, address + out.len() as u64, true)?);
+    slot(&mut out, 0x8b, thread::scratch_slot());
+    Some(out)
 }
 
 /// Whether a compiler, or a person, would write an instruction of 32 bits.
@@ -1046,8 +1171,13 @@ impl Site {
     /// The code to run instead of it, from `start`. `None` if some of it cannot be there.
     fn detour(&self, start: u64) -> Option<Vec<u8>> {
         let mut out = moved(&self.before, start, self.is_narrow)?;
-        if self.is_narrow {
+        if self.is_narrow && is_narrow_call(&self.call) {
             out.extend(thread::call_door());
+        } else if self.is_narrow {
+            out.extend(without_segment_narrow(
+                &self.call,
+                start + out.len() as u64,
+            )?);
         } else if self.call.code() == Code::Syscall {
             thread::write_call(&mut out);
         } else if moves_pointer(&self.call) {

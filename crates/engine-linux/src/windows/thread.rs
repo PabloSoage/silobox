@@ -348,6 +348,17 @@ fn slots() -> &'static Slots {
     }
 }
 
+/// Whether what Windows knows of this thread is where code of 32 bits gets to: then that code has
+/// the slots too.
+pub fn are_low() -> bool {
+    /// `Self` in `NT_TIB`.
+    const OWN: usize = 0x30;
+    let own: u64;
+    // SAFETY: Windows documents it.
+    unsafe { asm!("mov {}, gs:[{}]", out(reg) own, const OWN) };
+    u32::try_from(own).is_ok()
+}
+
 /// Where a slot is from the start of the segment `gs`. Windows documents 64 there.
 const fn place(slot: u32) -> u32 {
     0x1480 + slot * 8
@@ -560,8 +571,13 @@ pub fn return_door(is_long: bool) -> u64 {
 
 /// What calls a function of the address in the door, in code of 32 bits.
 pub fn call_door() -> [u8; 6] {
-    let place = (memory::DOOR as u32 + DOOR_PLACE as u32).to_le_bytes();
+    let place = door_place().to_le_bytes();
     [0xff, 0x15, place[0], place[1], place[2], place[3]]
+}
+
+/// Where the address of the door is.
+pub fn door_place() -> u32 {
+    memory::DOOR as u32 + DOOR_PLACE as u32
 }
 
 /// What programs of 32 bits call for their system calls. It goes to code of 64 bits, and from there
@@ -1231,6 +1247,9 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
         TlsSetValue(slots().canary, canary as *const _);
         if TlsSetValue(slots().block, place.cast()) == 0 {
             return Err("the state of the thread could not be set".into());
+        }
+        if memory::is_for_narrow() && !are_low() {
+            return Err("there are too many threads for programs of 32 bits".into());
         }
         if processes::begin(place as u64, block.registers.rsp) {
             asm!("wrfsbase {}", in(reg) pointer);

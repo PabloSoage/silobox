@@ -27,6 +27,9 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
     }
     let (section, slot) = (number(0)? as HANDLE, number(1)?);
     thread::prepare()?;
+    if thread::are_low() {
+        memory::be_for_narrow();
+    }
     memory::reserve()?;
     shared::join(section)?;
     processes::set_slot(slot);

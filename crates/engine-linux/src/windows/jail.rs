@@ -51,9 +51,10 @@ use windows_sys::Win32::System::Threading::{
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
     GetCurrentProcessId, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
     LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_BASIC_INFORMATION,
-    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetThreadToken,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROCESS_BASIC_INFORMATION, PROCESS_INFORMATION,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetThreadToken, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use crate::errno::Errno;
@@ -180,6 +181,8 @@ pub struct Jail {
     directory: Vec<u16>,
     /// Whether they use graphics cards.
     graphics: bool,
+    /// Whether what they run is of 32 bits.
+    narrow: bool,
     supervises: bool,
 }
 
@@ -228,14 +231,11 @@ impl Cell {
         job: HANDLE,
         handles: Vec<HANDLE>,
         graphics: bool,
+        narrow: bool,
     ) -> Result<Jail, String> {
-        self.jail(
-            false,
-            job,
-            (handles, errors()),
-            graphics,
-            Some(&self.package),
-        )
+        let package = Some(&self.package);
+        let jail = self.jail(false, job, (handles, errors()), graphics, package)?;
+        Ok(Jail { narrow, ..jail })
     }
 
     /// For the half of the supervisor that has no rights. It can use the network, unless it is
@@ -416,6 +416,7 @@ impl Cell {
             environment,
             directory: wide(root),
             graphics,
+            narrow: false,
             supervises,
         })
     }
@@ -454,7 +455,10 @@ impl Jail {
         let mut line = wide(format!("silobox {}", arguments.join(" ")));
         let (jobs, no_children) = ([self.job], [1_u32]);
         let failed = |error| (error, 0);
-        let mut attributes = Attributes::new(3).map_err(failed)?;
+        let mut attributes = Attributes::new(4).map_err(failed)?;
+        // `PROCESS_CREATION_MITIGATION_POLICY_HIGH_ENTROPY_ASLR_ALWAYS_OFF`: Windows puts its own
+        // below 4 GB, also at random. Code of 32 bits only gets to what it knows of each thread there.
+        let low = [2_u64 << 20];
         // SAFETY: all of them outlive the list.
         unsafe {
             attributes
@@ -463,6 +467,11 @@ impl Jail {
             attributes
                 .set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)
                 .map_err(failed)?;
+            if self.narrow {
+                attributes
+                    .set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &low)
+                    .map_err(failed)?;
+            }
             if !self.supervises {
                 // It cannot start others. With this Windows does not let the supervisor open the
                 // ones of the programs, so its job is what says it.
@@ -507,7 +516,7 @@ impl Jail {
         }
         let prisoner = Prisoner(Owned(made.hProcess));
         let thread = Owned(made.hThread);
-        if !memory::reserve_early(prisoner.0.0, self.graphics) {
+        if !memory::reserve_early(prisoner.0.0, self.graphics, self.narrow) {
             prisoner.kill();
             prisoner.wait();
             return Ok(None);
@@ -900,7 +909,9 @@ mod tests {
     #[test]
     fn nothing_of_windows_can_be_used() {
         let cell = Cell::new().unwrap();
-        let programs = cell.for_programs(null_mut(), Vec::new(), false).unwrap();
+        let programs = cell
+            .for_programs(null_mut(), Vec::new(), false, false)
+            .unwrap();
         assert_eq!(tries(&programs), [false; 4]);
         // The supervisor has the network.
         let errors = std::fs::File::open("NUL").unwrap();

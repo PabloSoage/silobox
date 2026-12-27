@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::ops::Range;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
 
 use windows_sys::Win32::Foundation::HANDLE;
@@ -52,6 +53,24 @@ const FAR: [Range<u64>; 3] = [
 ];
 /// Where programs that cannot be moved go. Windows keeps a page of its own at 0x7ffe0000.
 const LOW: Range<u64> = 0x40_0000..0x7000_0000;
+/// The same in containers whose programs are all of 32 bits: what is before is of Windows, which has
+/// the first thread there. Those programs start at 0x8048000, or anywhere.
+const LOW_FOR_NARROW: Range<u64> = 0x400_0000..LOW.end;
+static IS_FOR_NARROW: AtomicBool = AtomicBool::new(false);
+
+/// To be told, first of all, that the programs of this container are of 32 bits.
+pub fn be_for_narrow() {
+    IS_FOR_NARROW.store(true, Ordering::Relaxed);
+}
+
+/// Whether that was said.
+pub fn is_for_narrow() -> bool {
+    IS_FOR_NARROW.load(Ordering::Relaxed)
+}
+
+fn low_range() -> Range<u64> {
+    if is_for_narrow() { LOW_FOR_NARROW } else { LOW }
+}
 /// What Windows keeps in every process: a page that tells the time and what it is, and nobody can
 /// change. Libraries of Windows look there for it, so Wine wants a page of its own there.
 const TOLD: Range<u64> = 0x7ffe_0000..0x7fff_0000;
@@ -277,7 +296,7 @@ pub fn is_apart(address: u64) -> bool {
 
 /// Whether what may be at an address is only for those: programs that cannot move are elsewhere.
 pub fn has_libraries(address: u64) -> bool {
-    is_apart(address) && !LOW.contains(&address)
+    is_apart(address) && !low_range().contains(&address)
 }
 
 /// Whether code changes in the same way at two addresses.
@@ -309,7 +328,8 @@ pub fn reserve() -> Result<bool, String> {
     let process = own_process();
     let large = take(process, &HIGH) && fill(process, &HIGH).is_ok() && take(process, &VIEWS);
     if large && FAR.iter().all(|range| take(process, range)) {
-        Ok(take(process, &LOW))
+        // For programs of 32 bits it was [before](reserve_early).
+        Ok(is_for_narrow() || take(process, &LOW))
     } else {
         Err("the addresses for the program are taken".into())
     }
@@ -372,9 +392,9 @@ fn add_touching(all: &mut Vec<Range<u64>>, mut new: Range<u64>) {
 }
 
 /// Reserves in a process that has not started the addresses where Windows would put its own later,
-/// with more of them for graphics cards. Returns whether they were free.
-pub fn reserve_early(process: HANDLE, cards: bool) -> bool {
-    take(process, &early(cards))
+/// with more of them for graphics cards, or for programs of 32 bits. Returns whether they were free.
+pub fn reserve_early(process: HANDLE, cards: bool, narrow: bool) -> bool {
+    take(process, &early(cards)) && (!narrow || take(process, &LOW_FOR_NARROW))
 }
 
 /// Something to do for a child to have the same memory.
@@ -878,7 +898,7 @@ impl Memory {
         ]);
         pieces.extend(FAR.map(|range| (range.start, (range.end, Kind::Hole))));
         if low {
-            pieces.insert(LOW.start, (LOW.end, Kind::Hole));
+            pieces.insert(low_range().start, (low_range().end, Kind::Hole));
         }
         let early = early(cards);
         pieces.insert(early.start, (early.end, Kind::Hole));
@@ -978,7 +998,11 @@ impl Memory {
             fill(own_process(), &HIGH)?;
         }
         let far = FAR.map(|range| (range, true));
-        let others = [(VIEWS, true), (LOW, self.low), (early(self.cards), true)];
+        let others = [
+            (VIEWS, true),
+            (low_range(), self.low),
+            (early(self.cards), true),
+        ];
         for (range, there) in others.into_iter().chain(far) {
             if there {
                 self.make_hole(&range)?;
@@ -1563,7 +1587,7 @@ impl Memory {
             && range.end.is_multiple_of(PAGE)
             && (inside(&(HIGH.start..VIEWS.end))
                 || FAR.iter().any(inside)
-                || self.low && inside(&LOW)
+                || self.low && inside(&low_range())
                 || inside(&early(self.cards))
                 || !self.more.is_empty() && self.is_whole(range));
         if ok { Ok(()) } else { Err(Errno::NOMEM) }
@@ -1589,13 +1613,13 @@ impl Memory {
     /// The same below 2 GB; `None` if Windows has not left those addresses to the program.
     pub fn find_low(&self, size: u64) -> Result<Option<u64>, Errno> {
         let size = pages(size)?;
-        let all = LOW.start..TOLD_APART.start;
+        let all = low_range().start..TOLD_APART.start;
         self.low.then(|| self.find_only_in(&all, size)).transpose()
     }
 
     fn find_in(&self, all: &Range<u64>, size: u64) -> Result<u64, Errno> {
         match self.narrow {
-            true => self.find_only_in(&(LOW.start..DOOR), size),
+            true => self.find_only_in(&(low_range().start..DOOR), size),
             false => self.find_only_in(all, size),
         }
     }
@@ -1617,6 +1641,10 @@ impl Memory {
     /// A free place of `size` bytes within reach of a jump from all of `code`.
     fn find_near(&mut self, code: &Range<u64>, size: u64) -> Result<u64, Errno> {
         const REACH: u64 = i32::MAX as u64 - (1 << 20);
+        if self.narrow {
+            // All is within reach, and the heap needs what follows the program.
+            return self.find(size);
+        }
         let lowest = code.end.saturating_sub(REACH);
         let highest = code.start + REACH;
         let mut candidates = vec![code.end];
@@ -1791,7 +1819,7 @@ impl Memory {
     pub fn map_for_files(&mut self, size: u64, is_first: bool) -> Result<u64, Errno> {
         let size = pages(size)?;
         // One of 32 bits goes first, for the heap to have the room that follows.
-        let first = LOW.start..LOW.start.saturating_add(size);
+        let first = low_range().start..low_range().start.saturating_add(size);
         let at = match self.narrow && is_first && self.is_free(&first) {
             true => first.start,
             false => self.find_in(&VIEWS, size)?,

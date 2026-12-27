@@ -18,7 +18,7 @@ use silobox_oci::{Descriptor, Healthcheck, Image, RunConfig};
 use crate::Failure;
 use crate::container::{Request, Session};
 use crate::control::{self, Command};
-use crate::home::{Home, Os, is_attended};
+use crate::home::{Home, NARROW, Os, is_attended};
 use crate::manage::GRACE;
 use crate::quote;
 use crate::record::{Health, Record, Status, now};
@@ -36,6 +36,9 @@ pub struct Linux {
     pub environment: Vec<String>,
     /// The signal that asks it to end.
     pub stop_signal: u32,
+    /// Whether the image is of programs of 32 bits.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub narrow: bool,
 }
 
 /// The number of a signal, by its name or its number.
@@ -124,6 +127,7 @@ pub fn fill(record: &mut Record, request: &Request, image: &Image) -> Result<(),
         arguments,
         environment,
         stop_signal,
+        narrow: image.config.architecture == NARROW,
     });
     Ok(())
 }
@@ -397,6 +401,7 @@ impl Session<'_> {
             save: is_saved.then_some(next),
             graphics: settings.resources.gpus,
             cards: settings.resources.only_gpus.clone(),
+            narrow: linux.narrow,
             folders,
             extra: settings.extra.clone(),
         };

@@ -38,6 +38,7 @@ impl Cell {
         _job: HANDLE,
         handles: Vec<HANDLE>,
         _graphics: bool,
+        _narrow: bool,
     ) -> Result<Jail, String> {
         Ok(Jail {
             handles,

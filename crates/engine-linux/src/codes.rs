@@ -14,8 +14,11 @@ use crate::data::{Data, Pages};
 use crate::errno::Errno;
 use crate::memory::is_same_kind;
 use crate::rewrite::VERSION;
-use crate::thread;
 use crate::wire::Section;
+use crate::{memory, thread};
+
+/// In the mark of the code of [containers](memory::is_for_narrow) of 32 bits.
+pub const FOR_NARROW: &str = "-n";
 
 /// Where each `int3` leads.
 pub static TRAPS: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
@@ -270,7 +273,12 @@ impl Codes {
     /// Which code can be used again by another container: the one made for the same slots.
     pub fn mark() -> String {
         let [block, pointer, scratch, other, second, canary, _] = thread::slot_numbers();
-        format!("{VERSION}-{block}-{pointer}-{scratch}-{other}-{second}-{canary}")
+        let kind = if memory::is_for_narrow() {
+            FOR_NARROW
+        } else {
+            "-"
+        };
+        format!("{VERSION}{kind}{block}-{pointer}-{scratch}-{other}-{second}-{canary}")
     }
 
     /// Whether a mark is of another silobox, which made code in another way.

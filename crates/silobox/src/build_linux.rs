@@ -24,7 +24,7 @@ use crate::context::{Plan, matches, plan};
 use crate::control;
 use crate::dockerfile::{Copy, Line};
 use crate::gzip::Gzip;
-use crate::home::{Home, Made};
+use crate::home::{Home, Made, NARROW};
 use crate::linux::{PATH, shell};
 use crate::unzip;
 
@@ -42,6 +42,8 @@ pub struct Run {
     alone: bool,
     /// Folders of the computer, where they go, and whether they are only to be read.
     folders: Vec<(PathBuf, String, bool)>,
+    /// Whether the programs are of 32 bits.
+    narrow: bool,
     /// Where to leave what it changes.
     save: PathBuf,
     /// Where the build has its files together, if they have to be.
@@ -71,6 +73,7 @@ pub fn run(file: &Path) -> Result<ExitCode, Failure> {
         directory: run.directory,
         alone: run.alone,
         save: Some(run.save),
+        narrow: run.narrow,
         folders: folders.collect(),
         ..Program::default()
     };
@@ -641,6 +644,7 @@ impl Builder<'_> {
             alone,
         ))?);
         let on: Vec<_> = on.iter().map(String::as_str).collect();
+        let narrow = made.is_for(NARROW);
         self.layer(made, &on, |builder, layers| {
             let save = folder.0.join("layer");
             let run = Run {
@@ -651,6 +655,7 @@ impl Builder<'_> {
                 directory,
                 alone,
                 folders,
+                narrow,
                 save: save.clone(),
                 whole: builder.whole(),
             };
