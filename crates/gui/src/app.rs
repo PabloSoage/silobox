@@ -249,6 +249,7 @@ impl App {
                 if ui.button("Close").clicked() {
                     screen.ask_to_close();
                 }
+                ui.toggle_value(&mut screen.has_keyboard, "Keyboard");
                 // Without its screen the program ends.
                 is_over = ui.button("End").clicked();
             });

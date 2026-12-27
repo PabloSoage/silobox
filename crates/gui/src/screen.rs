@@ -114,6 +114,8 @@ impl Picture {
 pub struct Screen {
     /// The name of its container.
     pub name: String,
+    /// Whether to ask the system for its keyboard, or for its way to write with others.
+    pub has_keyboard: bool,
     picture: Arc<Mutex<Picture>>,
     say: Sender<Vec<u8>>,
     texture: Option<TextureHandle>,
@@ -384,6 +386,7 @@ impl Screen {
         });
         Ok(Self {
             name,
+            has_keyboard: cfg!(not(target_os = "android")),
             picture,
             say,
             texture: None,
@@ -433,6 +436,10 @@ impl Screen {
 
     /// Asks for the size that there is room for, once it stays.
     fn fit(&mut self, room: egui::Vec2, context: &Context) {
+        // Programs with windows do not count on less than this. Where there is less room, as in a
+        // telephone, it is seen smaller.
+        const LEAST: f32 = 720.0;
+        let room = room * (LEAST / room.x.max(1.0)).max(1.0);
         let size = (room.x.max(64.0) as u16, room.y.max(64.0) as u16);
         if size != self.wanted.0 {
             self.wanted = (size, Instant::now(), false);
@@ -497,15 +504,17 @@ impl Screen {
             if self.keys.settle(MOMENT, &mut out) {
                 ui.request_repaint_after(MOMENT);
             }
-            // So the keyboard of a telephone comes out.
-            ui.output_mut(|o| {
-                o.ime = Some(egui::output::IMEOutput {
-                    rect,
-                    cursor_rect: Rect::from_min_size(rect.min, egui::vec2(1.0, 1.0)),
-                    should_interrupt_composition: false,
-                    purpose: egui::IMEPurpose::Terminal,
+            if self.has_keyboard {
+                // So the one of a telephone comes out.
+                ui.output_mut(|o| {
+                    o.ime = Some(egui::output::IMEOutput {
+                        rect,
+                        cursor_rect: Rect::from_min_size(rect.min, egui::vec2(1.0, 1.0)),
+                        should_interrupt_composition: false,
+                        purpose: egui::IMEPurpose::Terminal,
+                    });
                 });
-            });
+            }
         } else {
             self.keys.let_go(&mut out);
         }

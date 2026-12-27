@@ -25,6 +25,16 @@ pub fn language() -> Option<String> {
             return Some(name);
         }
     }
+    #[cfg(target_os = "android")]
+    for name in ["persist.sys.locale", "ro.product.locale"] {
+        let answer = std::process::Command::new("/system/bin/getprop")
+            .arg(name)
+            .output();
+        let text = answer.map(|a| String::from_utf8_lossy(&a.stdout).into_owned());
+        if let Some(name) = text.ok().and_then(|t| clean(t.trim())) {
+            return Some(name);
+        }
+    }
     let variable = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
     let mut names = ["LC_ALL", "LC_CTYPE", "LANG"].into_iter();
     clean(&names.find_map(variable)?)
