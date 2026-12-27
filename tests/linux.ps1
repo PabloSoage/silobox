@@ -434,7 +434,7 @@ print(seen > 25, good)
         '  db:'
         '    image: postgres:17-alpine'
         '    environment: {POSTGRES_PASSWORD: x}'
-        '    healthcheck: {test: pg_isready -U postgres, interval: 1s, retries: 60}'
+        '    healthcheck: {test: pg_isready -h 127.0.0.1 -U postgres, interval: 1s, retries: 60}'
         '    volumes: ["data:/var/lib/postgresql/data"]'
         '  client:'
         '    image: postgres:17-alpine'
