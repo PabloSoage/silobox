@@ -1,7 +1,8 @@
 # silobox
 
 Containers without a virtual machine. On Windows, of Linux and Windows images, with no Hyper-V, no WSL and no
-background service. On Linux, without being root and with no service either.
+background service. On Linux, without being root and with no service either. On macOS, on Apple Silicon, without the
+virtual machine that others need.
 One program with a command line that will feel familiar to a Docker user.
 
 ```powershell
@@ -12,8 +13,8 @@ silobox build -t my-app .
 silobox compose up -d
 ```
 
-> **Early work.** silobox has been tried on one Windows 11 PC, on Windows Server 2025 and on Ubuntu 24.04 and 26.04. Windows
-> images also with Hyper-V, the virtual machine platform and WSL all turned off
+> **Early work.** silobox has been tried on one Windows 11 PC, on Windows Server 2025, on Ubuntu 24.04 and 26.04, and on the
+> Macs that GitHub lends, with macOS 15 and 26. Windows images also with Hyper-V, the virtual machine platform and WSL all turned off
 > ([how](.github/workflows/without-hyper-v.yml)).
 
 ## What works
@@ -28,8 +29,12 @@ It runs two kinds of images, side by side:
 
 On Linux it runs Linux images with the kernel itself, with the same commands. What follows is for both unless it says otherwise.
 
+On **macOS** it runs Linux images for arm64, straight on the processor, without being an administrator. Tried with Alpine,
+Debian, Ubuntu, nginx, PostgreSQL, Redis, Java, Python, Node.js and Go ([test](tests/mac.sh)). There are no graphics cards in
+them, nor images for x86-64.
+
 - **Images**: `pull`, `push`, `tag`, `images`, `history`, `rmi`, with downloads that resume; `login` for private
-  registries, with the password kept by Windows; `save` and `load` for files that Docker reads too.
+  registries, with the password kept by the system; `save` and `load` for files that Docker reads too.
 - **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `create`, `ps`,
   `logs`, `exec`, `cp`, `stop`, `kill`, `start`, `restart`, `rename`, `wait`, `rm`, `inspect`, `stats`;
   restart policies, health checks, memory and CPU limits, labels, and `events` to follow what happens to them.
@@ -97,6 +102,11 @@ You need an x86-64 Linux with kernel 5.13 or later, systemd, and two packages: i
 `target/release/silobox` in your `PATH`. `silobox doctor` tells what is missing. Ubuntu 24.04 and later do not let
 programs without a profile make containers without being root, and `doctor` prints the profile to add.
 
+### On macOS
+
+You need a Mac with Apple Silicon and macOS 15 or later. Build silobox with `cargo build --release -p silobox -p silobox-gui`
+and put `target/release/silobox` in your `PATH`. There is nothing else to install, and `silobox doctor` says whether all is well.
+
 ## Use
 
 `silobox help` lists the commands, and `silobox help run` (or `exec`, `build`, `compose`) their
@@ -107,13 +117,16 @@ options. Some things differ from Docker:
   you run `silobox startup on` once: then those with `--restart always` start when you sign in. It is
   only a shortcut in your Startup folder. For those of Windows images it is a scheduled task, with
   `--platform windows`.
-  On Linux it is a unit of systemd, of your user.
+  On Linux it is a unit of systemd, of your user, and on macOS an agent of your user.
 - **On Linux**, `run` also takes `--cap-add`, `--cap-drop`, `--privileged`, `--read-only`, `--init`, `--device`,
   `--ulimit`, `--pids-limit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
   and it is said. As root it also works, with its files in `/var/lib/silobox`. `--gpus` has only been tried in WSL so
   far, with NVIDIA.
 - **Linux or Windows.** If an image exists for both, silobox takes the Linux one, unless told
   `--platform windows`.
+- **On macOS**, the same as on Windows holds for Linux images. Limits of memory are looked at every few
+  milliseconds, so a program can go over for an instant. Programs that are not position-independent, such as the ones of Go and
+  the official Node.js, are translated as they run: calculating in them can go slower, and those of Alpine do not need it.
 - **What a Linux container changes in its files** is saved when it ends. If its `silobox` process is
   killed, those changes are lost. Those of volumes and folders are not, but for the last ones that no program had
   asked to have in the disk (`fsync`), as when a Linux computer loses its power.
@@ -130,7 +143,8 @@ options. Some things differ from Docker:
 - **In Windows images, `COPY` does not follow links**, and `ADD` neither downloads nor unpacks.
 
 Linux images and containers are kept in `%LOCALAPPDATA%\silobox`, and Windows ones in
-`%ProgramData%\silobox`. On Linux, in `~/.local/share/silobox`. `silobox prune` frees what no image needs. The network
+`%ProgramData%\silobox`. On Linux, in `~/.local/share/silobox`, and on macOS in
+`~/Library/Application Support/silobox`. `silobox prune` frees what no image needs. The network
 of Windows containers is called `silobox` and lasts until Windows restarts. With `SILOBOX_TIMINGS` set, silobox prints how
 many milliseconds each step takes.
 
@@ -167,11 +181,15 @@ container, the lowest integrity and no privileges. All they can use is what silo
 With `--gpus` the driver of Windows runs in them too, and it needs more: then they can also read the files and the
 settings of Windows that any isolated application can, which are the ones of the system and not yours.
 
+On macOS they run in the sandbox of the system, which denies them files, connections, programs and even knowing which
+others there are, also if they ask macOS itself instead of silobox ([test](tests/outside.c)). For the code to be where Linux
+has it, macOS does not shuffle the addresses of these processes.
+
 On Linux a container has namespaces of its own, and its root is a user without any right in the computer. It has the
 14 capabilities of Docker and its filter of system calls. Nothing of silobox runs as root, except `newuidmap` and
 `newgidmap` of the distribution when it starts.
 
-On Windows, they share memory with a process that serves them, so a program written to attack silobox could take
+On Windows and macOS, they share memory with a process that serves them, so a program written to attack silobox could take
 that one over. It cannot open anything of the computer either, except the network. What it needs of
 your files it asks from the `silobox` process that you started, which never sees that memory, and only
 opens what is in the folders given with `-v`, without following links out of them.
@@ -184,7 +202,7 @@ One front end (images, layers, command line) over engines:
 |---|---|---|---|
 | `windows` | Windows images | process isolation in the Windows kernel, through the Host Compute Service, as Docker does | works |
 | `native` | Linux images, on Linux | namespaces, control groups and overlayfs of the kernel, with networks through `pasta` | works |
-| `linux` | Linux x86-64 images, on Windows | the program's code runs directly on the CPU in a Windows process; its system calls are served by silobox | works |
+| `linux` | Linux images, on Windows (x86-64) and macOS (arm64) | the program's code runs directly on the CPU in a process of the system; its system calls are served by silobox | works |
 
 The aims, in order: speed, measured against Docker on native Ubuntu on the same machine; access to
 hardware; and compatibility with OCI images and the Docker command line.

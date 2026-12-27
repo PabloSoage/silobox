@@ -10,18 +10,21 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
-
 use crate::errno::Errno;
 use crate::host::{self, Streams};
-use crate::jail::{self, Prisoner};
-use crate::kernel::{End, Key, SPARE, SUPERVISOR, Slot};
+use crate::jail;
+use crate::kernel::{Key, SUPERVISOR, Slot};
 use crate::shared::{self, EVENTS, SLOTS, kernel};
 use crate::tree::{Kind, Node, Tree};
 use crate::wire::{self, Command, Order, Reply, Start, Want};
 use crate::{
     Program, bridge, changes, folders, gpu, memory, net, pack, processes, thread, timers, vulkan,
 };
+
+#[path = "workers.rs"]
+mod workers;
+
+use workers::Workers;
 
 /// Its first argument.
 pub const NAME: &str = "inner";
@@ -74,6 +77,8 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         }
         add_limits(&mut k.tree, program).map_err(|e| format!("/sys cannot be made: {e:?}"))
     })?;
+    // Before there are more threads.
+    let mut workers = Workers::new();
     let _ = changes::EMPTY.set(program.empty.clone());
     LOW.set(low).map_err(|_| "only once per process")?;
     // Windows gets each kind of network ready the first time, and could not later.
@@ -91,23 +96,20 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
 
     folders::mount(&program.folders)?;
     std::thread::spawn(bridge::run);
-    let mut workers = Workers {
-        children: (0..SLOTS).map(|_| None).collect(),
-        paused: false,
-    };
     workers.look_after()?;
     while kernel(|k| k.idle.is_empty()) {
-        // SAFETY: the handle is never closed.
-        unsafe { WaitForSingleObject(shared::event(SUPERVISOR), 10) };
+        processes::sleep_until(SUPERVISOR, Some(Instant::now() + Duration::from_millis(10)));
         // Fails if they cannot start.
         workers.look_after()?;
     }
     let first = host::launch(program, streams(start.streams), low)?;
     std::thread::spawn(move || obey(orders));
     let _ = wire::send(answers, &Reply::Started(first.number));
+    #[cfg(target_os = "macos")]
+    crate::limits::look_after(program);
     loop {
         workers.look_after()?;
-        workers.look_at_pause();
+        look_at_pause(&mut workers);
         let end = kernel(|k| {
             if k.net.look_at_open() {
                 k.wake(&[Key::Bridge(0)]);
@@ -289,109 +291,17 @@ fn add_limits(tree: &mut Tree, program: &Program) -> Result<(), Errno> {
     Ok(())
 }
 
-/// The processes of Windows of a container.
-struct Workers {
-    children: Vec<Option<Prisoner>>,
-    /// They are stopped where they were.
-    paused: bool,
-}
-
-impl Workers {
-    /// Starts as many as needed for some to be waiting, and takes note of those that have ended.
-    fn look_after(&mut self) -> Result<(), String> {
-        for (slot, child) in self.children.iter_mut().enumerate() {
-            let Some(status) = child.as_ref().and_then(Prisoner::status) else {
-                continue;
-            };
-            if let Some(child) = child.take() {
-                shared::forget_process(child.handle());
-            }
-            if kernel(|k| k.slots[slot].process) == 0 {
-                return Err(format!(
-                    "a process to run programs ended with code {status:#x}"
-                ));
-            }
-            // Those that end by themselves have found a mistake in this engine.
-            let lost = kernel(|k| {
-                k.slots[slot] = Slot::default();
-                k.idle.retain(|&s| s != slot);
-                k.processes
-                    .iter()
-                    .filter(|(_, p)| p.slot == slot && p.ended.is_none())
-                    .map(|(&number, _)| number)
-                    .collect::<Vec<_>>()
-            });
-            for number in lost {
-                eprintln!(
-                    "silobox: process {number} was lost ({status:#x}) {}",
-                    shared::told()
-                );
-                kernel(|k| k.end(number, End::Signal(11)));
-            }
-        }
-        loop {
-            let enough = kernel(|k| k.idle.len() + k.starting >= SPARE);
-            let free = (1..SLOTS).find(|&s| self.children[s].is_none());
-            let (false, Some(slot)) = (enough, free) else {
-                return Ok(());
-            };
-            let child = wire::ask_file(&Want::Worker(slot))
-                .map_err(|_| "a process to run programs cannot be started")?;
-            let child = Prisoner::given(child);
-            shared::add_process(child.handle());
-            self.children[slot] = Some(child);
-            kernel(|k| k.starting += 1);
-        }
-    }
-}
-
-impl Workers {
-    /// Stops the programs where they are, or lets them go on, if somebody has asked for it.
-    fn look_at_pause(&mut self) {
-        let asked = PAUSE.lock().unwrap_or_else(PoisonError::into_inner).take();
-        let Some((paused, answers)) = asked else {
-            return;
-        };
-        if paused != self.paused {
-            // With the lock, none of them is in the middle of a change, or has it itself.
-            kernel(|_| {
-                for child in self.children.iter().flatten() {
-                    child.pause(paused);
-                }
-            });
-            self.paused = paused;
-        }
-        if let Some(mut answers) = answers {
-            let _ = wire::send(&mut answers, &Reply::Done);
-        }
-    }
-
-    /// Ends all the processes, and closes what they had open.
-    fn end(&mut self) {
-        kernel(|k| {
-            // With the lock, none of them is in the middle of a change.
-            for child in self.children.iter().flatten() {
-                child.kill();
-            }
-            // Until they are over they could still take the lock, and end with it.
-            for child in self.children.iter().flatten() {
-                child.wait();
-            }
-            for number in k.processes.keys().copied().collect::<Vec<_>>() {
-                k.end(number, End::Signal(9));
-            }
-        });
-    }
-}
-
-impl Drop for Workers {
-    fn drop(&mut self) {
-        for child in self.children.iter().flatten() {
-            child.kill();
-        }
-        for child in self.children.iter().flatten() {
-            child.wait();
-        }
+/// Stops the programs where they are, or lets them go on, if somebody has asked for it.
+fn look_at_pause(workers: &mut Workers) {
+    let asked = PAUSE.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let Some((paused, answers)) = asked else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    crate::limits::PAUSED.store(paused, std::sync::atomic::Ordering::SeqCst);
+    workers.pause(paused);
+    if let Some(mut answers) = answers {
+        let _ = wire::send(&mut answers, &Reply::Done);
     }
 }
 

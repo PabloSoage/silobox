@@ -1,0 +1,324 @@
+//! The processes and the threads of Windows that run those of Linux.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ptr::null_mut;
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext, ReadProcessMemory, WriteProcessMemory,
+};
+use windows_sys::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess,
+    GetCurrentThread, INFINITE, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, ResumeThread,
+    SetThreadAffinityMask, SetWaitableTimer, SuspendThread, TIMER_ALL_ACCESS, TerminateProcess,
+    WaitForMultipleObjects, WaitForSingleObject,
+};
+
+use super::{SLOT, THREAD, me, take_worker};
+use crate::errno::Errno;
+use crate::kernel::{Process, SUPERVISOR, Thread};
+use crate::memory::{Memory, Snapshot};
+use crate::shared::{self, kernel};
+use crate::thread::{self, Block};
+
+thread_local! {
+    static TIMER: Cell<usize> = const { Cell::new(0) };
+    /// What [`handle`] says.
+    static HANDLE_OF_THREAD: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Takes back what this thread had of Windows, as it is going to end.
+pub fn close() {
+    for own in [TIMER.get(), HANDLE_OF_THREAD.get()] {
+        if own != 0 {
+            // SAFETY: only this thread had it, and nobody looks for it any more.
+            unsafe { CloseHandle(own as HANDLE) };
+        }
+    }
+}
+
+/// Makes another thread of this process use only some processors.
+pub fn keep_to(thread: usize, which: u64) {
+    // SAFETY: the handle is of this process, for as long as the thread is known.
+    unsafe { SetThreadAffinityMask(thread as HANDLE, which as usize) };
+}
+
+/// Makes a thread look at its signals, if it is where it can be stopped.
+pub fn interrupt((slot, process): (usize, u32), known: &Thread, may: impl Fn(u64) -> bool) -> bool {
+    open(slot, process).is_ok_and(|p| thread::interrupt(p, known.handle, known.block, may))
+}
+
+/// A process whose memory is read or written.
+pub struct Other(HANDLE);
+
+impl Other {
+    /// The one in a slot, or this one.
+    pub fn new(which: Option<(usize, u32)>) -> Result<Self, Errno> {
+        match which {
+            Some((slot, process)) => open(slot, process).map(Self),
+            // SAFETY: always right.
+            None => Ok(Self(unsafe { GetCurrentProcess() })),
+        }
+    }
+
+    /// Reads what is at an address, which has to be of its program.
+    pub fn read(&self, at: u64, bytes: &mut [u8]) -> Result<(), Errno> {
+        let (to, size, mut moved) = (bytes.as_mut_ptr().cast(), bytes.len(), 0);
+        // SAFETY: the bytes are ours, and the others are of the program.
+        let good = unsafe { ReadProcessMemory(self.0, at as _, to, size, &mut moved) };
+        if good == 0 { Err(Errno::FAULT) } else { Ok(()) }
+    }
+
+    /// Writes at an address, which has to be of its program.
+    pub fn write(&self, at: u64, bytes: &[u8]) -> Result<(), Errno> {
+        let (from, size, mut moved) = (bytes.as_ptr().cast(), bytes.len(), 0);
+        // SAFETY: as in `read`.
+        let good = unsafe { WriteProcessMemory(self.0, at as _, from, size, &mut moved) };
+        if good == 0 { Err(Errno::FAULT) } else { Ok(()) }
+    }
+}
+
+/// The handle of this thread, for the others to stop it.
+pub fn handle() -> usize {
+    if HANDLE_OF_THREAD.get() == 0 {
+        let mut out = null_mut();
+        // SAFETY: the first ones are always valid, and the pointer can be written. It is closed
+        // when the thread ends.
+        unsafe {
+            let me = GetCurrentProcess();
+            let thread = GetCurrentThread();
+            DuplicateHandle(me, thread, me, &mut out, 0, 0, DUPLICATE_SAME_ACCESS);
+        }
+        HANDLE_OF_THREAD.set(out as usize);
+    }
+    HANDLE_OF_THREAD.get()
+}
+
+/// Makes this thread use only some processors, or all again.
+pub fn use_processors(which: Option<u64>) {
+    thread_local! {
+        static SOME: Cell<bool> = const { Cell::new(false) };
+    }
+    if SOME.replace(which.is_some()) || which.is_some() {
+        // SAFETY: only takes numbers. If it is not possible, all is as before.
+        unsafe { SetThreadAffinityMask(GetCurrentThread(), which.unwrap_or(!0) as usize) };
+    }
+}
+
+/// Waits for an event, or until the time comes.
+pub fn sleep_until(event: usize, until: Option<Instant>) {
+    let event = shared::event(event);
+    let Some(until) = until else {
+        // SAFETY: the handle is never closed.
+        unsafe { WaitForSingleObject(event, INFINITE) };
+        return;
+    };
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return;
+    }
+    if TIMER.get() == 0 {
+        // SAFETY: takes no pointers. The normal wait is only right to some 15 ms.
+        TIMER.set(unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        } as usize);
+    }
+    let timer = TIMER.get() as HANDLE;
+    let time = -i64::try_from(left.as_nanos().div_ceil(100)).unwrap_or(i64::MAX);
+    // SAFETY: both handles last as long as the process.
+    unsafe {
+        SetWaitableTimer(timer, &time, 0, None, null_mut(), 0);
+        WaitForMultipleObjects(2, [event, timer].as_ptr(), 0, INFINITE);
+    }
+}
+
+/// Access to the process of Windows of another slot.
+fn open(slot: usize, process: u32) -> Result<HANDLE, Errno> {
+    static KNOWN: Mutex<Option<HashMap<usize, (u32, usize)>>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = known.get_or_insert_default();
+    if let Some(&(number, handle)) = known.get(&slot) {
+        if number == process {
+            return Ok(handle as HANDLE);
+        }
+        // SAFETY: only the list had it.
+        unsafe { CloseHandle(handle as HANDLE) };
+    }
+    let rights = PROCESS_SYNCHRONIZE
+        | PROCESS_DUP_HANDLE
+        | PROCESS_VM_OPERATION
+        | PROCESS_VM_READ
+        | PROCESS_VM_WRITE
+        | PROCESS_QUERY_INFORMATION
+        | PROCESS_TERMINATE;
+    let handle = shared::open_process(process, rights);
+    if handle.is_null() {
+        known.remove(&slot);
+        return Err(Errno::AGAIN);
+    }
+    known.insert(slot, (process, handle as usize));
+    Ok(handle)
+}
+
+/// Stops the other threads of this process. With the lock, so none of them has it.
+pub fn stop_others(process: &mut Process) -> Vec<usize> {
+    #[repr(C, align(16))]
+    struct Context(CONTEXT);
+    let mine = THREAD.get();
+    let others = process
+        .threads
+        .iter()
+        .filter(|&(&n, t)| n != mine && t.handle != 0);
+    let mut out = Vec::new();
+    for (_, thread) in others {
+        // SAFETY: a thread of ours. Asking for its registers makes sure that it has stopped.
+        unsafe {
+            let handle = thread.handle as HANDLE;
+            SuspendThread(handle);
+            let mut context: Context = std::mem::zeroed();
+            context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+            GetThreadContext(handle, &mut context.0);
+            out.push(handle as usize);
+        }
+    }
+    out
+}
+
+/// Undoes [`stop_others`].
+fn let_go(threads: &[usize]) {
+    for &handle in threads {
+        // SAFETY: the thread is still there, as it could not go on.
+        unsafe { ResumeThread(handle as HANDLE) };
+    }
+}
+
+/// Ends a process of Windows, and waits for it. Windows only starts to end it: until it is over,
+/// it could still take the lock, and nobody would have it again.
+///
+/// # Safety
+///
+/// The handle has to be of a process of ours, with the rights to end it and wait for it.
+unsafe fn terminate(process: HANDLE) {
+    // SAFETY: what the caller promises.
+    unsafe {
+        TerminateProcess(process, 1);
+        WaitForSingleObject(process, INFINITE);
+    }
+}
+
+/// Ends this process of Windows, when it had several threads: it cannot be left as new. Needs
+/// [`shared::be_the_last`] before.
+pub fn vanish() -> ! {
+    // SAFETY: the other threads are stopped, and none has the lock of the container.
+    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    std::process::abort()
+}
+
+/// What a child needs to start.
+pub struct Made {
+    /// The process of Windows for it.
+    pub slot: usize,
+    /// Its memory.
+    pub memory: Memory,
+    /// What it still has to put there.
+    pub snapshot: Option<Box<Snapshot>>,
+}
+
+/// Gets a process ready for a child, with the memory of this one.
+pub fn make(block: &Block) -> Result<Made, Errno> {
+    let slot = take_worker()?;
+    let (process, has_more) = kernel(|k| {
+        let process = k.slots[slot].process;
+        (process, me(k, |p| p.memory.has_more()))
+    });
+    // It may ask for memory, so not when the others are stopped.
+    let to = has_more.then(|| open(slot, process)).transpose()?;
+    let (parts, memory, others) = kernel(|k| {
+        me(k, |p| {
+            let others = stop_others(p);
+            let memory = match to {
+                Some(to) => p.memory.for_child(to),
+                None => Ok(p.memory.clone()),
+            };
+            let parts = match &memory {
+                Ok(memory) => memory.parts(block.registers.stack()),
+                Err(_) => Vec::new(),
+            };
+            // The quick way: the child puts everything in its place while this one goes on.
+            (Snapshot::new(parts).map(Box::new), memory, others)
+        })
+    });
+    let (parts, snapshot) = match parts {
+        Ok(snapshot) => (Vec::new(), Some(snapshot)),
+        Err(parts) => (parts, None),
+    };
+    // Outside of the lock: only this thread is going to change this memory. Nothing here can ask
+    // for memory, as one of the threads that are stopped may have been doing it.
+    let copied = if parts.is_empty() {
+        Ok(())
+    } else {
+        open(slot, process).and_then(|to| parts.iter().try_for_each(|part| part.copy(to)))
+    };
+    let_go(&others);
+    // They count who has the pages of the files.
+    kernel(|_| drop(parts));
+    let made = match (memory, copied) {
+        (Ok(memory), Ok(())) => Ok(memory),
+        (memory, copied) => Err((copied.err().or(memory.as_ref().err().copied()), memory)),
+    };
+    let memory = match made {
+        Ok(memory) => memory,
+        Err((error, memory)) => {
+            kernel(|_| drop((snapshot, memory)));
+            // What it has got is of no use. Another will take its place.
+            if let Ok(handle) = open(slot, process) {
+                // SAFETY: one of ours, that was waiting.
+                unsafe { terminate(handle) };
+            }
+            return Err(error.unwrap_or(Errno::NOMEM));
+        }
+    };
+    Ok(Made {
+        slot,
+        memory,
+        snapshot,
+    })
+}
+
+/// Makes sure that somebody takes care of the [exceptions](crate::deep) of this process.
+pub fn be_watched() {
+    let slot = SLOT.load(Ordering::Relaxed);
+    if kernel(|k| k.slots[slot].watched) {
+        return;
+    }
+    kernel(|k| {
+        if !k.to_watch.contains(&slot) {
+            k.to_watch.push(slot);
+        }
+        shared::wake(SUPERVISOR);
+    });
+    // It takes some milliseconds, once.
+    while !kernel(|k| k.slots[slot].watched) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Ends a process of Windows. The supervisor starts another in its place. With the lock.
+pub fn end(slot: usize, process: u32) -> bool {
+    let handle = open(slot, process);
+    if let Ok(handle) = handle {
+        // SAFETY: one of ours.
+        unsafe { terminate(handle) };
+    }
+    handle.is_ok()
+}

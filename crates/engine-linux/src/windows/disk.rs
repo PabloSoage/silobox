@@ -55,6 +55,13 @@ const NAMES: [&[u8; 6]; 3] = [b"$LXUID", b"$LXGID", b"$LXMOD"];
 /// Who may use what Linux has never had: everybody, as nothing says who it belongs to.
 const ANYONE: u32 = 0o777;
 
+/// What is between the names of a path.
+pub const SEPARATOR: char = '\\';
+/// The same, as text.
+pub const SEPARATOR_TEXT: &str = "\\";
+/// What no name of a path has: here it would lead somewhere else.
+pub const NEVER: [char; 3] = ['/', ':', '\0'];
+
 /// Who owns something, and its mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Owner {

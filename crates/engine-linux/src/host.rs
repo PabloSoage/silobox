@@ -7,8 +7,6 @@ use std::io::{Read, Write};
 use std::rc::Rc;
 use std::thread::JoinHandle;
 
-use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
-
 use crate::errno::Errno;
 use crate::files::{Files, READ_WRITE, WRITE_ONLY, What};
 use crate::folders::settle;
@@ -112,8 +110,7 @@ impl Watch {
             if let Some(value) = done {
                 return value;
             }
-            // SAFETY: the handle is never closed.
-            unsafe { WaitForSingleObject(shared::event(self.0), INFINITE) };
+            processes::sleep_until(self.0, None);
         }
     }
 }
@@ -260,7 +257,7 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
         environment,
     };
     k.slots[slot].job = Some((number, job));
-    shared::wake(slot);
+    processes::set_off(slot);
     Ok((number, ends, terminal))
 }
 

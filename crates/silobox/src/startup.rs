@@ -4,6 +4,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod mac;
 #[cfg(windows)]
 mod windows;
 
@@ -16,6 +18,8 @@ use crate::record::{Record, Restart};
 
 #[cfg(target_os = "linux")]
 pub use linux::{is_on, turn_off, turn_on};
+#[cfg(target_os = "macos")]
+pub use mac::{is_on, turn_off, turn_on};
 #[cfg(windows)]
 pub use windows::{is_on, turn_off, turn_on};
 

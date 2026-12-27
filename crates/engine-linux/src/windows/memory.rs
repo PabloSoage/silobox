@@ -57,6 +57,11 @@ const TOLD: Range<u64> = 0x7ffe_0000..0x7fff_0000;
 /// [changed](rewrite::use_page_apart).
 const TOLD_APART: Range<u64> = 0x6fff_0000..0x7000_0000;
 
+/// Where the contents of an address are, for this program.
+pub fn there(address: u64) -> u64 {
+    address
+}
+
 /// Where something that a program wants in the page that Windows keeps is.
 pub fn real(address: u64) -> u64 {
     match TOLD.contains(&address) {
@@ -1722,6 +1727,19 @@ impl Memory {
             }
         }
         Ok(())
+    }
+
+    /// To be told where a program that cannot be moved goes, which has been left for it.
+    pub fn be_low(&mut self, _range: &Range<u64>) {}
+
+    /// Whether something may go at an address that is only a wish of the program.
+    pub fn suits(&self, _address: u64) -> bool {
+        true
+    }
+
+    /// The same for a child that runs in it.
+    pub fn lend(&self) -> Self {
+        self.clone()
     }
 
     /// Memory for a program, which will have files in it.

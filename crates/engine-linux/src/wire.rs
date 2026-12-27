@@ -6,21 +6,23 @@
 //! guard gives orders through another pipe, each with a pipe of its own for the answers.
 
 use std::fs::File;
-use std::io::{Error, ErrorKind, Read, Result as Done, Write};
+use std::io::{ErrorKind, Read, Result as Done, Write};
 use std::net::Ipv4Addr;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::ptr::null_mut;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::Program;
 use crate::disk::{Owner, What};
 use crate::errno::Errno;
 use crate::shared;
+
+#[cfg_attr(windows, path = "windows/ends.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/ends.rs")]
+mod ends;
+
+pub use ends::*;
 
 /// The largest piece that the inner one can send.
 pub const FROM_INNER: usize = 4 << 20;
@@ -184,42 +186,6 @@ pub fn receive<T: DeserializeOwned>(from: &mut impl Read, most: usize) -> Done<T
 /// The same, from who can be trusted.
 pub fn receive_all<T: DeserializeOwned>(from: &mut impl Read) -> Done<T> {
     receive(from, LARGEST)
-}
-
-/// The two ends of a new pipe: to read and to write.
-pub fn pipe() -> Done<(File, File)> {
-    let (from, to) = std::io::pipe()?;
-    Ok((
-        File::from(OwnedHandle::from(from)),
-        File::from(OwnedHandle::from(to)),
-    ))
-}
-
-/// Gives a file to another process. Returns its number there.
-pub fn give(process: HANDLE, file: &impl AsRawHandle) -> Done<usize> {
-    let mut out = null_mut();
-    // SAFETY: the handles are right, or it fails, and the pointer can be written.
-    let done = unsafe {
-        DuplicateHandle(
-            GetCurrentProcess(),
-            file.as_raw_handle(),
-            process,
-            &mut out,
-            0,
-            0,
-            DUPLICATE_SAME_ACCESS,
-        )
-    };
-    if done == 0 {
-        return Err(Error::last_os_error());
-    }
-    Ok(out as usize)
-}
-
-/// Takes a handle that the other half has given to this process.
-pub fn take(handle: usize) -> File {
-    // SAFETY: the guard gives each one once, and nobody else in this process knows it.
-    unsafe { File::from_raw_handle(handle as HANDLE) }
 }
 
 /// Two pipes: where to ask, and where the answers come from.

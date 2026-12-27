@@ -12,33 +12,26 @@ use silobox_common::Folder;
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::ffi::c_void;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
-use std::ptr::null_mut;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_CLOSE_SOURCE, DuplicateHandle, HANDLE,
-};
-use windows_sys::Win32::System::Memory::{
-    MEMORY_MAPPED_VIEW_ADDRESS, PrefetchVirtualMemory, SECTION_MAP_EXECUTE, SECTION_MAP_READ,
-    SECTION_QUERY, UnmapViewOfFile2, WIN32_MEMORY_RANGE_ENTRY,
-};
-use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, INFINITE, PROCESS_DUP_HANDLE, PROCESS_VM_OPERATION, WaitForSingleObject,
-};
-
-use crate::data::{Data, Pages, SMALL, STORE};
-use crate::disk::{self, Changes, Entry, Owner, What};
+use crate::data::{Data, Pages, SMALL};
+use crate::disk::{self, Changes, Entry, Owner, SEPARATOR, SEPARATOR_TEXT, What};
 use crate::errno::Errno;
 use crate::kernel::Kernel;
 use crate::notify;
 use crate::processes::{self, me};
 use crate::shared::{self, kernel};
 use crate::tree::{Id, Kind, Node, ROOT, Tree};
+
+#[cfg_attr(windows, path = "windows/there.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/there.rs")]
+mod there;
+
+use there::{bring, can_be_there, give, let_files_go, put_there};
 
 /// Threads that look at the disk.
 const THREADS: usize = 8;
@@ -49,6 +42,7 @@ const PIECE: u64 = 256 << 10;
 const AHEAD: u64 = 2 << 20;
 /// Files of this size or more are not copied while nobody changes them: Windows puts them in the
 /// memory of the processes.
+#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
 const LARGE: u64 = 4 << 20;
 /// The most that is read at once.
 const LARGEST: u64 = 4 << 20;
@@ -229,9 +223,11 @@ pub struct Folders {
     /// What programs may change in their memory.
     mapped: Vec<(Id, u64)>,
     /// The files that Windows has put in memory, by their place in the tree and their number.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
     there: Vec<(Id, u64)>,
     /// Which processes of Windows have the files that are in each place: the handle of the process,
     /// and the one that it has.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
     given: Vec<(u64, usize, u64)>,
     /// The files with several names: by their folder and what tells them apart in the disk, their
     /// place and their number.
@@ -314,7 +310,7 @@ impl Folders {
     fn split<'a>(&self, path: &'a str) -> Option<(usize, &'a str)> {
         self.mounts.iter().enumerate().find_map(|(i, m)| {
             let rest = path.strip_prefix(m.path.as_str())?;
-            Some((i, rest.strip_prefix('\\')?))
+            Some((i, rest.strip_prefix(SEPARATOR)?))
         })
     }
 }
@@ -322,7 +318,7 @@ impl Folders {
 /// Whether a path is this one, or is under it.
 fn is_in(path: &str, above: &str) -> bool {
     let rest = path.strip_prefix(above);
-    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(SEPARATOR))
 }
 
 fn owner(node: &Node) -> Owner {
@@ -368,7 +364,7 @@ impl Tree {
             let Some((above, name)) = host.at.first() else {
                 let mut path = self.folders.mounts[host.mount as usize].path.clone();
                 for part in parts.into_iter().rev() {
-                    path = path + "\\" + part;
+                    path = path + SEPARATOR_TEXT + part;
                 }
                 return Ok(path);
             };
@@ -378,7 +374,7 @@ impl Tree {
     }
 
     fn there_in(&self, directory: Id, name: &str) -> Result<String, Errno> {
-        Ok(self.there(directory)? + "\\" + &disk::name_there(name))
+        Ok(self.there(directory)? + SEPARATOR_TEXT + &disk::name_there(name))
     }
 
     /// Makes sure that the entries of a directory are here.
@@ -403,8 +399,8 @@ impl Tree {
     /// Makes sure that this process has a file that Windows has put in memory.
     pub fn take_file(&self, place: u64, size: u64) -> Result<(), Errno> {
         if !shared::has_file(place) {
-            let section = self.ask(Ask::Give(place))? as HANDLE;
-            shared::take_file(place, size, section).map_err(|_| Errno::NOMEM)?;
+            let given = self.ask(Ask::Give(place))?;
+            there::take(place, size, given)?;
         }
         Ok(())
     }
@@ -935,168 +931,6 @@ impl Tree {
     }
 }
 
-/// Whether Windows may put a file in memory instead of having a copy.
-fn can_be_there(node: &Node) -> bool {
-    let (Some(host), Kind::File(data)) = (&node.host, &node.kind) else {
-        return false;
-    };
-    let is_free = match data {
-        Data::Away(_) => true,
-        Data::Pages(pages) => {
-            !pages.is_fixed() && !pages.mapped.get() && Rc::strong_count(pages) == 1
-        }
-        _ => false,
-    };
-    let changes = host.missing
-        || host.kept
-        || host.queued
-        || host.writing
-        || host.mapped
-        || host.resized.is_some();
-    is_free && !changes && data.size() >= LARGE
-}
-
-/// Makes Windows put a file in memory, for whoever wants it.
-fn put_there(id: Id, path: &str, size: u64) -> Result<u64, Errno> {
-    let section = disk::to_map(path, size).and_then(|f| shared::section_of(&f));
-    let left = kernel(|k| {
-        let node = k.tree.node_mut(id);
-        let good = can_be_there(node);
-        let number = node.number;
-        let (Some(host), Kind::File(data)) = (&mut node.host, &mut node.kind) else {
-            return section;
-        };
-        if !good || data.size() != size {
-            return section;
-        }
-        let done = section.and_then(|section| {
-            let place = shared::store().place(size)?;
-            shared::take_file(place, size, section).ok()?;
-            Some(place)
-        });
-        let Some(place) = done else {
-            host.kept = true;
-            return section;
-        };
-        *data = Data::Pages(Pages::there(place, size));
-        host.loaded = Ranges::default();
-        host.wanted.set(true);
-        k.tree.folders.there.push((id, number));
-        None
-    });
-    if let Some(section) = left {
-        // SAFETY: just made, and nobody else has it.
-        unsafe { CloseHandle(section) };
-    }
-    Ok(0)
-}
-
-/// Gives a process the section of the file that is in a place.
-fn give(place: u64, process: Option<u32>) -> Result<u64, Errno> {
-    let section = kernel(|_| shared::section(place)).ok_or(Errno::IO)?.0;
-    let mut out = null_mut();
-    // SAFETY: the handles are right. The process may end at any time, and then this fails.
-    unsafe {
-        let rights = PROCESS_DUP_HANDLE | PROCESS_VM_OPERATION;
-        let process = shared::open_process(process.unwrap_or(0), rights);
-        if process.is_null() {
-            return Err(Errno::IO);
-        }
-        let rights = SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_EXECUTE;
-        let me = GetCurrentProcess();
-        if DuplicateHandle(me, section, process, &mut out, rights, 0, 0) == 0 {
-            CloseHandle(process);
-            return Err(Errno::IO);
-        }
-        let item = (place, process as usize, out as u64);
-        kernel(|k| k.tree.folders.given.push(item));
-    }
-    Ok(out as u64)
-}
-
-/// Lets the files go that nobody uses, for Windows to do what it wants with them. With `idle`,
-/// also those that nobody has wanted for a while.
-fn let_files_go(idle: bool) {
-    let given = kernel(|k| {
-        let tree = &mut k.tree;
-        let mut there = std::mem::take(&mut tree.folders.there);
-        there.retain(|&(id, number)| {
-            let node = tree.node_mut(id);
-            let same = node.number == number;
-            let (Some(host), Kind::File(data)) = (&mut node.host, &mut node.kind) else {
-                return false;
-            };
-            let Some(pages) = data.there().filter(|_| same) else {
-                return false;
-            };
-            let wanted = !idle || host.wanted.take() || Rc::strong_count(pages) > 1;
-            if !wanted {
-                *data = Data::away(data.size());
-                host.loaded = Ranges::default();
-            }
-            wanted
-        });
-        tree.folders.there = there;
-        let gone = shared::store().gone();
-        if gone.is_empty() {
-            return Vec::new();
-        }
-        for &place in &gone {
-            if let Some(section) = shared::leave_file(place) {
-                // SAFETY: nobody uses it any more.
-                unsafe { CloseHandle(section) };
-            }
-        }
-        let given = &mut tree.folders.given;
-        let out = shared::privately(|| {
-            let of_those = given.iter().filter(|g| gone.contains(&g.0));
-            of_those.copied().collect::<Vec<_>>()
-        });
-        given.retain(|g| !gone.contains(&g.0));
-        out
-    });
-    for (place, process, section) in given {
-        let process = process as HANDLE;
-        // SAFETY: the process has them for this place, which nobody uses any more nor will be used
-        // again. If it has ended, this does nothing. Only the list had the handle.
-        unsafe {
-            let view = MEMORY_MAPPED_VIEW_ADDRESS {
-                Value: (STORE as u64 + place) as *mut c_void,
-            };
-            UnmapViewOfFile2(process, view, 0);
-            let none = null_mut();
-            let section = section as HANDLE;
-            DuplicateHandle(
-                process,
-                section,
-                none,
-                none.cast(),
-                0,
-                0,
-                DUPLICATE_CLOSE_SOURCE,
-            );
-            CloseHandle(process);
-        }
-    }
-}
-
-/// Brings a piece of a file that Windows has put in memory, without the lock.
-fn bring(place: u64, start: u64, end: u64) {
-    const PAGE: u64 = crate::memory::PAGE;
-    let range = WIN32_MEMORY_RANGE_ENTRY {
-        VirtualAddress: (STORE as u64 + place + start) as *mut c_void,
-        NumberOfBytes: (end - start) as usize,
-    };
-    // SAFETY: whoever calls this has the pages, so they stay there. If the disk fails, so does
-    // the read, and there is nothing to do.
-    unsafe {
-        PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
-        for at in (start..end).step_by(PAGE as usize) {
-            ((STORE as u64 + place + at) as *const u8).read_volatile();
-        }
-    }
-}
-
 /// A call that may have to ask the disk.
 #[derive(Default)]
 pub struct Asking {
@@ -1169,8 +1003,7 @@ impl Asking {
             });
             match done {
                 Ok(done) => break done,
-                // SAFETY: the handle is never closed.
-                Err(event) => unsafe { WaitForSingleObject(shared::event(event), INFINITE) },
+                Err(event) => processes::sleep_until(event, None),
             };
         };
         if answer == Err(Errno::HOST) {
@@ -1718,10 +1551,10 @@ fn write_so(id: Id, number: u64, hurry: Hurry) -> Result<(), Errno> {
     result
 }
 
-/// Waits for an event of a thread of the supervisor.
+/// Waits for an event of a thread of the supervisor, for some milliseconds. All of them for ever.
 fn pause(event: usize, time: u32) {
-    // SAFETY: the handle is never closed.
-    unsafe { WaitForSingleObject(shared::event(event) as HANDLE, time) };
+    let until = (time != u32::MAX).then(|| Instant::now() + Duration::from_millis(time.into()));
+    processes::sleep_until(event, until);
 }
 
 /// Looks at the disk for others.
@@ -1746,7 +1579,7 @@ fn work() {
                 // It is of the memory of all.
                 kernel(|_| drop(path));
             }
-            None => pause(event, INFINITE),
+            None => pause(event, u32::MAX),
         }
     }
 }
@@ -1952,7 +1785,7 @@ fn same_kind(node: &Node, entry: &Entry) -> bool {
 /// looked at that directory yet, or it is only here.
 fn place(tree: &Tree, mount: usize, path: &str) -> Option<(Id, String, Option<Id>)> {
     let mut at = tree.folders.mounts.get(mount)?.root;
-    let mut parts = path.split('\\').map(disk::name_here).peekable();
+    let mut parts = path.split(SEPARATOR).map(disk::name_here).peekable();
     while let Some(part) = parts.next() {
         if !tree.node(at).host.as_ref()?.known {
             return None;
@@ -1978,7 +1811,7 @@ fn differs(
     now: Option<&Result<Entry, Errno>>,
 ) -> Option<String> {
     let (_, _, id) = place(tree, mount, path)?;
-    let whole = format!(r"{}\{path}", tree.folders.mounts[mount].path);
+    let whole = format!("{}{SEPARATOR}{path}", tree.folders.mounts[mount].path);
     let same = match (id, now) {
         (_, None) => false,
         (None, Some(now)) => now.is_err(),
@@ -2004,7 +1837,7 @@ fn look_at_all(mount: usize) {
             let tree = &k.tree;
             let root = &tree.folders.mounts[mount];
             let mut at = root.root;
-            for part in path.split('\\').filter(|p| !p.is_empty()) {
+            for part in path.split(SEPARATOR).filter(|p| !p.is_empty()) {
                 at = *tree.entries_as_they_are(at)?.get(&disk::name_here(part))?;
             }
             if !tree.node(at).host.as_ref()?.known {
@@ -2017,7 +1850,7 @@ fn look_at_all(mount: usize) {
             });
             shared::privately(|| {
                 Some((
-                    format!(r"{}\{path}", root.path),
+                    format!("{}{SEPARATOR}{path}", root.path),
                     names.keys().cloned().collect::<Vec<_>>(),
                     directories.map(|(n, _)| n.clone()).collect::<Vec<_>>(),
                 ))
@@ -2031,10 +1864,10 @@ fn look_at_all(mount: usize) {
             if path.is_empty() {
                 name
             } else {
-                format!(r"{path}\{name}")
+                format!("{path}{SEPARATOR}{name}")
             }
         };
-        let there = disk::list(whole.trim_end_matches('\\')).unwrap_or_default();
+        let there = disk::list(whole.trim_end_matches(SEPARATOR)).unwrap_or_default();
         let mut all: Vec<_> = names.iter().map(|n| inside(n)).collect();
         all.extend(there.iter().map(|e| inside(&e.name)));
         all.sort_unstable();
@@ -2069,7 +1902,7 @@ fn fill(id: Id, path: &str) -> Result<(), Errno> {
         })
     });
     for (name, what, owner, written, id) in all {
-        let path = format!(r"{path}\{}", disk::name_there(&name));
+        let path = format!("{path}{SEPARATOR}{}", disk::name_there(&name));
         disk::make(&path, &what, owner)?;
         match what {
             What::Directory => fill(id, &path)?,
@@ -2101,7 +1934,7 @@ pub fn mount(folders: &[Folder]) -> Result<(), String> {
     for (i, folder) in folders.iter().enumerate().filter(|(_, f)| f.fill) {
         let bad = |e: Errno| format!("{}: {e:?}", folder.target);
         let path = disk::real(&folder.path)?;
-        let path = path.trim_end_matches('\\');
+        let path = path.trim_end_matches(SEPARATOR);
         if disk::list(path).is_ok_and(|all| all.is_empty())
             && let Ok(old) = settle(|k| k.tree.find(ROOT, &folder.target, true))
         {
@@ -2114,7 +1947,7 @@ pub fn mount(folders: &[Folder]) -> Result<(), String> {
     for (i, folder) in folders.iter().enumerate() {
         let bad = |e: Errno| format!("{}: {e:?}", folder.target);
         let path = disk::real(&folder.path)?;
-        let path = path.trim_end_matches('\\').to_owned();
+        let path = path.trim_end_matches(SEPARATOR).to_owned();
         let entry = disk::look(&path).map_err(bad)?;
         let is_file = matches!(entry.what, What::File(_));
         let target = folder.target.trim_end_matches('/');
@@ -2135,7 +1968,7 @@ pub fn mount(folders: &[Folder]) -> Result<(), String> {
         .map_err(bad)?;
         let own = filled.get(&i).copied().unwrap_or(entry.owner);
         let watched = if is_file {
-            path.rsplit_once('\\').map_or("", |p| p.0).to_owned()
+            path.rsplit_once(SEPARATOR).map_or("", |p| p.0).to_owned()
         } else {
             path.clone()
         };
@@ -2187,7 +2020,7 @@ pub fn mount(folders: &[Folder]) -> Result<(), String> {
     if folders.is_empty() {
         return Ok(());
     }
-    let (memory, _) = crate::calls::physical_memory();
+    let (memory, _) = crate::facts::physical_memory();
     kernel(|k| k.tree.folders.most = (memory / 8).max(256 << 20));
     for _ in 0..THREADS {
         std::thread::spawn(work);

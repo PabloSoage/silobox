@@ -1297,7 +1297,7 @@ mod tests {
 
     #[test]
     fn the_functions_of_windows_are_known() {
-        let all = include_str!("vulkan.txt");
+        let all = include_str!("../vulkan.txt");
         for name in FUNCTIONS {
             assert!(all.contains(&format!("{name} ")), "{name}");
         }

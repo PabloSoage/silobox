@@ -11,8 +11,7 @@ use crate::errno::Errno;
 use crate::memory::PAGE;
 use crate::shared;
 
-/// Where every process has all the pages.
-pub const STORE: usize = 0x6800_0000_0000;
+pub use crate::shared::STORE;
 /// How many bytes of addresses they have. Windows only gives memory for what is used.
 pub const STORE_SIZE: usize = 256 << 30;
 /// Files up to this size are not in pages of their own.
@@ -25,7 +24,9 @@ const FIXED: u8 = u8::MAX;
 /// The same for a file of a folder of Windows, that is only there while it is used.
 const THERE: u8 = FIXED - 1;
 /// Where those files start after [`STORE`], and where they end. Places are not used twice.
+#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
 pub const FILES: u64 = 1 << 41;
+#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
 const FILES_END: u64 = 1 << 44;
 
 /// Which pages are free.
@@ -34,6 +35,7 @@ pub struct Store {
     next: u32,
     stamps: u64,
     /// The next place for a file of Windows, and the places that nobody uses any more.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
     place: u64,
     gone: Vec<u64>,
     /// How many pages have memory. They keep it when they are free.
@@ -54,6 +56,7 @@ impl Store {
     }
 
     /// A place for a file of Windows of this size.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
     pub fn place(&mut self, size: u64) -> Option<u64> {
         const STEP: u64 = 64 << 10;
         let start = self.place.max(FILES);
@@ -65,6 +68,7 @@ impl Store {
     }
 
     /// The places that nobody uses since the last time.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
     pub fn gone(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.gone)
     }
@@ -133,6 +137,7 @@ impl Pages {
     }
 
     /// A file of Windows, that is in this place.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
     pub fn there(place: u64, size: u64) -> Rc<Self> {
         Rc::new(Self {
             start: (place / PAGE) as u32,
@@ -234,6 +239,7 @@ impl Pages {
     }
 
     /// Room for `size` bytes, that may have anything at first, and where it is.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
     pub fn scratch(size: u64) -> Result<(Rc<Self>, *mut u8), Errno> {
         let pages = Self::new(size)?;
         // For nothing to be cleaned.

@@ -43,7 +43,7 @@ const INCOMPLETE: u64 = 5;
 /// for the functions of the program that give memory, and `i` for the rest. Made from the `vk.xml`
 /// of Khronos (Apache-2.0 or MIT).
 static COMMANDS: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
-    let lines = include_str!("vulkan.txt").lines();
+    let lines = include_str!("../vulkan.txt").lines();
     lines.filter_map(|l| l.split_once(' ')).collect()
 });
 

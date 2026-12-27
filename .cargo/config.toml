@@ -2,3 +2,8 @@
 # so do computers where nobody has installed it.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# With the rules of macOS for programs made for 11 and later, register x18, which Linux gives to
+# programs, keeps its value.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-Wl,-platform_version,macos,11.0,12.0"]

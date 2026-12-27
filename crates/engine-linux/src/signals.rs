@@ -4,6 +4,7 @@
 //! it is calculating, because the supervisor makes it stop.
 
 use crate::errno::Errno;
+use crate::frame::{SP, State};
 use crate::memory::Memory;
 
 /// The one that a parent gets when a child ends.
@@ -45,47 +46,23 @@ const ON_STACK: u64 = 0x0800_0000;
 const RESTART: u64 = 0x1000_0000;
 const NO_DEFER: u64 = 0x4000_0000;
 const ONCE: u64 = 0x8000_0000;
-/// Marks a call to be made again, in a field of the frame that Linux does not use.
-const AGAIN: u64 = 0x7369_6c6f_626f_7801;
-
-/// Sizes of what goes to the stack of the program.
-const CONTEXT: usize = 304;
-const FRAME: usize = 8 + CONTEXT + 128;
-/// In the context: the other stack, the registers, where the vectors are, the mark and the
-/// blocked signals.
-const STACK: usize = 16;
-const REGISTERS: usize = 40;
-const VECTORS: usize = REGISTERS + 23 * 8;
-const MARK: usize = REGISTERS + 24 * 8;
-const BLOCKED: usize = 296;
-/// The largest set of vector registers.
-const MOST_VECTORS: u64 = 2696;
-
-/// Everything that the processor has for a thread, with the general registers in the order of
-/// the frame that Linux makes.
-#[derive(Debug, Clone, Default)]
-pub struct State {
-    /// r8 to r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip and the flags.
-    pub words: [u64; 18],
-    /// As `xsave` leaves them. Nothing if they do not matter.
-    pub vectors: Vec<u8>,
-    /// Whether it is running code of 32 bits, as Wine does for old programs of Windows.
-    pub is_narrow: bool,
+/// How a handler is to find things, besides what the signal tells.
+#[derive(Debug)]
+pub struct Entry {
+    /// Where it is.
+    pub handler: u64,
+    /// Where it goes when it returns. 0 if the program does not say.
+    pub restorer: u64,
+    /// The number of the call that the signal interrupted, if it has to be made again.
+    pub again: Option<u64>,
+    /// The other stack, as `stack_t`.
+    pub stack: [u64; 3],
+    /// Whether it goes to that one, and not where the program was.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    pub is_other_stack: bool,
+    /// The signals that were blocked.
+    pub blocked: u64,
 }
-
-/// The segment of the code of 64 bits, and the one of 32. They are the same in Linux as in Windows.
-pub const WIDE_CODE: u16 = 0x33;
-pub const NARROW_CODE: u16 = 0x23;
-/// The one of the stack and of the rest.
-pub const DATA: u16 = 0x2b;
-
-/// Places in [`State::words`].
-pub const RDI: usize = 8;
-pub const RSI: usize = 9;
-pub const RDX: usize = 12;
-pub const RAX: usize = 13;
-pub const RSP: usize = 15;
-pub const RIP: usize = 16;
 
 /// What a signal tells about its cause.
 #[derive(Debug, Clone, Copy, Default)]
@@ -477,7 +454,11 @@ impl Signals {
             self.actions[place] = Action {
                 handler: memory.number(new)?,
                 flags: memory.number(new + 8)?,
-                restorer: memory.number(new + 16)?,
+                // Without `SA_RESTORER` there may be anything.
+                restorer: match memory.number(new + 8)? & 0x0400_0000 {
+                    0 => 0,
+                    _ => memory.number(new + 16)?,
+                },
                 blocked: memory.number(new + 24)?,
             };
             if self.is_ignored(signal as u32) {
@@ -528,70 +509,27 @@ impl Signals {
         mask: &mut Mask,
         memory: &mut Memory,
         state: &mut State,
-        mut info: Info,
+        info: Info,
         call: Option<u64>,
     ) -> Result<(), Errno> {
-        const WRONG: u32 = 11;
-        // `err` and `trapno`.
-        let processor = match (info.signal, info.code) {
-            (WRONG, 1 | 2) => (std::mem::take(&mut info.error) as u64, 14),
-            (WRONG, 128) => (0, 13),
-            _ => (0, 0),
-        };
         let action = self.actions[info.signal as usize];
-        let again = call.filter(|&c| action.flags & RESTART != 0 && !only_waits(c));
-        let old = state.words[RSP];
-        let mut top = old.wrapping_sub(128);
+        let old = state.words[SP];
         let is_on_stack = mask.is_on_stack(old);
-        if action.flags & ON_STACK != 0 && mask.stack.1 != 0 && !is_on_stack {
-            top = mask.stack.0 + mask.stack.1;
-        }
-        let vectors = if state.vectors.is_empty() {
-            0
-        } else {
-            top = top.wrapping_sub(state.vectors.len() as u64) & !63;
-            memory.put(top, &state.vectors)?;
-            top
+        let is_other_stack = action.flags & ON_STACK != 0 && mask.stack.1 != 0 && !is_on_stack;
+        let top = match is_other_stack {
+            true => mask.stack.0 + mask.stack.1,
+            false => old,
         };
-        let at = (top.wrapping_sub(FRAME as u64) & !15).wrapping_sub(8);
-        let mut frame = vec![0; FRAME];
-        let mut put = |place: usize, value: u64| {
-            frame[place..place + 8].copy_from_slice(&value.to_le_bytes());
+        let how = Entry {
+            handler: action.handler,
+            restorer: action.restorer,
+            again: call.filter(|&c| action.flags & RESTART != 0 && !only_waits(c)),
+            stack: [mask.stack.0, u64::from(is_on_stack), mask.stack.1],
+            is_other_stack,
+            blocked: mask.before.unwrap_or(mask.blocked),
         };
-        put(0, action.restorer);
-        for (i, &value) in state.words.iter().enumerate() {
-            put(8 + REGISTERS + i * 8, value);
-        }
-        if let Some(number) = again {
-            put(8 + REGISTERS + RAX * 8, number);
-            put(8 + MARK, AGAIN);
-        }
-        put(8 + STACK, mask.stack.0);
-        put(8 + STACK + 8, u64::from(is_on_stack));
-        put(8 + STACK + 16, mask.stack.1);
-        put(8 + VECTORS, vectors);
-        // The handler is always of 64 bits.
-        let code = match std::mem::take(&mut state.is_narrow) {
-            true => NARROW_CODE,
-            false => WIDE_CODE,
-        };
-        put(
-            8 + REGISTERS + 18 * 8,
-            u64::from(DATA) << 48 | u64::from(code),
-        );
-        put(8 + REGISTERS + 19 * 8, processor.0);
-        put(8 + REGISTERS + 20 * 8, processor.1);
-        // The address again, as the processor tells it.
-        put(8 + REGISTERS + 22 * 8, info.address);
-        put(8 + BLOCKED, mask.before.take().unwrap_or(mask.blocked));
-        put(
-            8 + CONTEXT,
-            u64::from(info.signal) | u64::from(info.error as u32) << 32,
-        );
-        put(8 + CONTEXT + 8, u64::from(info.code as u32));
-        put(8 + CONTEXT + 16, info.address);
-        put(8 + CONTEXT + 24, info.value);
-        memory.put(at, &frame)?;
+        state.enter(memory, top, info, &how)?;
+        mask.before = None;
         mask.blocked |= action.blocked & !ALWAYS;
         if action.flags & NO_DEFER == 0 {
             mask.blocked |= bit(info.signal);
@@ -599,12 +537,6 @@ impl Signals {
         if action.flags & ONCE != 0 {
             self.actions[info.signal as usize].handler = 0;
         }
-        state.words[RDI] = u64::from(info.signal);
-        state.words[RSI] = at + 8 + CONTEXT as u64;
-        state.words[RDX] = at + 8;
-        state.words[RAX] = 0;
-        state.words[RIP] = action.handler;
-        state.words[RSP] = at;
         Ok(())
     }
 }
@@ -626,25 +558,9 @@ fn only_waits(call: u64) -> bool {
 /// `rt_sigreturn`: what a thread had when the signal came. `stack` is where the handler left the
 /// stack. Tells too whether the call that was interrupted has to be made again.
 pub fn leave(mask: &mut Mask, memory: &Memory, stack: u64) -> Result<(State, bool), Errno> {
-    // The handler took the address of the restorer when it returned.
-    let get = |place: usize| memory.number(stack + place as u64);
-    let mut state = State::default();
-    for (i, word) in state.words.iter_mut().enumerate() {
-        *word = get(REGISTERS + i * 8)?;
-    }
-    state.is_narrow = get(REGISTERS + 18 * 8)? as u16 == NARROW_CODE;
-    // Only the flags that a program can change.
-    state.words[17] = state.words[17] & 0xcd5 | 0x202;
-    let vectors = get(VECTORS)?;
-    if vectors != 0 {
-        let size = memory.number(vectors + 464)? >> 32;
-        if size > MOST_VECTORS {
-            return Err(Errno::FAULT);
-        }
-        state.vectors = memory.read(vectors, size)?.to_vec();
-    }
-    mask.blocked = get(BLOCKED)? & !ALWAYS;
-    Ok((state, get(MARK)? == AGAIN))
+    let (state, again, blocked) = State::leave(memory, stack)?;
+    mask.blocked = blocked & !ALWAYS;
+    Ok((state, again))
 }
 
 #[cfg(test)]

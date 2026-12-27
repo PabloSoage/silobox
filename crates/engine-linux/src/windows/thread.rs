@@ -27,7 +27,8 @@ use windows_sys::Win32::System::Threading::{
     THREAD_SUSPEND_RESUME, TlsAlloc, TlsFree, TlsGetValue, TlsSetValue,
 };
 
-use crate::signals::{DATA, Info, NARROW_CODE, RIP, RSP, State, WIDE_CODE};
+use crate::frame::{DATA, NARROW_CODE, PC, SP, State, WIDE_CODE};
+use crate::signals::Info;
 use crate::{calls, memory, processes, rewrite, shared};
 
 /// What a thread is doing, for the code in this file and for the system calls.
@@ -100,7 +101,73 @@ pub struct Registers {
     pub r15: u64,
 }
 
+impl Registers {
+    /// The ones for a program to start.
+    pub fn at(entry: u64, stack: u64) -> Self {
+        Self {
+            rcx: entry,
+            rsp: stack,
+            ..Self::default()
+        }
+    }
+
+    /// The number of the system call, and what the program gives it.
+    pub fn call(&self) -> (u64, [u64; 6]) {
+        let given = [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9];
+        (self.rax, given)
+    }
+
+    /// The number of the system call, as the program gives it.
+    pub fn number(&self) -> u64 {
+        self.rax
+    }
+
+    /// Leaves what a call answers.
+    pub fn set_answer(&mut self, answer: u64) {
+        self.rax = answer;
+    }
+
+    /// Leaves the number of a call, for it to be made again.
+    pub fn ask_again(&mut self, number: u64) {
+        self.rax = number;
+    }
+
+    /// Where the program goes on.
+    pub fn place(&self) -> u64 {
+        self.rcx
+    }
+
+    /// Changes where the program goes on.
+    pub fn set_place(&mut self, place: u64) {
+        self.rcx = place;
+    }
+
+    /// The stack of the program.
+    pub fn stack(&self) -> u64 {
+        self.rsp
+    }
+
+    /// Changes the stack of the program.
+    pub fn set_stack(&mut self, stack: u64) {
+        self.rsp = stack;
+    }
+
+    /// The ones of a child or of a new thread, with this stack if it is not 0.
+    pub fn of_child(&self, stack: u64) -> Self {
+        Self {
+            rax: 0,
+            rsp: if stack == 0 { self.rsp } else { stack },
+            ..self.clone()
+        }
+    }
+}
+
 impl Block {
+    /// The registers of a child, with this stack if it is not 0.
+    pub fn for_child(&self, stack: u64) -> Registers {
+        self.registers.of_child(stack)
+    }
+
     /// Ends the program when the current system call is over.
     pub fn leave(&mut self) {
         self.way = LEAVE;
@@ -137,9 +204,9 @@ impl Block {
             WIDE_CODE
         };
         // An address that the processor does not take is wrong there, and not here.
-        let to = if w[RIP] >> 47 == 0 { w[RIP] } else { 0 };
+        let to = if w[PC] >> 47 == 0 { w[PC] } else { 0 };
         self.r11 = w[3];
-        self.exact = [to, code.into(), w[17], w[RSP], DATA.into()];
+        self.exact = [to, code.into(), w[17], w[SP], DATA.into()];
         self.way = EXACT;
         if !state.vectors.is_empty() {
             let size = state.vectors.len().min(self.vectors.len());
@@ -1034,10 +1101,10 @@ fn explain(code: i32, kind: u64, address: u64, state: &mut State) -> Option<Info
         EXCEPTION_DATATYPE_MISALIGNMENT => (7, 1),
         _ => return None,
     };
-    let at = state.words[RIP];
+    let at = state.words[PC];
     if code == EXCEPTION_BREAKPOINT {
         // On Linux it is already after the instruction.
-        state.words[RIP] += 1;
+        state.words[PC] += 1;
     }
     Some(Info {
         signal,
@@ -1140,20 +1207,20 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
         is_narrow: context.SegCs == NARROW_CODE,
     };
     let info = if stopped {
-        [state.words[RIP], state.words[RSP]] = block.stopped;
-        state.is_narrow = state.words[RIP] & NARROW != 0;
-        state.words[RIP] &= !NARROW;
+        [state.words[PC], state.words[SP]] = block.stopped;
+        state.is_narrow = state.words[PC] & NARROW != 0;
+        state.words[PC] &= !NARROW;
         let at = record.ExceptionAddress as u64;
         if at != stop {
             // It is done again when the program goes on, and so is its exception.
-            state.words[RIP] = at;
+            state.words[PC] = at;
         }
         let [is_wrong, code, kind, address] = std::mem::take(&mut block.wrong);
         // SAFETY: as above. If it was the register, it is done again.
         let is_pointer = is_wrong != 0
             && code == u64::from(EXCEPTION_ACCESS_VIOLATION as u32)
             && kind != EXECUTE as u64
-            && unsafe { rewrite::is_with_pointer(state.words[RIP]) };
+            && unsafe { rewrite::is_with_pointer(state.words[PC]) };
         match is_wrong != 0 && !is_pointer {
             true => explain(code as i32, kind, address, &mut state),
             false => None,

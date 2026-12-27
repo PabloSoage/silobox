@@ -1,32 +1,19 @@
 //! The system calls about processes: to make them, to change their program, to wait for them...
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
-use std::ptr::null_mut;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
-
-use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext, ReadProcessMemory, WriteProcessMemory,
-};
-use windows_sys::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess,
-    GetCurrentThread, INFINITE, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, ResumeThread,
-    SetThreadAffinityMask, SetWaitableTimer, SuspendThread, TIMER_ALL_ACCESS, TerminateProcess,
-    WaitForMultipleObjects, WaitForSingleObject,
-};
 
 use crate::errno::Errno;
 use crate::folders::{Asking, settle};
+use crate::frame::{ANSWER, PC, SP, State};
 use crate::kernel::{End, Handle, Job, Kernel, Key, News, Process, SUPERVISOR, Thread};
-use crate::memory::{Access, Memory, PAGE, Snapshot};
+use crate::memory::{Access, Memory, PAGE};
 use crate::pipe::common;
 use crate::shared::{self, SLOTS, kernel};
-use crate::signals::{CHILD, CONTINUE, Info, Next, RAX, Signals, State};
+use crate::signals::{CHILD, CONTINUE, Info, Next, Signals};
 use crate::thread::{Block, Registers};
 use crate::timers::Timers;
 use crate::tree::{Kind, ROOT, Tree};
@@ -34,6 +21,13 @@ use crate::usage::{Spent, Usage};
 use crate::users::RUN;
 use crate::users::User;
 use crate::{Answer, elf, files, filters, futex, proc, rewrite, thread, usage};
+
+#[cfg_attr(windows, path = "windows/body.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/body.rs")]
+mod body;
+
+pub use body::{be_watched, sleep_until};
+use body::{handle, stop_others, use_processors, vanish};
 
 /// The slot of this process.
 static SLOT: AtomicUsize = AtomicUsize::new(0);
@@ -56,9 +50,6 @@ thread_local! {
     /// The number of this thread on Linux, and its event.
     static THREAD: Cell<u32> = const { Cell::new(0) };
     static EVENT: Cell<usize> = const { Cell::new(0) };
-    static TIMER: Cell<usize> = const { Cell::new(0) };
-    /// What [`handle`] says.
-    static HANDLE_OF_THREAD: Cell<usize> = const { Cell::new(0) };
     /// Whether there may be signals to deal with. `wait` finds out on its way.
     static LOOK: Cell<bool> = const { Cell::new(true) };
 }
@@ -118,22 +109,6 @@ pub fn event() -> usize {
     EVENT.get()
 }
 
-/// The handle of this thread, for the others to stop it.
-fn handle() -> usize {
-    if HANDLE_OF_THREAD.get() == 0 {
-        let mut out = null_mut();
-        // SAFETY: the first ones are always valid, and the pointer can be written. It is closed
-        // when the thread ends.
-        unsafe {
-            let me = GetCurrentProcess();
-            let thread = GetCurrentThread();
-            DuplicateHandle(me, thread, me, &mut out, 0, 0, DUPLICATE_SAME_ACCESS);
-        }
-        HANDLE_OF_THREAD.set(out as usize);
-    }
-    HANDLE_OF_THREAD.get()
-}
-
 /// Says that this thread starts running a program. `false` if the process has already ended.
 pub fn begin(block: u64, stack: u64) -> bool {
     let handle = handle();
@@ -162,17 +137,6 @@ fn all_processors() -> u64 {
     u64::MAX >> (64 - proc::processors().clamp(1, 64))
 }
 
-/// Makes this thread use only some processors, or all again.
-fn use_processors(which: Option<u64>) {
-    thread_local! {
-        static SOME: Cell<bool> = const { Cell::new(false) };
-    }
-    if SOME.replace(which.is_some()) || which.is_some() {
-        // SAFETY: only takes numbers. If it is not possible, all is as before.
-        unsafe { SetThreadAffinityMask(GetCurrentThread(), which.unwrap_or(!0) as usize) };
-    }
-}
-
 /// `sched_setaffinity`. The threads of other processes only have it for those that they start.
 fn set_processors(number: u32, size: u64, at: u64) -> Answer {
     let number = if number == 0 { THREAD.get() } else { number };
@@ -193,8 +157,7 @@ fn set_processors(number: u32, size: u64, at: u64) -> Answer {
         let (process, thread) = found.ok_or(Errno::SRCH)?;
         thread.processors = Some(which);
         if process == own && number != THREAD.get() && thread.handle != 0 {
-            // SAFETY: the handle is of this process, for as long as the thread is known.
-            unsafe { SetThreadAffinityMask(thread.handle as HANDLE, which as usize) };
+            body::keep_to(thread.handle, which);
         }
         Ok(which)
     })?;
@@ -232,24 +195,6 @@ pub fn set_current(process: u32) {
     EVENT.set(SLOT.load(Ordering::Relaxed));
 }
 
-/// Makes sure that somebody takes care of the [exceptions](crate::deep) of this process.
-pub fn be_watched() {
-    let slot = SLOT.load(Ordering::Relaxed);
-    if kernel(|k| k.slots[slot].watched) {
-        return;
-    }
-    kernel(|k| {
-        if !k.to_watch.contains(&slot) {
-            k.to_watch.push(slot);
-        }
-        shared::wake(SUPERVISOR);
-    });
-    // It takes some milliseconds, once.
-    while !kernel(|k| k.slots[slot].watched) {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
 /// Says which slot this process has.
 pub fn set_slot(slot: usize) {
     SLOT.store(slot, Ordering::Relaxed);
@@ -278,38 +223,8 @@ pub fn pause(until: Option<Instant>) {
 pub fn pause_for(event: usize, until: Option<Instant>) {
     let asleep = shared::asleep(event);
     asleep.store(true, Ordering::Relaxed);
-    sleep_until(shared::event(event), until);
+    sleep_until(event, until);
     asleep.store(false, Ordering::Relaxed);
-}
-
-fn sleep_until(event: HANDLE, until: Option<Instant>) {
-    let Some(until) = until else {
-        // SAFETY: the handle is never closed.
-        unsafe { WaitForSingleObject(event, INFINITE) };
-        return;
-    };
-    let left = until.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return;
-    }
-    if TIMER.get() == 0 {
-        // SAFETY: takes no pointers. The normal wait is only right to some 15 ms.
-        TIMER.set(unsafe {
-            CreateWaitableTimerExW(
-                std::ptr::null(),
-                std::ptr::null(),
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                TIMER_ALL_ACCESS,
-            )
-        } as usize);
-    }
-    let timer = TIMER.get() as HANDLE;
-    let time = -i64::try_from(left.as_nanos().div_ceil(100)).unwrap_or(i64::MAX);
-    // SAFETY: both handles last as long as the process.
-    unsafe {
-        SetWaitableTimer(timer, &time, 0, None, null_mut(), 0);
-        WaitForMultipleObjects(2, [event, timer].as_ptr(), 0, INFINITE);
-    }
 }
 
 /// Tries something until it does not have to wait, a signal comes or it is too late.
@@ -418,12 +333,8 @@ fn copy_between(writes: bool, a: [u64; 6]) -> Answer {
             return Err(Errno::PERM);
         }
         let slot = other.slot;
-        let process = if number == current() {
-            // SAFETY: always right.
-            unsafe { GetCurrentProcess() }
-        } else {
-            open(slot, k.slots[slot].process)?
-        };
+        let there_is = (number != current()).then(|| (slot, k.slots[slot].process));
+        let process = body::Other::new(there_is)?;
         let (mut done, mut fails) = (0, false);
         let mut there = there.into_iter();
         let (mut at, mut left) = (0, 0);
@@ -446,23 +357,14 @@ fn copy_between(writes: bool, a: [u64; 6]) -> Answer {
                     break 'all;
                 }
                 let mut bytes = vec![0; size as usize];
-                let copied = me(k, |p| {
+                let copied: Result<(), Errno> = me(k, |p| {
                     if writes {
                         bytes = p.memory.read(to, size)?.to_vec();
                     }
-                    let mut moved = 0;
-                    // SAFETY: the bytes are ours, and the others are of the program.
-                    let good = unsafe {
-                        if writes {
-                            let from = bytes.as_ptr().cast();
-                            WriteProcessMemory(process, at as _, from, bytes.len(), &mut moved)
-                        } else {
-                            let to = bytes.as_mut_ptr().cast();
-                            ReadProcessMemory(process, at as _, to, bytes.len(), &mut moved)
-                        }
-                    };
-                    if good == 0 {
-                        return Err(Errno::FAULT);
+                    if writes {
+                        process.write(at, &bytes)?;
+                    } else {
+                        process.read(at, &mut bytes)?;
                     }
                     if !writes {
                         p.memory.put(to, &bytes)?;
@@ -484,32 +386,34 @@ fn copy_between(writes: bool, a: [u64; 6]) -> Answer {
     })
 }
 
-/// Access to the process of Windows of another slot.
-fn open(slot: usize, process: u32) -> Result<HANDLE, Errno> {
-    static KNOWN: Mutex<Option<HashMap<usize, (u32, usize)>>> = Mutex::new(None);
-    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
-    let known = known.get_or_insert_default();
-    if let Some(&(number, handle)) = known.get(&slot) {
-        if number == process {
-            return Ok(handle as HANDLE);
+/// A process of the system with nothing to do. There is always one soon.
+fn take_worker() -> Result<usize, Errno> {
+    loop {
+        let slot = wait(None, Ok(0), |k| match k.take_idle() {
+            Some(slot) => Ok(slot as u64),
+            None if k.slots.iter().skip(1).all(|s| s.taken) => Err(Errno::AGAIN),
+            None => {
+                set_waits(k, vec![Key::Worker]);
+                Err(Errno::WAIT)
+            }
+        });
+        match slot {
+            // On Linux no signal makes these calls fail. It is dealt with when they end.
+            Err(Errno::INTR) => {
+                let is_killed = kernel(|k| {
+                    me(k, |p| {
+                        let (thread, signals, _) = split(p);
+                        signals.is_killed(&thread.mask)
+                    })
+                });
+                if is_killed {
+                    return Err(Errno::INTR);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            slot => return slot.map(|slot| slot as usize),
         }
-        // SAFETY: only the list had it.
-        unsafe { CloseHandle(handle as HANDLE) };
     }
-    let rights = PROCESS_SYNCHRONIZE
-        | PROCESS_DUP_HANDLE
-        | PROCESS_VM_OPERATION
-        | PROCESS_VM_READ
-        | PROCESS_VM_WRITE
-        | PROCESS_QUERY_INFORMATION
-        | PROCESS_TERMINATE;
-    let handle = shared::open_process(process, rights);
-    if handle.is_null() {
-        known.remove(&slot);
-        return Err(Errno::AGAIN);
-    }
-    known.insert(slot, (process, handle as usize));
-    Ok(handle)
 }
 
 /// `fork`, `vfork`, and `clone` when it makes a process: the memory is copied to a process of
@@ -558,60 +462,9 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
         }
         Ok(())
     })?;
-    let slot = take_worker()?;
-    let (process, has_more) = kernel(|k| {
-        let process = k.slots[slot].process;
-        (process, me(k, |p| p.memory.has_more()))
-    });
-    // It may ask for memory, so not when the others are stopped.
-    let to = has_more.then(|| open(slot, process)).transpose()?;
-    let (parts, memory, others) = kernel(|k| {
-        me(k, |p| {
-            let others = stop_others(p);
-            let memory = match to {
-                Some(to) => p.memory.for_child(to),
-                None => Ok(p.memory.clone()),
-            };
-            let parts = match &memory {
-                Ok(memory) => memory.parts(block.registers.rsp),
-                Err(_) => Vec::new(),
-            };
-            // The quick way: the child puts everything in its place while this one goes on.
-            (Snapshot::new(parts).map(Box::new), memory, others)
-        })
-    });
-    let (parts, snapshot) = match parts {
-        Ok(snapshot) => (Vec::new(), Some(snapshot)),
-        Err(parts) => (parts, None),
-    };
-    // Outside of the lock: only this thread is going to change this memory. Nothing here can ask
-    // for memory, as one of the threads that are stopped may have been doing it.
-    let copied = if parts.is_empty() {
-        Ok(())
-    } else {
-        open(slot, process).and_then(|to| parts.iter().try_for_each(|part| part.copy(to)))
-    };
-    let_go(&others);
-    // They count who has the pages of the files.
-    kernel(|_| drop(parts));
-    let (copied, memory) = match memory {
-        Ok(memory) => (copied, Some(memory)),
-        Err(error) => (Err(error), None),
-    };
-    if let Err(error) = copied {
-        kernel(|_| drop((snapshot, memory)));
-        // What it has got is of no use. Another will take its place.
-        if let Ok(handle) = open(slot, process) {
-            // SAFETY: one of ours, that was waiting.
-            unsafe { terminate(handle) };
-        }
-        return Err(error);
-    }
-    let mut registers = block.registers.clone();
-    registers.rax = 0;
-    if stack != 0 {
-        registers.rsp = stack;
-    }
+    let made = body::make(block)?;
+    let slot = made.slot;
+    let registers = block.for_child(stack);
     let pointer = if flags & SET_POINTER != 0 {
         a[4]
     } else {
@@ -620,12 +473,13 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     let child = kernel(|k| {
         let child = k.number();
         let new = me(k, |p| Process {
-            memory: memory.unwrap_or_else(|| p.memory.clone()),
+            memory: made.memory,
             files: p.files.fork(),
             signals: p.signals.fork(),
             user: p.user.child(),
             info: Rc::new(proc::Info {
                 started: proc::ticks(),
+                is_copy: true,
                 ..(*p.info).clone()
             }),
             parent: if flags & SAME_PARENT == 0 {
@@ -656,16 +510,6 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             borrowed: false,
         });
         k.processes.insert(child, new);
-        k.slots[slot].job = Some((
-            child,
-            Job::Go {
-                registers: Box::new(registers.clone()),
-                pointer,
-                traps: rewrite::traps(),
-                memory: snapshot,
-                number: (flags & CHILD_NUMBER != 0).then_some(a[3]),
-            },
-        ));
         child
     });
     if flags & PARENT_NUMBER != 0 {
@@ -674,38 +518,24 @@ pub fn fork(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     if flags & HANDLE != 0 {
         kernel(|k| tell_handle(k, child, a[2]))?;
     }
-    shared::wake(slot);
+    let number = (flags & CHILD_NUMBER != 0).then_some(a[3]);
+    kernel(|k| {
+        let job = Job::Go {
+            registers: Box::new(registers.clone()),
+            pointer,
+            traps: rewrite::traps(),
+            memory: made.snapshot,
+            number,
+        };
+        k.slots[slot].job = Some((child, job));
+    });
+    set_off(slot);
     Ok(u64::from(child))
 }
 
-/// A process of Windows with nothing to do. There is always one soon.
-fn take_worker() -> Result<usize, Errno> {
-    loop {
-        let slot = wait(None, Ok(0), |k| match k.take_idle() {
-            Some(slot) => Ok(slot as u64),
-            None if k.slots.iter().skip(1).all(|s| s.taken) => Err(Errno::AGAIN),
-            None => {
-                set_waits(k, vec![Key::Worker]);
-                Err(Errno::WAIT)
-            }
-        });
-        match slot {
-            // On Linux no signal makes these calls fail. It is dealt with when they end.
-            Err(Errno::INTR) => {
-                let is_killed = kernel(|k| {
-                    me(k, |p| {
-                        let (thread, signals, _) = split(p);
-                        signals.is_killed(&thread.mask)
-                    })
-                });
-                if is_killed {
-                    return Err(Errno::INTR);
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            slot => return slot.map(|slot| slot as usize),
-        }
-    }
+/// Makes a process of the system see what it has to do.
+pub fn set_off(slot: usize) {
+    shared::wake(slot);
 }
 
 /// `vfork`: this thread goes on as the child, in the memory of its parent, until it runs another
@@ -734,7 +564,7 @@ fn lend(
                 ..Thread::default()
             };
             Process {
-                memory: p.memory.clone(),
+                memory: p.memory.lend(),
                 files: p.files.fork(),
                 signals: p.signals.fork(),
                 user: p.user.child(),
@@ -764,7 +594,7 @@ fn lend(
         child
     });
     let mut state = block.state();
-    state.words[RAX] = u64::from(child);
+    state.words[ANSWER] = u64::from(child);
     LENT.with_borrow_mut(|all| {
         all.push(Lent {
             child,
@@ -777,7 +607,7 @@ fn lend(
     CURRENT.set(child);
     THREAD.set(child);
     if stack != 0 {
-        block.registers.rsp = stack;
+        block.registers.set_stack(stack);
     }
     if let Some(pointer) = pointer {
         block.set_pointer(pointer);
@@ -825,6 +655,19 @@ fn of_descriptor(k: &mut Kernel, number: u64) -> Result<u32, Errno> {
     let is_there = k.processes.get(&handle.process);
     let is_there = is_there.is_some_and(|p| p.ended.is_some() == handle.ended);
     is_there.then_some(handle.process).ok_or(Errno::SRCH)
+}
+
+/// Does something with the memory that this thread runs in, whose it is: after a `vfork`, of the
+/// parent, that may have other threads.
+#[cfg(target_os = "macos")]
+pub fn with_memory<T>(
+    k: &mut Kernel,
+    f: impl FnOnce(&mut crate::memory::Memory, &mut crate::rewrite::Codes) -> T,
+) -> Option<T> {
+    let owner = LENT.with_borrow(|all| all.first().map(|l| l.parent));
+    let owner = owner.filter(|o| k.processes.contains_key(o));
+    let process = k.processes.get_mut(&owner.unwrap_or(current()))?;
+    Some(f(&mut process.memory, &mut k.codes))
 }
 
 /// Whether this thread runs a child in the memory of its parent.
@@ -895,11 +738,7 @@ fn add_thread(block: &mut Block, flags: u64, a: [u64; 6]) -> Answer {
         })?;
         Ok::<_, Errno>((number, event))
     })?;
-    let registers = Registers {
-        rax: 0,
-        rsp: a[1],
-        ..block.registers.clone()
-    };
+    let registers = block.registers.of_child(a[1]);
     let pointer = if flags & SET_POINTER != 0 {
         a[4]
     } else {
@@ -919,12 +758,7 @@ fn add_thread(block: &mut Block, flags: u64, a: [u64; 6]) -> Answer {
             THREAD.set(number);
             EVENT.set(event);
             let _ = thread::run(registers, pointer);
-            for own in [TIMER.get(), HANDLE_OF_THREAD.get()] {
-                if own != 0 {
-                    // SAFETY: only this thread had it, and nobody looks for it any more.
-                    unsafe { CloseHandle(own as HANDLE) };
-                }
-            }
+            body::close();
         });
     if started.is_err() {
         kernel(|k| {
@@ -936,53 +770,8 @@ fn add_thread(block: &mut Block, flags: u64, a: [u64; 6]) -> Answer {
     Ok(u64::from(number))
 }
 
-/// Stops the other threads of this process. With the lock, so none of them has it.
-fn stop_others(process: &mut Process) -> Vec<usize> {
-    #[repr(C, align(16))]
-    struct Context(CONTEXT);
-    let mine = THREAD.get();
-    let others = process
-        .threads
-        .iter()
-        .filter(|&(&n, t)| n != mine && t.handle != 0);
-    let mut out = Vec::new();
-    for (_, thread) in others {
-        // SAFETY: a thread of ours. Asking for its registers makes sure that it has stopped.
-        unsafe {
-            let handle = thread.handle as HANDLE;
-            SuspendThread(handle);
-            let mut context: Context = std::mem::zeroed();
-            context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
-            GetThreadContext(handle, &mut context.0);
-            out.push(handle as usize);
-        }
-    }
-    out
-}
-
-/// Undoes [`stop_others`].
-fn let_go(threads: &[usize]) {
-    for &handle in threads {
-        // SAFETY: the thread is still there, as it could not go on.
-        unsafe { ResumeThread(handle as HANDLE) };
-    }
-}
-
-/// Ends a process of Windows, and waits for it. Windows only starts to end it: until it is over,
-/// it could still take the lock, and nobody would have it again.
-///
-/// # Safety
-///
-/// The handle has to be of a process of ours, with the rights to end it and wait for it.
-unsafe fn terminate(process: HANDLE) {
-    // SAFETY: what the caller promises.
-    unsafe {
-        TerminateProcess(process, 1);
-        WaitForSingleObject(process, INFINITE);
-    }
-}
-
 /// Says that this process of Windows cannot be used for another program.
+#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
 pub fn use_up() {
     MANY.store(true, Ordering::Relaxed);
 }
@@ -990,14 +779,6 @@ pub fn use_up() {
 /// Whether there are, or have been, several threads in this process of Windows.
 pub fn has_several() -> bool {
     MANY.load(Ordering::Relaxed)
-}
-
-/// Ends this process of Windows, when it had several threads: it cannot be left as new. Needs
-/// [`shared::be_the_last`] before.
-fn vanish() -> ! {
-    // SAFETY: the other threads are stopped, and none has the lock of the container.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
-    std::process::abort()
 }
 
 /// `exit`: ends this thread, and the process if it was the last.
@@ -1144,6 +925,7 @@ fn exec_in(
         arguments,
         environment: environment.to_vec(),
         started: process.info.started,
+        is_copy: false,
     });
     for thread in process.threads.values_mut() {
         thread.name = None;
@@ -1157,11 +939,7 @@ fn exec_in(
     let released = std::mem::take(&mut process.files.released);
     keys.extend(k.unlock(released));
     k.wake(&keys);
-    Ok(Registers {
-        rcx: start.entry,
-        rsp: start.stack,
-        ..Registers::default()
-    })
+    Ok(Registers::at(start.entry, start.stack))
 }
 
 /// Says who makes the current call, for the files to know.
@@ -1260,7 +1038,16 @@ pub fn exec_call(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     if is_guest() || MANY.load(Ordering::Relaxed) {
         return exec_elsewhere(block, &path, &arguments, &environment);
     }
-    block.registers = exec(&path, &arguments, &environment)?;
+    exec_here(block, &path, &arguments, &environment)
+}
+
+fn exec_here(
+    block: &mut Block,
+    path: &str,
+    arguments: &[String],
+    environment: &[String],
+) -> Answer {
+    block.registers = exec(path, arguments, environment)?;
     block.set_pointer(0);
     crate::thread::set_other_pointer(0);
     Ok(0)
@@ -1287,12 +1074,12 @@ fn exec_elsewhere(
     if !guest {
         shared::be_the_last();
     }
+    let number = current();
     kernel(|k| {
-        let number = current();
         if guest {
             give_back(k);
         }
-        let events = me(k, |p| {
+        let (old, events) = me(k, |p| {
             // For ever.
             if !guest {
                 let _ = stop_others(p);
@@ -1308,22 +1095,25 @@ fn exec_elsewhere(
                 processors,
                 ..Thread::default()
             };
-            p.slot = slot;
+            let before = std::mem::replace(&mut p.slot, slot);
             p.memory = p.memory.empty();
             let old = std::mem::replace(&mut p.threads, BTreeMap::from([(number, new)]));
-            old.into_values().map(|t| t.event).collect::<Vec<_>>()
+            let events = old.into_values().map(|t| t.event);
+            (before, events.filter(|&e| e >= SLOTS).collect::<Vec<_>>())
         });
         if !guest {
-            k.events.extend(events.into_iter().filter(|&e| e >= SLOTS));
+            k.slots[old].events.extend(events);
         }
+    });
+    kernel(|k| {
         let job = Job::Exec {
             path: path.to_owned(),
             arguments: arguments.to_vec(),
             environment: environment.to_vec(),
         };
         k.slots[slot].job = Some((number, job));
-        shared::wake(slot);
     });
+    set_off(slot);
     if guest {
         go_back(block);
         return Ok(0);
@@ -1595,14 +1385,25 @@ pub fn signal(k: &mut Kernel, number: u32, thread: Option<u32>, signal: u32) {
         // It may be calculating, and never look. As this thread has the lock, that one is not
         // in the middle of a change.
         let slot = process.slot;
-        if let Ok(handle) = open(slot, k.slots[slot].process) {
-            // SAFETY: one of ours. The supervisor starts another in its place.
-            unsafe { terminate(handle) };
+        if body::end(slot, k.slots[slot].process) {
             k.end(number, End::Signal(signal));
+            return;
         }
-    } else {
-        k.raise(number, thread, signal);
-        LOOK.set(true);
+        // It is only starting.
+    }
+    k.raise(number, thread, signal);
+    LOOK.set(true);
+}
+
+/// Ends a process at once, whichever it is, as Linux does when there is no memory left. Not for
+/// one of the threads of the program.
+#[cfg(target_os = "macos")]
+pub fn end_now(k: &mut Kernel, number: u32) {
+    let Some(slot) = k.processes.get(&number).map(|p| p.slot) else {
+        return;
+    };
+    if body::end(slot, k.slots[slot].process) {
+        k.end(number, End::Signal(9));
     }
 }
 
@@ -1758,9 +1559,8 @@ pub fn interrupt() -> bool {
                 continue;
             }
             let may = |at| process.memory.has(at) && !process.memory.is_detour(at);
-            let done = thread.handle != 0
-                && open(process.slot, k.slots[process.slot].process)
-                    .is_ok_and(|p| thread::interrupt(p, thread.handle, thread.block, may));
+            let windows = (process.slot, k.slots[process.slot].process);
+            let done = thread.handle != 0 && body::interrupt(windows, thread, may);
             if !done {
                 // It may be about to sleep without having looked.
                 shared::wake(thread.event);
@@ -1853,7 +1653,7 @@ pub fn deal_with_signals(block: &mut Block, mut state: State, call: Option<u64>)
         Outcome::End(signal) => finish(block, End::Signal(signal)),
         // No program has to know that it stopped for a while.
         Outcome::Nothing if call.is_some() => {
-            block.registers.rax = call.unwrap_or_default();
+            block.registers.ask_again(call.unwrap_or_default());
             return true;
         }
         _ => block.restore(&state),
@@ -1882,7 +1682,7 @@ pub fn fault(state: &mut State, mut info: Info) -> bool {
             _ => Access::Read,
         };
         let (at, runs) = (info.address, how == Access::Run);
-        let from = state.words[crate::signals::RIP];
+        let from = state.words[PC];
         let (done, there) = kernel(|k| {
             me(k, |p| {
                 if p.memory.is_under_stack(at) {
@@ -1904,7 +1704,7 @@ pub fn fault(state: &mut State, mut info: Info) -> bool {
             && kernel(|k| me(k, |p| Ok::<_, Errno>(p.memory.is_given(page)))).unwrap_or(false);
         if is_apart {
             let mut found = false;
-            for word in &mut state.words[..crate::signals::RIP] {
+            for word in &mut state.words[..PC] {
                 found |= crate::memory::real(*word) != *word;
                 *word = crate::memory::real(*word);
             }
@@ -1921,8 +1721,7 @@ pub fn fault(state: &mut State, mut info: Info) -> bool {
         // The last calls are among these.
         let stack: Vec<u64> = kernel(|k| {
             me(k, |p| {
-                let words =
-                    (0..32).map(|i| p.memory.number(state.words[crate::signals::RSP] + i * 8));
+                let words = (0..32).map(|i| p.memory.number(state.words[SP] + i * 8));
                 Ok::<Vec<u64>, Errno>(words.map_while(Result::ok).collect())
             })
         })
@@ -1930,7 +1729,7 @@ pub fn fault(state: &mut State, mut info: Info) -> bool {
         eprintln!("{stack:x?}");
         let code = kernel(|k| {
             me(k, |p| {
-                let at = state.words[crate::signals::RIP].wrapping_sub(16);
+                let at = state.words[PC].wrapping_sub(16);
                 p.memory.read(at, 32).map(<[u8]>::to_vec)
             })
         });

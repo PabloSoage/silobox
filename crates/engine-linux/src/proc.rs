@@ -4,15 +4,12 @@
 //! stops with `REFRESH`, the directory or the file is made as it is at that moment, and the call
 //! starts again.
 
-use std::arch::x86_64::__cpuid;
 use std::fmt::Write;
 use std::rc::Rc;
 
-use windows_sys::Win32::Foundation::FILETIME;
-use windows_sys::Win32::System::Threading::GetSystemTimes;
-
-use crate::calls::{clock_time, physical_memory};
+use crate::calls::clock_time;
 use crate::errno::Errno;
+use crate::facts::{self, physical_memory, times};
 use crate::files::What;
 use crate::kernel::{Kernel, Key, Process};
 use crate::net::Passed;
@@ -95,6 +92,8 @@ pub enum Subject {
 pub struct Info {
     /// Path of the program.
     pub path: String,
+    /// Whether it still is the one of its parent.
+    pub is_copy: bool,
     /// Its arguments.
     pub arguments: Vec<String>,
     /// Its environment.
@@ -723,11 +722,15 @@ impl Kernel {
                         let size = range.end - range.start;
                         let here = if rights == 0 { 0 } else { size };
                         let part = u128::from(here) * u128::from(resident) / u128::from(used);
-                        let here = (part as u64) >> 12 << 2;
+                        // At least a page of what it can use, as some look for one of theirs.
+                        let least = (here >> 10).min(4);
+                        let here = ((part as u64) >> 12 << 2).max(least);
+                        // A child has the pages of its parent, until one of them changes them.
+                        let is_shared = note == "shared" || process.info.is_copy;
                         if each {
-                            pages(&mut out, size >> 10, here, note == "shared");
+                            pages(&mut out, size >> 10, here, is_shared);
                         }
-                        sums[usize::from(note == "shared")] += here;
+                        sums[usize::from(is_shared)] += here;
                     }
                 }
                 if !each {
@@ -840,31 +843,7 @@ impl Kernel {
                 )
             }
             Subject::Processors => {
-                let brand = brand();
-                let count = processors();
-                let leaf = __cpuid(1);
-                let family = (leaf.eax >> 8 & 15) + (leaf.eax >> 20 & 255);
-                let model = leaf.eax >> 4 & 15 | (leaf.eax >> 16 & 15) << 4;
-                let vendor = __cpuid(0);
-                let vendor: Vec<u8> = [vendor.ebx, vendor.edx, vendor.ecx]
-                    .iter()
-                    .flat_map(|r| r.to_le_bytes())
-                    .collect();
-                let vendor = String::from_utf8_lossy(&vendor);
-                for i in 0..count {
-                    let _ = writeln!(
-                        out,
-                        "processor\t: {i}\nvendor_id\t: {vendor}\ncpu family\t: {family}\n\
-                         model\t\t: {model}\nmodel name\t: {brand}\nstepping\t: {}\n\
-                         cpu MHz\t\t: 3000.000\ncache size\t: 1024 KB\nphysical id\t: 0\n\
-                         siblings\t: {count}\ncore id\t\t: {i}\ncpu cores\t: {count}\n\
-                         fpu\t\t: yes\nwp\t\t: yes\nflags\t\t: {}\nbogomips\t: 6000.00\n\
-                         clflush size\t: 64\ncache_alignment\t: 64\n\
-                         address sizes\t: 48 bits physical, 48 bits virtual\n",
-                        leaf.eax & 15,
-                        flags()
-                    );
-                }
+                out = facts::describe(processors());
                 Ok(())
             }
             Subject::Memory => {
@@ -1057,89 +1036,6 @@ fn name_of(what: &What) -> String {
 /// How many processors there are.
 pub fn processors() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
-}
-
-fn brand() -> String {
-    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
-        return "unknown".into();
-    }
-    let bytes: Vec<u8> = (0x8000_0002_u32..=0x8000_0004)
-        .map(__cpuid)
-        .flat_map(|r| [r.eax, r.ebx, r.ecx, r.edx])
-        .flat_map(u32::to_le_bytes)
-        .collect();
-    let text = String::from_utf8_lossy(&bytes);
-    text.trim_matches(|c: char| c == '\0' || c == ' ')
-        .to_owned()
-}
-
-fn flags() -> String {
-    let (one, seven, more) = (
-        __cpuid(1),
-        std::arch::x86_64::__cpuid_count(7, 0),
-        __cpuid(0x8000_0001),
-    );
-    let mut out = "fpu".to_owned();
-    for (register, bit, name) in [
-        (one.edx, 4, "tsc"),
-        (one.edx, 8, "cx8"),
-        (one.edx, 15, "cmov"),
-        (one.edx, 23, "mmx"),
-        (one.edx, 24, "fxsr"),
-        (one.edx, 25, "sse"),
-        (one.edx, 26, "sse2"),
-        (one.edx, 28, "ht"),
-        (more.edx, 11, "syscall"),
-        (more.edx, 20, "nx"),
-        (more.edx, 27, "rdtscp"),
-        (more.edx, 29, "lm"),
-        (one.ecx, 0, "pni"),
-        (one.ecx, 1, "pclmulqdq"),
-        (one.ecx, 9, "ssse3"),
-        (one.ecx, 12, "fma"),
-        (one.ecx, 13, "cx16"),
-        (one.ecx, 19, "sse4_1"),
-        (one.ecx, 20, "sse4_2"),
-        (one.ecx, 22, "movbe"),
-        (one.ecx, 23, "popcnt"),
-        (one.ecx, 25, "aes"),
-        (one.ecx, 26, "xsave"),
-        (one.ecx, 28, "avx"),
-        (one.ecx, 29, "f16c"),
-        (one.ecx, 30, "rdrand"),
-        (more.ecx, 0, "lahf_lm"),
-        (more.ecx, 5, "abm"),
-        (seven.ebx, 0, "fsgsbase"),
-        (seven.ebx, 3, "bmi1"),
-        (seven.ebx, 5, "avx2"),
-        (seven.ebx, 8, "bmi2"),
-        (seven.ebx, 9, "erms"),
-        (seven.ebx, 16, "avx512f"),
-        (seven.ebx, 17, "avx512dq"),
-        (seven.ebx, 18, "rdseed"),
-        (seven.ebx, 19, "adx"),
-        (seven.ebx, 29, "sha_ni"),
-        (seven.ebx, 30, "avx512bw"),
-        (seven.ebx, 31, "avx512vl"),
-    ] {
-        if register >> bit & 1 != 0 {
-            out.push(' ');
-            out.push_str(name);
-        }
-    }
-    out
-}
-
-/// Hundredths of a second that the processors have been idle, in the kernel and in programs.
-fn times() -> (u64, u64, u64) {
-    let mut all = [FILETIME::default(); 3];
-    let [idle, kernel, user] = &mut all;
-    // SAFETY: writes on three structures.
-    unsafe { GetSystemTimes(idle, kernel, user) };
-    let [idle, kernel, user] =
-        all.map(|t| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 100_000);
-    // Windows counts the idle time as of the kernel too.
-    (idle, kernel.saturating_sub(idle), user)
 }
 
 /// The text of a live file.

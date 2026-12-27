@@ -4,18 +4,18 @@
 mod account;
 mod below;
 mod extra;
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 mod file;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod folder;
 mod image;
 mod item;
 mod program;
 mod text;
 
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 use file as store;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use folder as store;
 
 use std::io::Read;
@@ -24,9 +24,9 @@ use std::path::Path;
 pub use account::{Account, Pair, account};
 pub use below::{Below, below, direct, remove};
 pub use extra::{Extra, limit, rights};
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 pub use file::{MAP_FROM, list, read_list};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub use folder::{FILES, WORK, close, copy, reopen};
 pub use image::{Change, Image, Kind as ImageKind, Layer, Tag, unpack};
 pub use item::{Device, Item, Piece};

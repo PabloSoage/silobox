@@ -14,7 +14,12 @@ const MARK: &[u8; 8] = b"SILOPACK";
 const VERSION: u32 = 1;
 /// Mark, version, unused, where the list is, and its size.
 const HEADER: u64 = 32;
-const PAGE: u64 = 4096;
+/// The size of a page of this computer.
+const PAGE: u64 = if cfg!(target_os = "macos") {
+    16 << 10
+} else {
+    4096
+};
 /// From this size on, the contents of a file start at a page.
 pub const MAP_FROM: u64 = 64 << 10;
 

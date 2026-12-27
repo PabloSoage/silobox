@@ -11,17 +11,24 @@ publish.workspace = true
 
 [dependencies]
 silobox-common.workspace = true
-iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "instr_info"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tar = "0.4.47"
-windows-link = "0.101.0"
-windows-sys = { version = "0.101.0", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_Threading", "Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Performance", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_Registry", "Win32_System_SystemInformation"] }
-ash = { version = "0.38", default-features = false }
 
 [dev-dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_System_Diagnostics_ToolHelp"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+ash = { version = "0.38", default-features = false }
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "instr_info"] }
+windows-link = "0.101.0"
+windows-sys = { version = "0.101.0", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_Threading", "Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Performance", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_Registry", "Win32_System_SystemInformation"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_System_Diagnostics_ToolHelp"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.192"
 
 [lints]
 workspace = true

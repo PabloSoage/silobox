@@ -1,7 +1,5 @@
 //! System calls that most programs can do without, but not all.
 
-use windows_sys::Win32::System::Threading::FlushProcessWriteBuffers;
-
 use crate::Answer;
 use crate::calls::{Call, Structure, clock_time, only};
 use crate::errno::Errno;
@@ -529,8 +527,7 @@ impl Call<'_> {
                 0 => Ok(1 | 2 | 8 | 16 | 32 | 64),
                 2 | 16 | 64 | 4 => Ok(0),
                 1 | 8 | 32 => {
-                    // SAFETY: takes no arguments.
-                    unsafe { FlushProcessWriteBuffers() };
+                    crate::facts::settle_writes();
                     Ok(0)
                 }
                 _ => Err(Errno::INVAL),

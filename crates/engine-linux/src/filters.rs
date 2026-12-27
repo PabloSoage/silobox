@@ -8,19 +8,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::Answer;
 use crate::errno::Errno;
+use crate::facts::FILTERS;
+use crate::frame::PC;
 use crate::kernel::{End, Process};
 use crate::memory::Memory;
 use crate::processes::{self, me, split, thread};
 use crate::shared::kernel;
-use crate::signals::{Info, RIP};
+use crate::signals::Info;
 use crate::thread::Block;
 
 /// Whether some thread of this process of Windows may have filters. Almost none has, and then
 /// calls cost nothing more.
 static ANY: AtomicBool = AtomicBool::new(false);
 
-/// The number that Linux gives to this processor.
-const PROCESSOR: u32 = 0xc000_003e;
 const KILLED: u32 = 9;
 const BAD_CALL: u32 = 31;
 
@@ -201,18 +201,18 @@ pub enum Verdict {
 }
 
 /// Asks the filters of this thread about the call that it makes.
-pub fn look(block: &mut Block, number: u64, a: [u64; 6]) -> Verdict {
+pub fn look(block: &mut Block, a: [u64; 6]) -> Verdict {
     if !ANY.load(Ordering::Relaxed) {
         return Verdict::Go;
     }
-    judge(block, number, a)
+    judge(block, a)
 }
 
 #[cold]
-fn judge(block: &mut Block, number: u64, a: [u64; 6]) -> Verdict {
-    let place = block.registers.rcx;
+fn judge(block: &mut Block, a: [u64; 6]) -> Verdict {
+    let place = block.registers.place();
     let mut call = [0; 16];
-    (call[0], call[1]) = (number as u32, PROCESSOR);
+    (call[0], call[1]) = (block.registers.number() as u32, FILTERS);
     for (i, value) in [place].into_iter().chain(a).enumerate() {
         call[2 + 2 * i] = value as u32;
         call[3 + 2 * i] = (value >> 32) as u32;
@@ -236,10 +236,10 @@ fn judge(block: &mut Block, number: u64, a: [u64; 6]) -> Verdict {
                 error: data.cast_signed(),
                 code: 1,
                 address: place,
-                value: number & 0xffff_ffff | u64::from(PROCESSOR) << 32,
+                value: block.registers.number() & 0xffff_ffff | u64::from(FILTERS) << 32,
             };
             let mut state = block.state();
-            debug_assert_eq!(state.words[RIP], place);
+            debug_assert_eq!(state.words[PC], place);
             if processes::fault(&mut state, info) {
                 block.restore(&state);
             } else {

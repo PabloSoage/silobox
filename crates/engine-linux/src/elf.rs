@@ -1,12 +1,11 @@
 //! Puts a program in memory, with the stack that Linux would give it.
 
-use std::arch::x86_64::__cpuid;
-
 use std::ops::Range;
 
 use crate::calls::MAP_FROM;
 use crate::data::Data;
 use crate::errno::Errno;
+use crate::facts;
 use crate::files::random;
 use crate::memory::{Mapped, Memory, PAGE, Rights, UNDER_STACK};
 use crate::rewrite::Codes;
@@ -53,8 +52,11 @@ fn number(bytes: &[u8], at: usize, size: usize) -> Result<u64, Errno> {
 }
 
 fn read(file: &[u8]) -> Result<Elf, Errno> {
-    // 64 bits, least significant byte first, for x86-64.
-    if file.len() < FILE_HEADER || file[..6] != *b"\x7fELF\x02\x01" || number(file, 18, 2)? != 62 {
+    // 64 bits, least significant byte first, for this processor.
+    if file.len() < FILE_HEADER
+        || file[..6] != *b"\x7fELF\x02\x01"
+        || number(file, 18, 2)? != facts::PROGRAMS
+    {
         return Err(Errno::NOEXEC);
     }
     let movable = match number(file, 16, 2)? {
@@ -310,6 +312,9 @@ fn place(
     let low = elf.parts.iter().map(|p| down(p.address)).min().unwrap_or(0);
     let ends = elf.parts.iter().map(|p| up(p.address + p.size));
     let high = ends.max().unwrap_or(0);
+    if !elf.movable {
+        memory.be_low(&(low..high));
+    }
     let at = if elf.movable {
         memory.map_for_files(high - low)?
     } else if memory.is_free(&(low..high)) {
@@ -423,7 +428,7 @@ pub fn load(
     };
     let mut text = |text: &str| push(&[&silobox_common::encode(text)[..], &[0]].concat());
     let path = text(path)?;
-    let platform = text("x86_64")?;
+    let platform = text(facts::MACHINE)?;
     // One after another in memory: some programs write a title for themselves over all of them.
     let mut all = |list: &[String]| -> Result<Vec<u64>, Errno> {
         let mut places: Vec<_> = list
@@ -440,6 +445,7 @@ pub fn load(
     random(&mut seed)?;
     let seed = push(&seed)?;
 
+    let [abilities, more_abilities] = facts::abilities();
     let mut words = vec![arguments.len() as u64];
     words.extend(arguments);
     words.push(0);
@@ -460,7 +466,8 @@ pub fn load(
         (14, user.effective.1.into()),
         (15, platform),
         // What the processor can do, and ticks per second.
-        (16, u64::from(__cpuid(1).edx)),
+        (16, abilities),
+        (26, more_abilities),
         (17, 100),
         (23, u64::from(user.real != user.effective)),
         (25, seed),
@@ -476,6 +483,7 @@ pub fn load(
 }
 
 /// Makes a library with functions that need nothing: their names and their code.
+#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
 pub fn library(name: &str, functions: &[(String, Vec<u8>)]) -> Vec<u8> {
     const NAMES: usize = 24;
     let page = PAGE as usize;

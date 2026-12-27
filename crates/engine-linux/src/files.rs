@@ -4,10 +4,6 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use windows_sys::Win32::Security::Cryptography::{
-    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-};
-
 use crate::aio::Ring;
 use crate::data::Data;
 use crate::errno::Errno;
@@ -184,21 +180,8 @@ pub struct Files {
 
 /// Fills `buffer` with random bytes.
 pub fn random(buffer: &mut [u8]) -> Result<(), Errno> {
-    for part in buffer.chunks_mut(1 << 20) {
-        // SAFETY: the buffer has the size it says.
-        let status = unsafe {
-            BCryptGenRandom(
-                std::ptr::null_mut(),
-                part.as_mut_ptr(),
-                part.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status != 0 {
-            return Err(Errno::IO);
-        }
-    }
-    Ok(())
+    let done = crate::facts::random(buffer);
+    if done { Ok(()) } else { Err(Errno::IO) }
 }
 
 impl Files {
