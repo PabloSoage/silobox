@@ -5,6 +5,11 @@
 //! which code there was to change. A process that has never seen the container, and that can do as
 //! little as those of the programs, changes it from what the layer has.
 
+#![cfg_attr(
+    target_os = "macos",
+    allow(clippy::unnecessary_cast, reason = "handles are pointers in Windows")
+)]
+
 use std::fs::File;
 use std::io::{ErrorKind, Result as Done};
 use std::path::Path;
