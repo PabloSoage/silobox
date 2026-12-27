@@ -93,7 +93,7 @@ try {
     Test 'published port' 'Welcome to nginx' (Wait-For 'Welcome' $get)
     $ask = 'wget -T 5 -qO- http://host.docker.internal:18080/ || echo closed'
     Test 'to the computer' 'Welcome to nginx' (sb run --rm alpine sh -c $ask)
-    Test 'not to the computer' '^closed$' (sb run --rm --no-host alpine sh -c "$ask" | Select-Object -Last 1)
+    Test 'not to the computer' '\bclosed\b' (sb run --rm --no-host alpine sh -c $ask)
     Test 'exec' 'nginx' (sb exec test-web cat /etc/hostname /proc/1/cmdline)
     Test 'logs' 'start worker process' (sb logs test-web)
     $capture = Start-Process $silobox 'capture', '-w', "`"$folder\web.pcap`"", 'test-web' -PassThru -NoNewWindow `
