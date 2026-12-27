@@ -3,6 +3,7 @@
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
@@ -38,17 +39,44 @@ impl Teller {
     }
 }
 
-/// The program: the one beside this, or else the one of the path.
+/// Where the program is, and what it has to find in its environment, where it is not beside this.
+pub struct Place {
+    /// The `silobox` program.
+    pub program: PathBuf,
+    /// Variables for it.
+    pub environment: Vec<(&'static str, PathBuf)>,
+}
+
+static PLACE: OnceLock<Place> = OnceLock::new();
+
+/// Says it. Only the first time counts.
+pub fn set_place(place: Place) {
+    let _ = PLACE.set(place);
+}
+
+/// The program: the one that has been said, the one beside this, or else the one of the path.
 fn program() -> PathBuf {
+    if let Some(place) = PLACE.get() {
+        return place.program.clone();
+    }
     let name = format!("silobox{}", std::env::consts::EXE_SUFFIX);
     let beside = std::env::current_exe().map(|own| own.with_file_name(&name));
     beside.ok().filter(|p| p.is_file()).unwrap_or(name.into())
 }
 
+fn command(arguments: &[String]) -> Command {
+    let mut command = Command::new(program());
+    command.args(arguments);
+    if let Some(place) = PLACE.get() {
+        command.envs(place.environment.iter().map(|(name, value)| (name, value)));
+    }
+    command
+}
+
 /// A command of silobox, without a console of its own.
 fn silobox(arguments: &[String]) -> Command {
-    let mut command = Command::new(program());
-    command.args(arguments).stdin(Stdio::null());
+    let mut command = command(arguments);
+    command.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -121,6 +149,13 @@ fn watch_once(teller: &Teller) -> io::Result<String> {
 /// A process that ends when nobody needs it.
 pub struct Owned(Child);
 
+#[cfg(unix)]
+impl Owned {
+    pub fn new(child: Child) -> Self {
+        Self(child)
+    }
+}
+
 impl Drop for Owned {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -186,51 +221,16 @@ pub fn act(name: String, arguments: Vec<String>, teller: &Teller) {
 }
 
 /// Runs a command in a terminal of its own.
+#[cfg(windows)]
 pub fn open_terminal(arguments: &[String]) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const NEW_CONSOLE: u32 = 0x10;
-        let mut command = Command::new(program());
-        command.args(arguments).creation_flags(NEW_CONSOLE);
-        command.spawn().map(drop)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // It takes a line of the shell.
-        let program = program().display().to_string();
-        let words = std::iter::once(&program).chain(arguments);
-        let line: Vec<_> = words
-            .map(|word| format!("'{}'", word.replace('\'', r"'\''")))
-            .collect();
-        let steps = [
-            "on run words",
-            "tell application \"Terminal\" to do script (item 1 of words)",
-            "tell application \"Terminal\" to activate",
-            "end run",
-        ];
-        let mut command = Command::new("osascript");
-        for step in steps {
-            command.args(["-e", step]);
-        }
-        command.arg(line.join(" ")).stdout(Stdio::null());
-        command.spawn().map(drop)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let mut last = io::Error::from(io::ErrorKind::NotFound);
-        for terminal in ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"] {
-            let before = if terminal == "gnome-terminal" {
-                "--"
-            } else {
-                "-e"
-            };
-            let mut command = Command::new(terminal);
-            match command.arg(before).arg(program()).args(arguments).spawn() {
-                Ok(_) => return Ok(()),
-                Err(error) => last = error,
-            }
-        }
-        Err(last)
-    }
+    use std::os::windows::process::CommandExt;
+    const NEW_CONSOLE: u32 = 0x10;
+    let mut command = command(arguments);
+    command.creation_flags(NEW_CONSOLE).spawn().map(drop)
+}
+
+/// A command, for the terminal of the window.
+#[cfg(unix)]
+pub fn for_terminal(arguments: &[String]) -> Command {
+    command(arguments)
 }

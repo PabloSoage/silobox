@@ -75,6 +75,103 @@ pub fn together(layers: &[PathBuf]) -> Result<PathBuf, String> {
     Ok(whole)
 }
 
+/// Leaves in `folder` something for each file of `/proc` that programs often read and that this
+/// system does not let them see, as Android. What nobody can know is as in a system that does
+/// nothing.
+fn copy_proc(folder: &Path) -> io::Result<()> {
+    let limits = [
+        ("sys/kernel/cap_last_cap", "40"),
+        ("sys/kernel/hostname", "localhost"),
+        ("sys/kernel/ngroups_max", "65536"),
+        ("sys/kernel/ostype", "Linux"),
+        ("sys/kernel/overflowgid", "65534"),
+        ("sys/kernel/overflowuid", "65534"),
+        ("sys/kernel/pid_max", "32768"),
+        ("sys/kernel/threads-max", "65536"),
+        ("sys/vm/max_map_count", "65530"),
+        ("sys/vm/overcommit_memory", "1"),
+        ("sys/vm/swappiness", "60"),
+        ("sys/net/core/somaxconn", "4096"),
+        ("sys/net/ipv4/ip_local_port_range", "32768\t60999"),
+        ("sys/net/ipv6/conf/all/disable_ipv6", "0"),
+        ("sys/fs/file-max", "1048576"),
+        ("sys/fs/inotify/max_user_watches", "65536"),
+        ("sys/fs/nr_open", "1048576"),
+        ("sys/fs/pipe-max-size", "1048576"),
+        ("cmdline", ""),
+        ("filesystems", "nodev\tproc\nnodev\ttmpfs\n\text4"),
+        ("loadavg", "0.00 0.00 0.00 1/1 1"),
+        ("modules", ""),
+        ("partitions", "major minor  #blocks  name\n"),
+        ("swaps", "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority"),
+        (
+            "net/dev",
+            "Inter-|   Receive                                                |  Transmit\n \
+             face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets \
+             errs drop fifo colls carrier compressed",
+        ),
+    ];
+    let is_hidden = |name: &str| {
+        let seen = fs::File::open(Path::new("/proc").join(name));
+        seen.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+    };
+    let write = |name: &str, text: &str| {
+        let path = folder.join(name);
+        fs::create_dir_all(path.parent().unwrap_or(folder))?;
+        fs::write(path, format!("{text}\n"))
+    };
+    for (name, text) in limits {
+        if is_hidden(name) {
+            write(name, text)?;
+        }
+    }
+    if is_hidden("uptime") || is_hidden("stat") {
+        let since = |clock| {
+            let now = rustix::time::clock_gettime(clock);
+            now.tv_sec as f64 + now.tv_nsec as f64 / 1e9
+        };
+        let up = since(rustix::time::ClockId::Boottime);
+        let count = std::fs::read_to_string("/sys/devices/system/cpu/possible")
+            .ok()
+            .and_then(|t| t.trim().rsplit('-').next()?.parse::<usize>().ok())
+            .map_or(1, |last| last + 1);
+        let idle = up * count as f64;
+        write("uptime", &format!("{up:.2} {idle:.2}"))?;
+        // In hundredths of a second.
+        let line =
+            |name: &str, idle: f64| format!("{name} 0 0 0 {:.0} 0 0 0 0 0 0\n", idle * 100.0);
+        let mut text = line("cpu ", idle);
+        for i in 0..count {
+            text += &line(&format!("cpu{i}"), up);
+        }
+        let start = since(rustix::time::ClockId::Realtime) - up;
+        text += &format!(
+            "intr 0\nctxt 0\nbtime {start:.0}\nprocesses 1\nprocs_running 1\nprocs_blocked 0"
+        );
+        write("stat", &text)?;
+    }
+    if is_hidden("version") || is_hidden("sys/kernel/osrelease") {
+        let system = rustix::system::uname();
+        let (release, version) = (
+            system.release().to_string_lossy(),
+            system.version().to_string_lossy(),
+        );
+        write(
+            "version",
+            &format!("Linux version {release} (android@localhost) {version}"),
+        )?;
+        write("sys/kernel/osrelease", &release)?;
+        write("sys/kernel/version", &version)?;
+    }
+    if is_hidden("vmstat") {
+        write(
+            "vmstat",
+            "pgpgin 0\npgpgout 0\npswpin 0\npswpout 0\npgfault 0\npgmajfault 0",
+        )?;
+    }
+    Ok(())
+}
+
 /// How a container sees its files and its network, for `silobox-guest`.
 pub struct View {
     lower: PathBuf,
@@ -123,6 +220,7 @@ impl View {
         for (from, to) in &start.own {
             out.add('w', to, from, false)?;
         }
+        copy_proc(&own.join("proc"))?;
         for folder in &program.folders {
             let how = if folder.read_only { 'r' } else { 'w' };
             let is_folder = folder.path.is_dir();

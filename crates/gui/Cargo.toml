@@ -16,6 +16,11 @@ serde_json = "1.0.151"
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui_plot = "0.39.0"
 
+# The terminal of the window. In Windows it is one of the system.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process", "pty", "stdio", "termios"] }
+vt100 = "0.18.1"
+
 [dev-dependencies]
 egui_kittest = "0.38.1"
 

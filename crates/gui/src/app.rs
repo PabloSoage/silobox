@@ -11,6 +11,9 @@ use egui_plot::{Line, Plot, PlotPoints};
 use silobox_panel::{Action, Container, Item, Model, cleaning, short, size};
 
 use crate::client::{self, Message, Owned, Teller};
+use crate::new::New;
+#[cfg(unix)]
+use crate::terminal::Terminal;
 
 const GOOD: Color32 = Color32::from_rgb(63, 185, 80);
 const FAIR: Color32 = Color32::from_rgb(210, 153, 34);
@@ -56,6 +59,7 @@ struct Text {
     _from: Option<Owned>,
 }
 
+/// The window.
 pub struct App {
     model: Model,
     is_ready: bool,
@@ -70,11 +74,16 @@ pub struct App {
     question: Option<(String, Action)>,
     doing: Vec<String>,
     mistake: Option<String>,
+    /// What is being written for a new container.
+    new: Option<New>,
+    #[cfg(unix)]
+    terminal: Option<Terminal>,
     teller: Teller,
     receive: Receiver<Message>,
 }
 
 impl App {
+    /// One that is told how everything is until it is dropped.
     pub fn new(context: &Context) -> Self {
         let mut app = Self::without_silobox(context);
         app.trouble = None;
@@ -96,6 +105,9 @@ impl App {
             question: None,
             doing: Vec::new(),
             mistake: None,
+            new: None,
+            #[cfg(unix)]
+            terminal: None,
             teller: Teller {
                 send,
                 context: context.clone(),
@@ -144,14 +156,54 @@ impl App {
 
     fn act(&mut self, of: &str, action: Action) {
         if action.is_terminal {
-            if let Err(error) = client::open_terminal(&action.arguments) {
-                self.mistake = Some(format!("no terminal could be opened: {error}"));
-            }
+            self.open_terminal(of, &action.arguments);
             return;
         }
         let name = format!("{} {of}", action.name).trim_end().to_owned();
         self.doing.push(name.clone());
         client::act(name, action.arguments, &self.teller);
+    }
+
+    #[cfg(windows)]
+    fn open_terminal(&mut self, _of: &str, arguments: &[String]) {
+        if let Err(error) = client::open_terminal(arguments) {
+            self.mistake = Some(format!("no terminal could be opened: {error}"));
+        }
+    }
+
+    #[cfg(unix)]
+    fn open_terminal(&mut self, of: &str, arguments: &[String]) {
+        let command = client::for_terminal(arguments);
+        match Terminal::new(of.to_owned(), command, &self.teller.context) {
+            Ok(terminal) => self.terminal = Some(terminal),
+            Err(error) => self.mistake = Some(format!("no terminal could be opened: {error}")),
+        }
+    }
+
+    /// The terminal takes all the window.
+    #[cfg(unix)]
+    fn show_terminal(&mut self, ui: &mut Ui) {
+        let Some(terminal) = &mut self.terminal else {
+            return;
+        };
+        let mut is_closed = false;
+        Panel::top("terminal").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                is_closed = ui.button("Close").clicked();
+                ui.strong(&terminal.name);
+                if terminal.has_ended() {
+                    ui.weak("It has ended.");
+                } else {
+                    terminal.show_keys(ui);
+                }
+            });
+            ui.add_space(4.0);
+        });
+        CentralPanel::default().show(ui, |ui| terminal.show(ui));
+        if is_closed {
+            self.terminal = None;
+        }
     }
 
     /// Asks for the text of what is open, if it is of something else.
@@ -198,6 +250,12 @@ impl App {
 
     fn show(&mut self, ui: &mut Ui) {
         self.look_for_text();
+        #[cfg(unix)]
+        if self.terminal.is_some() {
+            self.show_terminal(ui);
+            self.show_windows(ui.ctx());
+            return;
+        }
         Panel::top("top").show(ui, |ui| self.show_top(ui));
         if self.page == Page::Containers && self.open.is_some() {
             let half = ui.available_height() / 2.0;
@@ -229,7 +287,7 @@ impl App {
 
     fn show_top(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let now = &self.model.now;
             let counts = [
                 now.containers.len(),
@@ -247,6 +305,9 @@ impl App {
                     .hint_text("Filter")
                     .desired_width(140.0),
             );
+            if ui.button("New").clicked() {
+                self.new = Some(New::default());
+            }
             ui.menu_button("Free space", |ui| {
                 for action in cleaning() {
                     if ui.button(format!("Delete {}", action.name)).clicked() {
@@ -254,15 +315,21 @@ impl App {
                     }
                 }
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let total = self.model.total();
-                ui.label(format!("Memory {}", size(total.memory)));
-                ui.label(format!("CPU {:.1}%", total.processor));
+            let total = self.model.total();
+            let used = format!("CPU {:.1}%  Memory {}", total.processor, size(total.memory));
+            let show = |ui: &mut Ui| {
+                ui.label(used);
                 if let Some(first) = self.doing.first() {
                     ui.spinner();
                     ui.label(first);
                 }
-            });
+            };
+            // At the other end, if there is room for it.
+            if ui.available_size_before_wrap().x > 320.0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), show);
+            } else {
+                show(ui);
+            }
         });
         ui.add_space(4.0);
     }
@@ -273,7 +340,7 @@ impl App {
 
     fn show_containers(&mut self, ui: &mut Ui) {
         if self.model.now.containers.is_empty() {
-            ui.label("There are no containers. Try, in a terminal:");
+            ui.label("There are no containers. Make one with New, or in a terminal:");
             ui.monospace("silobox run -d --name web -p 8080:80 nginx");
             return;
         }
@@ -534,8 +601,62 @@ impl App {
         draw(ui, title, GOOD, 1e7, values, |v| size(v.max(0.0) as u64));
     }
 
+    /// What to write for a new container.
+    fn show_new(&mut self, context: &Context) {
+        let Some(mut new) = self.new.take() else {
+            return;
+        };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("new")).show(context, |ui| {
+            ui.set_max_width(420.0);
+            ui.heading("New container");
+            egui::Grid::new("new").num_columns(2).show(ui, |ui| {
+                for (name, value, hint) in [
+                    ("Image", &mut new.image, "nginx"),
+                    ("Command", &mut new.command, "the one of the image"),
+                    ("Name", &mut new.name, "any"),
+                    ("Ports", &mut new.ports, "8080:80"),
+                    ("Folders", &mut new.folders, "volume:/data"),
+                    ("Options", &mut new.options, "-e COLOR=blue"),
+                ] {
+                    let label = ui.label(name);
+                    ui.add(egui::TextEdit::singleline(value).hint_text(hint))
+                        .labelled_by(label.id);
+                    ui.end_row();
+                }
+            });
+            ui.checkbox(&mut new.is_terminal, "In a terminal");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Start").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    answer = Some(false);
+                }
+            });
+        });
+        match answer {
+            Some(true) => match new.arguments() {
+                Ok(arguments) if new.is_terminal => self.open_terminal(&new.image, &arguments),
+                Ok(arguments) => {
+                    let name = format!("start {}", new.image.trim());
+                    self.doing.push(name.clone());
+                    client::act(name, arguments, &self.teller);
+                }
+                Err(why) => {
+                    self.mistake = Some(why);
+                    self.new = Some(new);
+                }
+            },
+            Some(false) => {}
+            None => self.new = Some(new),
+        }
+    }
+
     /// The windows over the rest.
     fn show_windows(&mut self, context: &Context) {
+        self.show_new(context);
         if let Some((of, mut action)) = self.question.take() {
             let mut answer = None;
             egui::Modal::new(egui::Id::unique("question")).show(context, |ui| {
@@ -763,6 +884,18 @@ mod tests {
             window.run_steps(3);
             window.get_by_label(text);
         }
+    }
+
+    #[test]
+    fn a_new_one_needs_an_image() {
+        let mut window = harness();
+        window.get_by_label("New").click();
+        window.run_steps(3);
+        window.get_by_label("Start").click();
+        window.run_steps(3);
+        assert!(window.state().mistake.is_some());
+        assert!(window.state().doing.is_empty());
+        assert!(window.state().new.is_some());
     }
 
     #[test]
