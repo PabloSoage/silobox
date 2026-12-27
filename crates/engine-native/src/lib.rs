@@ -34,7 +34,7 @@ pub use guard::{
     Setup, Started, capture, copy_changes, exec, pause, processes, resize, run, set_hosts,
     share_volumes, signal, stop, usage,
 };
-pub use plain::{build_in, built, is_on as is_plain};
+pub use plain::{build_in, built, is_on as is_plain, make_whole, shares_files, whole};
 pub use silobox_common::{
     Change, Extra, Folder, Image, ImageKind, Layer, ProcessInfo, Program, Streams, Tag, Usage,
     close, copy, discard, is_settled, limit, pack, private_folder, rights, settle, unpack,

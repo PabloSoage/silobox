@@ -202,7 +202,7 @@ impl Home {
         let image = self.store()?.image(&from)?;
         let image = image.ok_or_else(|| format!("{from}, where it comes from, is not here"))?;
         let mut made = Stand::of(self, &image)?;
-        if self.layers(&made.layers)? != record.layers {
+        if self.ground(&made.layers)? != record.layers {
             return Err(format!("{from} is not the image that the container was made from").into());
         }
         let folder = Temporary::new(self)?;

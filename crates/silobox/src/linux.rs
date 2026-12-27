@@ -18,7 +18,7 @@ use silobox_oci::{Descriptor, Healthcheck, Image, RunConfig};
 use crate::Failure;
 use crate::container::{Request, Session};
 use crate::control::{self, Command};
-use crate::home::{Home, is_attended};
+use crate::home::{Home, Os, is_attended};
 use crate::manage::GRACE;
 use crate::quote;
 use crate::record::{Health, Record, Status, now};
@@ -166,7 +166,100 @@ pub fn command(
     }
 }
 
+/// The files of an image together, in the systems that need it. The ones with a layer are so.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn whole(layers: &[PathBuf]) -> Option<PathBuf> {
+    let is_needed = silobox_engine_linux::is_plain() && layers.len() > 1;
+    is_needed.then(|| silobox_engine_linux::whole(layers))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn whole(_: &[PathBuf]) -> Option<PathBuf> {
+    None
+}
+
 impl Home {
+    /// Where the packs of these layers are, or would be, nearest first.
+    fn places(&self, layers: &[Descriptor]) -> Vec<PathBuf> {
+        let path = |layer: &Descriptor| self.layer(&layer.digest).with_extension("pack");
+        layers.iter().rev().map(path).collect()
+    }
+
+    /// What a container of an image has under its own, which is all of it in only one layer where
+    /// Linux does not put them together.
+    pub fn ground(&self, layers: &[Descriptor]) -> Result<Vec<PathBuf>, Failure> {
+        let whole = match self.os() {
+            Os::Linux => whole(&self.places(layers)),
+            Os::Windows => None,
+        };
+        let Some(whole) = whole else {
+            return self.layers(layers);
+        };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if !whole.is_dir() {
+            silobox_engine_linux::make_whole(&self.layers(layers)?)?;
+        }
+        Ok(vec![whole])
+    }
+
+    /// All that the containers of an image need of its layers.
+    pub fn used(&self, layers: &[Descriptor]) -> Vec<PathBuf> {
+        let mut used = self.places(layers);
+        used.extend(whole(&used));
+        used
+    }
+
+    /// Deletes the layers that are only wanted to put other images together, which are made again
+    /// from what was downloaded. Nobody else may be using them.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn thin(&self) -> Result<(), Failure> {
+        let folder = self.folder("layers");
+        if self.os() == Os::Windows
+            || !silobox_engine_linux::is_plain()
+            || silobox_engine_linux::shares_files(&folder)
+        {
+            return Ok(());
+        }
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for record in self.records()? {
+            kept.extend(record.layers);
+        }
+        let mut spare = Vec::new();
+        let store = self.store()?;
+        for stored in store.images()? {
+            let layers = &stored.image.manifest.layers;
+            let places = self.places(layers);
+            let is_here = layers.iter().all(|l| store.contains(&l.digest));
+            // With only one layer, that is what its containers use.
+            match whole(&places).is_some() && is_here {
+                true => spare.extend(places),
+                false => kept.extend(places),
+            }
+        }
+        for layer in spare {
+            if !kept.contains(&layer) && layer.is_dir() {
+                // Half a layer is never to be taken for a whole one.
+                let gone = layer.with_extension("gone");
+                if gone.exists() {
+                    silobox_engine_linux::discard(&gone)?;
+                }
+                fs::rename(&layer, &gone)?;
+                silobox_engine_linux::discard(&gone)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The same, if nobody is using them.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn thin_if_alone(&self) {
+        if let Ok(_alone) = self.alone()
+            && let Err(e) = self.thin()
+        {
+            eprintln!("silobox: deleting layers: {e}");
+        }
+    }
+
     /// The layers of an image as packs, nearest first, making the missing ones.
     pub fn packs(
         &self,

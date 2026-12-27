@@ -519,11 +519,7 @@ impl Home {
         for stored in store.images()? {
             let layers = &stored.image.manifest.layers;
             match self.os {
-                Os::Linux => used.extend(
-                    layers
-                        .iter()
-                        .map(|l| self.layer(&l.digest).with_extension("pack")),
-                ),
+                Os::Linux => used.extend(self.used(layers)),
                 Os::Windows => used.extend(chain(layers).map(|id| self.layer(&id))),
             }
         }
@@ -534,7 +530,8 @@ impl Home {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let layer = name.split('.').next().unwrap_or_default();
                 let layer = path.with_file_name(format!("{layer}.pack"));
-                if !used.contains(&layer) {
+                let is_gone = path.extension().is_some_and(|e| e == "gone");
+                if is_gone || !used.contains(&layer) && !used.contains(&path) {
                     silobox_engine_linux::discard(&path)?;
                 }
                 continue;
@@ -563,6 +560,8 @@ impl Home {
             delete_network()?;
         }
         let freed = store.collect()?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        self.thin()?;
         for entry in fs::read_dir(self.root.join("cache"))? {
             let path = entry?.path();
             let step = fs::read(&path)

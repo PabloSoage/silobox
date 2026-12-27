@@ -92,6 +92,39 @@ pub fn together(layers: &[PathBuf]) -> Result<PathBuf, String> {
     put_together(layers, None)
 }
 
+/// Where the files of an image are together, or would be: a layer that has all of them. The last
+/// layer comes first, and there are several.
+pub fn whole(layers: &[PathBuf]) -> PathBuf {
+    // The name of a layer is the one of what it has.
+    let names = layers.iter().rev().filter_map(|l| l.file_stem());
+    let text: Vec<_> = names.map(|n| n.to_string_lossy()).collect();
+    let mut sum = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in text.join(":").bytes() {
+        sum = (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+    }
+    let last = text.last().map_or("", |t| t.get(..32).unwrap_or(t));
+    let folder = layers.last().and_then(|l| l.parent());
+    let folder = folder.unwrap_or(Path::new("."));
+    folder.join(format!("{last}-{sum:016x}.whole"))
+}
+
+/// Puts the files of an image together where [`whole`] says.
+pub fn make_whole(layers: &[PathBuf]) -> Result<(), String> {
+    let layers: Vec<_> = layers.iter().rev().cloned().collect();
+    put_together(&layers, None).map(|_| ())
+}
+
+/// Whether two names in a folder can be of the same file, so that putting an image together takes
+/// no more disk. Android does not let applications do it.
+pub fn shares_files(folder: &Path) -> bool {
+    let [one, two] = ["a", "b"].map(|n| folder.join(format!("{}.{n}", std::process::id())));
+    let done = fs::write(&one, "").and_then(|()| fs::hard_link(&one, &two));
+    for path in [&one, &two] {
+        let _ = fs::remove_file(path);
+    }
+    done.is_ok()
+}
+
 /// The same, from a folder that has a part of them, if there is one.
 fn put_together(layers: &[PathBuf], from: Option<&Path>) -> Result<PathBuf, String> {
     let bad = |e: io::Error| format!("the files of the image: {e}");
@@ -105,24 +138,18 @@ fn put_together(layers: &[PathBuf], from: Option<&Path>) -> Result<PathBuf, Stri
         grow(layers, folder).map_err(bad)?;
         return Ok(folder.clone());
     }
-    // The name of a layer is the one of what it has.
-    let names = layers.iter().filter_map(|l| l.file_stem());
-    let text: Vec<_> = names.map(|n| n.to_string_lossy()).collect();
-    let mut sum = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in text.join(":").bytes() {
-        sum = (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-    }
-    let last = text.last().map_or("", |t| t.get(..32).unwrap_or(t));
-    let folder = first.parent().unwrap_or(Path::new("."));
-    let whole = folder.join(format!("{last}-{sum:016x}.whole"));
+    let nearest_first: Vec<_> = layers.iter().rev().cloned().collect();
+    let whole = whole(&nearest_first);
     if whole.is_dir() {
-        return Ok(whole);
+        return Ok(whole.join(FILES));
     }
     let part = whole.with_extension(format!("part{}", std::process::id()));
+    fs::create_dir_all(&part).map_err(bad)?;
+    let files = part.join(FILES);
     match from {
         // It may be in another disk, or have been taken away.
-        Some(from) if grow(layers, from).is_ok() && fs::rename(from, &part).is_ok() => {}
-        _ => silobox_common::flatten(layers, &part).map_err(bad)?,
+        Some(from) if grow(layers, from).is_ok() && fs::rename(from, &files).is_ok() => {}
+        _ => silobox_common::flatten(layers, &files).map_err(bad)?,
     }
     match fs::rename(&part, &whole) {
         Ok(()) => {}
@@ -130,7 +157,7 @@ fn put_together(layers: &[PathBuf], from: Option<&Path>) -> Result<PathBuf, Stri
         Err(_) if whole.is_dir() => fs::remove_dir_all(&part).map_err(bad)?,
         Err(e) => return Err(bad(e)),
     }
-    Ok(whole)
+    Ok(whole.join(FILES))
 }
 
 /// Leaves in `folder` something for each file of `/proc` that programs often read and that this

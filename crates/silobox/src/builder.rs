@@ -157,18 +157,21 @@ impl Home {
             if home.os == Os::Windows {
                 builder.globals.extend(platform(Os::Windows));
             }
-            let _using = home.using()?;
+            let using = home.using()?;
             home.sweep()?;
             let made = builder.make(last)?;
             let manifest = home.write_image(&made)?;
             home.store()?.remember(&reference, &manifest)?;
             home.tell("image", "build", &reference.to_string(), []);
             // It will be wanted at once, and a layer that cannot be unpacked is better known now.
-            let layers = home.layers(&made.layers)?;
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            silobox_engine_linux::built(&layers, &builder.whole())?;
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            drop(layers);
+            if builder.whole().is_dir() {
+                silobox_engine_linux::built(&home.layers(&made.layers)?, &builder.whole())?;
+            }
+            home.ground(&made.layers)?;
+            drop(using);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            home.thin_if_alone();
             Ok(reference.to_string())
         })
     }

@@ -36,6 +36,8 @@ echo '#include <stdio.h>
 int main(){printf("built %d %d",getuid(),geteuid());puts("");}' > $work/b/a.c
 time $s build --no-cache -t pt-build $work/b >$work/log 2>&1 || tail -15 $work/log
 check built "built 1000 0" "$($s run --rm pt-build)"
+# Only the one of alpine, that is all of its image: the others are already together.
+check layers "1" "$(ls ${XDG_DATA_HOME:-$HOME/.local/share}/silobox/layers | grep -c 'pack$')"
 check python "4950 3" "$($s run --rm pt-build python3 -c 'import subprocess,threading;print(sum(range(100)),len(subprocess.run(["echo","ok"],capture_output=True).stdout))')"
 check debian "Debian*" "$($s run --rm debian:stable-slim sh -c '. /etc/os-release; echo $NAME' 2>/dev/null)"
 $s run --rm debian:stable-slim sh -c 'apt-get update && apt-get install -y --no-install-recommends file && file /bin/sh' >$work/log 2>&1; r=$?

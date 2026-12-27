@@ -106,6 +106,8 @@ impl Home {
             let terminal = request.terminal.then(Terminal::take).transpose()?;
             let ended = Session::new(self, record, Output::Here, terminal).turn_linux();
             self.discard(&id)?;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            self.thin_if_alone();
             return Ok(ExitCode::from(ended?.code as u8));
         }
         let result = self.run_registered(record, request.terminal);
@@ -335,7 +337,7 @@ impl Home {
             self.image(&reference)?
         };
         mark("image");
-        let layers = self.layers(&image.manifest.layers)?;
+        let layers = self.ground(&image.manifest.layers)?;
         mark("layers");
         self.sweep()?;
         mark("sweep");
