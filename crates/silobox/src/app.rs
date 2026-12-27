@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use crate::Failure;
 use crate::arguments::{Options, UsageError};
+use crate::screen::{self, Screen};
 
 /// How it is used.
 pub const USAGE: &str = "\
@@ -28,9 +29,11 @@ x86-64, also those of 32 bits.
 
 What programs install and their settings stay in the volumes app-windows, app-linux and
 app-android: delete them to start again. Windows are shown in the X server or the Wayland of the
-computer, if any.
+computer, or, if it has none, in a window of silobox.
 
       --image IMAGE    Use this one
+      --screen         Show its windows in one of silobox in any case. It cannot see the others
+                       of the computer, nor what is written in them
   -e, -v, -p, --gpus, --network
                        As in run
       --dry-run        Only print what it would run";
@@ -208,7 +211,7 @@ fn whole(path: &str) -> Option<PathBuf> {
 }
 
 /// What `run` needs for the program to have the screen of the computer, and its sound.
-fn screen() -> Vec<String> {
+fn known_screen() -> Vec<String> {
     let mut out = Vec::new();
     if cfg!(not(target_os = "linux")) {
         // An X server of Windows or macOS listens here, if it is told to.
@@ -284,8 +287,41 @@ fn make(image: &str, how: &str) -> Result<(), Failure> {
     }
 }
 
-/// What to say to `run`, if anything has to run here.
-pub fn app(arguments: &[String]) -> Result<Option<Vec<String>>, Failure> {
+/// Whether a program of Windows is one with windows, by what it says of itself.
+fn has_windows(path: &Path) -> bool {
+    let extension = path.extension().unwrap_or_default();
+    if extension.eq_ignore_ascii_case("msi") {
+        return true;
+    }
+    let word = |file: &mut File, at: u64, bytes: &mut [u8]| {
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(bytes)
+    };
+    let look = || -> io::Result<bool> {
+        let mut file = File::open(path)?;
+        let (mut start, mut at, mut system) = ([0; 2], [0; 4], [0; 2]);
+        word(&mut file, 0, &mut start)?;
+        word(&mut file, 60, &mut at)?;
+        word(
+            &mut file,
+            u64::from(u32::from_le_bytes(at)) + 92,
+            &mut system,
+        )?;
+        Ok(&start == b"MZ" && u16::from_le_bytes(system) == 2)
+    };
+    look().unwrap_or(false)
+}
+
+/// What has to run here.
+pub struct Run {
+    /// What to say to `run`.
+    pub arguments: Vec<String>,
+    /// What has to be there until it ends.
+    pub screen: Option<Screen>,
+}
+
+/// Puts it together, if anything has to run here.
+pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     const VALUES: [&str; 6] = ["--image", "-e", "-v", "-p", "--gpus", "--network"];
     // What goes after the file is of the program.
     let mut at = 0;
@@ -297,7 +333,7 @@ pub fn app(arguments: &[String]) -> Result<Option<Vec<String>>, Failure> {
         };
     }
     let (options, rest) = arguments.split_at(at.min(arguments.len()));
-    let options = Options::parse(options, &["--dry-run"], &VALUES)?;
+    let options = Options::parse(options, &["--dry-run", "--screen"], &VALUES)?;
     options.names(0..=0)?;
     let Some((file, given)) = rest.split_first() else {
         return Err(UsageError("app needs a file".into()).into());
@@ -372,18 +408,32 @@ pub fn app(arguments: &[String]) -> Result<Option<Vec<String>>, Failure> {
         // They would need to mount themselves.
         run.extend(["-e", "APPIMAGE_EXTRACT_AND_RUN=1"].map(String::from));
     }
-    let screen = screen();
-    // One of Android is nothing without a window.
-    let has_display = options.all("-e").iter().any(|v| v.starts_with("DISPLAY="));
-    if is_android && screen.is_empty() && !has_display && !options.has("--dry-run") {
-        return Err(if cfg!(target_os = "linux") {
-            "there is no screen for its window: neither DISPLAY nor WAYLAND_DISPLAY say where"
-        } else {
-            "its window needs an X server at port 6000 of this computer, such as VcXsrv or XQuartz"
-        }
-        .into());
+    if let Some(language) = silobox_host::language()
+        && (is_wine || is_android)
+    {
+        // For their texts, and for Wine to know the keyboard.
+        let language = format!("LANG={}.UTF-8", language.replace('-', "_"));
+        run.extend(["-e".into(), language]);
     }
-    run.extend(screen);
+    let has_display = options.all("-e").iter().any(|v| v.starts_with("DISPLAY="));
+    let is_dry = options.has("--dry-run");
+    let mut own = None;
+    let known = known_screen();
+    let needs_one = is_android || is_wine && has_windows(&path);
+    // In a Linux without a screen this could not show it either.
+    let can_show = cfg!(not(target_os = "linux")) || !known.is_empty();
+    if options.has("--screen") || needs_one && known.is_empty() && !has_display {
+        if !can_show {
+            let why = "there is no screen: neither DISPLAY nor WAYLAND_DISPLAY say where";
+            return Err(why.into());
+        }
+        if !is_dry {
+            make(screen::IMAGE, screen::HOW)?;
+        }
+        own = Some(path.file_stem().unwrap_or_default().to_string_lossy());
+    } else {
+        run.extend(known);
+    }
     for option in &VALUES[1..] {
         for value in options.all(option) {
             run.extend([option.to_string(), value.clone()]);
@@ -392,7 +442,7 @@ pub fn app(arguments: &[String]) -> Result<Option<Vec<String>>, Failure> {
     let image = options.value("--image");
     run.push(image.unwrap_or(usual).into());
     run.extend(command);
-    if options.has("--dry-run") {
+    if is_dry {
         crate::print_line(&format!("silobox run {}", run.join(" ")));
         return Ok(None);
     }
@@ -402,7 +452,19 @@ pub fn app(arguments: &[String]) -> Result<Option<Vec<String>>, Failure> {
         Kind::Android(_) => make(ANDROID, WITH_ANDROID)?,
         _ => {}
     }
-    Ok(Some(run))
+    let mut own = match own {
+        Some(title) => Some(Screen::start(&title)?),
+        None => None,
+    };
+    if let Some(own) = &mut own {
+        run.splice(0..0, own.options.drain(..));
+        // There is no card in it.
+        run.splice(0..0, ["-e", "LIBGL_ALWAYS_SOFTWARE=1"].map(String::from));
+    }
+    Ok(Some(Run {
+        arguments: run,
+        screen: own,
+    }))
 }
 
 #[cfg(test)]

@@ -30,6 +30,7 @@ mod ports;
 mod quote;
 mod record;
 mod resources;
+mod screen;
 mod startup;
 mod template;
 mod ui;
@@ -337,7 +338,12 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         }
         "app" => {
             return match app::app(rest)? {
-                Some(run) => dispatch("run", &run),
+                // Its screen stays until then.
+                Some(run) => {
+                    let done = dispatch("run", &run.arguments);
+                    drop(run.screen);
+                    done
+                }
                 None => Ok(ExitCode::SUCCESS),
             };
         }

@@ -68,8 +68,9 @@ them, nor images for x86-64.
   `silobox app ./tool` for one of Linux on Windows. It sees its folder, the current one and those of the files that it is given, and keeps
   its settings in a volume. It has to be for the processor of the computer. Applications of
   Android (`.apk`) are run on Linux and Windows by [Android Translation Layer](https://gitlab.com/android_translation_layer/android_translation_layer), which
-  is young: simple ones work, and most of those of the shops ask for something that it does not have yet. On Windows,
-  what has a window needs an X server at port 6000 of the computer, such as VcXsrv. Programs of macOS are not run yet.
+  is young: simple ones work, and most of those of the shops ask for something that it does not have yet. Windows are shown
+  in the screen of the computer on Linux, and in one of silobox where programs of Linux do not know the screen, or with `--screen`:
+  then the program does not see the other windows, nor what is written in them. There is no sound there yet. Programs of macOS are not run yet.
 - **`ui`**: everything at a glance in the terminal, in the manner of [lazydocker](https://github.com/jesseduffield/lazydocker):
   projects, containers, images, volumes and networks, with logs, graphs of CPU and memory, programs and settings, and
   keys or the mouse to stop, start, open a shell, delete or free space. `watch` prints the same as JSON, a line each second.

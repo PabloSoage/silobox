@@ -164,7 +164,11 @@ impl Home {
             home.store()?.remember(&reference, &manifest)?;
             home.tell("image", "build", &reference.to_string(), []);
             // It will be wanted at once, and a layer that cannot be unpacked is better known now.
-            home.layers(&made.layers)?;
+            let layers = home.layers(&made.layers)?;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            silobox_engine_linux::built(&layers, &builder.whole())?;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            drop(layers);
             Ok(reference.to_string())
         })
     }
@@ -296,7 +300,23 @@ fn merge(old: &mut Value, new: Value) {
     }
 }
 
+impl Drop for Builder<'_> {
+    fn drop(&mut self) {
+        // What is left by one that has failed. Most have none.
+        let whole = self.whole();
+        if whole.is_dir() {
+            let _ = silobox_engine_linux::discard(&whole);
+        }
+        let _ = fs::remove_file(whole.with_extension("layers"));
+    }
+}
+
 impl<'a> Builder<'a> {
+    /// Where its steps have the files of the image together, in the systems that need it.
+    pub fn whole(&self) -> PathBuf {
+        self.home.build(&format!("whole-{}", std::process::id()))
+    }
+
     /// Splits the steps into stages.
     fn split(&mut self, steps: &'a [Step]) -> Result<(), Failure> {
         let starts: Vec<_> = steps

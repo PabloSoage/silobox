@@ -44,6 +44,8 @@ pub struct Run {
     folders: Vec<(PathBuf, String, bool)>,
     /// Where to leave what it changes.
     save: PathBuf,
+    /// Where the build has its files together, if they have to be.
+    whole: PathBuf,
 }
 
 /// Does a `RUN`, in a process only for it.
@@ -52,6 +54,8 @@ pub fn run(file: &Path) -> Result<ExitCode, Failure> {
     catch_interrupts()?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let saved = run.save.clone();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    silobox_engine_linux::build_in(run.whole);
     let folders = run.folders.into_iter();
     let folders = folders.map(|(path, target, read_only)| Folder {
         path,
@@ -648,6 +652,7 @@ impl Builder<'_> {
                 alone,
                 folders,
                 save: save.clone(),
+                whole: builder.whole(),
             };
             let file = folder.0.join("run.json");
             fs::write(&file, serde_json::to_vec(&run)?)?;
