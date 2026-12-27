@@ -67,4 +67,13 @@ if [ -n "$tools" ] && "$tools/aapt2" version >/dev/null 2>&1; then
 else
     echo "      without an application of Android: there are no tools to make it"
 fi
+
+# A program of macOS, as its authors publish it. Only those for Intel, on the same.
+if [ "$(uname -m)" = x86_64 ]; then
+    curl -sSfL -o jq https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-macos-amd64
+    echo "e80dbe0d2a2597e3c11c404f03337b981d74b4a8504b70586c354b7697a7c27f  jq" | sha256sum -c --quiet
+    echo '{"a": [1, 2]}' > a.json
+    said=$("$s" app ./jq '.a | add' a.json 2> log; echo $?; echo '{"b": 5}' | "$s" app ./jq .b 2>> log)
+    if [ "$(echo $said)" = "3 0 5" ]; then echo "ok    of macOS"; else echo "FAIL  of macOS: $said"; tail -20 log; bad=1; fi
+fi
 exit $bad

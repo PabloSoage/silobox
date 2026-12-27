@@ -656,9 +656,15 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
             // SAFETY: the program says that it is there.
             let family = unsafe { family(a[4], a[5])? };
             if matches!(family, INTERNET | NEWER) {
-                reach(a[4], a[5], family, a[0], false, send)
-            } else {
-                send(a[4], a[5])
+                return reach(a[4], a[5], family, a[0], false, send);
+            }
+            let size = a[5].min(110) as usize;
+            match path_in(family, a[4], size)? {
+                Some(path) => {
+                    let short = Short::of(&there(&path)?)?;
+                    send(short.at(), short.size)
+                }
+                None => send(a[4], a[5]),
             }
         }
         __NR_uname => {
@@ -1250,9 +1256,11 @@ unsafe fn tell_port(address: u64, size: u64) -> Result {
     Ok(0)
 }
 
+/// The kind of the sockets that are files.
+const UNIX: u16 = 1;
+
 /// `bind` and `connect`: the sockets that are files have paths.
 fn socket(number: u32, a: [u64; 6], frame: &Frame) -> Result {
-    const UNIX: u16 = 1;
     let size = a[2] as usize;
     // SAFETY: the program says that it is there.
     let family = unsafe { family(a[1], a[2])? };
@@ -1265,46 +1273,77 @@ fn socket(number: u32, a: [u64; 6], frame: &Frame) -> Result {
         };
         return reach(a[1], a[2], family, a[0], number == __NR_bind, call);
     }
-    // Without a path, or with one that is only a name.
-    // SAFETY: the same.
-    if family != UNIX || size <= 2 || unsafe { read::<u8>(a[1] + 2)? } == 0 {
+    let Some(path) = path_in(family, a[1], size)? else {
         // SAFETY: as it came.
         return unsafe { own(number, [a[0], a[1], a[2], 0, 0]) };
+    };
+    if number == __NR_connect {
+        let short = Short::of(&there(&path)?)?;
+        return frame.wait(number, [a[0], short.at(), short.size, 0, 0, MARK], None);
+    }
+    let mut found = resolve(AT_FDCWD, &path, true)?;
+    match found.make_room() {
+        Err(e) if e == EEXIST as i32 => return Err(EADDRINUSE as i32),
+        done => done?,
+    }
+    let short = Short::of(&found)?;
+    // SAFETY: it is there.
+    unsafe { own(number, [a[0], short.at(), short.size, 0, 0]) }
+}
+
+/// The path of the address of a socket, if it is a file: not one of the network, nor one with only
+/// a name.
+fn path_in(family: u16, at: u64, size: usize) -> Result<Option<Path>> {
+    // SAFETY: the program says that the address is there.
+    if family != UNIX || size <= 2 || unsafe { read::<u8>(at + 2)? } == 0 {
+        return Ok(None);
     }
     // SAFETY: the same: the path may not end in a zero.
-    let text = unsafe { core::slice::from_raw_parts((a[1] + 2) as *const u8, (size - 2).min(108)) };
+    let text = unsafe { core::slice::from_raw_parts((at + 2) as *const u8, (size - 2).min(108)) };
     let end = text.iter().position(|b| *b == 0).unwrap_or(text.len());
-    let mut found = resolve(AT_FDCWD, &Path::of(&text[..end])?, true)?;
-    if number == __NR_bind {
-        match found.make_room() {
-            Err(e) if e == EEXIST as i32 => return Err(EADDRINUSE as i32),
-            done => done?,
+    Path::of(&text[..end]).map(Some)
+}
+
+/// Something that has to be there.
+fn there(path: &Path) -> Result<Found> {
+    let found = resolve(AT_FDCWD, path, true)?;
+    match found.from {
+        From::Nowhere => Err(ENOENT as i32),
+        _ => Ok(found),
+    }
+}
+
+/// The address of a socket that is a file, for the kernel. There is not much room in it, and its path
+/// there can be much longer, so it goes through its folder, which has to be open.
+struct Short {
+    _folder: File,
+    address: [u8; 110],
+    size: u64,
+}
+
+impl Short {
+    fn of(found: &Found) -> Result<Self> {
+        let folder = Path::of(&found.real.text()[..found.real.above()])?;
+        let folder = File::open(&folder, O_PATH | O_DIRECTORY, 0)?;
+        let mut path = open_path(folder.0 as u64)?;
+        path.add(&found.real.text()[found.real.above()..])?;
+        let path = path.text();
+        if path.len() >= 108 {
+            return Err(ENAMETOOLONG as i32);
         }
-    } else if found.from == From::Nowhere {
-        return Err(ENOENT as i32);
+        let mut address = [0_u8; 110];
+        address[..2].copy_from_slice(&UNIX.to_ne_bytes());
+        address[2..2 + path.len()].copy_from_slice(path);
+        Ok(Self {
+            _folder: folder,
+            address,
+            size: path.len() as u64 + 3,
+        })
     }
-    // There is not much room, and the path of the kernel can be much longer.
-    let folder = Path::of(&found.real.text()[..found.real.above()])?;
-    let folder = File::open(&folder, O_PATH | O_DIRECTORY, 0)?;
-    let mut short = open_path(folder.0 as u64)?;
-    short.add(&found.real.text()[found.real.above()..])?;
-    if short.text().len() >= 108 {
-        return Err(ENAMETOOLONG as i32);
+
+    fn at(&self) -> u64 {
+        self.address.as_ptr() as u64
     }
-    let mut address = [0_u8; 110];
-    address[..2].copy_from_slice(&UNIX.to_ne_bytes());
-    address[2..2 + short.text().len()].copy_from_slice(short.text());
-    let size = short.text().len() as u64 + 3;
-    // SAFETY: it is there.
-    if number == __NR_connect {
-        return frame.wait(
-            number,
-            [a[0], address.as_ptr() as u64, size, 0, 0, MARK],
-            None,
-        );
-    }
-    // SAFETY: the same.
-    unsafe { own(number, [a[0], address.as_ptr() as u64, size, 0, 0]) }
 }
 
 /// `close_range`, that Android stops.

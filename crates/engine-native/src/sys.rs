@@ -284,6 +284,8 @@ pub fn go_first(line: RawFd) -> Result {
             libc::sigprocmask(libc::SIG_SETMASK, &before, null_mut());
             return Ok(());
         }
+        // Otherwise it has the number of the file that it was started from.
+        libc::prctl(libc::PR_SET_NAME, c"silobox-init".as_ptr());
         libc::close(line);
         loop {
             let mut signal = 0;

@@ -236,13 +236,29 @@ pub struct Made {
 
 /// Gets a process ready for a child, with the memory of this one.
 pub fn make(block: &Block) -> Result<Made, Errno> {
-    let slot = take_worker()?;
+    /// Windows puts its own in each process at random, and it may be where this one has memory.
+    const TRIES: u32 = 40;
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match try_to_make(block) {
+            Err((_, true)) if tries < TRIES => {}
+            other => return other.map_err(|e| e.0),
+        }
+    }
+}
+
+/// With an error, tells whether it is only of the process that was going to be the child.
+fn try_to_make(block: &Block) -> Result<Made, (Errno, bool)> {
+    let other = |e: Errno| (e, false);
+    let slot = take_worker().map_err(other)?;
     let (process, has_more) = kernel(|k| {
         let process = k.slots[slot].process;
         (process, me(k, |p| p.memory.has_more()))
     });
     // It may ask for memory, so not when the others are stopped.
-    let to = has_more.then(|| open(slot, process)).transpose()?;
+    let to = has_more.then(|| open(slot, process)).transpose();
+    let to = to.map_err(other)?;
     let (parts, memory, others) = kernel(|k| {
         me(k, |p| {
             let others = stop_others(p);
@@ -272,6 +288,7 @@ pub fn make(block: &Block) -> Result<Made, Errno> {
     let_go(&others);
     // They count who has the pages of the files.
     kernel(|_| drop(parts));
+    let is_taken = memory.is_err();
     let made = match (memory, copied) {
         (Ok(memory), Ok(())) => Ok(memory),
         (memory, copied) => Err((copied.err().or(memory.as_ref().err().copied()), memory)),
@@ -285,7 +302,7 @@ pub fn make(block: &Block) -> Result<Made, Errno> {
                 // SAFETY: one of ours, that was waiting.
                 unsafe { terminate(handle) };
             }
-            return Err(error.unwrap_or(Errno::NOMEM));
+            return Err((error.unwrap_or(Errno::NOMEM), is_taken));
         }
     };
     Ok(Made {

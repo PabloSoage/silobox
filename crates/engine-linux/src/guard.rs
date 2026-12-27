@@ -56,6 +56,14 @@ fn carry(streams: Streams, inner: &Prisoner) -> std::io::Result<([usize; 3], Vec
     }
     Ok((given, threads))
 }
+
+/// What the other half answers to an order. The lists of programs may be long, but it is not to be
+/// trusted with all the memory of the computer.
+fn receive(from: &mut File) -> std::io::Result<Reply> {
+    const LARGEST: usize = 64 << 20;
+    wire::receive(from, LARGEST)
+}
+
 /// Copies until there is no more, or nobody wants it.
 fn copy(from: &mut dyn Read, to: &mut dyn Write) {
     let mut buffer = vec![0; 256 << 10];
@@ -422,7 +430,7 @@ pub struct Started {
 impl Started {
     /// Waits for it to end and for all its output to be out.
     pub fn wait(mut self) -> i32 {
-        let end = self.answers.as_mut().map(wire::receive_all::<Reply>);
+        let end = self.answers.as_mut().map(receive);
         for carrier in self.carriers {
             let _ = carrier.join();
         }
@@ -444,7 +452,7 @@ pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
     let bad = |e: std::io::Error| e.to_string();
     let (given, carriers) = carry(streams, &running()?.guard.inner).map_err(bad)?;
     let mut answers = order(Order::Exec(Box::new(program.clone()), given))?;
-    match wire::receive_all(&mut answers) {
+    match receive(&mut answers) {
         Ok(Reply::Started(number)) => Ok(Started {
             number,
             answers: Some(answers),
@@ -470,7 +478,7 @@ pub fn signal(number: u32, signal: u32) {
 /// their addresses.
 pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
     let mut answers = order(Order::Hosts(name.to_owned(), more.to_vec()))?;
-    match wire::receive_all(&mut answers) {
+    match receive(&mut answers) {
         Ok(Reply::Done) => Ok(()),
         Ok(Reply::Failed(error)) => Err(error),
         _ => Err("the container has ended".into()),
@@ -481,7 +489,7 @@ pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
 /// it has done is in the disk, and what it does from then on is there at once.
 pub fn share_volumes() -> Result<(), String> {
     let mut answers = order(Order::Share)?;
-    match wire::receive_all(&mut answers) {
+    match receive(&mut answers) {
         Ok(Reply::Done) => Ok(()),
         _ => Err("the container has ended".into()),
     }
@@ -490,7 +498,7 @@ pub fn share_volumes() -> Result<(), String> {
 /// Stops all the programs of the container where they are, or lets them go on.
 pub fn pause(paused: bool) -> Result<(), String> {
     let mut answers = order(Order::Pause(paused))?;
-    match wire::receive_all(&mut answers) {
+    match receive(&mut answers) {
         Ok(Reply::Done) => Ok(()),
         _ => Err("the container has ended".into()),
     }
@@ -505,7 +513,7 @@ pub fn resize(number: u32, size: (u16, u16)) {
 /// The programs that run in the container.
 pub fn processes() -> Result<Vec<ProcessInfo>, String> {
     let mut answers = order(Order::Processes)?;
-    match wire::receive_all(&mut answers) {
+    match receive(&mut answers) {
         Ok(Reply::Processes(all)) => Ok(all),
         _ => Err("the container has ended".into()),
     }
@@ -517,7 +525,7 @@ pub fn copy_changes(path: &Path) -> Result<(), String> {
     let _one = hold(&ONE_AT_A_TIME);
     *hold(&running()?.guard.copy) = Some(path.to_owned());
     let mut answers = order(Order::Copy)?;
-    match wire::receive_all(&mut answers) {
+    match receive(&mut answers) {
         Ok(Reply::Done) => Ok(()),
         Ok(Reply::Failed(error)) => Err(error),
         _ => Err("the container has ended".into()),
@@ -548,7 +556,7 @@ pub fn usage() -> Usage {
     };
     let mut usage = limits::used(running.job as HANDLE);
     usage.uptime = running.since.elapsed();
-    let answer = order(Order::Used).map(|mut from| wire::receive_all(&mut from));
+    let answer = order(Order::Used).map(|mut from| receive(&mut from));
     if let Ok(Ok(Reply::Used(size))) = answer {
         usage.memory += size;
     }
@@ -669,7 +677,7 @@ pub fn run(
         if sent.is_err() {
             break Err("the container could not be started".to_owned());
         }
-        match wire::receive_all(&mut answers) {
+        match receive(&mut answers) {
             Ok(Reply::Started(number)) => {
                 first.number = number;
                 if let Some(started) = started.take() {

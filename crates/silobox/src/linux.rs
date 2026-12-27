@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use silobox_engine_linux::{Folder, Program, Setup, Started, Streams};
+use silobox_engine_linux::{Folder, Program, Setup, Started, Streams, is_settled, settle};
 use silobox_engine_windows::{Protocol, Terminal, interrupted, mark};
 use silobox_oci::{Descriptor, Healthcheck, Image, RunConfig};
 
@@ -200,7 +200,17 @@ impl Home {
                 Ok::<_, String>(())
             })?;
         }
-        Ok(layers.iter().rev().map(path).collect())
+        let packs: Vec<_> = layers.iter().rev().map(path).collect();
+        if !packs.iter().all(|p| is_settled(p)) {
+            let _lock = self.lock()?;
+            for (i, pack) in packs.iter().enumerate().rev() {
+                if !is_settled(pack) {
+                    let under: Vec<_> = packs[i + 1..].iter().map(PathBuf::as_path).collect();
+                    settle(pack, &under)?;
+                }
+            }
+        }
+        Ok(packs)
     }
 }
 

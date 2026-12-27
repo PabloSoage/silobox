@@ -77,6 +77,17 @@ check same-network "$(ls /sys/class/net | tr '\n' ' ')" "$($s run --network host
 check first "1 0" "$($s run --init alpine sh -c 'sh -c "sleep 0.1 & exit" ; sleep 0.4; echo $(ps | grep -c "^ *1 root") $(ps | grep -c "\[sleep\]")')"
 check first-code 7 "$($s run --init alpine sh -c 'exit 7'; echo $?)"
 $s run -d --init --name nt1 alpine sleep 1000 >/dev/null; $s stop nt1 >/dev/null; check first-stop 143 "$($s wait nt1)"; $s rm nt1
+# A file put in a folder leaves the folder as it was.
+mkdir -p /tmp/nt-into; echo x > /tmp/nt-into/f
+printf 'FROM alpine\nRUN adduser -D me; chown me:me /srv\nCOPY f /tmp/f\nCOPY f /srv/f\n' > /tmp/nt-into/Dockerfile
+$s build -q -t nt-into /tmp/nt-into >/dev/null
+check folder-of-copy "1777 root 755 me" "$(echo $($s run nt-into stat -c '%a %U' /tmp /srv))"
+$s rmi nt-into >/dev/null; rm -r /tmp/nt-into
+# Commands in a system that stays, which sees the folder of the user.
+mkdir -p "$HOME/of linux"
+echo one two | (cd "$HOME/of linux"; $s linux --distro alpine sh -c 'cat > made; echo stays > /etc/mine' 2>/dev/null)
+check linux "$HOME/of linux one two stays 6" "$(cd "$HOME/of linux"; echo $($s linux --distro alpine sh -c 'pwd; cat made /etc/mine; exit 6'; echo $?))"
+$s rm -f silobox-linux-alpine >/dev/null; rm -r "$HOME/of linux"
 # The usual first program of many images waits for the signals without a handler.
 $s run -d --name nt1 alpine sh -c 'apk add tini >/dev/null; exec tini sleep 1000' >/dev/null
 for i in $(seq 100); do $s exec nt1 sh -c 'grep -q tini /proc/1/comm' && break; sleep 0.1; done

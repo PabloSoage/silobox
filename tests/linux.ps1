@@ -331,6 +331,8 @@ print(seen > 25, good)
     Test 'signals at new pages' '^19200 pages, many signals$' $text
     $text = sb run --rm -v "$PSScriptRoot\overflow.c:/overflow.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O1 -pthread -o /overflow /overflow.c && /overflow'
     Test 'a stack that overflows' 'recovered 3 times the child, 3 the threads, 12 without a handler, signal 11$' ($text -join ' ')
+    sb run --rm -v "$PSScriptRoot\forks.c:/f.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -o /f /f.c && /f' | Out-Null
+    Test 'children wherever Windows has its own' '^0$' $LASTEXITCODE
     # What was cut and grew again is zeros in the disk too, and not what it had.
     sb run --rm -v test-cut:/v alpine sh -c 'yes | head -c 700 > /v/a; sync; truncate -s 411 /v/a; truncate -s 2000 /v/a' | Out-Null
     Test 'a file that was cut and grew' '^2000 411$' ((sb run --rm -v test-cut:/v alpine sh -c 'cat /v/a | wc -c; tr -d "\0" < /v/a | wc -c') -join ' ')
@@ -410,6 +412,15 @@ print(seen > 25, good)
     if ("$said" -notmatch '\b64\s+32\b') { Get-Content "$folder\wine\said" -Tail 40 }
     if ($failed) { $log }
     sb rmi test-wine | Out-Null
+    # Commands of Linux from here, in a system that stays.
+    New-Item -ItemType Directory "$folder\of linux" | Out-Null
+    Push-Location "$folder\of linux"
+    'one two' | & $program linux --distro alpine sh -c 'cat > made; echo stays > /etc/mine' 2>$null
+    Test 'linux' 'of linux one two stays$' ((& $program linux --distro alpine sh -c 'pwd; cat made /etc/mine') -join ' ')
+    & $program linux --distro alpine sh -c 'exit 6'
+    Test 'exit code of linux' '^6$' $LASTEXITCODE
+    Pop-Location
+    sb rm -f silobox-linux-alpine | Out-Null
     # A program of Linux by itself, with a file of another folder.
     New-Item -ItemType Directory "$folder\tool" | Out-Null
     [IO.File]::WriteAllText("$folder\tool\count", "#!/bin/sh`nwc -c < `"`$1`"; exit 4`n")

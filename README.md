@@ -70,7 +70,9 @@ them, nor images for x86-64.
   Android (`.apk`) are run on Linux and Windows by [Android Translation Layer](https://gitlab.com/android_translation_layer/android_translation_layer), which
   is young: simple ones work, and most of those of the shops ask for something that it does not have yet. Windows are shown
   in the screen of the computer on Linux, and in one of silobox where programs of Linux do not know the screen, or with `--screen`:
-  then the program does not see the other windows, nor what is written in them. There is no sound there yet. Programs of macOS are not run yet.
+  then the program does not see the other windows, nor what is written in them. There is no sound there yet. Programs
+  of macOS for Intel, without windows, are run on Linux by [Darling](https://www.darlinghq.org), as `silobox app ./jq-macos-amd64 . a.json`: each
+  takes about 1.3 s to start.
 - **`ui`**: everything at a glance in the terminal, in the manner of [lazydocker](https://github.com/jesseduffield/lazydocker):
   projects, containers, images, volumes and networks, with logs, graphs of CPU and memory, programs and settings, and
   keys or the mouse to stop, start, open a shell, delete or free space. `watch` prints the same as JSON, a line each second.
@@ -140,6 +142,9 @@ options. Some things differ from Docker:
   only a shortcut in your Startup folder. For those of Windows images it is a scheduled task, with
   `--platform windows`; it runs a copy of silobox that only administrators can change, so turn it on again after updating.
   On Linux it is a unit of systemd, of your user, and on macOS an agent of your user.
+- **`silobox linux`** runs commands of Linux in the current folder, from any terminal: `silobox linux grep -r text .`,
+  `dir | silobox linux sort`, or a shell with nothing more. It is a Debian (`--distro` for another image) that stays, so
+  what you install with `apt` is there the next time. It sees your disks, with your rights.
 - **On Linux**, `run` also takes `--cap-add`, `--cap-drop`, `--privileged`, `--read-only`, `--init`, `--device`,
   `--ulimit`, `--pids-limit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
   and it is said. As root it also works, with its files in `/var/lib/silobox`. `--gpus` has only been tried in WSL so
