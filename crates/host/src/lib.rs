@@ -8,6 +8,7 @@ mod credentials;
 #[cfg(unix)]
 #[path = "secrets.rs"]
 mod credentials;
+mod language;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
 mod lock;
@@ -24,6 +25,7 @@ mod probe;
 mod windows;
 
 pub use credentials::{Credentials, ask};
+pub use language::language;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use linux::{Host, checks, is_root, memory, runtime};
 pub use lock::{hold, is_held};

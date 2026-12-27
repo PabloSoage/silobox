@@ -74,7 +74,7 @@ fn command(arguments: &[String]) -> Command {
 }
 
 /// A command of silobox, without a console of its own.
-fn silobox(arguments: &[String]) -> Command {
+pub fn silobox(arguments: &[String]) -> Command {
     let mut command = command(arguments);
     command.stdin(Stdio::null());
     #[cfg(windows)]
@@ -95,6 +95,12 @@ fn ask(arguments: &[String]) -> Result<String, String> {
     }
     let why = text(&done.stderr);
     Err(why.strip_prefix("silobox: ").unwrap_or(&why).to_owned())
+}
+
+/// Does something without waiting for it, even if the window closes.
+pub fn forget(arguments: &[String]) {
+    let mut command = silobox(arguments);
+    let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }
 
 fn missing(error: &io::Error) -> String {
@@ -149,7 +155,6 @@ fn watch_once(teller: &Teller) -> io::Result<String> {
 /// A process that ends when nobody needs it.
 pub struct Owned(Child);
 
-#[cfg(unix)]
 impl Owned {
     pub fn new(child: Child) -> Self {
         Self(child)

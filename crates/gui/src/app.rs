@@ -12,6 +12,7 @@ use silobox_panel::{Action, Container, Item, Model, cleaning, short, size};
 
 use crate::client::{self, Message, Owned, Teller};
 use crate::new::New;
+use crate::screen::Screen;
 #[cfg(unix)]
 use crate::terminal::Terminal;
 
@@ -78,6 +79,10 @@ pub struct App {
     new: Option<New>,
     #[cfg(unix)]
     terminal: Option<Terminal>,
+    /// The screen of what `silobox app` runs, where there is nowhere else to show it.
+    screen: Option<Screen>,
+    /// The last one that there was, for it not to come back while it ends.
+    last_screen: String,
     teller: Teller,
     receive: Receiver<Message>,
 }
@@ -108,6 +113,8 @@ impl App {
             new: None,
             #[cfg(unix)]
             terminal: None,
+            screen: None,
+            last_screen: String::new(),
             teller: Teller {
                 send,
                 context: context.clone(),
@@ -122,6 +129,9 @@ impl App {
                 self.model.update(*snapshot);
                 self.is_ready = true;
                 self.trouble = None;
+                if cfg!(target_os = "android") {
+                    self.look_for_screen();
+                }
             }
             Message::Trouble(why) => self.trouble = Some(why),
             Message::Log(number, lines) if number == self.text.number => {
@@ -206,6 +216,57 @@ impl App {
         }
     }
 
+    /// Shows the screen of a program that has just started.
+    fn look_for_screen(&mut self) {
+        let mut all = self.model.now.containers.iter();
+        let new = all.find(|c| {
+            c.name.starts_with("silobox-screen-") && c.is_up() && c.name != self.last_screen
+        });
+        let Some(new) = new.filter(|_| self.screen.is_none()) else {
+            return;
+        };
+        self.last_screen.clone_from(&new.name);
+        match Screen::new(new.name.clone(), &self.teller.context) {
+            Ok(screen) => self.screen = Some(screen),
+            Err(error) => self.mistake = Some(format!("the screen of a program: {error}")),
+        }
+    }
+
+    /// It takes all the window. Returns whether there is one.
+    fn show_screen(&mut self, ui: &mut Ui) -> bool {
+        let Some(screen) = &mut self.screen else {
+            return false;
+        };
+        if let Some(why) = screen.ended() {
+            self.mistake = why;
+            self.screen = None;
+            return false;
+        }
+        let mut is_over = false;
+        Panel::top("screen").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Close").clicked() {
+                    screen.ask_to_close();
+                }
+                ui.toggle_value(&mut screen.has_keyboard, "Keyboard");
+                // Without its screen the program ends.
+                is_over = ui.button("End").clicked();
+            });
+            ui.add_space(4.0);
+        });
+        if is_over {
+            client::forget(&["rm", "-f", &screen.name].map(String::from));
+            self.screen = None;
+            return false;
+        }
+        let all = egui::Frame::NONE;
+        CentralPanel::default()
+            .frame(all)
+            .show(ui, |ui| screen.show(ui));
+        true
+    }
+
     /// Asks for the text of what is open, if it is of something else.
     fn look_for_text(&mut self) {
         let open = self
@@ -249,6 +310,9 @@ impl App {
     }
 
     fn show(&mut self, ui: &mut Ui) {
+        if self.show_screen(ui) {
+            return;
+        }
         self.look_for_text();
         #[cfg(unix)]
         if self.terminal.is_some() {

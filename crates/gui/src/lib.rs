@@ -4,6 +4,8 @@
 mod app;
 mod client;
 mod new;
+mod rfb;
+mod screen;
 #[cfg(unix)]
 mod terminal;
 
@@ -16,5 +18,17 @@ pub fn run(options: eframe::NativeOptions) -> eframe::Result {
         "silobox",
         options,
         Box::new(|context| Ok(Box::new(App::new(&context.egui_ctx)))),
+    )
+}
+
+/// Shows the screen of a container until one of the two ends.
+pub fn run_screen(container: String, options: eframe::NativeOptions) -> eframe::Result {
+    eframe::run_native(
+        "silobox-screen",
+        options,
+        Box::new(|context| {
+            let screen = screen::Screen::new(container, &context.egui_ctx)?;
+            Ok(Box::new(screen::Alone::new(screen)))
+        }),
     )
 }

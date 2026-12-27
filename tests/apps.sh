@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tries `silobox app` with programs that have windows, in an X server that nobody sees.
 # Usage: tests/apps.sh path/to/silobox
-# Needs xvfb and xdotool, and ANDROID_HOME for the application of Android.
+# Needs xvfb, xdotool and imagemagick, silobox-gui beside silobox, and ANDROID_HOME for the application of Android.
 set -euo pipefail
 if [ -z "${2:-}" ]; then
     exec xvfb-run -a -s '-screen 0 1024x768x24' "$0" "$1" inside
@@ -21,8 +21,31 @@ window() {
 
 cd "$work"
 printf 'start /wait notepad.exe\r\n' > a.bat
-"$s" app a.bat > log 2>&1 </dev/null &
+LC_ALL=en_US.UTF-8 "$s" app a.bat > log 2>&1 </dev/null &
 window Notepad
+"$s" ps -q | xargs -r "$s" rm -f >/dev/null; wait || true
+
+# The same in the window of silobox, with what is written in it, and closed as any other.
+echo -n '' > t.txt; printf 'start /wait notepad.exe t.txt\r\n' > own.bat
+LC_ALL=es_ES.UTF-8 "$s" app --screen own.bat > log 2>&1 </dev/null &
+window '^own$'
+# Nobody gives the keyboard to windows here.
+xdotool windowfocus "$id"
+for _ in $(seq 120); do
+    sleep 0.5
+    # When it is there, something more than the bottom is seen.
+    [ "$(import -window "$id" -crop 600x400+0+0 -unique-colors txt:- 2>/dev/null | wc -l)" -gt 3 ] && break
+done
+sleep 2; xdotool mousemove 200 200 click 1; sleep 1
+LC_ALL=C.UTF-8 xdotool type --delay 150 'aB1 @ñ€'; xdotool key Left x ctrl+s; sleep 2; xdotool key alt+F4; sleep 1
+for _ in $(seq 40); do kill -0 %% 2>/dev/null || break; sleep 0.5; done
+# As the letters of Windows are written there.
+if [ "$(od -An -c t.txt | tr -d ' \n')" = 'aB1@361x200' ]; then echo "ok    written"; else echo "FAIL  written: $(od -c t.txt | head)"; tail -5 log; bad=1; fi
+if [ -z "$("$s" ps -q)" ] && ! xdotool search --name '^own$' >/dev/null 2>&1; then
+    echo "ok    closed"
+else
+    echo "FAIL  closed"; "$s" ps; bad=1
+fi
 "$s" ps -q | xargs -r "$s" rm -f >/dev/null; wait || true
 
 # The tools of Android are only for x86-64.

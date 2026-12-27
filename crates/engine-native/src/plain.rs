@@ -41,15 +41,69 @@ pub fn guest() -> Result<PathBuf, String> {
         .ok_or_else(|| format!("{} is not beside silobox", NAMES[0]))
 }
 
+/// Where the steps of a build have their files together.
+static GROWING: OnceLock<PathBuf> = OnceLock::new();
+
+/// The containers of this process are steps of a build, which has its files in this folder. Each
+/// step only adds its own: where files cannot have two names, as in Android, the others would be
+/// copied each time.
+pub fn build_in(folder: PathBuf) {
+    let _ = GROWING.set(folder);
+}
+
+/// Ends a build that had its files in `folder`: they become those of its image, which has these
+/// layers, the last one first. Does nothing if no step needed them.
+pub fn built(layers: &[PathBuf], folder: &Path) -> Result<(), String> {
+    if folder.is_dir() {
+        let layers: Vec<_> = layers.iter().rev().cloned().collect();
+        put_together(&layers, Some(folder))?;
+    }
+    let _ = fs::remove_file(folder.with_extension("layers"));
+    Ok(())
+}
+
+/// Adds to a folder the layers that it does not have, or starts again if it has others.
+fn grow(layers: &[PathBuf], folder: &Path) -> io::Result<()> {
+    let list = folder.with_extension("layers");
+    let text = fs::read_to_string(&list).unwrap_or_default();
+    let known: Vec<_> = text.lines().map(PathBuf::from).collect();
+    // Without this it is not whole.
+    match fs::remove_file(&list) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let is_start = !known.is_empty() && folder.is_dir() && layers.starts_with(&known);
+    let left = if is_start {
+        &layers[known.len()..]
+    } else {
+        if folder.exists() {
+            silobox_common::discard(folder)?;
+        }
+        layers
+    };
+    silobox_common::flatten(left, folder)?;
+    let names: Vec<_> = layers.iter().map(|l| l.to_string_lossy()).collect();
+    fs::write(&list, names.join("\n"))
+}
+
 /// The files of an image in only one folder, from the first layer on. The ones that have several
 /// are put together once.
 pub fn together(layers: &[PathBuf]) -> Result<PathBuf, String> {
+    put_together(layers, None)
+}
+
+/// The same, from a folder that has a part of them, if there is one.
+fn put_together(layers: &[PathBuf], from: Option<&Path>) -> Result<PathBuf, String> {
     let bad = |e: io::Error| format!("the files of the image: {e}");
     let [first, others @ ..] = layers else {
         return Err("the image has nothing".into());
     };
     if others.is_empty() {
         return Ok(first.join(FILES));
+    }
+    if let Some(folder) = GROWING.get() {
+        grow(layers, folder).map_err(bad)?;
+        return Ok(folder.clone());
     }
     // The name of a layer is the one of what it has.
     let names = layers.iter().filter_map(|l| l.file_stem());
@@ -65,7 +119,11 @@ pub fn together(layers: &[PathBuf]) -> Result<PathBuf, String> {
         return Ok(whole);
     }
     let part = whole.with_extension(format!("part{}", std::process::id()));
-    silobox_common::flatten(layers, &part).map_err(bad)?;
+    match from {
+        // It may be in another disk, or have been taken away.
+        Some(from) if grow(layers, from).is_ok() && fs::rename(from, &part).is_ok() => {}
+        _ => silobox_common::flatten(layers, &part).map_err(bad)?,
+    }
     match fs::rename(&part, &whole) {
         Ok(()) => {}
         // Another one has been quicker.

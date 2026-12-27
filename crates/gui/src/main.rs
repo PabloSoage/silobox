@@ -1,13 +1,25 @@
-//! The window of silobox as a program of its own.
+//! The window of silobox as a program of its own. With `--screen CONTAINER [TITLE]` it is the screen
+//! of a container instead: `silobox app` starts it that way.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+use eframe::egui::ViewportBuilder;
+
 fn main() -> eframe::Result {
-    silobox_gui::run(eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("silobox")
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([640.0, 400.0]),
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let options = |title: &str, size: [f32; 2], least: [f32; 2]| eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size(size)
+            .with_min_inner_size(least),
         ..Default::default()
-    })
+    };
+    if let [option, container, title @ ..] = &*words
+        && option == "--screen"
+    {
+        let title = title.first().unwrap_or(container);
+        let options = options(title, [1000.0, 700.0], [320.0, 240.0]);
+        return silobox_gui::run_screen(container.clone(), options);
+    }
+    silobox_gui::run(options("silobox", [1180.0, 760.0], [640.0, 400.0]))
 }
