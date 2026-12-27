@@ -20,4 +20,7 @@ done
 as "cat files/out"
 code=$(as "cat files/done" | tr -d '\r')
 echo "it has ended with ${code:-nothing in ten minutes}"
-[ "$code" = 0 ]
+[ "$code" = 0 ] && exit
+# What Android says of the programs that it has ended.
+adb logcat -d -b crash,main | grep -E "seccomp|Cmdline|signal [0-9]+ \(|#0[0-5] pc" | tail -40
+exit 1
