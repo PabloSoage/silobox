@@ -198,7 +198,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             processes::finish(block, End::Code(a[0] as u8));
             Ok(0)
         }
-        56..=58 => processes::fork(block, number, a),
+        56..=58 | 435 => processes::fork(block, number, a),
         59 | 322 => processes::exec_call(block, number, a),
         131 => kernel(|k| {
             me(k, |p| {

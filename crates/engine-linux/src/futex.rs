@@ -84,8 +84,8 @@ fn wait_shared(
             let thread = processes::split(p).0;
             if !started {
                 started = true;
-                thread.word = Some((place, bits));
-            } else if thread.word.is_none() {
+                thread.words.push((place, bits));
+            } else if thread.words.is_empty() {
                 return Ok(0);
             }
             thread.waits = vec![Key::Word(place)];
@@ -96,8 +96,8 @@ fn wait_shared(
         return answer;
     }
     // It may have been woken just now.
-    let left = kernel(|k| processes::me(k, |p| processes::split(p).0.word.take()));
-    if left.is_none() { Ok(0) } else { answer }
+    let left = kernel(|k| processes::me(k, |p| std::mem::take(&mut processes::split(p).0.words)));
+    if left.is_empty() { Ok(0) } else { answer }
 }
 
 /// The same as `move_on`, for a word that several processes share.
@@ -109,18 +109,20 @@ fn wake_shared(place: u64, wakes: u32, bits: u32, moves: Option<(u64, u32)>) -> 
             .values_mut()
             .flat_map(|p| p.threads.values_mut())
         {
-            let Some((_, wanted)) = thread.word.filter(|w| w.0 == place && w.1 & bits != 0) else {
+            let mut words = thread.words.iter_mut();
+            let Some(word) = words.find(|w| w.0 == place && w.1 & bits != 0) else {
                 continue;
             };
             if woken < wakes {
                 woken += 1;
-                thread.word = None;
+                thread.words.clear();
+                thread.woken = Some(place);
                 shared::wake(thread.event);
             } else if let Some((to, most)) = moves
                 && moved < most
             {
                 moved += 1;
-                thread.word = Some((to, wanted));
+                word.0 = to;
             } else {
                 break;
             }
@@ -190,6 +192,124 @@ fn wait(address: u64, value: u32, bits: u32, until: Option<Instant>) -> Answer {
                 return Err(error);
             }
         }
+    }
+}
+
+/// `futex_waitv`: waits for any of several words, and tells which one it was. `time` tells the one
+/// at an address, and `now` the one of a clock.
+pub fn wait_any(
+    a: [u64; 6],
+    time: impl Fn(u64) -> Result<Duration, Errno>,
+    now: impl Fn(u64) -> Result<Duration, Errno>,
+) -> Answer {
+    const MOST: u64 = 128;
+    const SIZE: u32 = 2;
+    const PRIVATE: u32 = 128;
+    let count = a[1];
+    if count == 0 || count > MOST || a[2] != 0 || a[0] == 0 || a[3] != 0 && a[4] > 1 {
+        return Err(Errno::INVAL);
+    }
+    let until = match a[3] {
+        0 => None,
+        at => Some(Instant::now() + time(at)?.saturating_sub(now(a[4])?)),
+    };
+    let text =
+        kernel(|k| processes::me(k, |p| p.memory.read(a[0], count * 24).map(<[u8]>::to_vec)))?;
+    let mut all = Vec::new();
+    for one in text.as_chunks::<24>().0 {
+        let [value, address, how] =
+            [0, 8, 16].map(|i| u64::from_le_bytes(std::array::from_fn(|j| one[i + j])));
+        // The upper half has to be empty.
+        let flags = how as u32;
+        if how >> 32 != 0 || flags & !PRIVATE != SIZE {
+            return Err(Errno::INVAL);
+        }
+        let (word, place) = find(address)?;
+        let place = place.filter(|_| flags & PRIVATE == 0);
+        all.push((word, value as u32, address, place));
+    }
+    let notes: Vec<Note> = all
+        .iter()
+        .map(|w| Note {
+            state: AtomicU32::new(WAITING),
+            list: AtomicUsize::new(place(w.2)),
+        })
+        .collect();
+    let mut answer = Ok(());
+    for (w, note) in all.iter().zip(&notes).filter(|(w, _)| w.3.is_none()) {
+        let mut waiters = list(place(w.2));
+        if w.0.load(Ordering::SeqCst) != w.1 {
+            answer = Err(Errno::AGAIN);
+            break;
+        }
+        waiters.push(Waiter {
+            address: w.2,
+            bits: u32::MAX,
+            event: processes::event(),
+            note,
+        });
+    }
+    let is_shared = all.iter().any(|w| w.3.is_some());
+    if is_shared && answer.is_ok() {
+        answer = kernel(|k| {
+            let mut shared = all.iter().filter_map(|w| Some((w.0, w.1, w.3?)));
+            if shared.clone().any(|w| w.0.load(Ordering::SeqCst) != w.1) {
+                return Err(Errno::AGAIN);
+            }
+            processes::me(k, |p| {
+                let thread = processes::split(p).0;
+                thread.woken = None;
+                thread
+                    .words
+                    .extend(shared.by_ref().map(|w| (w.2, u32::MAX)));
+            });
+            Ok(())
+        });
+    }
+    let woken = || {
+        let one = notes
+            .iter()
+            .position(|n| n.state.load(Ordering::Acquire) == WOKEN);
+        one.or_else(|| {
+            let place = is_shared
+                .then(|| kernel(|k| processes::me(k, |p| processes::split(p).0.woken)))
+                .flatten()?;
+            all.iter().position(|w| w.3 == Some(place))
+        })
+    };
+    while answer.is_ok() && woken().is_none() {
+        if processes::has_signals() {
+            answer = Err(Errno::INTR);
+        } else if until.is_some_and(|u| u <= Instant::now()) {
+            answer = Err(Errno::TIMEDOUT);
+        } else {
+            processes::pause(until);
+        }
+    }
+    // Out of all the lists. One may have come since it looked, and it counts.
+    for note in &notes {
+        loop {
+            let at = note.list.load(Ordering::Acquire);
+            let mut waiters = list(at);
+            if note.list.load(Ordering::Acquire) == at {
+                waiters.retain(|w| !std::ptr::eq(w.note, note));
+                break;
+            }
+        }
+    }
+    let one = woken();
+    if is_shared {
+        kernel(|k| {
+            processes::me(k, |p| {
+                let thread = processes::split(p).0;
+                thread.words.clear();
+                thread.woken = None;
+            });
+        });
+    }
+    match one {
+        Some(one) => Ok(one as u64),
+        None => Err(answer.err().unwrap_or(Errno::AGAIN)),
     }
 }
 

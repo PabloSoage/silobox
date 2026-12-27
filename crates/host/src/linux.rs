@@ -70,6 +70,8 @@ pub struct Host {
     pub known: bool,
     /// Whether the version of control groups is the second one.
     pub groups: bool,
+    /// Whether they limit memory, which some computers turn off to have a little more.
+    memory: bool,
     /// Whether the user has more numbers for the users of the containers.
     pub numbers: bool,
     /// The programs that are missing.
@@ -115,6 +117,9 @@ impl Host {
             apparmor: read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") == "1",
             known: Path::new("/etc/apparmor.d/silobox").exists(),
             groups: Path::new("/sys/fs/cgroup/cgroup.controllers").exists(),
+            memory: read("/sys/fs/cgroup/cgroup.controllers")
+                .split_whitespace()
+                .any(|name| name == "memory"),
             numbers: root || has("/etc/subuid") && has("/etc/subgid"),
             missing: needed,
             program: std::env::current_exe().unwrap_or_else(|_| "silobox".into()),
@@ -194,7 +199,15 @@ pub fn checks(host: &Host) -> Vec<Check> {
                 .into(),
         );
     }
-    if host.groups {
+    if host.groups && !host.memory {
+        add(
+            "control groups",
+            Verdict::Warn,
+            "without the one of memory: -m does nothing, and a container can leave the computer without \
+             any. A Raspberry Pi turns it on with cgroup_enable=memory in /boot/firmware/cmdline.txt"
+                .into(),
+        );
+    } else if host.groups {
         add("control groups", Verdict::Ok, "version 2".into());
     } else {
         add(
@@ -229,6 +242,7 @@ mod tests {
             apparmor: true,
             known: true,
             groups: true,
+            memory: true,
             numbers: true,
             missing: Vec::new(),
             program: "/usr/bin/silobox".into(),

@@ -16,7 +16,12 @@ permissions:
 jobs:
   # For Linux, built in an old one, so that it also runs in newer ones.
   linux:
-    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-22.04, processor: x86_64 }
+          - { os: ubuntu-22.04-arm, processor: aarch64 }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -27,7 +32,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          $name = "silobox-v$version-x86_64-linux"
+          $name = "silobox-v$version-${{ matrix.processor }}-linux"
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item target/release/silobox, LICENSE, README.md, THIRD_PARTY.md, SECURITY.md $name
           .github/scripts/licenses.ps1 -Out "$name/THIRD-PARTY.txt"
@@ -36,7 +41,7 @@ jobs:
           "$hash  $name.tar.gz" | Set-Content "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
-          name: silobox-linux
+          name: silobox-linux-${{ matrix.processor }}
           path: silobox-v*.tar.gz*
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         if: ${{ !github.event.repository.private }}
@@ -109,7 +114,8 @@ jobs:
           subject-path: silobox-v*.zip
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
-          name: silobox-linux
+          pattern: silobox-linux-*
+          merge-multiple: true
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: silobox-macos

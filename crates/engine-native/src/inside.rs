@@ -263,8 +263,9 @@ fn become_program(
         groups.push(found.map_err(|e| (e, None))?.user.1);
     }
     match sys::set_groups(&groups) {
-        // Where root is the only user, Linux does not let them be changed.
-        Err(e) if groups.is_empty() && e.raw_os_error() == Some(libc::EPERM) => {}
+        // Where root is the only user, Linux does not let them be changed, and there are no others
+        // to be in. Images such as Alpine have root in several. Those asked for do count.
+        Err(e) if extra.groups.is_empty() && e.raw_os_error() == Some(libc::EPERM) => {}
         other => other.map_err(about("its groups"))?,
     }
     if extra.settled {

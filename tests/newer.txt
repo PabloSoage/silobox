@@ -1,0 +1,12 @@
+child 1 0 7
+stack 1
+no size: Invalid argument
+signal in the flags: Invalid argument
+small: Invalid argument
+unknown: Argument list too long
+own 2
+changed: Resource temporarily unavailable
+late: Operation timed out
+flags: Invalid argument
+shared 1 0
+pages 0 5

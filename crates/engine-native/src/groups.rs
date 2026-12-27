@@ -48,6 +48,12 @@ fn processors(part: u32) -> u64 {
     (u64::from(part) * count * 10).max(1000)
 }
 
+/// Whether this Linux can limit memory. Some computers have it turned off.
+fn limits_memory() -> bool {
+    let all = fs::read_to_string(Path::new(ALL).join("cgroup.controllers"));
+    all.is_ok_and(|all| all.split_whitespace().any(|name| name == "memory"))
+}
+
 impl Group {
     /// Makes one for a process, with the limits of the program.
     pub fn new(process: i32, name: &str, program: &Program) -> Result<Self, String> {
@@ -71,6 +77,13 @@ impl Group {
         }
         if let Some(processes) = program.extra.processes {
             properties.push(("TasksMax", Value::Number(processes)));
+        }
+        if program.memory.is_some() && !limits_memory() {
+            // systemd would say nothing.
+            eprintln!(
+                "silobox: this Linux does not limit the memory of containers, and this one can use all of it; \
+                 see silobox doctor"
+            );
         }
         let asked = start_unit(outer_user(), &unit, &properties);
         if asked.is_ok() {
@@ -116,7 +129,9 @@ impl Group {
             }
         }
         if let Some(memory) = program.memory {
-            group.write("memory.max", &memory.to_string())?;
+            if limits_memory() {
+                group.write("memory.max", &memory.to_string())?;
+            }
             let swap = program.extra.swap.unwrap_or(memory);
             let _ = group.write("memory.swap.max", &swap.to_string());
         }

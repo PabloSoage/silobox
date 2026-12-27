@@ -113,7 +113,7 @@ $s kill nt1; $s rm nt1; check gone "" "$($s ps -a --format '{{.Names}}' | grep n
 $s run -d --name nt1 alpine sleep 1000 >/dev/null; a=$(date +%s%N); $s stop nt1 >/dev/null
 check stops-now yes "$([ $(( ($(date +%s%N)-a)/1000000 )) -lt 1500 ] && echo yes || echo no)"; $s rm nt1
 # Network.
-check internet "*alpine*" "$($s run alpine wget -qO- https://dl-cdn.alpinelinux.org/alpine/)"
+check internet "*latest-stable*" "$($s run alpine wget -qO- https://dl-cdn.alpinelinux.org/alpine/)"
 check no-network "*bad address*" "$($s run --network none alpine wget -T 3 -qO- http://example.com 2>&1)"
 $s run -d --name nt1 -p 18080:80 -v "$work/d:/www" alpine sh -c 'apk add busybox-extras >/dev/null 2>&1; httpd -f -h /www' >/dev/null
 for i in $(seq 100); do curl -s localhost:18080/f >/dev/null && break; sleep 0.1; done

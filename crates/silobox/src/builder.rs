@@ -94,7 +94,7 @@ impl Stand {
     pub fn empty() -> Self {
         Self {
             document: json!({
-                "architecture": "amd64",
+                "architecture": crate::home::architecture(),
                 "os": "linux",
                 "rootfs": {"type": "layers", "diff_ids": []},
             }),
@@ -269,12 +269,12 @@ impl Home {
 
 /// The variables that say for what a build is.
 fn platform(os: Os) -> BTreeMap<String, String> {
-    let os = os.name();
+    let (os, processor) = (os.name(), crate::home::architecture());
     let mut all = BTreeMap::new();
     for side in ["TARGET", "BUILD"] {
-        all.insert(format!("{side}PLATFORM"), format!("{os}/amd64"));
+        all.insert(format!("{side}PLATFORM"), format!("{os}/{processor}"));
         all.insert(format!("{side}OS"), os.into());
-        all.insert(format!("{side}ARCH"), "amd64".into());
+        all.insert(format!("{side}ARCH"), processor.into());
         all.insert(format!("{side}VARIANT"), String::new());
     }
     all

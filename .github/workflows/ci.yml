@@ -56,8 +56,12 @@ jobs:
           tests\linux.ps1
 
   # silobox on Linux itself, for real, and its speed next to that of Docker.
-  linux:
-    runs-on: ubuntu-latest
+  linux-containers:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -80,6 +84,7 @@ jobs:
         run: cargo test --workspace --exclude silobox-engine-linux --locked
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: unshare --map-root-user --map-auto
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: unshare --map-root-user --map-auto
       - run: cargo build --release --locked -p silobox -p silobox-gui
       - name: Containers
         run: tests/linux.sh target/release/silobox
@@ -110,7 +115,17 @@ jobs:
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         if: always()
         with:
-          name: window
+          name: window-${{ matrix.os }}
           path: window.png
       - name: Containers of root
         run: sudo env -u XDG_RUNTIME_DIR PATH="$PATH" bash tests/linux.sh target/release/silobox
+
+  # The one that the rules of `main` ask for: all the others of Linux.
+  linux:
+    if: always()
+    needs: linux-containers
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.linux-containers.result }}

@@ -136,7 +136,9 @@ pub struct Thread {
     /// The most that a call without another limit waits.
     pub limit: Option<Duration>,
     /// The word of shared memory that it waits for, and with which bits.
-    pub word: Option<(u64, u32)>,
+    pub words: Vec<(u64, u32)>,
+    /// The one that has woken it.
+    pub woken: Option<u64>,
     /// What it does with signals.
     pub mask: Mask,
     /// Which calls it cannot make.
