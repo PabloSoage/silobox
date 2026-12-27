@@ -1010,7 +1010,9 @@ fn read_service(
     match fields.text("network_mode")?.as_deref() {
         None | Some("nat" | "bridge" | "default") => {}
         Some("none") => settings.network = false,
-        Some("host") if cfg!(target_os = "linux") => settings.extra.same_network = true,
+        Some("host") if cfg!(any(target_os = "linux", target_os = "android")) => {
+            settings.extra.same_network = true
+        }
         Some(other) => return Err(format!("network_mode {other}: not supported").into()),
     }
     if let Some(Value::Object(networks)) = fields.take("networks") {
@@ -1024,7 +1026,7 @@ fn read_service(
             }
         }
     }
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "android")) {
         read_extra(&mut fields, &mut settings.extra)?;
     }
     settle_extra(settings)?;

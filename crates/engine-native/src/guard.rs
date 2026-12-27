@@ -374,6 +374,7 @@ pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
             start.program.ports = all.ports;
             start.program.packets = all.packets;
             start.program.alone = all.alone;
+            start.program.address = all.address;
             start.program.extra.same_network = all.extra.same_network;
             Order::Enter(Box::new(start))
         }

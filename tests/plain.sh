@@ -72,6 +72,8 @@ check built-without "*No such file*" "$($s run --rm pt-build ls /a.c 2>&1)"
 if gcc -O2 -static -pthread "$here/stopped.c" -o "$work/d/stopped" 2>/dev/null; then
     check stopped "*many signals*" "$(timeout 60 $s run --rm -v "$work/d:/d" alpine /d/stopped 2>&1)"
 fi
+cp "$here/ends.go" "$here/newer.c" "$work/d/"
+check go "*done*" "$(timeout 300 $s run --rm -v "$work/d:/d" -w /d golang:1.25-alpine sh -c 'go build -o /tmp/e ends.go && /tmp/e' 2>&1 | tail -3)"
 check glibc "Debian*" "$($s run --rm debian:stable-slim sh -c '. /etc/os-release; echo $NAME' 2>/dev/null)"
 check apt "0" "$($s run --rm debian:stable-slim sh -c 'apt-get update && apt-get install -y --no-install-recommends file && file /bin/sh' >"$work/log" 2>&1; echo $?)"
 [[ -s "$work/log" ]] && grep -E "^(E|W|dpkg)" "$work/log" | head -5

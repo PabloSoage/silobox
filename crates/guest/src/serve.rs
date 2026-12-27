@@ -13,7 +13,7 @@ use linux_raw_sys::errno::*;
 use linux_raw_sys::general::*;
 
 use crate::path::Path;
-use crate::raw::{Result, own};
+use crate::raw::{MARK, Result, own};
 use crate::state::{GROUPS, Network, USERS, groups, state, user, write};
 use crate::tree::{self, File, Found, From, dress, from_real, inside_of, is_tag, resolve, tag};
 
@@ -22,6 +22,10 @@ const AT: u64 = AT_FDCWD as i64 as u64;
 const STACK: usize = 256 << 10;
 /// The signal of the filter, in a set of them.
 const OURS: u64 = 1 << (SIGSYS - 1);
+/// All the others that somebody sends. They wait until there is an answer: this code goes on in its
+/// own stack, and the kernel would believe that the one for signals is free, and write over where
+/// this has to go back to. Those of an address of the program that is wrong are not sent.
+const ALL: u64 = !(OURS | 1 << (SIGSEGV - 1) | 1 << (SIGBUS - 1));
 
 /// A stack to answer in. All of them are in a list, and none goes away.
 #[repr(C, align(16))]
@@ -61,7 +65,7 @@ pub fn listen() -> Result<()> {
         handler: trap as *const () as u64,
         flags: RESTORER | u64::from(SA_SIGINFO | SA_ONSTACK | SA_NODEFER | SA_RESTART),
         restorer: restore as *const () as u64,
-        held: 0,
+        held: ALL,
     };
     let set = OURS;
     // SAFETY: the structures are the ones of these calls.
@@ -176,7 +180,56 @@ unsafe extern "C" fn trap(_signal: i32, info: *mut u8, context: *mut u8) {
     room.owner.store(0, Ordering::Release);
 }
 
-extern "C" fn answer(info: *mut u8, context: *mut u8) {
+/// What the program that asks has.
+struct Frame<'a> {
+    /// The signals that it holds.
+    held: &'a mut u64,
+    /// How far its stack is used, or the one for signals if it has one.
+    stack: u64,
+}
+
+/// Something that may take long.
+struct Order {
+    number: u32,
+    a: [u64; 6],
+    held: u64,
+    answer: i64,
+}
+
+impl Frame<'_> {
+    /// Does something that may have to wait, with the signals of the program, or with others, so it
+    /// can be interrupted. It is done from its stack, for the kernel to know which part is free.
+    fn wait(&self, number: u32, a: [u64; 6], held: Option<u64>) -> Result {
+        let mut order = Order {
+            number,
+            a,
+            held: held.unwrap_or(*self.held) & !OURS,
+            answer: 0,
+        };
+        // The compilers use up to 128 bytes further without saying so.
+        let top = (self.stack - 128) & !15;
+        let null = core::ptr::null_mut();
+        // SAFETY: nothing of what is under there is of anybody, and the order lives until the end.
+        unsafe { crate::raw::over(top, obey, (&raw mut order).cast(), null) };
+        crate::raw::result(order.answer)
+    }
+}
+
+extern "C" fn obey(order: *mut u8, _: *mut u8, _: u64) {
+    // SAFETY: `wait` gives a right one.
+    let order = unsafe { &mut *order.cast::<Order>() };
+    let hold = |set: &u64| {
+        let how = [SIG_SETMASK.into(), set as *const u64 as u64, 0, 8, 0];
+        // SAFETY: the set is there.
+        let _ = unsafe { own(__NR_rt_sigprocmask, how) };
+    };
+    hold(&order.held);
+    // SAFETY: as who asks says.
+    order.answer = unsafe { crate::raw::ask(order.number, order.a) };
+    hold(&ALL);
+}
+
+extern "C" fn answer(info: *mut u8, context: *mut u8, stack: u64) {
     /// `SYS_SECCOMP`
     const FILTER: i32 = 1;
     // SAFETY: the kernel gives right pointers. The code is the third number, and that of the call
@@ -193,7 +246,14 @@ extern "C" fn answer(info: *mut u8, context: *mut u8) {
         return;
     }
     let a = core::array::from_fn(|i| context.registers[PLACES[i + 1]]);
-    let done = serve(number as u32, a, &mut context.held);
+    let done = serve(
+        number as u32,
+        a,
+        &mut Frame {
+            held: &mut context.held,
+            stack,
+        },
+    );
     context.registers[PLACES[7]] = match done {
         Ok(value) => value as u64,
         Err(why) => i64::from(-why) as u64,
@@ -254,7 +314,7 @@ fn is_empty(path: u64) -> bool {
     path == 0 || unsafe { (path as *const u8).read() } == 0
 }
 
-fn serve(number: u32, a: [u64; 6], held: &mut u64) -> Result {
+fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
     #[cfg(target_arch = "x86_64")]
     let (number, a) = renew(number, a);
     let nofollow = u64::from(AT_SYMLINK_NOFOLLOW);
@@ -262,7 +322,7 @@ fn serve(number: u32, a: [u64; 6], held: &mut u64) -> Result {
     // it says: if it is not, it gets the signal that it would have got with its own hands.
     let own = |number, a| unsafe { own(number, a) };
     match number {
-        __NR_openat => open(a),
+        __NR_openat => open(a, frame),
         __NR_newfstatat | __NR_statx => {
             let is_new = number == __NR_statx;
             let flags = if is_new { a[2] } else { a[3] };
@@ -382,7 +442,7 @@ fn serve(number: u32, a: [u64; 6], held: &mut u64) -> Result {
             from.rename(&mut to, a[4] as u32).map(|()| 0)
         }
         #[cfg(target_arch = "aarch64")]
-        __NR_renameat => serve(__NR_renameat2, [a[0], a[1], a[2], a[3], 0, 0], held),
+        __NR_renameat => serve(__NR_renameat2, [a[0], a[1], a[2], a[3], 0, 0], frame),
         __NR_fchmodat | __NR_fchmodat2 => {
             let flags = if number == __NR_fchmodat { 0 } else { a[3] };
             let mut found = find(a[0], a[1], flags)?;
@@ -493,7 +553,7 @@ fn serve(number: u32, a: [u64; 6], held: &mut u64) -> Result {
             }
             own(number, [a[0], a[1], a[2], 0, 0])
         }
-        __NR_bind | __NR_connect => socket(number, a),
+        __NR_bind | __NR_connect => socket(number, a, frame),
         __NR_getsockname => {
             own(number, [a[0], a[1], a[2], 0, 0])?;
             // SAFETY: the kernel has just written both.
@@ -504,7 +564,8 @@ fn serve(number: u32, a: [u64; 6], held: &mut u64) -> Result {
             let part = [a[1], a[2]];
             let send = |address, size| {
                 let message = [address, size, &raw const part as u64, 1, 0, 0, 0];
-                own(__NR_sendmsg, [a[0], &raw const message as u64, a[3], 0, 0])
+                let message = &raw const message as u64;
+                frame.wait(__NR_sendmsg, [a[0], message, a[3], 0, 0, MARK], None)
             };
             // SAFETY: the program says that it is there.
             let family = unsafe { family(a[4], a[5])? };
@@ -538,12 +599,12 @@ fn serve(number: u32, a: [u64; 6], held: &mut u64) -> Result {
             own(number, [a[0], &raw const action as u64, a[2], a[3], 0])
         }
         __NR_rt_sigprocmask => {
-            let before = *held;
+            let before = *frame.held;
             if a[1] != 0 {
                 // SAFETY: the same.
                 let set: u64 = unsafe { read(a[1])? };
                 let set = set & !OURS;
-                *held = match a[0] as u32 {
+                *frame.held = match a[0] as u32 {
                     SIG_BLOCK => before | set,
                     SIG_UNBLOCK => before & !set,
                     SIG_SETMASK => set,
@@ -559,62 +620,124 @@ fn serve(number: u32, a: [u64; 6], held: &mut u64) -> Result {
         __NR_rt_sigsuspend => {
             // SAFETY: the same.
             let set = unsafe { read::<u64>(a[0])? } & !OURS;
-            own(number, [&raw const set as u64, 8, 0, 0, 0])
+            frame.wait(number, [&raw const set as u64, 8, 0, 0, 0, MARK], None)
         }
         __NR_ppoll => {
             if a[3] == 0 {
-                return own(number, [a[0], a[1], a[2], 0, 0]);
+                return frame.wait(number, [a[0], a[1], a[2], 0, 0, MARK], None);
             }
             // SAFETY: the same.
             let set = unsafe { read::<u64>(a[3])? } & !OURS;
-            own(number, [a[0], a[1], a[2], &raw const set as u64, 8])
+            let set = &raw const set as u64;
+            frame.wait(number, [a[0], a[1], a[2], set, 8, MARK], None)
         }
         __NR_pselect6 => {
             // SAFETY: the same: the address of the set and its size.
             let set = unsafe { read::<u64>(a[5])? };
-            holding(set, || {
-                // SAFETY: as it came, without the last argument.
-                crate::raw::result(unsafe {
-                    crate::raw::ask(number, [a[0], a[1], a[2], a[3], a[4], 0])
-                })
-            })
+            let set = held_by(set)?;
+            // As it came, without the last argument.
+            frame.wait(number, [a[0], a[1], a[2], a[3], a[4], 0], set)
         }
-        __NR_epoll_pwait => holding(a[4], || {
-            // SAFETY: the same.
-            crate::raw::result(unsafe { crate::raw::ask(number, [a[0], a[1], a[2], a[3], 0, 8]) })
-        }),
+        __NR_epoll_pwait => {
+            let set = held_by(a[4])?;
+            frame.wait(number, [a[0], a[1], a[2], a[3], 0, 8], set)
+        }
         __NR_close_range => close(a),
         __NR_mount | __NR_umount2 | __NR_mount_setattr | __NR_sethostname => Err(EPERM as i32),
         __NR_seccomp => Err(EINVAL as i32),
-        _ => users(number, a).unwrap_or(Err(ENOSYS as i32)),
+        _ => {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(done) = old(number, a, frame) {
+                return done;
+            }
+            users(number, a).unwrap_or(Err(ENOSYS as i32))
+        }
     }
 }
 
-/// Does something with other signals held, if the program gave them.
-fn holding(set: u64, what: impl FnOnce() -> Result) -> Result {
+/// The signals that a program wants to hold while it waits, if it gave them.
+fn held_by(set: u64) -> Result<Option<u64>> {
     if set == 0 {
-        return what();
+        return Ok(None);
     }
-    let mut old = 0_u64;
-    // SAFETY: the program says that they are there, and there is room for the ones of before.
-    unsafe {
-        let new = read::<u64>(set)? & !OURS;
-        let how = [
-            SIG_SETMASK.into(),
-            &raw const new as u64,
-            &raw mut old as u64,
-            8,
-            0,
-        ];
-        own(__NR_rt_sigprocmask, how)?;
-    }
-    let done = what();
-    // SAFETY: it is there.
-    unsafe {
-        let how = [SIG_SETMASK.into(), &raw const old as u64, 0, 8, 0];
-        own(__NR_rt_sigprocmask, how)?;
-    }
-    done
+    // SAFETY: the program says that they are there.
+    unsafe { read(set).map(Some) }
+}
+
+/// The old calls without paths, that Android does not let programs use: it only has the newer ones,
+/// that do the same.
+#[cfg(target_arch = "x86_64")]
+fn old(number: u32, a: [u64; 6], frame: &Frame) -> Option<Result> {
+    // SAFETY: what is of the program is where it says, and the rest is here.
+    let own = |number, a| unsafe { own(number, a) };
+    // SAFETY: the same.
+    let get = |at| unsafe { read::<[i64; 2]>(at) };
+    Some(match number {
+        __NR_pipe => own(__NR_pipe2, [a[0], 0, 0, 0, 0]),
+        __NR_dup2 if a[0] == a[1] => {
+            own(__NR_fcntl, [a[0], F_GETFD.into(), 0, 0, 0]).map(|_| a[0] as usize)
+        }
+        __NR_dup2 => own(__NR_dup3, [a[0], a[1], 0, 0, 0]),
+        // The one that waits for its child in the same memory cannot come back twice from here. With
+        // its own copy of the memory, nobody sees the difference.
+        __NR_fork | __NR_vfork => own(__NR_clone, [SIGCHLD.into(), 0, 0, 0, 0]),
+        __NR_poll => {
+            let time = a[2] as i32;
+            let limit = [i64::from(time / 1000), i64::from(time % 1000) * 1_000_000];
+            let limit = if time < 0 { 0 } else { &raw const limit as u64 };
+            frame.wait(__NR_ppoll, [a[0], a[1], limit, 0, 0, MARK], None)
+        }
+        __NR_select => (|| {
+            let mut limit = [0_i64; 2];
+            if a[4] != 0 {
+                let [seconds, millionths] = get(a[4])?;
+                if seconds < 0 || millionths < 0 {
+                    return Err(EINVAL as i32);
+                }
+                limit = [
+                    seconds + millionths / 1_000_000,
+                    millionths % 1_000_000 * 1000,
+                ];
+            }
+            let at = if a[4] == 0 { 0 } else { &raw mut limit as u64 };
+            let done = frame.wait(__NR_pselect6, [a[0], a[1], a[2], a[3], at, 0], None);
+            if a[4] != 0 {
+                // SAFETY: the program says that it is there.
+                unsafe { put(a[4], [limit[0], limit[1] / 1000])? };
+            }
+            done
+        })(),
+        __NR_epoll_create if a[0] as i32 <= 0 => Err(EINVAL as i32),
+        __NR_epoll_create => own(__NR_epoll_create1, [0; 5]),
+        __NR_epoll_wait => frame.wait(__NR_epoll_pwait, [a[0], a[1], a[2], a[3], 0, 8], None),
+        __NR_eventfd => own(__NR_eventfd2, [a[0], 0, 0, 0, 0]),
+        __NR_signalfd => own(__NR_signalfd4, [a[0], a[1], a[2], 0, 0]),
+        __NR_inotify_init => own(__NR_inotify_init1, [0; 5]),
+        __NR_accept => frame.wait(__NR_accept4, [a[0], a[1], a[2], 0, 0, MARK], None),
+        __NR_pause => frame.wait(__NR_ppoll, [0, 0, 0, 0, 0, MARK], None),
+        __NR_getpgrp => own(__NR_getpgid, [0; 5]),
+        __NR_getrlimit => own(__NR_prlimit64, [0, a[0], 0, a[1], 0]),
+        __NR_setrlimit => own(__NR_prlimit64, [0, a[0], a[1], 0, 0]),
+        __NR_time => (|| {
+            let mut now = [0_i64; 2];
+            own(__NR_clock_gettime, [0, &raw mut now as u64, 0, 0, 0])?;
+            if a[0] != 0 {
+                // SAFETY: the same.
+                unsafe { put(a[0], now[0])? };
+            }
+            Ok(now[0] as usize)
+        })(),
+        __NR_alarm => {
+            let new = [0, 0, a[0] as i64, 0];
+            let mut last = [0_i64; 4];
+            own(
+                __NR_setitimer,
+                [0, &raw const new as u64, &raw mut last as u64, 0, 0],
+            )
+            .map(|_| last[2] as usize + usize::from(last[3] > 0))
+        }
+        _ => return None,
+    })
 }
 
 /// The calls that newer processors do not have, as the ones that they do.
@@ -646,7 +769,7 @@ fn renew(number: u32, a: [u64; 6]) -> (u32, [u64; 6]) {
     }
 }
 
-fn open(a: [u64; 6]) -> Result {
+fn open(a: [u64; 6], frame: &Frame) -> Result {
     let how = a[2] as u32;
     let makes = how & O_CREAT != 0;
     let is_alone = makes && how & O_EXCL != 0;
@@ -661,8 +784,13 @@ fn open(a: [u64; 6]) -> Result {
         },
     )?;
     let real = |found: &Found, how: u32| {
+        let all = [AT, found.real.at(), how.into(), a[3], 0, MARK];
+        if matches!(found.mode & S_IFMT, S_IFIFO | S_IFCHR) {
+            // Until there is somebody in the other end.
+            return frame.wait(__NR_openat, all, None);
+        }
         // SAFETY: the path ends in a zero.
-        unsafe { own(__NR_openat, [AT, found.real.at(), how.into(), a[3], 0]) }
+        unsafe { crate::raw::result(crate::raw::ask(__NR_openat, all)) }
     };
     let writes = how & O_ACCMODE != O_RDONLY || how & O_TRUNC != 0;
     match found.from {
@@ -1006,14 +1134,18 @@ unsafe fn tell_port(address: u64, size: u64) -> Result {
 }
 
 /// `bind` and `connect`: the sockets that are files have paths.
-fn socket(number: u32, a: [u64; 6]) -> Result {
+fn socket(number: u32, a: [u64; 6], frame: &Frame) -> Result {
     const UNIX: u16 = 1;
     let size = a[2] as usize;
     // SAFETY: the program says that it is there.
     let family = unsafe { family(a[1], a[2])? };
     if matches!(family, INTERNET | NEWER) {
         // SAFETY: the address is there.
-        let call = |at, size| unsafe { own(number, [a[0], at, size, 0, 0]) };
+        let call = |at, size| match number {
+            __NR_connect => frame.wait(number, [a[0], at, size, 0, 0, MARK], None),
+            // SAFETY: the same.
+            _ => unsafe { own(number, [a[0], at, size, 0, 0]) },
+        };
         return reach(a[1], a[2], family, a[0], number == __NR_bind, call);
     }
     // Without a path, or with one that is only a name.
@@ -1047,6 +1179,14 @@ fn socket(number: u32, a: [u64; 6]) -> Result {
     address[2..2 + short.text().len()].copy_from_slice(short.text());
     let size = short.text().len() as u64 + 3;
     // SAFETY: it is there.
+    if number == __NR_connect {
+        return frame.wait(
+            number,
+            [a[0], address.as_ptr() as u64, size, 0, 0, MARK],
+            None,
+        );
+    }
+    // SAFETY: the same.
     unsafe { own(number, [a[0], address.as_ptr() as u64, size, 0, 0]) }
 }
 

@@ -219,9 +219,13 @@ impl Root {
         let is_folder = fs::metadata(path(from))?.is_dir();
         let over = self.place(to, !is_folder)?;
         let tree = sys::copy_tree(from, c"", true)?;
-        let mut flags = if is_device { 0 } else { libc::MOUNT_ATTR_NODEV };
+        let mut flags = if is_device {
+            0
+        } else {
+            crate::bionic::MOUNT_ATTR_NODEV
+        };
         if read_only {
-            flags |= libc::MOUNT_ATTR_RDONLY;
+            flags |= crate::bionic::MOUNT_ATTR_RDONLY;
         }
         if flags != 0 {
             sys::restrict(&tree, flags, true)?;
@@ -330,7 +334,7 @@ pub fn hide() -> io::Result<()> {
     for name in ONLY_READ {
         let Some(over) = open(name) else { continue };
         let tree = sys::copy_tree(&over, c"", true)?;
-        sys::restrict(&tree, libc::MOUNT_ATTR_RDONLY, true)?;
+        sys::restrict(&tree, crate::bionic::MOUNT_ATTR_RDONLY, true)?;
         sys::put_tree(&tree, &over)?;
     }
     Ok(())
@@ -339,7 +343,7 @@ pub fn hide() -> io::Result<()> {
 /// Lets nobody change the files of the image. What is mounted over them stays as it is.
 pub fn close_root() -> io::Result<()> {
     let root = sys::open_at(libc::AT_FDCWD, c"/", libc::O_PATH, 0)?;
-    sys::restrict(&root, libc::MOUNT_ATTR_RDONLY, false)
+    sys::restrict(&root, crate::bionic::MOUNT_ATTR_RDONLY, false)
 }
 
 /// Shows the container its own control group as if there were no others above.
@@ -412,7 +416,7 @@ fn copy_folder(from: &OwnedFd, to: &OwnedFd) -> io::Result<()> {
             }
             libc::S_IFIFO => {
                 // SAFETY: the text ends in NUL.
-                sys::check(unsafe { libc::mkfifoat(at, name.as_ptr(), 0o600) })?;
+                sys::check(unsafe { crate::bionic::mkfifoat(at, name.as_ptr(), 0o600) })?;
             }
             _ => continue,
         }

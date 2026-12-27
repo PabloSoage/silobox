@@ -2,7 +2,7 @@
 //!
 //! Something has to call silobox then, as nothing of it is always running.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
 #[cfg(target_os = "macos")]
 mod mac;
@@ -16,7 +16,7 @@ use crate::home::Home;
 use crate::manage::print_line;
 use crate::record::{Record, Restart};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use linux::{is_on, turn_off, turn_on};
 #[cfg(target_os = "macos")]
 pub use mac::{is_on, turn_off, turn_on};

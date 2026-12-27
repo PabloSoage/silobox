@@ -62,7 +62,8 @@ pub unsafe fn own(number: u32, a: [u64; 5]) -> Result {
     result(unsafe { ask(number, [a[0], a[1], a[2], a[3], a[4], MARK]) })
 }
 
-/// Goes on with a function in another stack, and comes back. `top` is the end of it.
+/// Goes on with a function in another stack, and comes back. `top` is the end of it. The function also
+/// gets how far the first one is used.
 ///
 /// # Safety
 ///
@@ -71,7 +72,7 @@ pub unsafe fn own(number: u32, a: [u64; 5]) -> Result {
 #[unsafe(naked)]
 pub unsafe extern "C" fn over(
     top: u64,
-    what: extern "C" fn(*mut u8, *mut u8),
+    what: extern "C" fn(*mut u8, *mut u8, u64),
     a: *mut u8,
     b: *mut u8,
 ) {
@@ -82,6 +83,7 @@ pub unsafe extern "C" fn over(
         "mov rax, rsi",
         "mov rdi, rdx",
         "mov rsi, rcx",
+        "mov rdx, rbp",
         "call rax",
         "mov rsp, rbp",
         "pop rbp",
@@ -98,7 +100,7 @@ pub unsafe extern "C" fn over(
 #[unsafe(naked)]
 pub unsafe extern "C" fn over(
     top: u64,
-    what: extern "C" fn(*mut u8, *mut u8),
+    what: extern "C" fn(*mut u8, *mut u8, u64),
     a: *mut u8,
     b: *mut u8,
 ) {
@@ -109,6 +111,7 @@ pub unsafe extern "C" fn over(
         "mov x9, x1",
         "mov x0, x2",
         "mov x1, x3",
+        "mov x2, x29",
         "blr x9",
         "mov sp, x29",
         "ldp x29, x30, [sp], #16",

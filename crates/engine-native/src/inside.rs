@@ -204,11 +204,15 @@ fn open_terminal(size: (u16, u16), is_first: bool) -> io::Result<(OwnedFd, Owned
     let unlock: c_int = 0;
     // SAFETY: each call takes what is given, which lives until it ends.
     let slave = unsafe {
-        sys::check(libc::ioctl(master.as_raw_fd(), libc::TIOCSPTLCK, &unlock))?;
+        sys::check(libc::ioctl(
+            master.as_raw_fd(),
+            crate::bionic::TIOCSPTLCK,
+            &unlock,
+        ))?;
         sys::check(libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size))?;
         sys::check(libc::ioctl(
             master.as_raw_fd(),
-            libc::TIOCGPTPEER,
+            crate::bionic::TIOCGPTPEER,
             how | libc::O_CLOEXEC,
         ))?
     };
@@ -368,7 +372,7 @@ fn execute(arguments: &[String], environment: &[String]) -> Result<(), Failure> 
             libc::SYS_close_range,
             LINE,
             u32::MAX,
-            libc::CLOSE_RANGE_CLOEXEC,
+            crate::bionic::CLOSE_RANGE_CLOEXEC,
         )
     };
     let mut error = io::Error::from_raw_os_error(libc::ENOENT);

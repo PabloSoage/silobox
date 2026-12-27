@@ -50,7 +50,7 @@ pub struct Run {
 pub fn run(file: &Path) -> Result<ExitCode, Failure> {
     let run: Run = serde_json::from_slice(&fs::read(file)?)?;
     catch_interrupts()?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let saved = run.save.clone();
     let folders = run.folders.into_iter();
     let folders = folders.map(|(path, target, read_only)| Folder {
@@ -85,7 +85,7 @@ pub fn run(file: &Path) -> Result<ExitCode, Failure> {
             silobox_engine_linux::stop(9);
         });
     })?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if code == 0 {
         silobox_engine_linux::close(&saved)?;
     }

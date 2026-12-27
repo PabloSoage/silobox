@@ -92,16 +92,18 @@ impl View {
     pub fn new(start: &Start) -> io::Result<Self> {
         let program = &start.program;
         let lower = start.layers.first().ok_or(io::ErrorKind::NotFound)?;
+        // As the kernel says them, which is how the paths of what is open come back.
+        let changes = start.changes.canonicalize()?;
         let mut out = Self {
-            lower: lower.clone(),
-            upper: start.changes.join(FILES),
+            lower: lower.canonicalize()?,
+            upper: changes.join(FILES),
             name: start.name.clone(),
             places: Vec::new(),
             network: network(program),
             guest: start.guest.clone().ok_or(io::ErrorKind::NotFound)?,
             made: Vec::new(),
         };
-        let own = start.changes.join("own");
+        let own = changes.join("own");
         for (how, inside, outside) in [
             ('s', "proc", "/proc"),
             ('k', "sys", "/sys"),
@@ -177,7 +179,12 @@ impl View {
         let mut place = vec![how as u8, b'/'];
         place.extend(&*encode(&parts.join("/")));
         place.push(b'=');
-        place.extend(outside.as_os_str().as_bytes());
+        // Those of the system have links that are different for each process.
+        let real = match how {
+            's' | 'k' => outside.to_owned(),
+            _ => outside.canonicalize()?,
+        };
+        place.extend(real.as_os_str().as_bytes());
         self.places.push(place);
         Ok(())
     }

@@ -217,7 +217,7 @@ impl Home {
                 let copy = folder.0.join("layer");
                 #[cfg(windows)]
                 fs::copy(&own, &copy)?;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 silobox_engine_linux::copy(&own, &copy, &[])?;
                 own = copy;
             }

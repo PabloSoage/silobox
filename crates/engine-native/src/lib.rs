@@ -11,10 +11,14 @@
 //! Who uses this crate [looks after](guard) one container. To start a program in it, another
 //! process that has only one thread [goes in](inside), as Linux wants.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "android"))]
 
+#[cfg(target_os = "android")]
+mod bionic;
 mod bus;
 mod files;
+#[cfg(not(target_os = "android"))]
+use libc as bionic;
 mod gpu;
 mod groups;
 mod guard;

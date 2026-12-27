@@ -738,7 +738,12 @@ impl Drop for File {
 
 /// Copies something that is not a folder, first with another name: nobody sees half of it.
 pub fn copy(from: &Path, to: &Path, kept: bool) -> Result<()> {
-    let found = look(from)?;
+    // One that is open is what the link of the kernel leads to.
+    let (found, through) = if is_open(from) {
+        (look_through(from)?, 0)
+    } else {
+        (look(from)?, O_NOFOLLOW)
+    };
     let mut part = Path::of(&to.text()[..to.above()])?;
     let mut digits = [0; 10];
     // SAFETY: takes nothing.
@@ -756,7 +761,7 @@ pub fn copy(from: &Path, to: &Path, kept: bool) -> Result<()> {
     } else if is(found.st_mode, REGULAR) {
         let new = File::open(&part, O_CREAT | O_EXCL | O_WRONLY, 0o600)?;
         if kept {
-            let old = File::open(from, O_RDONLY | O_NOFOLLOW, 0)?;
+            let old = File::open(from, O_RDONLY | through, 0)?;
             // SAFETY: takes numbers.
             while unsafe { own(__NR_sendfile, [new.0 as u64, old.0 as u64, 0, 1 << 30, 0])? != 0 } {
             }
@@ -765,7 +770,7 @@ pub fn copy(from: &Path, to: &Path, kept: bool) -> Result<()> {
         // SAFETY: the path ends in a zero.
         unsafe {
             let mode = found.st_mode.into();
-            own(__NR_mknodat, [AT, part.at(), mode, found.st_rdev as u64, 0])?;
+            own(__NR_mknodat, [AT, part.at(), mode, found.st_rdev, 0])?;
         }
     }
     finish(&part, from, &found)?;

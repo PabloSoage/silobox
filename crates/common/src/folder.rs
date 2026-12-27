@@ -15,9 +15,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, Gid, Mode, OFlags, ResolveFlags, Timespec, Timestamps, Uid,
-    XattrFlags, chmodat, chownat, fgetxattr, fsetxattr, linkat, makedev, mkdirat, mknodat, openat,
-    openat2, readlinkat, statat, symlinkat, unlinkat, utimensat,
+    AtFlags, CWD, Dir, FileType, Gid, Mode, OFlags, Timespec, Timestamps, Uid, XattrFlags, chmodat,
+    chownat, fgetxattr, fsetxattr, linkat, makedev, mkdirat, mknodat, openat, readlinkat, statat,
+    symlinkat, unlinkat, utimensat,
 };
 use rustix::io::Errno;
 
@@ -91,10 +91,65 @@ impl Pack {
         let path = self.paths.get(at as usize);
         let path = path.ok_or(io::ErrorKind::NotFound)?;
         let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let inside = ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS;
-        let file = openat2(&self.files, name(path), how, Mode::empty(), inside)?;
+        let file = open_in(&self.files, &name(path), how)?;
         Ok(BufReader::with_capacity(1 << 17, File::from(file)).take(size))
     }
+}
+
+/// Opens what a path is with `root` as `/`, whatever its links say.
+#[cfg(not(target_os = "android"))]
+fn open_in(root: &OwnedFd, path: &Path, how: OFlags) -> rustix::io::Result<OwnedFd> {
+    let inside = rustix::fs::ResolveFlags::IN_ROOT | rustix::fs::ResolveFlags::NO_MAGICLINKS;
+    rustix::fs::openat2(root, path, how, Mode::empty(), inside)
+}
+#[cfg(target_os = "android")]
+use open_by_hand as open_in;
+
+/// The same where the kernel does not do it: Android ends whoever asks for it. Nobody else can be
+/// changing the folder meanwhile.
+#[cfg(any(target_os = "android", test))]
+fn open_by_hand(root: &OwnedFd, path: &Path, how: OFlags) -> rustix::io::Result<OwnedFd> {
+    let mut left: Vec<Vec<u8>> = Vec::new();
+    let add = |left: &mut Vec<Vec<u8>>, path: &[u8]| {
+        let parts = path.rsplit(|b| *b == b'/');
+        left.extend(parts.filter(|p| !p.is_empty()).map(<[u8]>::to_vec));
+    };
+    add(&mut left, path.as_os_str().as_bytes());
+    let mut at = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = left.pop() {
+        match part.as_slice() {
+            b"." => continue,
+            b".." => {
+                at.pop();
+                continue;
+            }
+            part => at.push(OsStr::from_bytes(part)),
+        }
+        if left.is_empty() && how.contains(OFlags::NOFOLLOW) {
+            break;
+        }
+        match readlinkat(root, &at, Vec::new()) {
+            Ok(to) => {
+                links += 1;
+                if links > 40 {
+                    return Err(Errno::LOOP);
+                }
+                at.pop();
+                if to.to_bytes().starts_with(b"/") {
+                    at.clear();
+                }
+                add(&mut left, to.to_bytes());
+            }
+            // Something else.
+            Err(Errno::INVAL) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if at.as_os_str().is_empty() {
+        at.push(".");
+    }
+    openat(root, &at, how | OFlags::NOFOLLOW, Mode::empty())
 }
 
 fn folder(path: &Path) -> io::Result<OwnedFd> {
@@ -211,8 +266,11 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// Makes one at `path`, where there must be nothing.
+    /// Makes one at `path`, instead of what a time that did not end well left there.
     pub fn create(path: &Path) -> io::Result<Self> {
+        if path.exists() {
+            discard(path)?;
+        }
         fs::create_dir(path)?;
         fs::create_dir(path.join(FILES))?;
         let files = folder(&path.join(FILES))?;
@@ -229,8 +287,7 @@ impl Writer {
     fn reach(&mut self, path: &str) -> io::Result<&OwnedFd> {
         if self.last.as_ref().is_none_or(|l| l.0 != path) {
             let how = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-            let inside = ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS;
-            let open = |path: &Path| openat2(&self.files, path, how, Mode::empty(), inside);
+            let open = |path: &Path| open_in(&self.files, path, how);
             let mut at = open(&name(path));
             if matches!(at, Err(Errno::NOENT)) {
                 let mut so_far = PathBuf::new();
@@ -272,9 +329,24 @@ impl Writer {
             let from = self.reach(&of_folder)?.try_clone()?;
             let to = self.reach(folder)?;
             clear(to, &file, false)?;
-            match linkat(&from, of_name, to, &file, AtFlags::empty()) {
+            match linkat(&from, &of_name, to, &file, AtFlags::empty()) {
                 // It is of another layer, or nowhere: nothing to be done.
                 Ok(()) | Err(Errno::NOENT) => {}
+                // Android does not let anybody: another one with the same.
+                Err(Errno::ACCESS | Errno::PERM) => {
+                    let is_link = readlinkat(&from, &of_name, Vec::new());
+                    if let Ok(target) = is_link {
+                        symlinkat(&target, to, &file)?;
+                    } else {
+                        let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+                        let mut old = File::from(openat(&from, &of_name, how, Mode::empty())?);
+                        let how = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+                        let private = Mode::from_raw_mode(0o600);
+                        let mut new = File::from(openat(to, &file, how, private)?);
+                        io::copy(&mut old, &mut new)?;
+                        look_like(&old, &new)?;
+                    }
+                }
                 Err(e) => return Err(e.into()),
             }
             self.items.push(item.clone());
@@ -483,6 +555,17 @@ pub fn flatten(layers: &[PathBuf], to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Gives a copy all that is known of the file that it comes from.
+fn look_like(old: &File, new: &File) -> io::Result<()> {
+    let found = old.metadata()?;
+    let mut tag = [0_u8; 16];
+    if fgetxattr(old, TAG, &mut tag[..]) == Ok(16) {
+        fsetxattr(new, TAG, &tag, XattrFlags::empty())?;
+    }
+    new.set_permissions(found.permissions())?;
+    new.set_modified(found.modified()?)
+}
+
 /// Puts what there is in a folder over what there is in another one.
 pub fn lay(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, symlink};
@@ -522,12 +605,7 @@ pub fn lay(from: &Path, to: &Path) -> io::Result<()> {
             }
         } else if found.is_file() && fs::hard_link(&old, &new).is_err() {
             fs::copy(&old, &new)?;
-            let (file, copy) = (File::open(&old)?, File::open(&new)?);
-            let mut tag = [0_u8; 16];
-            if fgetxattr(&file, TAG, &mut tag[..]) == Ok(16) {
-                fsetxattr(&copy, TAG, &tag, XattrFlags::empty())?;
-            }
-            copy.set_modified(found.modified()?)?;
+            look_like(&File::open(&old)?, &File::options().write(true).open(&new)?)?;
         } else if !found.is_file() && !is_device {
             // A queue: nothing else can be in a layer.
             mknodat(CWD, &new, FileType::Fifo, Mode::from_raw_mode(0o600), 0)?;
@@ -598,4 +676,47 @@ pub fn discard(path: &Path) -> io::Result<()> {
         return fs::remove_dir_all(path);
     }
     fs::remove_file(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_does_not_leave_its_folder() {
+        use std::os::unix::fs::symlink;
+        let top = std::env::temp_dir().join(format!("silobox-inside-{}", std::process::id()));
+        fs::create_dir_all(top.join("a/b")).unwrap();
+        fs::write(top.join("a/f"), "right").unwrap();
+        for (name, to) in [
+            ("a/up", "../../../a/f"),
+            ("a/top", "/a"),
+            ("a/b/out", "/../../etc"),
+            ("round", "round"),
+        ] {
+            symlink(to, top.join(name)).unwrap();
+        }
+        let root = folder(&top).unwrap();
+        for open in [open_in, open_by_hand] {
+            let read = |path: &str| {
+                let file = open(&root, Path::new(path), OFlags::RDONLY)?;
+                Ok(io::read_to_string(File::from(file)).unwrap())
+            };
+            for path in [
+                "a/f",
+                "a/b/../f",
+                "a/up",
+                "a/top/f",
+                "../../a/f",
+                "a/top/top/up",
+            ] {
+                assert_eq!(read(path).as_deref(), Ok("right"), "{path}");
+            }
+            assert_eq!(read("a/b/out/passwd"), Err(Errno::NOENT));
+            assert_eq!(read("round"), Err(Errno::LOOP));
+            assert!(open(&root, Path::new("."), OFlags::RDONLY).is_ok());
+            assert!(open(&root, Path::new("a/up"), OFlags::RDONLY | OFlags::NOFOLLOW).is_err());
+        }
+        fs::remove_dir_all(top).unwrap();
+    }
 }
