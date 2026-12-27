@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::Answer;
 use crate::errno::Errno;
-use crate::facts::FILTERS;
 use crate::frame::PC;
 use crate::kernel::{End, Process};
 use crate::memory::Memory;
@@ -20,6 +19,9 @@ use crate::thread::Block;
 /// Whether some thread of this process of Windows may have filters. Almost none has, and then
 /// calls cost nothing more.
 static ANY: AtomicBool = AtomicBool::new(false);
+
+/// How the i386 is called here.
+pub const NARROW: u32 = 0x4000_0003;
 
 const KILLED: u32 = 9;
 const BAD_CALL: u32 = 31;
@@ -72,7 +74,11 @@ impl Rules {
     /// What to do with a call: of what its filters say, the worst.
     fn judge(&self, call: &[u32; 16]) -> u32 {
         if self.strict {
-            let is_good = matches!(call[0], 0 | 1 | 15 | 60);
+            // read, write, exit, and to go back from a handler
+            let is_good = match call[1] == NARROW {
+                true => matches!(call[0], 1 | 3 | 4 | 119 | 173),
+                false => matches!(call[0], 0 | 1 | 15 | 60),
+            };
             return if is_good { ALLOW } else { KILL_PROCESS };
         }
         // The last one goes first, and wins if others say the same.
@@ -212,7 +218,8 @@ pub fn look(block: &mut Block, a: [u64; 6]) -> Verdict {
 fn judge(block: &mut Block, a: [u64; 6]) -> Verdict {
     let place = block.registers.place();
     let mut call = [0; 16];
-    (call[0], call[1]) = (block.registers.number() as u32, FILTERS);
+    let arch = crate::frame::arch(block);
+    (call[0], call[1]) = (block.registers.number() as u32, arch);
     for (i, value) in [place].into_iter().chain(a).enumerate() {
         call[2 + 2 * i] = value as u32;
         call[3 + 2 * i] = (value >> 32) as u32;
@@ -236,7 +243,7 @@ fn judge(block: &mut Block, a: [u64; 6]) -> Verdict {
                 error: data.cast_signed(),
                 code: 1,
                 address: place,
-                value: block.registers.number() & 0xffff_ffff | u64::from(FILTERS) << 32,
+                value: block.registers.number() & 0xffff_ffff | u64::from(arch) << 32,
             };
             let mut state = block.state();
             debug_assert_eq!(state.words[PC], place);

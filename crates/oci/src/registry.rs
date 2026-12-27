@@ -27,7 +27,7 @@ const RETRIES: u32 = 4;
 pub struct Platform {
     /// `windows` or `linux`.
     pub os: String,
-    /// `amd64` or `arm64`.
+    /// `amd64`, `arm64` or `386`.
     pub architecture: String,
     /// Highest Windows build that can run here; newer variants are skipped.
     pub max_build: Option<u32>,

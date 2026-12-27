@@ -4,7 +4,7 @@
 //! it is calculating, because the supervisor makes it stop.
 
 use crate::errno::Errno;
-use crate::frame::{SP, State};
+use crate::frame::{self, SP, State};
 use crate::memory::Memory;
 
 /// The one that a parent gets when a child ends.
@@ -42,6 +42,7 @@ const STOPS: u64 = 0b1111 << (STOP - 1);
 const IGNORE: u64 = 1;
 const NO_STOPS: u64 = 1;
 const NO_WAIT: u64 = 2;
+const TELLS: u64 = 4;
 const ON_STACK: u64 = 0x0800_0000;
 const RESTART: u64 = 0x1000_0000;
 const NO_DEFER: u64 = 0x4000_0000;
@@ -62,6 +63,9 @@ pub struct Entry {
     pub is_other_stack: bool,
     /// The signals that were blocked.
     pub blocked: u64,
+    /// Whether the program is of 32 bits, and then, whether it wants to know what the signal tells.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    pub narrow: Option<bool>,
 }
 
 /// What a signal tells about its cause.
@@ -111,6 +115,8 @@ pub struct Signals {
     pending: u64,
     /// Why the last ones have come, if it was told.
     causes: Vec<Info>,
+    /// Whether the program is of 32 bits.
+    pub is_narrow: bool,
 }
 
 /// What a thread does with signals.
@@ -151,6 +157,7 @@ impl Default for Signals {
             actions: [Action::default(); 65],
             pending: 0,
             causes: Vec::new(),
+            is_narrow: false,
         }
     }
 }
@@ -523,10 +530,14 @@ impl Signals {
         let how = Entry {
             handler: action.handler,
             restorer: action.restorer,
-            again: call.filter(|&c| action.flags & RESTART != 0 && !only_waits(c)),
+            again: call.filter(|&c| {
+                let known = if self.is_narrow { frame::known(c) } else { c };
+                action.flags & RESTART != 0 && !only_waits(known)
+            }),
             stack: [mask.stack.0, u64::from(is_on_stack), mask.stack.1],
             is_other_stack,
             blocked: mask.before.unwrap_or(mask.blocked),
+            narrow: self.is_narrow.then_some(action.flags & TELLS != 0),
         };
         state.enter(memory, top, info, &how)?;
         mask.before = None;
@@ -556,9 +567,15 @@ fn only_waits(call: u64) -> bool {
 }
 
 /// `rt_sigreturn`: what a thread had when the signal came. `stack` is where the handler left the
-/// stack. Tells too whether the call that was interrupted has to be made again.
-pub fn leave(mask: &mut Mask, memory: &Memory, stack: u64) -> Result<(State, bool), Errno> {
-    let (state, again, blocked) = State::leave(memory, stack)?;
+/// stack, and `number` the one of the call. Tells too whether the call that was interrupted has to be
+/// made again.
+pub fn leave(
+    mask: &mut Mask,
+    memory: &Memory,
+    stack: u64,
+    number: u64,
+) -> Result<(State, bool), Errno> {
+    let (state, again, blocked) = State::leave(memory, stack, number)?;
     mask.blocked = blocked & !ALWAYS;
     Ok((state, again))
 }

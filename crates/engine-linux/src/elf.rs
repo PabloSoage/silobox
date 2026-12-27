@@ -24,6 +24,8 @@ pub struct Start {
     pub entry: u64,
     /// Its stack.
     pub stack: u64,
+    /// Whether it is of 32 bits.
+    pub is_narrow: bool,
 }
 
 /// A piece of the file that goes to memory.
@@ -35,6 +37,8 @@ struct Part {
 }
 
 struct Elf {
+    /// Whether it is of 32 bits.
+    is_narrow: bool,
     movable: bool,
     entry: u64,
     parts: Vec<Part>,
@@ -52,12 +56,62 @@ fn number(bytes: &[u8], at: usize, size: usize) -> Result<u64, Errno> {
         .fold(0, |all, &byte| all << 8 | u64::from(byte)))
 }
 
+/// Where things are in a file of 64 bits, or in one of 32.
+struct Layout {
+    is_narrow: bool,
+    /// Size of an address.
+    word: usize,
+    /// In the header: where the parts and the sections are, their sizes and counts.
+    parts: usize,
+    sections: usize,
+    counts: usize,
+    /// Sizes of what tells about each one.
+    part: usize,
+    section: usize,
+}
+
+const WIDE: Layout = Layout {
+    is_narrow: false,
+    word: 8,
+    parts: 32,
+    sections: 40,
+    counts: 54,
+    part: PART_HEADER,
+    section: 64,
+};
+
+const NARROW: Layout = Layout {
+    is_narrow: true,
+    word: 4,
+    parts: 28,
+    sections: 32,
+    counts: 42,
+    part: 32,
+    section: 40,
+};
+
+/// The layout of a file, by its first bytes: the size, and the least significant byte first.
+fn layout(file: &[u8]) -> Option<&'static Layout> {
+    match file.get(..6)? {
+        b"\x7fELF\x02\x01" => Some(&WIDE),
+        b"\x7fELF\x01\x01" if facts::NARROW_PROGRAMS.is_some() => Some(&NARROW),
+        _ => None,
+    }
+}
+
+/// Whether a file is of a program of 32 bits that can run here.
+pub fn is_narrow(file: &[u8]) -> bool {
+    layout(file).is_some_and(|l| l.is_narrow)
+}
+
 fn read(file: &[u8]) -> Result<Elf, Errno> {
-    // 64 bits, least significant byte first, for this processor.
-    if file.len() < FILE_HEADER
-        || file[..6] != *b"\x7fELF\x02\x01"
-        || number(file, 18, 2)? != facts::PROGRAMS
-    {
+    let layout = layout(file).ok_or(Errno::NOEXEC)?;
+    let word = layout.word;
+    let wanted = match layout.is_narrow {
+        true => facts::NARROW_PROGRAMS,
+        false => Some(facts::PROGRAMS),
+    };
+    if file.len() < FILE_HEADER || Some(number(file, 18, 2)?) != wanted {
         return Err(Errno::NOEXEC);
     }
     let movable = match number(file, 16, 2)? {
@@ -65,23 +119,27 @@ fn read(file: &[u8]) -> Result<Elf, Errno> {
         3 => true,
         _ => return Err(Errno::NOEXEC),
     };
-    let table = number(file, 32, 8)? as usize;
-    let count = number(file, 56, 2)?;
-    if number(file, 54, 2)? != PART_HEADER as u64 || table > file.len() {
+    let table = number(file, layout.parts, word)? as usize;
+    let count = number(file, layout.counts + 2, 2)?;
+    if number(file, layout.counts, 2)? != layout.part as u64 || table > file.len() {
         return Err(Errno::NOEXEC);
     }
     let mut elf = Elf {
+        is_narrow: layout.is_narrow,
         movable,
-        entry: number(file, 24, 8)?,
+        entry: number(file, 24, word)?,
         parts: Vec::new(),
         headers: (0, count),
         interpreter: None,
     };
     for i in 0..count as usize {
-        let at = table + i * PART_HEADER;
-        let field = |offset| number(file, at + offset, 8);
-        let (offset, address) = (field(8)?, field(16)?);
-        let (in_file, size) = (field(32)?, field(40)?);
+        let at = table + i * layout.part;
+        // Where it is in the file, where it goes, twice, and its sizes. In one of them the rights are
+        // before, and in the other after.
+        let field = |index| number(file, at + word + index * word, word);
+        let (offset, address) = (field(0)?, field(1)?);
+        let (in_file, size) = (field(3)?, field(4)?);
+        let rights = if layout.is_narrow { 24 } else { 4 };
         let end = offset.checked_add(in_file).ok_or(Errno::NOEXEC)?;
         let contents = offset as usize..end as usize;
         if end > file.len() as u64 {
@@ -89,8 +147,9 @@ fn read(file: &[u8]) -> Result<Elf, Errno> {
         }
         match number(file, at, 4)? {
             1 if size > 0 => {
-                let flags = number(file, at + 4, 4)? as u32;
-                if in_file > size || address.checked_add(size).is_none_or(|end| end >> 47 != 0) {
+                let flags = number(file, at + rights, 4)? as u32;
+                let bits = if layout.is_narrow { 32 } else { 47 };
+                if in_file > size || address.checked_add(size).is_none_or(|end| end >> bits != 0) {
                     return Err(Errno::NOEXEC);
                 }
                 if contents.contains(&table) {
@@ -122,37 +181,37 @@ pub const HEADER: u64 = 64;
 
 /// Where the table of its sections is in a file.
 pub fn sections(file: &[u8]) -> Option<Range<u64>> {
-    if file.get(..6)? != b"\x7fELF\x02\x01" {
-        return None;
-    }
+    let layout = layout(file)?;
     let get = |at, size| number(file, at, size).ok();
-    let (table, size, count) = (get(40, 8)?, get(58, 2)?, get(60, 2)?);
+    let table = get(layout.sections, layout.word)?;
+    let (size, count) = (get(layout.counts + 4, 2)?, get(layout.counts + 6, 2)?);
     Some(table..table.checked_add(size * count)?)
 }
 
 /// Where there is code in a file, by what its sections say. Nothing if it does not say.
 pub fn code(file: &[u8]) -> Option<Vec<Range<u64>>> {
-    const SECTION: usize = 64;
     const RUNS: u64 = 4;
     // The libraries of .NET have the format of Windows, and all of the file is in memory as code,
     // with many tables. What there is for the processor never calls the system.
     if file.starts_with(b"MZ") {
         return Some(Vec::new());
     }
-    if file.get(..6)? != b"\x7fELF\x02\x01" {
-        return None;
-    }
+    let layout = layout(file)?;
+    let word = layout.word;
     let get = |at, size| number(file, at, size).ok();
-    let (table, size, count) = (get(40, 8)? as usize, get(58, 2)?, get(60, 2)?);
-    if table == 0 || size != SECTION as u64 {
+    let table = get(layout.sections, word)? as usize;
+    let (size, count) = (get(layout.counts + 4, 2)?, get(layout.counts + 6, 2)?);
+    if table == 0 || size != layout.section as u64 {
         return None;
     }
     let mut parts = Vec::new();
     for i in 0..count as usize {
-        let at = table.checked_add(i * SECTION)?;
-        if get(at + 4, 4)? == 1 && get(at + 8, 8)? & RUNS != 0 {
-            let start = get(at + 24, 8)?;
-            parts.push(start..start.checked_add(get(at + 32, 8)?)?);
+        let at = table.checked_add(i * layout.section)?;
+        // The name and the kind have the same size in both.
+        let field = |index: usize| get(at + 8 + index * word, word);
+        if get(at + 4, 4)? == 1 && field(0)? & RUNS != 0 {
+            let start = field(2)?;
+            parts.push(start..start.checked_add(field(3)?)?);
         }
     }
     parts.sort_by_key(|p| p.start);
@@ -165,21 +224,18 @@ type Section = (usize, u64, u64, u64);
 /// The sections, those that run apart, and where the names are.
 fn all_sections(file: &[u8]) -> Option<(Vec<Section>, Vec<Section>, Range<u64>)> {
     let table = sections(file)?;
+    let layout = layout(file)?;
     let get = |at: u64, size| number(file, at as usize, size).ok();
     let (mut all, mut run) = (Vec::new(), Vec::new());
-    for at in table.clone().step_by(64) {
-        let section = (
-            get(at, 4)? as usize,
-            get(at + 16, 8)?,
-            get(at + 24, 8)?,
-            get(at + 32, 8)?,
-        );
-        if get(at + 4, 4)? == 1 && get(at + 8, 8)? & 4 != 0 {
+    for at in table.clone().step_by(layout.section) {
+        let field = |index: u64| get(at + 8 + index * layout.word as u64, layout.word);
+        let section = (get(at, 4)? as usize, field(1)?, field(2)?, field(3)?);
+        if get(at + 4, 4)? == 1 && field(0)? & 4 != 0 {
             run.push(section);
         }
         all.push(section);
     }
-    let names = all.get(get(62, 2)? as usize)?;
+    let names = all.get(get(layout.counts as u64 + 8, 2)? as usize)?;
     Some((all.clone(), run, names.2..names.2.checked_add(names.3)?))
 }
 
@@ -202,20 +258,28 @@ pub fn frames(file: &[u8]) -> Option<(u64, Range<u64>)> {
 /// The same as [`functions`], by their names. The machine for Java of Android makes files with these
 /// alone, and with tables between them.
 fn named_functions(file: &[u8]) -> Option<Vec<Range<u64>>> {
-    const SYMBOL: usize = 24;
+    let layout = layout(file)?;
+    // The size of what tells about each name, and where in it the kind and the address are.
+    let (symbol, kind, place) = if layout.is_narrow {
+        (16, 12, 4)
+    } else {
+        (24, 4, 8)
+    };
+    let word = layout.word;
     let (_, run, _) = all_sections(file)?;
     let get = |at: u64, size| number(file, at as usize, size).ok();
-    let mut table = sections(file)?.step_by(64);
+    let mut table = sections(file)?.step_by(layout.section);
     let table = table.find(|&at| get(at + 4, 4) == Some(2))?;
-    let (start, size) = (get(table + 24, 8)?, get(table + 32, 8)?);
+    let field = |index: u64| get(table + 8 + index * word as u64, word);
+    let (start, size) = (field(2)?, field(3)?);
     let names = file.get(start as usize..start.checked_add(size)? as usize)?;
     let mut found = Vec::new();
-    for name in names.as_chunks::<SYMBOL>().0 {
-        let first = number(name, 8, 8).ok()?;
-        let end = first.saturating_add(number(name, 16, 8).ok()?);
+    for name in names.chunks_exact(symbol) {
+        let first = number(name, place, word).ok()?;
+        let end = first.saturating_add(number(name, place + word, word).ok()?);
         let section = run.iter().find(|s| (s.1..s.1 + s.3).contains(&first));
         if let Some(&(_, address, place, size)) = section
-            && name[4] & 0xf == 2
+            && name[kind] & 0xf == 2
             && end > first
         {
             found.push(first - address + place..end.min(address + size) - address + place);
@@ -240,6 +304,7 @@ pub fn functions(file: &[u8]) -> Vec<Range<u64>> {
     let Some(all) = file.get(place.start as usize..place.end as usize) else {
         return found;
     };
+    let is_narrow = is_narrow(file);
     let get = |at: usize, size| number(all, at, size).ok();
     // The last one of the shared parts, as many functions in a row have the same.
     let mut known = (usize::MAX, None);
@@ -258,13 +323,17 @@ pub fn functions(file: &[u8]) -> Vec<Range<u64>> {
             continue;
         };
         if known.0 != shared {
-            known = (shared, way(all, shared));
+            known = (shared, way(all, shared, is_narrow));
         }
         let Some((kind, is_signal)) = known.1 else {
             continue;
         };
         let field = start + 4;
-        let wide = if kind & 7 == 0 || kind & 7 == 4 { 8 } else { 4 };
+        let wide = match kind & 7 {
+            0 if is_narrow => 4,
+            0 | 4 => 8,
+            _ => 4,
+        };
         let (Some(first), Some(length)) = (get(field, wide), get(field + wide, wide)) else {
             break;
         };
@@ -275,6 +344,9 @@ pub fn functions(file: &[u8]) -> Vec<Range<u64>> {
         };
         let mut first = match kind & 0x70 {
             0 => first,
+            0x10 if is_narrow => {
+                u64::from((first as u32).wrapping_add((address + field as u64) as u32))
+            }
             0x10 => first.wrapping_add(address + field as u64),
             _ => continue,
         };
@@ -295,7 +367,7 @@ pub fn functions(file: &[u8]) -> Vec<Range<u64>> {
 
 /// How the addresses of functions are written, by the part of the frames at `at`, and whether
 /// they are of handlers of signals.
-fn way(all: &[u8], at: usize) -> Option<(u8, bool)> {
+fn way(all: &[u8], at: usize, is_narrow: bool) -> Option<(u8, bool)> {
     // Its size, a mark and its version.
     let text = all.get(at + 9..)?;
     let end = text.iter().position(|&b| b == 0)?;
@@ -316,6 +388,7 @@ fn way(all: &[u8], at: usize) -> Option<(u8, bool)> {
             b'L' => _ = rest.next()?,
             b'P' => {
                 let size = match rest.next()? & 7 {
+                    0 if is_narrow => 4,
                     0 | 4 => 8,
                     2 => 2,
                     _ => 4,
@@ -335,6 +408,7 @@ fn place(
     codes: &mut Codes,
     (file, mapped): (&Data, Mapped),
     elf: &Elf,
+    is_first: bool,
 ) -> Result<u64, Errno> {
     let down = |address: u64| address & !(PAGE - 1);
     let up = |address: u64| down(address + PAGE - 1);
@@ -345,7 +419,7 @@ fn place(
         memory.be_low(&(low..high));
     }
     let at = if elf.movable {
-        memory.map_for_files(high - low)?
+        memory.map_for_files(high - low, is_first)?
     } else if memory.is_free(&(low..high)) {
         memory.map(Some(low), high - low, Rights::WRITE)?
     } else {
@@ -386,6 +460,9 @@ fn place(
         let done = memory.protect(start..end, part.rights, codes);
         codes.look_anywhere();
         done?;
+        if is_first && elf.is_narrow {
+            memory.start_heap(end);
+        }
         if !part.contents.is_empty() {
             let end = base.wrapping_add(up(part.address + part.contents.len() as u64));
             let offset = down(part.contents.start as u64);
@@ -411,8 +488,11 @@ fn contents<'a>(tree: &'a Tree, path: &str) -> Result<(&'a Data, Mapped), Errno>
 
 /// Looks for mistakes in a program without loading it.
 pub fn check(tree: &Tree, path: &str) -> Result<(), Errno> {
-    if let Some(interpreter) = read(contents(tree, path)?.0)?.interpreter {
-        read(contents(tree, &interpreter)?.0)?;
+    let elf = read(contents(tree, path)?.0)?;
+    if let Some(interpreter) = elf.interpreter
+        && read(contents(tree, &interpreter)?.0)?.is_narrow != elf.is_narrow
+    {
+        return Err(Errno::NOEXEC);
     }
     Ok(())
 }
@@ -429,14 +509,18 @@ pub fn load(
 ) -> Result<Start, Errno> {
     let file = contents(tree, path)?;
     let elf = read(file.0)?;
-    let base = place(memory, codes, file, &elf)?;
+    let door = match elf.is_narrow {
+        true => Some(memory.be_narrow()?),
+        false => None,
+    };
+    let base = place(memory, codes, file, &elf, true)?;
     let own_entry = base.wrapping_add(elf.entry);
     let mut entry = own_entry;
     let mut interpreter_base = 0;
     if let Some(path) = &elf.interpreter {
         let file = contents(tree, path)?;
         let interpreter = read(file.0)?;
-        interpreter_base = place(memory, codes, file, &interpreter)?;
+        interpreter_base = place(memory, codes, file, &interpreter, false)?;
         entry = interpreter_base.wrapping_add(interpreter.entry);
     }
 
@@ -457,7 +541,11 @@ pub fn load(
     };
     let mut text = |text: &str| push(&[&silobox_common::encode(text)[..], &[0]].concat());
     let path = text(path)?;
-    let platform = text(facts::MACHINE)?;
+    let platform = text(if elf.is_narrow {
+        "i686"
+    } else {
+        facts::MACHINE
+    })?;
     // One after another in memory: some programs write a title for themselves over all of them.
     let mut all = |list: &[String]| -> Result<Vec<u64>, Errno> {
         let mut places: Vec<_> = list
@@ -480,12 +568,14 @@ pub fn load(
     words.push(0);
     words.extend(environment);
     words.push(0);
-    if let Some(quick) = vdso::start() {
-        words.extend([33, quick]);
+    match door {
+        // How to make a call.
+        Some(door) => words.extend([32, door]),
+        None => words.extend(vdso::start().into_iter().flat_map(|quick| [33, quick])),
     }
     for (key, value) in [
         (3, base.wrapping_add(elf.headers.0)),
-        (4, PART_HEADER as u64),
+        (4, if elf.is_narrow { &NARROW } else { &WIDE }.part as u64),
         (5, elf.headers.1),
         (6, PAGE),
         (7, interpreter_base),
@@ -508,10 +598,18 @@ pub fn load(
     ] {
         words.extend([key, value]);
     }
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let word = if elf.is_narrow { 4 } else { 8 };
+    let bytes = words
+        .iter()
+        .flat_map(|w| w.to_le_bytes().into_iter().take(word));
+    let bytes: Vec<u8> = bytes.collect();
     let stack = (top - bytes.len() as u64) & !15;
     memory.put(stack, &bytes)?;
-    Ok(Start { entry, stack })
+    Ok(Start {
+        entry,
+        stack,
+        is_narrow: elf.is_narrow,
+    })
 }
 
 /// Makes a library with functions that need nothing: their names and their code.

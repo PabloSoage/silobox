@@ -25,12 +25,14 @@ const AROUND: usize = 4;
 /// How many to look at before a call that is in no function that is known.
 const LOOK: usize = 12;
 /// To be changed each time that this file makes code in another way.
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 20;
 /// The most a detour can take: a few instructions, larger when they move, and the way out.
 const DETOUR: usize = 160;
 
 /// A system call and what moves with it.
 struct Site {
+    /// Whether it is of 32 bits.
+    is_narrow: bool,
     /// Moved to before the call.
     before: Vec<Instruction>,
     call: Instruction,
@@ -51,6 +53,9 @@ impl Site {
 /// What has to change in a piece of code.
 pub struct Plan {
     base: u64,
+    /// Code of 32 bits uses `gs` for what is of the thread, and here that is of Windows. So it uses
+    /// `fs`: where a byte changes, and to what.
+    segments: Vec<(u64, u8)>,
     sites: Vec<Site>,
     /// Loads of the thread pointer, which are changed in their place.
     pointers: Vec<u64>,
@@ -80,6 +85,7 @@ const LEAP: usize = 64;
 pub fn plan(
     code: &[u8],
     base: u64,
+    is_narrow: bool,
     parts: Option<Vec<Range<usize>>>,
     functions: impl FnOnce() -> Vec<Range<usize>>,
 ) -> Option<Plan> {
@@ -95,7 +101,10 @@ pub fn plan(
     parts.retain_mut(|part| {
         *part = part.start.min(code.len())..part.end.min(code.len());
         let code = &code[part.clone()];
-        code.windows(2).any(suspicious) || code.windows(3).any(is_short)
+        match is_narrow {
+            true => code.windows(2).any(narrow_suspicious),
+            false => code.windows(2).any(suspicious) || code.windows(3).any(is_short),
+        }
     });
     if parts.is_empty() {
         return None;
@@ -107,6 +116,7 @@ pub fn plan(
     let reader = Reader {
         code,
         base,
+        is_narrow,
         functions,
         tells_all,
         targets: (0..code.len().div_ceil(64))
@@ -118,6 +128,7 @@ pub fn plan(
         pointers,
         mut canaries,
         leaps,
+        segments,
         ..
     } = reader.read_all(&parts);
     let targets = &reader.targets;
@@ -126,7 +137,12 @@ pub fn plan(
         canaries.clear();
     }
     let canaries: Vec<_> = canaries.into_iter().flatten().collect();
-    if calls.is_empty() && pointers.is_empty() && canaries.is_empty() && leaps.is_empty() {
+    if calls.is_empty()
+        && pointers.is_empty()
+        && canaries.is_empty()
+        && leaps.is_empty()
+        && segments.is_empty()
+    {
         return None;
     }
     let is_target = |i: &Instruction| {
@@ -138,8 +154,10 @@ pub fn plan(
     let sites = calls
         .into_iter()
         .filter_map(|(list, at)| {
-            let site = surround(&list, at, taken, &is_target);
-            // Too short to change. The processor does it, as long as Windows does not forget.
+            let mut site = surround(&list, at, taken, &is_target);
+            site.is_narrow = is_narrow;
+            // Too short to change. The processor does it, as long as Windows does not forget. And a
+            // call of 32 bits is an exception.
             if site.call.code() != Code::Syscall && ((site.end() - site.start()) as usize) < JUMP {
                 return None;
             }
@@ -149,6 +167,7 @@ pub fn plan(
         .collect();
     Some(Plan {
         base,
+        segments,
         sites,
         pointers,
         canaries,
@@ -167,6 +186,7 @@ type Edge = Vec<u64>;
 struct Reader<'a> {
     code: &'a [u8],
     base: u64,
+    is_narrow: bool,
     /// The functions that are known, in order.
     functions: Vec<Range<usize>>,
     /// Whether those are almost all that there are.
@@ -183,6 +203,7 @@ struct Found {
     /// `None` for one that cannot be changed.
     canaries: Vec<Option<u64>>,
     leaps: Vec<Leap>,
+    segments: Vec<(u64, u8)>,
     /// What was read just before and after its two ends.
     start: Edge,
     end: Edge,
@@ -237,6 +258,7 @@ impl Reader<'_> {
             all.pointers.append(&mut piece.pointers);
             all.canaries.append(&mut piece.canaries);
             all.leaps.append(&mut piece.leaps);
+            all.segments.append(&mut piece.segments);
         }
         all
     }
@@ -311,6 +333,32 @@ impl Reader<'_> {
         let rest = &self.code[at + i.len()..];
         let next = Decoder::with_ip(64, rest, i.next_ip(), DecoderOptions::NONE);
         next.into_iter().take(2).all(|n| self.may_be(&n))
+    }
+
+    /// [`Reader::is_sure`] for code of 32 bits. Leaving one of these as it was is wrong, and so is
+    /// changing what is not one, so it has to be among others that somebody would write.
+    fn is_sure_narrow(&self, i: &Instruction, before: &VecDeque<Instruction>) -> bool {
+        let at = (i.ip() - self.base) as usize;
+        if self.is_known(at) {
+            return true;
+        }
+        if self.tells_all && !is_narrow_call(i) && i.memory_base() != Register::None {
+            return false;
+        }
+        for previous in before.iter().rev().take(AROUND) {
+            if !may_be_narrow(previous) {
+                return false;
+            }
+            if matches!(
+                previous.flow_control(),
+                FlowControl::Return | FlowControl::UnconditionalBranch
+            ) {
+                break;
+            }
+        }
+        let rest = &self.code[at + i.len()..];
+        let next = Decoder::with_ip(32, rest, i.next_ip(), DecoderOptions::NONE);
+        next.into_iter().take(2).all(|n| may_be_narrow(&n))
     }
 
     /// Whether a compiler, or a person, would write an instruction.
@@ -390,7 +438,8 @@ impl Reader<'_> {
             let all = last.iter().chain([next]);
             all.map(Instruction::ip).collect()
         };
-        let mut decoder = Decoder::with_ip(64, code, address(from), DecoderOptions::NONE);
+        let bits = if self.is_narrow { 32 } else { 64 };
+        let mut decoder = Decoder::with_ip(bits, code, address(from), DecoderOptions::NONE);
         let mut starts = self.functions.iter().map(|f| f.start).peekable();
         while decoder.can_decode() {
             let instruction = decoder.decode();
@@ -420,13 +469,30 @@ impl Reader<'_> {
                 break;
             }
             if mine.contains(&here) {
-                if instruction.op0_kind() == OpKind::NearBranch64 {
-                    let at = instruction.near_branch64().wrapping_sub(self.base) as usize;
+                if matches!(
+                    instruction.op0_kind(),
+                    OpKind::NearBranch64 | OpKind::NearBranch32
+                ) {
+                    let at = instruction.near_branch_target().wrapping_sub(self.base) as usize;
                     if at < self.code.len() {
                         self.targets[at / 64].fetch_or(1 << (at % 64), Ordering::Relaxed);
                     }
                 }
-                if instruction.code() == Code::Syscall || uses_thread(&instruction) {
+                if self.is_narrow {
+                    if is_narrow_call(&instruction) {
+                        if self.is_sure_narrow(&instruction, &last) {
+                            let near = last.len().saturating_sub(AROUND);
+                            let mut list: Vec<_> = last.iter().skip(near).copied().collect();
+                            list.push(instruction);
+                            out.calls.push((list, last.len() - near));
+                            missing = AROUND;
+                        }
+                    } else if let Some(change) = segment(&instruction, &self.code[at..])
+                        && self.is_sure_narrow(&instruction, &last)
+                    {
+                        out.segments.push(change);
+                    }
+                } else if instruction.code() == Code::Syscall || uses_thread(&instruction) {
                     if self.is_sure(&instruction, &last) {
                         let near = last.len().saturating_sub(AROUND);
                         let mut list: Vec<_> = last.iter().skip(near).copied().collect();
@@ -458,6 +524,100 @@ impl Reader<'_> {
         }
         out
     }
+}
+
+/// Whether something in code of 32 bits may have to change, by two bytes: `int 0x80`, what uses
+/// `gs`, and what loads it or keeps it.
+fn narrow_suspicious(w: &[u8]) -> bool {
+    w == [0xcd, 0x80]
+        || w[0] == 0x65
+        || matches!(w[0], 0x8c | 0x8e) && w[1] >> 3 & 7 == 5
+        || w[0] == 0x0f && matches!(w[1], 0xa8 | 0xa9)
+}
+
+fn is_narrow_call(i: &Instruction) -> bool {
+    i.code() == Code::Int_imm8 && i.immediate8() == 0x80
+}
+
+/// Whether there is a call of 32 bits at an address.
+///
+/// # Safety
+/// There has to be an instruction.
+pub unsafe fn is_narrow_call_at(at: u64) -> bool {
+    // SAFETY: as here.
+    is_narrow_call(&unsafe { instruction_at(at, true) })
+}
+
+/// Where the byte that tells `gs` is in an instruction of 32 bits, `code` from its start on, and
+/// what it has to be for `fs`.
+fn segment(i: &Instruction, code: &[u8]) -> Option<(u64, u8)> {
+    let bytes = code.get(..i.len())?;
+    let is_prefix = |b: &&u8| {
+        matches!(
+            b,
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3
+        )
+    };
+    let prefixes = bytes.iter().take_while(is_prefix).count();
+    if i.segment_prefix() == Register::GS {
+        let has_memory = (0..i.op_count()).any(|n| {
+            !matches!(
+                i.op_kind(n),
+                OpKind::Register | OpKind::NearBranch32 | OpKind::Immediate8 | OpKind::Immediate32
+            )
+        });
+        let at = bytes[..prefixes].iter().rposition(|&b| b == 0x65)?;
+        return has_memory.then_some((i.ip() + at as u64, 0x64));
+    }
+    let at = |place: usize| i.ip() + (prefixes + place) as u64;
+    match i.code() {
+        // `mov` has it in the middle of its second byte, from 0 to 5.
+        Code::Mov_Sreg_rm16 | Code::Mov_Sreg_r32m16 if i.op0_register() == Register::GS => {
+            Some((at(1), bytes[prefixes + 1] & !0x38 | 4 << 3))
+        }
+        Code::Mov_rm16_Sreg | Code::Mov_r32m16_Sreg if i.op1_register() == Register::GS => {
+            Some((at(1), bytes[prefixes + 1] & !0x38 | 4 << 3))
+        }
+        Code::Pushw_GS | Code::Pushd_GS => Some((at(1), 0xa0)),
+        Code::Popw_GS | Code::Popd_GS => Some((at(1), 0xa1)),
+        _ => None,
+    }
+}
+
+/// Whether a compiler, or a person, would write an instruction of 32 bits.
+fn may_be_narrow(i: &Instruction) -> bool {
+    if i.is_invalid() || i.is_privileged() && i.mnemonic() != Mnemonic::Hlt {
+        return false;
+    }
+    // Those that are left from older processors.
+    let is_old = matches!(
+        i.mnemonic(),
+        Mnemonic::Aaa
+            | Mnemonic::Aas
+            | Mnemonic::Aad
+            | Mnemonic::Aam
+            | Mnemonic::Daa
+            | Mnemonic::Das
+            | Mnemonic::Arpl
+            | Mnemonic::Bound
+            | Mnemonic::Into
+            | Mnemonic::Les
+            | Mnemonic::Lds
+            | Mnemonic::Salc
+            | Mnemonic::Popa
+            | Mnemonic::Popad
+            | Mnemonic::Enter
+    );
+    let is_far = matches!(
+        i.op0_kind(),
+        OpKind::FarBranch16 | OpKind::FarBranch32 | OpKind::NearBranch16
+    );
+    // `add [eax], al` is what a row of zeros is.
+    let is_zeros = i.code() == Code::Add_rm8_r8
+        && i.memory_base() == Register::EAX
+        && i.memory_index() == Register::None
+        && i.memory_displacement32() == 0;
+    !is_old && !is_far && !is_zeros
 }
 
 /// `mov REGISTER, fs:0`, how programs get the address of what belongs to their thread. The
@@ -705,7 +865,7 @@ fn without_segment(i: &Instruction, address: u64) -> Option<Vec<u8>> {
     new.set_memory_displ_size(8);
     list.push(new);
     // Relative addresses are not possible with this segment, so the place does not matter.
-    out.extend(moved(&list, address + out.len() as u64)?);
+    out.extend(moved(&list, address + out.len() as u64, false)?);
     if is_narrow {
         slot(&mut out, other, 0x8b, thread::second_slot());
     }
@@ -717,9 +877,14 @@ fn without_segment(i: &Instruction, address: u64) -> Option<Vec<u8>> {
 fn can_move(i: &Instruction) -> bool {
     !i.is_invalid()
         && i.flow_control() == FlowControl::Next
-        && i.code() != Code::Syscall
+        && !matches!(i.code(), Code::Syscall | Code::Int_imm8)
         && i.segment_prefix() != Register::FS
         && !is_other(i)
+        && (0..i.op_count()).all(|n| i.op_register(n) != Register::GS)
+        && !matches!(
+            i.code(),
+            Code::Pushw_GS | Code::Pushd_GS | Code::Popw_GS | Code::Popd_GS
+        )
 }
 
 /// Takes instructions around the call until a jump fits. No jump may lead to the middle.
@@ -750,6 +915,7 @@ fn surround(
         (first, last) = (at, at);
     }
     Site {
+        is_narrow: false,
         before: list[first..at].to_vec(),
         call,
         after: list[at + 1..=last].to_vec(),
@@ -757,13 +923,14 @@ fn surround(
 }
 
 /// The same instructions, to run from `address`.
-fn moved(list: &[Instruction], address: u64) -> Option<Vec<u8>> {
+fn moved(list: &[Instruction], address: u64, is_narrow: bool) -> Option<Vec<u8>> {
     if list.is_empty() {
         return Some(Vec::new());
     }
     let block = InstructionBlock::new(list, address);
     let options = BlockEncoderOptions::DONT_FIX_BRANCHES;
-    Some(BlockEncoder::encode(64, block, options).ok()?.code_buffer)
+    let bits = if is_narrow { 32 } else { 64 };
+    Some(BlockEncoder::encode(bits, block, options).ok()?.code_buffer)
 }
 
 impl Plan {
@@ -792,6 +959,7 @@ impl Plan {
             if detour.is_none() && is_call {
                 // What is around it cannot be moved: it is not code, or not what it seems.
                 alone = Site {
+                    is_narrow: false,
                     before: Vec::new(),
                     call: site.call,
                     after: Vec::new(),
@@ -819,6 +987,9 @@ impl Plan {
                 let mut traps = TRAPS.lock().unwrap_or_else(PoisonError::into_inner);
                 traps.get_or_insert_default().insert(site.start(), start);
             }
+        }
+        for &(at, value) in &self.segments {
+            code[(at - self.base) as usize] = value;
         }
         for &pointer in &self.pointers {
             let offset = (pointer - self.base) as usize;
@@ -855,8 +1026,10 @@ impl Plan {
 impl Site {
     /// The code to run instead of it, from `start`. `None` if some of it cannot be there.
     fn detour(&self, start: u64) -> Option<Vec<u8>> {
-        let mut out = moved(&self.before, start)?;
-        if self.call.code() == Code::Syscall {
+        let mut out = moved(&self.before, start, self.is_narrow)?;
+        if self.is_narrow {
+            out.extend(thread::call_door());
+        } else if self.call.code() == Code::Syscall {
             thread::write_call(&mut out);
         } else if moves_pointer(&self.call) {
             let changes = self.call.code() == Code::Wrfsbase_r64;
@@ -864,7 +1037,8 @@ impl Site {
         } else {
             out.extend(without_segment(&self.call, start + out.len() as u64)?);
         }
-        out.extend(moved(&self.after, start + out.len() as u64)?);
+        let after = moved(&self.after, start + out.len() as u64, self.is_narrow)?;
+        out.extend(after);
         let end = start + out.len() as u64 + JUMP as u64;
         out.push(0xe9);
         out.extend(distance(end, self.end())?);
@@ -920,7 +1094,7 @@ mod tests {
     const BASE: u64 = 0x1000;
 
     fn site(code: &[u8]) -> (u64, u64) {
-        let plan = plan(code, BASE, None, Vec::new).unwrap();
+        let plan = plan(code, BASE, false, None, Vec::new).unwrap();
         (plan.sites[0].start() - BASE, plan.sites[0].end() - BASE)
     }
 
@@ -936,6 +1110,7 @@ mod tests {
         let reader = Reader {
             code: &code,
             base: BASE,
+            is_narrow: false,
             functions: Vec::new(),
             tells_all: false,
             targets: (0..code.len().div_ceil(64))
@@ -967,7 +1142,7 @@ mod tests {
     fn without_room_it_is_a_trap() {
         // syscall; ret
         let mut code = [0x0f, 5, 0xc3];
-        let plan = plan(&code, BASE, None, Vec::new).unwrap();
+        let plan = plan(&code, BASE, false, None, Vec::new).unwrap();
         plan.apply(&mut code, 0x2000).unwrap();
         assert_eq!(code, [0xcc, 0x90, 0xc3]);
         assert_eq!(trap(BASE), Some(0x2000));
@@ -976,7 +1151,7 @@ mod tests {
     #[test]
     fn what_looks_like_a_call_inside_another_instruction_stays() {
         // mov eax, 0x050f; ret
-        assert!(plan(&[0xb8, 0x0f, 5, 0, 0, 0xc3], BASE, None, Vec::new).is_none());
+        assert!(plan(&[0xb8, 0x0f, 5, 0, 0, 0xc3], BASE, false, None, Vec::new).is_none());
     }
 
     #[test]
@@ -995,7 +1170,7 @@ mod tests {
                 0x85, 0x86, 0x85, 0x64, 0x8b, 0x5b, 0x48, 0x54, 0x69, 0x57, 0xaa,
             ],
         ] {
-            let sure = plan(table, BASE, None, Vec::new);
+            let sure = plan(table, BASE, false, None, Vec::new);
             assert!(sure.is_none_or(|p| p.sites.is_empty()), "{table:x?}");
         }
     }
@@ -1033,14 +1208,14 @@ mod tests {
         let names = b"SharedLite\0ExLocalTimeToSystemTime\0ExMaximum\0";
         // From where `dLite` starts.
         for start in 0..12 {
-            let sure = plan(&names[start..], BASE, None, Vec::new);
+            let sure = plan(&names[start..], BASE, false, None, Vec::new);
             assert!(sure.is_none_or(|p| p.sites.is_empty()), "{start}");
         }
         // mov rax, gs:[0x30]; mov [rsp+8], rax; ret
         let code = [
             0x65, 0x48, 0x8b, 4, 0x25, 0x30, 0, 0, 0, 0x48, 0x89, 0x44, 0x24, 8, 0xc3,
         ];
-        let sure = plan(&code, BASE, None, Vec::new);
+        let sure = plan(&code, BASE, false, None, Vec::new);
         assert_eq!(sure.map(|p| p.sites.len()), Some(1));
     }
 
@@ -1052,7 +1227,10 @@ mod tests {
             // musl: mov eax, 72; syscall; test ah, 4
             &[0xb8, 72, 0, 0, 0, 0x0f, 5, 0xf6, 0xc4, 4, 0x75, 0x12],
         ] {
-            assert_eq!(plan(code, BASE, None, Vec::new).unwrap().sites.len(), 1);
+            assert_eq!(
+                plan(code, BASE, false, None, Vec::new).unwrap().sites.len(),
+                1
+            );
         }
     }
 
@@ -1060,7 +1238,7 @@ mod tests {
     fn a_function_is_read_from_its_start() {
         // A byte of a table that would take the first ones of: mov eax, 39; syscall; ret
         let code = [0xe8, 0xb8, 39, 0, 0, 0, 0x0f, 5, 0xc3, 0, 0];
-        let plan = plan(&code, BASE, None, || std::iter::once(1..9).collect()).unwrap();
+        let plan = plan(&code, BASE, false, None, || std::iter::once(1..9).collect()).unwrap();
         let site = &plan.sites[0];
         assert_eq!((site.start(), site.end()), (BASE + 1, BASE + 8));
     }
@@ -1069,7 +1247,7 @@ mod tests {
     fn addresses_relative_to_the_code_are_corrected() {
         // lea rsi, [rip+0x10]; syscall; ret
         let mut code = [0x48, 0x8d, 0x35, 0x10, 0, 0, 0, 0x0f, 5, 0xc3];
-        let plan = plan(&code, BASE, None, Vec::new).unwrap();
+        let plan = plan(&code, BASE, false, None, Vec::new).unwrap();
         let out = plan.apply(&mut code, 0x5000).unwrap();
         let moved = Decoder::with_ip(64, &out, 0x5000, DecoderOptions::NONE).decode();
         assert_eq!(moved.memory_displacement64(), BASE + 7 + 0x10);
@@ -1081,7 +1259,7 @@ mod tests {
         let mut code = [
             0x64, 0x48, 0x8b, 0x0c, 0x25, 0xf8, 0xff, 0xff, 0xff, 0x64, 1, 0x48, 0x10, 0xc3,
         ];
-        let plan = plan(&code, BASE, None, Vec::new).unwrap();
+        let plan = plan(&code, BASE, false, None, Vec::new).unwrap();
         // The second is too short, and what follows it cannot move.
         assert_eq!(plan.sites.len(), 1);
         let out = plan.apply(&mut code, 0x5000).unwrap();
@@ -1103,7 +1281,7 @@ mod tests {
             0xff, 0x24, 0x25, 0xe0, 1, 0, 0,
         ];
         let base = 0x50_0000;
-        let plan = plan(&code, base, None, Vec::new).unwrap();
+        let plan = plan(&code, base, false, None, Vec::new).unwrap();
         let out = plan.apply(&mut code, base + 0x4000).unwrap();
         assert!(out.len() <= plan.room() && plan.room() == 2 * LEAP);
         let list: Vec<_> = Decoder::with_ip(64, &code, base, DecoderOptions::NONE)
@@ -1130,7 +1308,11 @@ mod tests {
             0x64, 0x48, 0x8b, 4, 0x25, 0x28, 0, 0, 0, 0x64, 0x48, 0x2b, 0x14, 0x25, 0x28, 0, 0, 0,
             0xc3,
         ];
-        let known = |end| plan(&code, BASE, None, || std::iter::once(0..end).collect());
+        let known = |end| {
+            plan(&code, BASE, false, None, || {
+                std::iter::once(0..end).collect()
+            })
+        };
         let mut new = code;
         assert!(
             known(19)
@@ -1149,7 +1331,7 @@ mod tests {
     fn an_address_of_32_bits_does_not_take_what_is_over() {
         // mov r10, gs:[r10d]; cmp rbx, r10; ret
         let mut code = [0x65, 0x67, 0x4d, 0x8b, 0x12, 0x4c, 0x39, 0xd3, 0xc3];
-        let plan = plan(&code, BASE, None, || std::iter::once(0..9).collect()).unwrap();
+        let plan = plan(&code, BASE, false, None, || std::iter::once(0..9).collect()).unwrap();
         let out = plan.apply(&mut code, 0x5000).unwrap();
         assert_eq!(code[0], 0xe9);
         let list: Vec<_> = Decoder::with_ip(64, &out, 0x5000, DecoderOptions::NONE)
@@ -1171,7 +1353,7 @@ mod tests {
     fn the_engine_knows_when_the_thread_pointer_changes() {
         // wrfsbase r9; ret
         let mut code = [0xf3, 0x49, 0x0f, 0xae, 0xd1, 0xc3];
-        let plan = plan(&code, BASE, None, Vec::new).unwrap();
+        let plan = plan(&code, BASE, false, None, Vec::new).unwrap();
         let out = plan.apply(&mut code, 0x5000).unwrap();
         assert_eq!((code[0], code[5]), (0xe9, 0xc3));
         let list: Vec<_> = Decoder::with_ip(64, &out, 0x5000, DecoderOptions::NONE)
@@ -1191,7 +1373,7 @@ mod tests {
     fn the_thread_pointer_comes_from_the_other_segment() {
         // mov rax, fs:0
         let mut code = [0x64, 0x48, 0x8b, 4, 0x25, 0, 0, 0, 0];
-        plan(&code, BASE, None, Vec::new)
+        plan(&code, BASE, false, None, Vec::new)
             .unwrap()
             .apply(&mut code, 0x5000)
             .unwrap();

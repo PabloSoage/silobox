@@ -1014,6 +1014,7 @@ fn exec_in(
         thread.mask.exec();
     }
     process.signals.exec();
+    process.signals.is_narrow = start.is_narrow;
     process.timers.exec();
     process.files.exec(&mut k.tree);
     let mut keys = std::mem::take(&mut process.files.wakes);
@@ -1021,7 +1022,7 @@ fn exec_in(
     let released = std::mem::take(&mut process.files.released);
     keys.extend(k.unlock(released));
     k.wake(&keys);
-    Ok(Registers::at(start.entry, start.stack))
+    Ok(Registers::at(start.entry, start.stack, start.is_narrow))
 }
 
 /// Says who makes the current call, for the files to know.
@@ -1129,7 +1130,8 @@ fn exec_here(
     arguments: &[String],
     environment: &[String],
 ) -> Answer {
-    block.registers = exec(path, arguments, environment)?;
+    let registers = exec(path, arguments, environment)?;
+    block.start(registers);
     block.set_pointer(0);
     crate::thread::set_other_pointer(0);
     Ok(0)

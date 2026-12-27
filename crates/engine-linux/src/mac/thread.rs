@@ -72,7 +72,7 @@ const NUMBER: usize = 8;
 
 impl Registers {
     /// The ones for a program to start.
-    pub fn at(entry: u64, stack: u64) -> Self {
+    pub fn at(entry: u64, stack: u64, _is_narrow: bool) -> Self {
         Self {
             place: entry,
             stack,
@@ -167,6 +167,11 @@ impl Block {
     /// Ends the program when the current system call is over.
     pub fn leave(&mut self) {
         self.way = LEAVE;
+    }
+
+    /// Changes the registers for those of another program.
+    pub fn start(&mut self, registers: Registers) {
+        self.registers = registers;
     }
 
     /// Whether the registers are not to be touched: the program has ended, or goes on elsewhere.

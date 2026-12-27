@@ -76,6 +76,9 @@ pub struct ImageConfig {
     /// `windows` or `linux`.
     #[serde(default)]
     pub os: String,
+    /// The processor: `amd64`, `arm64` or `386`.
+    #[serde(default)]
+    pub architecture: String,
     /// How to run it.
     #[serde(default)]
     pub config: RunConfig,

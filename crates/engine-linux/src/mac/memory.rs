@@ -651,9 +651,9 @@ impl Memory {
         // SAFETY: just put there, and it can be written.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, size as usize) };
         let mut detours = (start, Vec::new());
-        if let Some(plan) =
-            shared::privately(|| rewrite::plan(code, start, codes.parts(0), || codes.functions(0)))
-        {
+        if let Some(plan) = shared::privately(|| {
+            rewrite::plan(code, start, false, codes.parts(0), || codes.functions(0))
+        }) {
             let at = match self::pages(plan.room() as u64)? {
                 0 => start,
                 size => self.find_near(&range, size)?,
@@ -909,7 +909,7 @@ impl Memory {
     }
 
     /// Memory for a program, which will have files in it.
-    pub fn map_for_files(&mut self, size: u64) -> Result<u64, Errno> {
+    pub fn map_for_files(&mut self, size: u64, _is_first: bool) -> Result<u64, Errno> {
         let at = self.find_in(&self.places()[1], pages(size)?)?;
         self.map(Some(at), size, Rights::WRITE)
     }
@@ -1250,6 +1250,15 @@ impl Memory {
         Ok(())
     }
 
+    /// To be told that the program is of 32 bits. These processors do not run them.
+    #[expect(clippy::unused_self, reason = "as in Windows")]
+    pub fn be_narrow(&self) -> Result<u64, Errno> {
+        Err(Errno::NOEXEC)
+    }
+
+    /// Nor is this for any other.
+    pub fn start_heap(&mut self, _at: u64) {}
+
     /// To be told that the program has libraries of Windows, which never happens.
     pub fn has_libraries(&mut self) {}
 
@@ -1281,7 +1290,7 @@ impl Memory {
         // changed while it can run.
         let code =
             unsafe { std::slice::from_raw_parts_mut(range.start as *mut u8, length(&range)) };
-        let plan = shared::privately(|| rewrite::plan(code, range.start, None, Vec::new));
+        let plan = shared::privately(|| rewrite::plan(code, range.start, false, None, Vec::new));
         if let Some(plan) = plan {
             let at = self.find_near(&range, pages(plan.room() as u64)?)?;
             let bytes = plan.apply(code, at).ok_or(Errno::NOEXEC)?;
@@ -1614,7 +1623,7 @@ impl Memory {
         }
         let parts = codes.parts(after);
         let Some(plan) = shared::privately(|| {
-            rewrite::plan(code, range.start, parts, || codes.functions(after))
+            rewrite::plan(code, range.start, false, parts, || codes.functions(after))
         }) else {
             return Ok(());
         };

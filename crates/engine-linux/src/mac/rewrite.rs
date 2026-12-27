@@ -102,6 +102,7 @@ pub struct Plan {
 pub fn plan(
     code: &[u8],
     base: u64,
+    _is_narrow: bool,
     parts: Option<Vec<Range<usize>>>,
     _functions: impl FnOnce() -> Vec<Range<usize>>,
 ) -> Option<Plan> {
@@ -180,7 +181,7 @@ mod tests {
             0xd65f_03c0,     // ret
         ];
         let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let plan = plan(&code, 0x10_0000, None, Vec::new).unwrap();
+        let plan = plan(&code, 0x10_0000, false, None, Vec::new).unwrap();
         assert_eq!(plan.room(), 3 * DETOUR);
         let detours = plan.apply(&mut code, 0x20_0000).unwrap();
         assert_eq!(detours.len(), plan.room());

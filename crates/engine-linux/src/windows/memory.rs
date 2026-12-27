@@ -58,6 +58,9 @@ const TOLD: Range<u64> = 0x7ffe_0000..0x7fff_0000;
 /// Where that is instead, the end of [`LOW`], as the code that uses it is
 /// [changed](rewrite::use_page_apart).
 const TOLD_APART: Range<u64> = 0x6fff_0000..0x7000_0000;
+/// Where programs of 32 bits have what makes their calls, always the same for their code to be used
+/// again.
+pub const DOOR: u64 = 0x6ffe_f000;
 
 /// Where the contents of an address are, for this program.
 pub fn there(address: u64) -> u64 {
@@ -245,6 +248,8 @@ pub struct Memory {
     /// The pages that tell that a stack has overflowed.
     watched: BTreeSet<u64>,
     low: bool,
+    /// The program is of 32 bits: all that it has is in [`LOW`].
+    narrow: bool,
     cards: bool,
     /// What it has of [`BETWEEN`] and [`ABOVE`], besides [`early`].
     more: Vec<Range<u64>>,
@@ -885,6 +890,7 @@ impl Memory {
             with_room: BTreeSet::new(),
             watched: BTreeSet::new(),
             low,
+            narrow: false,
             cards,
             more: Vec::new(),
             libraries: false,
@@ -1001,7 +1007,7 @@ impl Memory {
         self.regions.iter().map(|(&start, region)| {
             let note = if self.stack.contains(&start) {
                 "[stack]"
-            } else if start == HIGH.start && !self.heap.is_empty() {
+            } else if start == self.heap.start && !self.heap.is_empty() {
                 "[heap]"
             } else if region.kind == Contents::Shared {
                 "shared"
@@ -1379,9 +1385,11 @@ impl Memory {
         // SAFETY: just put there, and all rights are given.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, size as usize) };
         let mut detours = (start, Vec::new());
-        if let Some(plan) =
-            shared::privately(|| rewrite::plan(code, start, codes.parts(0), || codes.functions(0)))
-        {
+        if let Some(plan) = shared::privately(|| {
+            rewrite::plan(code, start, self.narrow, codes.parts(0), || {
+                codes.functions(0)
+            })
+        }) {
             let at = match self::pages(plan.room() as u64)? {
                 0 => start,
                 size => self.find_near(&range, size)?,
@@ -1579,10 +1587,18 @@ impl Memory {
     pub fn find_low(&self, size: u64) -> Result<Option<u64>, Errno> {
         let size = pages(size)?;
         let all = LOW.start..TOLD_APART.start;
-        self.low.then(|| self.find_in(&all, size)).transpose()
+        self.low.then(|| self.find_only_in(&all, size)).transpose()
     }
 
     fn find_in(&self, all: &Range<u64>, size: u64) -> Result<u64, Errno> {
+        match self.narrow {
+            true => self.find_only_in(&(LOW.start..DOOR), size),
+            false => self.find_only_in(all, size),
+        }
+    }
+
+    /// The same, also if a program of 32 bits cannot get there.
+    fn find_only_in(&self, all: &Range<u64>, size: u64) -> Result<u64, Errno> {
         let mut top = all.end;
         for (&start, region) in self.regions.range(all.clone()).rev() {
             if top - region.end.min(top) >= size {
@@ -1768,9 +1784,36 @@ impl Memory {
         self.clone()
     }
 
-    /// Memory for a program, which will have files in it.
-    pub fn map_for_files(&mut self, size: u64) -> Result<u64, Errno> {
-        let at = self.find_in(&VIEWS, pages(size)?)?;
+    /// Memory for a program, or for what loads it, which will have files in it.
+    pub fn map_for_files(&mut self, size: u64, is_first: bool) -> Result<u64, Errno> {
+        let size = pages(size)?;
+        // One of 32 bits goes first, for the heap to have the room that follows.
+        let first = LOW.start..LOW.start.saturating_add(size);
+        let at = match self.narrow && is_first && self.is_free(&first) {
+            true => first.start,
+            false => self.find_in(&VIEWS, size)?,
+        };
+        self.map(Some(at), size, Rights::WRITE)
+    }
+
+    /// To be told, before anything else, that the program is of 32 bits. Returns where it can call.
+    pub fn be_narrow(&mut self) -> Result<u64, Errno> {
+        if !self.low {
+            return Err(Errno::NOEXEC);
+        }
+        self.narrow = true;
+        self.put_detours(DOOR, PAGE, &crate::thread::door())?;
+        Ok(DOOR)
+    }
+
+    /// Makes the heap of a program of 32 bits start here.
+    pub fn start_heap(&mut self, at: u64) {
+        self.heap = at..at;
+    }
+
+    /// Somewhere to leave things that a program of 32 bits cannot get to.
+    pub fn map_apart(&mut self, size: u64) -> Result<u64, Errno> {
+        let at = self.find_only_in(&HIGH, pages(size)?)?;
         self.map(Some(at), size, Rights::WRITE)
     }
 
@@ -2205,7 +2248,7 @@ impl Memory {
         rewrite::use_page_apart(code);
         let plan = shared::privately(|| {
             let parts = rewrite::fixed_places(code);
-            rewrite::plan(code, range.start, Some(parts), Vec::new)
+            rewrite::plan(code, range.start, false, Some(parts), Vec::new)
         });
         if let Some(plan) = plan {
             let at = match pages(plan.room() as u64)? {
@@ -2286,7 +2329,9 @@ impl Memory {
         }
         let parts = codes.parts(after).or_else(|| self.library_parts(range));
         let Some(plan) = shared::privately(|| {
-            rewrite::plan(code, range.start, parts, || codes.functions(after))
+            rewrite::plan(code, range.start, self.narrow, parts, || {
+                codes.functions(after)
+            })
         }) else {
             codes.keep(before, code, range.start, range.start, &[]);
             return Ok(());

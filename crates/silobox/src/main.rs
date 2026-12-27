@@ -45,7 +45,8 @@ use silobox_host::{Credentials, Host, Verdict, ask, checks};
 use silobox_oci::Registry;
 
 use crate::arguments::{
-    Options, UsageError, parse_build, parse_exec, parse_moment, parse_os, parse_run, parse_seconds,
+    Options, UsageError, parse_build, parse_exec, parse_moment, parse_os, parse_platform,
+    parse_run, parse_seconds,
 };
 use crate::home::{Home, Os, lock_container};
 use crate::manage::{Attach, print_line, size};
@@ -102,7 +103,7 @@ Containers:
            also those of this computer, with one of its addresses as NAME
 
 Images and volumes:
-  pull     Download an image; --platform linux|windows, of this kind
+  pull     Download an image; --platform, of this kind, as for run
   build    Build an image from a Dockerfile
   push     Send images to their registry
   tag      Give an image one more name: tag IMAGE NAME
@@ -160,7 +161,7 @@ with the same exit code.
   -h, --hostname NAME  Name of the computer inside
   --add-host NAME:IP   Add a name to its hosts file
   --platform SYSTEM    The kind of image: linux or windows. Without it, linux if
-                       the image has both
+                       the image has both. linux/386, for programs of 32 bits
   -v FOLDER:PATH[:ro]  Share a folder, seen as PATH inside; :ro, only to read
   -v NAME:PATH[:ro]    The same with a volume kept by silobox
   -v PATH              The same with one only for this container (Linux)
@@ -236,7 +237,8 @@ Usage: silobox build -t NAME [OPTIONS] FOLDER
   --target STAGE          Build only up to this stage
   --no-cache              Do again even what was done before
   --network nat|none      Network for the RUN steps (nat)
-  --platform SYSTEM       linux or windows, if what it starts from has both
+  --platform SYSTEM       linux, linux/386 or windows, if what it starts from has
+                          several
   --secret id=NAME,src=FILE
                           A file for RUN --mount=type=secret
 
@@ -326,13 +328,13 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             if run.behind {
                 return Err(UsageError("create has no -d".into()).into());
             }
-            let home = Home::for_image(&run.request.image.parse()?, run.os)?;
+            let home = Home::for_image(&run.request.image.parse()?, run.platform)?;
             print_line(&home.create(&run.request)?);
         }
         "run" => {
             let run = parse_run(rest)?;
             let reference = run.request.image.parse()?;
-            let home = Home::for_image(&reference, run.os)?;
+            let home = Home::for_image(&reference, run.platform)?;
             if !run.behind {
                 if run.request.settings.restart != record::Restart::No {
                     return Err(UsageError("--restart needs -d".into()).into());
@@ -583,7 +585,10 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             let reference = names[0].parse()?;
             let home = Home::for_image(
                 &reference,
-                options.value("--platform").map(parse_os).transpose()?,
+                options
+                    .value("--platform")
+                    .map(parse_platform)
+                    .transpose()?,
             )?;
             let _using = home.using()?;
             home.pull(&reference)?;

@@ -24,7 +24,7 @@ use crate::container::{ADMINISTRATOR, new_id, shell_line};
 use crate::context::{Ignored, Plan, absolute, plan};
 use crate::dockerfile::{Copy, Instruction, Line, Step, escape_of, expand, parse};
 use crate::gzip::Gzip;
-use crate::home::{Home, Made, Os, lock_container, number};
+use crate::home::{Home, Made, Os, Wanted, lock_container, number};
 use crate::log::utc;
 use crate::quote;
 use crate::record::now;
@@ -54,7 +54,7 @@ pub struct Build {
     /// Only print the name of the image.
     pub quiet: bool,
     /// The kind of image, if it matters.
-    pub os: Option<Os>,
+    pub platform: Option<Wanted>,
     /// Files that a `RUN` may ask for, by their names.
     pub secrets: BTreeMap<String, PathBuf>,
 }
@@ -91,10 +91,10 @@ impl Stand {
     }
 
     /// One of Linux with nothing.
-    pub fn empty() -> Self {
+    pub fn empty(processor: Option<&str>) -> Self {
         Self {
             document: json!({
-                "architecture": crate::home::architecture(),
+                "architecture": processor.unwrap_or(crate::home::architecture()),
                 "os": "linux",
                 "rootfs": {"type": "layers", "diff_ids": []},
             }),
@@ -154,9 +154,7 @@ impl Home {
             catch_interrupts()?;
             let home = builder.choose(last)?;
             builder.home = home.clone();
-            if home.os == Os::Windows {
-                builder.globals.extend(platform(Os::Windows));
-            }
+            builder.globals.extend(platform(&home));
             let using = home.using()?;
             home.sweep()?;
             let made = builder.make(last)?;
@@ -202,14 +200,15 @@ impl Home {
         };
         let steps = parse(&text)?;
         let escape = escape_of(&text);
+        let home = Self::linux()?;
         let mut builder = Builder {
-            home: Self::linux()?,
+            globals: platform(&home),
+            home,
             build,
             context,
             ignored,
             escape,
             stages: Vec::new(),
-            globals: platform(Os::Linux),
             done: HashMap::new(),
         };
         builder.split(&steps)?;
@@ -275,10 +274,10 @@ impl Home {
 }
 
 /// The variables that say for what a build is.
-fn platform(os: Os) -> BTreeMap<String, String> {
-    let (os, processor) = (os.name(), crate::home::architecture());
+fn platform(home: &Home) -> BTreeMap<String, String> {
+    let (os, own) = (home.os.name(), crate::home::architecture());
     let mut all = BTreeMap::new();
-    for side in ["TARGET", "BUILD"] {
+    for (side, processor) in [("TARGET", home.processor.unwrap_or(own)), ("BUILD", own)] {
         all.insert(format!("{side}PLATFORM"), format!("{os}/{processor}"));
         all.insert(format!("{side}OS"), os.into());
         all.insert(format!("{side}ARCH"), processor.into());
@@ -354,8 +353,8 @@ impl<'a> Builder<'a> {
 
     /// The home for what a stage starts from.
     fn choose(&self, mut stage: usize) -> Result<Home, Failure> {
-        if let Some(os) = self.build.os {
-            return Home::of(os);
+        if let Some(platform) = self.build.platform {
+            return Home::wanted(platform);
         }
         loop {
             let base = &self.stages[stage].base;
@@ -394,7 +393,9 @@ impl<'a> Builder<'a> {
     pub fn start(&mut self, name: &str, before: usize) -> Result<Stand, Failure> {
         match self.stage(name).filter(|&n| n < before) {
             Some(stage) => self.make(stage),
-            None if name == "scratch" && self.home.os == Os::Linux => Ok(Stand::empty()),
+            None if name == "scratch" && self.home.os == Os::Linux => {
+                Ok(Stand::empty(self.home.processor))
+            }
             None => {
                 let reference: Reference = name.parse()?;
                 Stand::of(&self.home, &self.home.image(&reference)?)

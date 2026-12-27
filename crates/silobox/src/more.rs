@@ -251,7 +251,7 @@ impl Home {
         };
         let source = io::BufReader::with_capacity(1 << 20, source);
         silobox_engine_linux::pack(unzip::open(source)?, &pack)?;
-        let mut made = Stand::empty();
+        let mut made = Stand::empty(None);
         made.note(note, Some(home.keep(&pack)?));
         home.configure(&mut made, changes)?;
         let manifest = home.write_image(&made)?;

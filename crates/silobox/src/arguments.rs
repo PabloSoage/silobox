@@ -13,7 +13,7 @@ use silobox_oci::Healthcheck;
 
 use crate::builder::Build;
 use crate::container::{NETWORK, Request};
-use crate::home::{Os, is_name};
+use crate::home::{Os, Wanted, is_name};
 use crate::log::milliseconds;
 use crate::manage::Exec;
 use crate::record::{Restart, Settings};
@@ -204,7 +204,7 @@ pub struct Run {
     /// Leave it running.
     pub behind: bool,
     /// The kind of image, if it was said.
-    pub os: Option<Os>,
+    pub platform: Option<Wanted>,
     /// What to run.
     pub request: Request,
 }
@@ -214,18 +214,24 @@ pub fn parse_os(text: &str) -> Result<Os, UsageError> {
     Os::parse(text).ok_or_else(|| UsageError(format!("not linux or windows: {text}")))
 }
 
+/// The same, with the processor if it is said.
+pub fn parse_platform(text: &str) -> Result<Wanted, UsageError> {
+    Wanted::parse(text)
+        .ok_or_else(|| UsageError(format!("not something that this computer runs: {text}")))
+}
+
 /// Reads what follows `run`.
 pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
     let mut reader = Reader::new(arguments);
     let mut request = Request::default();
-    let (mut behind, mut delete, mut os) = (false, false, None);
+    let (mut behind, mut delete, mut platform) = (false, false, None);
     let mut health = Healthcheck::default();
     while let Some(option) = reader.next()? {
         let settings = &mut request.settings;
         match option.as_str() {
             "-d" | "--detach" => behind = true,
             "--rm" => delete = true,
-            "--platform" => os = Some(parse_os(reader.value()?)?),
+            "--platform" => platform = Some(parse_platform(reader.value()?)?),
             "-i" | "--interactive" => request.interactive = true,
             "-t" | "--tty" => request.terminal = true,
             "--name" => {
@@ -368,7 +374,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
     request.keep = behind && !delete;
     Ok(Run {
         behind,
-        os,
+        platform,
         request,
     })
 }
@@ -546,7 +552,7 @@ pub fn parse_build(arguments: &[String]) -> Result<Build, UsageError> {
             "-t" | "--tag" => build.name = reader.value()?.into(),
             "-f" | "--file" => build.file = Some(reader.value()?.into()),
             "--build-arg" => add_variable(&mut build.arguments, reader.value()?)?,
-            "--platform" => build.os = Some(parse_os(reader.value()?)?),
+            "--platform" => build.platform = Some(parse_platform(reader.value()?)?),
             "--secret" => {
                 let text = reader.value()?;
                 let part = |names: &[&str]| {

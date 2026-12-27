@@ -1,10 +1,12 @@
 //! What a thread has in the processor, and how Linux writes it on the stack of a program for the
 //! handler of a signal, in arm64.
 
+use crate::Answer;
 use crate::errno::Errno;
 use crate::memory::Memory;
 use crate::numbers;
 use crate::signals::{Entry, Info};
+use crate::thread::Block;
 
 /// What goes to the stack of the program: what the signal tells, the context, and the two words
 /// that debuggers follow.
@@ -59,6 +61,31 @@ pub const PC: usize = 32;
 pub const FLAGS: usize = 33;
 /// The ones that a program can change.
 pub const OWN_FLAGS: u64 = 0xf000_0000;
+
+/// Whether a thread runs a program of 32 bits, which these processors do not.
+pub fn is_narrow(_block: &Block) -> bool {
+    false
+}
+
+/// Serves a call of one of those.
+pub fn narrow_answer(_block: &mut Block, _number: u64, _a: [u64; 6]) -> Answer {
+    Err(Errno::NOSYS)
+}
+
+/// The number of 64 bits of a call of theirs that waits.
+pub fn known(number: u64) -> u64 {
+    number
+}
+
+/// Whether a call is to go back from the handler of a signal.
+pub fn is_return(number: u64, _is_narrow: bool) -> bool {
+    number == 15
+}
+
+/// How filters call the processor.
+pub fn arch(_block: &Block) -> u32 {
+    crate::facts::FILTERS
+}
 
 impl State {
     /// The number of the call that is to be made again, as in x86-64.
@@ -127,7 +154,7 @@ impl State {
     /// The opposite: what a thread had when the signal came, whether the call that was
     /// interrupted has to be made again, and the blocked signals. `stack` is where the handler
     /// left the stack.
-    pub fn leave(memory: &Memory, stack: u64) -> Result<(Self, bool, u64), Errno> {
+    pub fn leave(memory: &Memory, stack: u64, _number: u64) -> Result<(Self, bool, u64), Errno> {
         let context = stack.wrapping_add(INFO as u64);
         let get = |place: usize| memory.number(context.wrapping_add(place as u64));
         let mut state = Self::default();

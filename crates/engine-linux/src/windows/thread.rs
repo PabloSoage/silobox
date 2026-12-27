@@ -41,6 +41,8 @@ pub struct Block {
     low_vectors: [[u8; 16]; 6],
     /// Where system calls go. Close to the start of the registers, as detours use it.
     enter: unsafe extern "C" fn(),
+    /// The same for programs of 32 bits.
+    enter_narrow: unsafe extern "C" fn(),
     /// The registers of the program: at a system call, where it was.
     pub registers: Registers,
     /// The stack of Windows, to go on from.
@@ -53,6 +55,8 @@ pub struct Block {
     r11: u64,
     /// What `iretq` takes: the address, the flags and the stack, with the segments between them.
     exact: [u64; 5],
+    /// The same for the jump that goes back to a program of 32 bits: the address and the segment.
+    far: [u32; 2],
     /// The addresses that `set_thread_area` gave to the segments of this thread, for `fs` in code
     /// of 32 bits.
     segments: [u64; SEGMENTS.end - SEGMENTS.start],
@@ -78,6 +82,8 @@ const LEAVE: u64 = 1;
 const EXACT: u64 = 2;
 /// The same, also with the vector registers.
 const EXACT_WITH_VECTORS: u64 = 3;
+/// Go back, as after any system call, to a program of 32 bits.
+const BACK_NARROW: u64 = 4;
 
 /// The registers of the program.
 #[repr(C)]
@@ -99,21 +105,31 @@ pub struct Registers {
     pub r13: u64,
     pub r14: u64,
     pub r15: u64,
+    /// Whether the program is of 32 bits. Then `r8` has where it was, as `rcx` is its own.
+    pub is_narrow: bool,
+    /// Where the calls of a thread of 32 bits write what is of 64. 0 before the first one.
+    pub desk: u64,
 }
 
 impl Registers {
     /// The ones for a program to start.
-    pub fn at(entry: u64, stack: u64) -> Self {
-        Self {
-            rcx: entry,
+    pub fn at(entry: u64, stack: u64, is_narrow: bool) -> Self {
+        let mut new = Self {
             rsp: stack,
+            is_narrow,
             ..Self::default()
-        }
+        };
+        new.set_place(entry);
+        new
     }
 
     /// The number of the system call, and what the program gives it.
     pub fn call(&self) -> (u64, [u64; 6]) {
-        let given = [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9];
+        let given = if self.is_narrow {
+            [self.rbx, self.rcx, self.rdx, self.rsi, self.rdi, self.rbp]
+        } else {
+            [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
+        };
         (self.rax, given)
     }
 
@@ -134,12 +150,16 @@ impl Registers {
 
     /// Where the program goes on.
     pub fn place(&self) -> u64 {
-        self.rcx
+        if self.is_narrow { self.r8 } else { self.rcx }
     }
 
     /// Changes where the program goes on.
     pub fn set_place(&mut self, place: u64) {
-        self.rcx = place;
+        if self.is_narrow {
+            self.r8 = place;
+        } else {
+            self.rcx = place;
+        }
     }
 
     /// The stack of the program.
@@ -175,7 +195,14 @@ impl Block {
 
     /// Whether the registers are not to be touched: the program has ended, or goes on elsewhere.
     pub fn is_set(&self) -> bool {
-        self.way != BACK
+        !matches!(self.way, BACK | BACK_NARROW)
+    }
+
+    /// Changes the registers for those of another program.
+    pub fn start(&mut self, registers: Registers) {
+        self.registers = registers;
+        self.segments = [0; _];
+        self.go_back();
     }
 
     /// Goes on, after this call, with everything as told.
@@ -197,6 +224,7 @@ impl Block {
             rax: w[13],
             rcx: w[14],
             rsp: w[15],
+            ..self.registers
         };
         let code = if state.is_narrow {
             NARROW_CODE
@@ -217,12 +245,25 @@ impl Block {
 
     /// Undoes [`Block::restore`], but for the registers.
     pub fn go_back(&mut self) {
-        self.way = BACK;
+        self.way = match self.registers.is_narrow {
+            true => BACK_NARROW,
+            false => BACK,
+        };
     }
 
     /// Everything as it is at a system call.
     pub fn state(&self) -> State {
         let r = &self.registers;
+        if r.is_narrow {
+            let mut words = [0; 18];
+            words[8..16].copy_from_slice(&[r.rdi, r.rsi, r.rbp, r.rbx, r.rdx, r.rax, r.rcx, r.rsp]);
+            (words[PC], words[17]) = (r.r8, 0x202);
+            return State {
+                words,
+                vectors: Vec::new(),
+                is_narrow: true,
+            };
+        }
         State {
             words: [
                 r.r8, r.r9, r.r10, 0x202, r.r12, r.r13, r.r14, r.r15, r.rdi, r.rsi, r.rbp, r.rbx,
@@ -231,6 +272,17 @@ impl Block {
             vectors: Vec::new(),
             is_narrow: false,
         }
+    }
+
+    /// Notes where a segment starts, which may be `u32::MAX` for any that is free. Returns which one
+    /// it is.
+    pub fn set_segment(&mut self, which: u32, start: u32) -> Option<u32> {
+        let place = match which {
+            u32::MAX => self.segments.iter().position(|&s| s == 0)?,
+            which => (which as usize).checked_sub(SEGMENTS.start)?,
+        };
+        *self.segments.get_mut(place)? = start.into();
+        Some((place + SEGMENTS.start) as u32)
     }
 
     /// Sets the address of what belongs to the thread. It takes effect on going back.
@@ -458,6 +510,136 @@ pub fn write_call(out: &mut Vec<u8>) {
     out.extend((ENTER as u32).to_le_bytes());
 }
 
+/// In the [door](door): where there is code of 64 bits, the address of the start for the code that
+/// has been changed, and where handlers of signals that do not say otherwise go back to.
+const WIDE_DOOR: usize = 0x10;
+const DOOR_PLACE: usize = 0x30;
+const RETURN_DOOR: usize = 0x40;
+const LONG_RETURN_DOOR: usize = 0x50;
+
+/// Where a handler of a program of 32 bits goes when it returns, by whether it wanted to know more.
+pub fn return_door(is_long: bool) -> u64 {
+    let place = if is_long {
+        LONG_RETURN_DOOR
+    } else {
+        RETURN_DOOR
+    };
+    memory::DOOR + place as u64
+}
+
+/// What calls a function of the address in the door, in code of 32 bits.
+pub fn call_door() -> [u8; 6] {
+    let place = (memory::DOOR as u32 + DOOR_PLACE as u32).to_le_bytes();
+    [0xff, 0x15, place[0], place[1], place[2], place[3]]
+}
+
+/// What programs of 32 bits call for their system calls. It goes to code of 64 bits, and from there
+/// to [`enter_narrow`].
+pub fn door() -> Vec<u8> {
+    const ENTER: usize = offset_of!(Block, enter_narrow);
+    let start = memory::DOOR as u32;
+    // jmp WIDE_CODE:WIDE_DOOR
+    let mut out = vec![0xea];
+    out.extend((start + WIDE_DOOR as u32).to_le_bytes());
+    out.extend(WIDE_CODE.to_le_bytes());
+    out.resize(WIDE_DOOR, 0xcc);
+    // mov r11, gs:[SLOT]; jmp [r11 + ENTER]
+    out.extend([0x65, 0x4c, 0x8b, 0x1c, 0x25]);
+    out.extend(SLOTS.get().map_or(0, |s| place(s.block)).to_le_bytes());
+    out.extend([0x41, 0xff, 0xa3]);
+    out.extend((ENTER as u32).to_le_bytes());
+    out.resize(DOOR_PLACE, 0xcc);
+    out.extend(start.to_le_bytes());
+    out.resize(RETURN_DOOR, 0xcc);
+    // pop eax; mov eax, RETURN; and the call. The other one takes nothing from the stack.
+    out.extend([0x58, 0xb8]);
+    out.extend((crate::narrow::RETURN as u32).to_le_bytes());
+    out.extend(call_door());
+    out.resize(LONG_RETURN_DOOR, 0xcc);
+    out.push(0xb8);
+    out.extend((crate::narrow::LONG_RETURN as u32).to_le_bytes());
+    out.extend(call_door());
+    out
+}
+
+/// Where system calls of programs of 32 bits arrive, as if the door had been a function: `r11` is
+/// the block.
+#[unsafe(naked)]
+unsafe extern "C" fn enter_narrow() {
+    naked_asm!(
+        // The half that such a program cannot see may have anything.
+        "mov esp, esp",
+        "mov r10d, [rsp]",
+        "add esp, 4",
+        "jmp {here}",
+        here = sym enter_narrow_here,
+    )
+}
+
+/// The same, with `r10` as where to go back to.
+#[unsafe(naked)]
+unsafe extern "C" fn enter_narrow_here() {
+    naked_asm!(
+        "mov eax, eax",
+        "mov ebx, ebx",
+        "mov ecx, ecx",
+        "mov edx, edx",
+        "mov esi, esi",
+        "mov edi, edi",
+        "mov ebp, ebp",
+        "mov [r11 + {rax}], rax",
+        "mov [r11 + {rbx}], rbx",
+        "mov [r11 + {rcx}], rcx",
+        "mov [r11 + {rdx}], rdx",
+        "mov [r11 + {rsi}], rsi",
+        "mov [r11 + {rdi}], rdi",
+        "mov [r11 + {rbp}], rbp",
+        "mov [r11 + {rsp}], rsp",
+        "mov [r11 + {r8}], r10",
+        "jmp {common}",
+        rax = const REGISTERS + offset_of!(Registers, rax),
+        rbx = const REGISTERS + offset_of!(Registers, rbx),
+        rcx = const REGISTERS + offset_of!(Registers, rcx),
+        rdx = const REGISTERS + offset_of!(Registers, rdx),
+        rsi = const REGISTERS + offset_of!(Registers, rsi),
+        rdi = const REGISTERS + offset_of!(Registers, rdi),
+        rbp = const REGISTERS + offset_of!(Registers, rbp),
+        rsp = const REGISTERS + offset_of!(Registers, rsp),
+        r8 = const REGISTERS + offset_of!(Registers, r8),
+        common = sym enter_common,
+    )
+}
+
+/// The opposite of [`enter_narrow_here`].
+#[unsafe(naked)]
+unsafe extern "C" fn back_narrow() {
+    naked_asm!(
+        "mov eax, [r11 + {r8}]",
+        "mov [r11 + {far}], eax",
+        "mov eax, [r11 + {rax}]",
+        "mov ebx, [r11 + {rbx}]",
+        "mov ecx, [r11 + {rcx}]",
+        "mov edx, [r11 + {rdx}]",
+        "mov esi, [r11 + {rsi}]",
+        "mov edi, [r11 + {rdi}]",
+        "mov ebp, [r11 + {rbp}]",
+        "mov esp, [r11 + {rsp}]",
+        // jmp far [r11 + FAR]
+        ".byte 0x41, 0xff, 0xab",
+        ".long {far}",
+        far = const offset_of!(Block, far),
+        rax = const REGISTERS + offset_of!(Registers, rax),
+        rbx = const REGISTERS + offset_of!(Registers, rbx),
+        rcx = const REGISTERS + offset_of!(Registers, rcx),
+        rdx = const REGISTERS + offset_of!(Registers, rdx),
+        rsi = const REGISTERS + offset_of!(Registers, rsi),
+        rdi = const REGISTERS + offset_of!(Registers, rdi),
+        rbp = const REGISTERS + offset_of!(Registers, rbp),
+        rsp = const REGISTERS + offset_of!(Registers, rsp),
+        r8 = const REGISTERS + offset_of!(Registers, r8),
+    )
+}
+
 /// Makes a system call from a function of here that a program has called, in its stack.
 ///
 /// # Safety
@@ -558,6 +740,30 @@ unsafe extern "C" fn enter() {
         "mov [r11 + {r13}], r13",
         "mov [r11 + {r14}], r14",
         "mov [r11 + {r15}], r15",
+        "jmp {common}",
+        rax = const REGISTERS + offset_of!(Registers, rax),
+        rbx = const REGISTERS + offset_of!(Registers, rbx),
+        rcx = const REGISTERS + offset_of!(Registers, rcx),
+        rdx = const REGISTERS + offset_of!(Registers, rdx),
+        rsi = const REGISTERS + offset_of!(Registers, rsi),
+        rdi = const REGISTERS + offset_of!(Registers, rdi),
+        rbp = const REGISTERS + offset_of!(Registers, rbp),
+        rsp = const REGISTERS + offset_of!(Registers, rsp),
+        r8 = const REGISTERS + offset_of!(Registers, r8),
+        r9 = const REGISTERS + offset_of!(Registers, r9),
+        r10 = const REGISTERS + offset_of!(Registers, r10),
+        r12 = const REGISTERS + offset_of!(Registers, r12),
+        r13 = const REGISTERS + offset_of!(Registers, r13),
+        r14 = const REGISTERS + offset_of!(Registers, r14),
+        r15 = const REGISTERS + offset_of!(Registers, r15),
+        common = sym enter_common,
+    )
+}
+
+/// What follows, when the registers are already in the block. `eax` still has the number.
+#[unsafe(naked)]
+unsafe extern "C" fn enter_common() {
+    naked_asm!(
         "mov rsp, [r11 + {host}]",
         "mov rbx, r11",
         // The functions of libraries for graphics are called as any function, so nobody expects
@@ -682,21 +888,6 @@ unsafe extern "C" fn enter() {
         "cmp qword ptr [r11 + {way}], {normal}",
         "je {back}",
         "jmp {other}",
-        rax = const REGISTERS + offset_of!(Registers, rax),
-        rbx = const REGISTERS + offset_of!(Registers, rbx),
-        rcx = const REGISTERS + offset_of!(Registers, rcx),
-        rdx = const REGISTERS + offset_of!(Registers, rdx),
-        rsi = const REGISTERS + offset_of!(Registers, rsi),
-        rdi = const REGISTERS + offset_of!(Registers, rdi),
-        rbp = const REGISTERS + offset_of!(Registers, rbp),
-        rsp = const REGISTERS + offset_of!(Registers, rsp),
-        r8 = const REGISTERS + offset_of!(Registers, r8),
-        r9 = const REGISTERS + offset_of!(Registers, r9),
-        r10 = const REGISTERS + offset_of!(Registers, r10),
-        r12 = const REGISTERS + offset_of!(Registers, r12),
-        r13 = const REGISTERS + offset_of!(Registers, r13),
-        r14 = const REGISTERS + offset_of!(Registers, r14),
-        r15 = const REGISTERS + offset_of!(Registers, r15),
         host = const offset_of!(Block, host_stack),
         low = const offset_of!(Block, low_vectors),
         vectors = const offset_of!(Block, vectors),
@@ -755,6 +946,8 @@ unsafe extern "C" fn back() {
 #[unsafe(naked)]
 unsafe extern "C" fn other_way() {
     naked_asm!(
+        "cmp qword ptr [r11 + {way}], {narrow}",
+        "je {back_narrow}",
         "cmp qword ptr [r11 + {way}], {end}",
         "je {leave}",
         "cmp qword ptr [r11 + {way}], {vectors_too}",
@@ -763,7 +956,10 @@ unsafe extern "C" fn other_way() {
         "xor edx, edx",
         "xrstor64 [r11 + {vectors}]",
         "2:",
-        "mov qword ptr [r11 + {way}], {normal}",
+        // What is after `BACK`, or after `BACK_NARROW`.
+        "movzx eax, byte ptr [r11 + {is_narrow}]",
+        "shl eax, 2",
+        "mov [r11 + {way}], rax",
         "mov rax, [r11 + {rax}]",
         "mov rbx, [r11 + {rbx}]",
         "mov rcx, [r11 + {rcx}]",
@@ -784,7 +980,9 @@ unsafe extern "C" fn other_way() {
         "iretq",
         way = const offset_of!(Block, way),
         end = const LEAVE,
-        normal = const BACK,
+        narrow = const BACK_NARROW,
+        back_narrow = sym back_narrow,
+        is_narrow = const REGISTERS + offset_of!(Registers, is_narrow),
         vectors_too = const EXACT_WITH_VECTORS,
         vectors = const offset_of!(Block, vectors),
         r11 = const offset_of!(Block, r11),
@@ -842,10 +1040,15 @@ unsafe extern "win64" fn start(block: *mut Block) {
         "movaps [rsp + 176], xmm15",
         "mov [rcx + {host}], rsp",
         "mov r11, rcx",
-        "jmp {back}",
+        "cmp qword ptr [r11 + {way}], {normal}",
+        "je {back}",
+        "jmp {other}",
         frame = const FRAME,
         host = const offset_of!(Block, host_stack),
+        way = const offset_of!(Block, way),
+        normal = const BACK,
         back = sym back,
+        other = sym other_way,
     )
 }
 
@@ -883,17 +1086,24 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
         vectors: [0; _],
         low_vectors: [[0; 16]; 6],
         enter,
+        enter_narrow,
         registers,
         host_stack: 0,
         pointer: 0,
         way: BACK,
         r11: 0,
         exact: [0; 5],
+        far: [0, NARROW_CODE.into()],
         segments: [0; _],
         stopped: [0; 2],
         wrong: [0; 4],
         found: None,
     });
+    block.go_back();
+    if block.registers.is_narrow {
+        // The one that all of them use, which was given before, or with the thread.
+        block.segments[0] = pointer;
+    }
     block.set_pointer(pointer);
     let canary = crate::shared::kernel(|k| k.canary);
     let place = &raw mut *block;
@@ -1253,6 +1463,18 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
             return go_on(block, context);
         }
         let is_unknown = record.ExceptionInformation[1] == usize::MAX;
+        let is_narrow = context.SegCs == NARROW_CODE;
+        let may_call = is_unknown && !stopped && is_narrow && block.registers.is_narrow;
+        // SAFETY: the instruction was running.
+        if may_call && unsafe { rewrite::is_narrow_call_at(context.Rip) } {
+            // A call whose code could not be changed.
+            context.R11 = &raw mut *block as u64;
+            context.R10 = context.Rip + 2;
+            context.Rip = enter_narrow_here as *const () as u64;
+            context.EFlags = 0x202;
+            be_wide(context);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // SAFETY: as above.
         if is_unknown && !stopped && unsafe { use_segment(block, context) } {
             return go_on(block, context);

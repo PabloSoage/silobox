@@ -21,14 +21,14 @@ use silobox_oci::{Digest, Healthcheck, Reference};
 use crate::Failure;
 use crate::arguments::{
     Options, UsageError, add_extra, add_variable, add_variables, parse_cards, parse_empty,
-    parse_folder, parse_memory, parse_os, parse_processors, parse_restart, parse_seconds,
+    parse_folder, parse_memory, parse_platform, parse_processors, parse_restart, parse_seconds,
     parse_time, settle_extra,
 };
 use crate::attach::raw;
 use crate::builder::Build;
 use crate::container::Request;
 use crate::dockerfile::expand;
-use crate::home::{Home, Os, is_attended, is_name};
+use crate::home::{Home, Os, Wanted, is_attended, is_name};
 use crate::log;
 use crate::manage::{Exec, print_line};
 use crate::ports::parse_ports;
@@ -47,7 +47,7 @@ enum Condition {
 struct Service {
     request: Request,
     build: Option<Build>,
-    os: Option<Os>,
+    platform: Option<Wanted>,
     after: BTreeMap<String, Condition>,
 }
 
@@ -337,8 +337,8 @@ impl Project {
         }
         let mut first = None;
         for service in self.services.values() {
-            let os = match (&service.build, service.os) {
-                (_, Some(os)) => Some(os),
+            let os = match (&service.build, service.platform) {
+                (_, Some(platform)) => Some(platform.os),
                 (Some(build), None) => Some(Home::for_build(build)?.os),
                 (None, None) => None,
             };
@@ -377,7 +377,10 @@ impl Project {
                 if all || home.store()?.image(&reference)?.is_none() {
                     eprintln!("building {name}");
                     let mut build = build.clone();
-                    build.os = Some(home.os);
+                    build.platform = Some(Wanted {
+                        os: home.os,
+                        processor: self.services[name].platform.and_then(|p| p.processor),
+                    });
                     Home::build_image(&build)?;
                 }
             }
@@ -410,6 +413,9 @@ impl Project {
 
     fn up_one(&self, home: &Home, name: &str) -> Result<(), Failure> {
         let service = &self.services[name];
+        let mut home = home.clone();
+        home.processor = service.platform.and_then(|p| p.processor);
+        let home = &home;
         for (other, condition) in &service.after {
             self.wait_for(home, other, *condition)?;
         }
@@ -1064,7 +1070,8 @@ fn read_service(
     let is_on = |value: Option<&Value>| value == Some(&Value::Bool(true));
     request.interactive = is_on(fields.take("stdin_open"));
     request.terminal = is_on(fields.take("tty"));
-    let os = fields.text("platform")?.map(|p| parse_os(&p)).transpose()?;
+    let platform = fields.text("platform")?;
+    let platform = platform.map(|p| parse_platform(&p)).transpose()?;
     fields.finish(&[
         "expose",
         "init",
@@ -1076,7 +1083,7 @@ fn read_service(
     Ok(Service {
         request,
         build,
-        os,
+        platform,
         after,
     })
 }

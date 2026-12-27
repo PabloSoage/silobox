@@ -59,6 +59,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
     let block = unsafe { &mut *block };
     loop {
         let (number, a) = block.registers.call();
+        let is_narrow = frame::is_narrow(block);
         match filters::look(block, a) {
             Verdict::Go => {}
             Verdict::Done => return,
@@ -69,7 +70,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
                 return;
             }
         }
-        if let Some((answer, look)) = vulkan::serve(block) {
+        if !is_narrow && let Some((answer, look)) = vulkan::serve(block) {
             block.registers.set_answer(answer);
             if look && processes::has_signals() {
                 let state = block.state();
@@ -77,7 +78,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             }
             return;
         }
-        if let Some(status) = gpu::serve(number, a[0]) {
+        if !is_narrow && let Some(status) = gpu::serve(number, a[0]) {
             block.registers.set_answer(status);
             return;
         }
@@ -87,11 +88,11 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             block.registers.set_place(block.registers.place());
         }
         // rt_sigreturn: the registers are the ones of before, and nothing else is to be done.
-        if number == 15 {
+        if frame::is_return(number, is_narrow) {
             let old = kernel(|k| {
                 me(k, |p| {
                     let (thread, _, memory) = processes::split(p);
-                    signals::leave(&mut thread.mask, memory, block.registers.stack())
+                    signals::leave(&mut thread.mask, memory, block.registers.stack(), number)
                 })
             });
             match old {
@@ -120,7 +121,10 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             }
             return;
         }
-        let answer = answer(block, number, a);
+        let answer = match is_narrow {
+            true => frame::narrow_answer(block, number, a),
+            false => answer(block, number, a),
+        };
         if *TRACE || *MEMORY && matches!(answer, Err(Errno::NOMEM)) {
             {
                 let (s, n) = clock_time(1).unwrap_or_default();

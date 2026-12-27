@@ -132,7 +132,8 @@ fn write(all: &[u8], places: &[Spot], to: File) -> Done<()> {
         let functions = || codes::after(&elf::functions(file), offset);
         codes::set_traps(&[]);
         let mut detours = (place.base, Vec::new());
-        if let Some(plan) = rewrite::plan(&code, place.base, parts, functions) {
+        let is_narrow = elf::is_narrow(file);
+        if let Some(plan) = rewrite::plan(&code, place.base, is_narrow, parts, functions) {
             if plan.room() != 0 {
                 detours.0 = place.base.wrapping_add(place.distance);
             }

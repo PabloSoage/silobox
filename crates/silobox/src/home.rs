@@ -51,15 +51,55 @@ impl Os {
     }
 }
 
+/// For what an image is wanted, as `--platform` says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wanted {
+    /// The kind.
+    pub os: Os,
+    /// The processor, if it was said, as images call it.
+    pub processor: Option<&'static str>,
+}
+
+impl Wanted {
+    /// Reads `linux`, or `linux/386`. Without an answer, no computer like this one can run it.
+    pub fn parse(text: &str) -> Option<Self> {
+        let os = Os::parse(text)?;
+        let processor = match text.split_once('/').map(|t| t.1) {
+            None => None,
+            Some("amd64" | "x86_64" | "x86-64") => Some("amd64"),
+            Some("arm64" | "arm64/v8" | "aarch64") => Some("arm64"),
+            Some("386" | "i386" | "i686") => Some(NARROW),
+            Some(_) => return None,
+        };
+        let runs = processor.is_none_or(|p| {
+            p == architecture() || p == NARROW && os == Os::Linux && architecture() == "amd64"
+        });
+        runs.then_some(Self { os, processor })
+    }
+}
+
+/// The processor of the programs of 32 bits that those of 64 also run.
+const NARROW: &str = "386";
+
 /// Where silobox keeps everything of one kind of images.
 #[derive(Clone)]
 pub struct Home {
     root: PathBuf,
     /// The kind.
     pub os: Os,
+    /// The processor that its images have to be for, if that was said.
+    pub processor: Option<&'static str>,
 }
 
 impl Home {
+    /// The one for what is wanted.
+    pub fn wanted(wanted: Wanted) -> Result<Self, Failure> {
+        Ok(Self {
+            processor: wanted.processor,
+            ..Self::of(wanted.os)?
+        })
+    }
+
     /// The one of this kind.
     pub fn of(os: Os) -> Result<Self, Failure> {
         match os {
@@ -106,9 +146,9 @@ impl Home {
     }
 
     /// The one for an image, which is downloaded if none has it. Between both kinds, Linux.
-    pub fn for_image(reference: &Reference, os: Option<Os>) -> Result<Self, Failure> {
-        if let Some(os) = os {
-            return Self::of(os);
+    pub fn for_image(reference: &Reference, wanted: Option<Wanted>) -> Result<Self, Failure> {
+        if let Some(wanted) = wanted {
+            return Self::wanted(wanted);
         }
         if let Ok(home) = Self::having_image(reference) {
             return Ok(home);
@@ -132,6 +172,7 @@ impl Home {
         Ok(Self {
             root,
             os: Os::Linux,
+            processor: None,
         })
     }
 
@@ -151,6 +192,7 @@ impl Home {
         Ok(Self {
             root,
             os: Os::Windows,
+            processor: None,
         })
     }
 
@@ -161,27 +203,46 @@ impl Home {
 
     /// Downloads what is missing of an image.
     pub fn pull(&self, reference: &Reference) -> Result<Image, Failure> {
-        let platform = Platform {
-            os: self.os.name().into(),
-            architecture: architecture().into(),
-            max_build: (self.os == Os::Windows).then(Host::build_number),
+        let store = self.store()?;
+        let pull = |processor: &str| {
+            let platform = Platform {
+                os: self.os.name().into(),
+                architecture: processor.into(),
+                max_build: (self.os == Os::Windows).then(Host::build_number),
+            };
+            registry().pull(reference, &platform, &store, |layer| {
+                eprintln!(
+                    "silobox: downloading {} ({} MB)",
+                    &layer.digest.hex()[..12],
+                    layer.size / 1_000_000
+                );
+            })
         };
-        let image = registry().pull(reference, &platform, &self.store()?, |layer| {
-            eprintln!(
-                "silobox: downloading {} ({} MB)",
-                &layer.digest.hex()[..12],
-                layer.size / 1_000_000
-            );
-        })?;
+        let own = architecture();
+        let image = match pull(self.processor.unwrap_or(own)) {
+            // Some images are only for programs of 32 bits.
+            Err(silobox_oci::Error::Platform(_))
+                if self.processor.is_none() && self.os == Os::Linux && own == "amd64" =>
+            {
+                pull(NARROW)?
+            }
+            other => other?,
+        };
         self.tell("image", "pull", &reference.to_string(), []);
         Ok(image)
     }
 
     /// The image `reference`, downloaded if it is not here.
     pub fn image(&self, reference: &Reference) -> Result<Image, Failure> {
+        // Those that do not say for which processor they are count as good.
+        let is_good = |image: &Image| {
+            let is = image.config.architecture.as_str();
+            self.processor
+                .is_none_or(|wanted| is.is_empty() || is == wanted)
+        };
         match self.store()?.image(reference)? {
-            Some(image) => Ok(image),
-            None => self.pull(reference),
+            Some(image) if is_good(&image) => Ok(image),
+            _ => self.pull(reference),
         }
     }
 
@@ -747,7 +808,7 @@ impl Read for Ahead {
     }
 }
 
-/// How images call the processor of this computer, which is the only one they can be for.
+/// How images call the processor of this computer.
 pub fn architecture() -> &'static str {
     match std::env::consts::ARCH {
         "x86_64" => "amd64",

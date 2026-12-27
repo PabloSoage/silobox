@@ -7,6 +7,8 @@ use std::fmt::Write;
 pub const MACHINE: &str = "aarch64";
 /// The number of its programs, in their files.
 pub const PROGRAMS: u64 = 183;
+/// The same for programs of 32 bits, that these processors do not run.
+pub const NARROW_PROGRAMS: Option<u64> = None;
 /// The one that filters of calls get, `AUDIT_ARCH_AARCH64`.
 pub const FILTERS: u32 = 0xc000_00b7;
 

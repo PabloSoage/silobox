@@ -17,8 +17,12 @@ use windows_sys::Win32::System::Threading::{
 pub const MACHINE: &str = "x86_64";
 /// The number of its programs, in their files.
 pub const PROGRAMS: u64 = 62;
+/// The same for programs of 32 bits: the i386.
+pub const NARROW_PROGRAMS: Option<u64> = Some(3);
 /// The one that filters of calls get, `AUDIT_ARCH_X86_64`.
 pub const FILTERS: u32 = 0xc000_003e;
+/// The same for programs of 32 bits.
+pub const NARROW_FILTERS: u32 = crate::filters::NARROW;
 
 /// What the processor can do, as Linux tells it to every program: `AT_HWCAP` and `AT_HWCAP2`.
 pub fn abilities() -> [u64; 2] {
