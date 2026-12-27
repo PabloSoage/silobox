@@ -6,6 +6,7 @@
 use crate::asm::{Out, Two as Pair, X, ZERO};
 use crate::decode;
 use crate::flags::{self, C, N, V, Z};
+use crate::floats::{self, Apart, Unit};
 use crate::op::*;
 use crate::state::place;
 
@@ -16,8 +17,6 @@ const D: X = 15;
 const E: X = 19;
 const F: X = 20;
 const G: X = 21;
-/// The last of the [returns](crate::state::State::returns).
-pub const RETURNS: X = 25;
 /// Where the code of all starts.
 pub const CODE: X = 26;
 /// Where to find the code of an address.
@@ -27,6 +26,8 @@ pub const STATE: X = 28;
 /// The first vector of here: those before are of the program, two of its registers in each.
 const VECTOR: u32 = 16;
 
+/// The first of those of the floats that are [apart](floats).
+pub const ALONE: u32 = 20;
 /// The first of those with copies: see [`Copies`].
 const KEPT: u32 = 24;
 /// How many of them there are.
@@ -45,8 +46,6 @@ pub struct Stubs {
     pub link: u32,
     /// To the address in the register [`A`].
     pub find: u32,
-    /// A function. Two words after where it goes back to is its address.
-    pub call: u32,
     /// A system call. In [`A`], where the program goes on.
     pub system: u32,
     /// What is rare is done by a function of here. In [`A`], where the instruction is.
@@ -71,6 +70,10 @@ pub struct Piece {
     pub blocks: [u8; MOST],
     /// How the code of each one ends.
     pub ends: [End; MOST],
+    /// The instructions that have their floats apart.
+    pub apart: Apart,
+    /// Where that is so in the code: its start, and its end.
+    pub is_apart: [u16; 2],
 }
 
 /// How the code of an instruction ends, to know what to do if a signal stops it in the middle.
@@ -83,8 +86,6 @@ pub enum End {
     Again,
     /// The last [`LEAVES`] go to an address that is known.
     Leaves,
-    /// The last [`BACK`] do, and it is probably where a function goes back to.
-    Back,
 }
 
 impl End {
@@ -93,15 +94,12 @@ impl End {
         match self {
             Self::Goes | Self::Again => 0,
             Self::Leaves => LEAVES,
-            Self::Back => BACK,
         }
     }
 }
 
 /// How many instructions there are to go to an address that is in a register.
 pub const LEAVES: usize = 7;
-/// The same, if it is probably where a function goes back to.
-pub const BACK: usize = LEAVES + 5;
 
 /// Which vectors of here have a float of the program, alone at the start. The program has two doubles
 /// or four singles in each of its vectors, and to use one that is not the first it has to be taken out.
@@ -172,11 +170,11 @@ struct Maker<'a> {
     /// See [`write`].
     is_strict: bool,
     /// The jumps that go out if a condition holds, and where to.
-    leaves: [(usize, u32); MOST],
+    leaves: [(usize, u32, bool); MOST],
     count: usize,
     end: End,
-    /// Where the code of the last instruction ends, if it has more after it.
-    tail: Option<usize>,
+    /// The floats that are apart, while they are.
+    apart: Option<Apart>,
     copies: Copies,
     /// Which copies have been written since the last jump over something.
     changed: u8,
@@ -197,6 +195,8 @@ pub fn read(start: u32, block: u8, fetch: &dyn Fn(u32) -> Option<u16>) -> Piece 
         size: 0,
         blocks: [0; MOST],
         ends: [End::Goes; MOST],
+        apart: Apart::default(),
+        is_apart: [0; 2],
     };
     let mut walk = Walk::new(start);
     walk.block = block;
@@ -210,6 +210,11 @@ pub fn read(start: u32, block: u8, fetch: &dyn Fn(u32) -> Option<u16>) -> Piece 
         if next.when == ALWAYS && is_end(&next.op) {
             break;
         }
+    }
+    // The next piece does not know what is left of an `it`, so all of it goes there.
+    if piece.count == MOST && walk.block & 15 != 0 {
+        let is_out = |&i: &usize| piece.blocks[i] & 15 == 0;
+        piece.count = (1..MOST).rev().find(is_out).unwrap_or(MOST);
     }
     piece
 }
@@ -380,14 +385,29 @@ pub fn write(
         stubs,
         thumb: start & 1,
         is_strict,
-        leaves: [(0, 0); MOST],
+        leaves: [(0, 0, false); MOST],
         count: 0,
         end: End::Goes,
-        tail: None,
+        apart: None,
         copies: Copies::default(),
         changed: 0,
     };
-    let targets = targets(piece, start);
+    let all = &piece.all[..count];
+    let jump = |i: usize| match all[i].op {
+        Op::Jump(to) if to & 1 == start & 1 => all[..=i].iter().position(|p| p.at == to & !1),
+        _ => None,
+    };
+    let targets = (0..count)
+        .filter_map(&jump)
+        .fold(0, |all, to| all | 1_u64 << to);
+    if let Some(apart) = floats::choose(all, &is_end, &jump) {
+        piece.apart = apart;
+    }
+    let apart = piece.apart;
+    let (apart_first, apart_end) = (usize::from(apart.first), usize::from(apart.end));
+    // Nothing is together with what is before one of these.
+    let limits = targets | u64::from(apart.count != 0) << apart_first;
+    let limits = limits | u64::from(apart.count != 0 && apart_end < count) << (apart_end % 64);
     // A jump over those that are not done, and its condition.
     let mut open: Option<(u8, usize)> = None;
     let mut copies = Copies::default();
@@ -396,7 +416,7 @@ pub fn write(
         let instruction = piece.all[i];
         let before = i.checked_sub(1).map(|i| &piece.all[i]);
         let is_target = targets >> i & 1 != 0;
-        let is_same = !is_target
+        let is_same = limits >> i & 1 == 0
             && open.is_some_and(|(when, _)| when == instruction.when)
             && before.is_some_and(|b| !changes_flags(&b.op));
         if !is_same && let Some((_, place)) = open.take() {
@@ -408,6 +428,15 @@ pub fn write(
         }
         maker.copies.in_use = 0;
         piece.starts[i] = maker.out.size as u16;
+        if apart.count != 0 && i == apart_first {
+            maker.put_apart(&apart);
+            piece.is_apart[0] = maker.out.size as u16;
+        }
+        if apart.count != 0 && i == apart_end {
+            maker.put_back();
+            maker.apart = None;
+            piece.is_apart[1] = maker.out.size as u16;
+        }
         if is_done {
             // With the one before.
             is_done = false;
@@ -416,7 +445,13 @@ pub fn write(
         // Back to somewhere in this same piece.
         let inside = |to: u32| {
             let at = piece.all[..=i].iter().position(|p| p.at == to & !1)?;
-            (to & 1 == start & 1).then_some(piece.starts[at] as i32)
+            // Not to what gives them a vector alone again, nor to what puts them back.
+            let place = match at {
+                _ if at == apart_first && maker.apart.is_some() => piece.is_apart[0],
+                _ if apart.count != 0 && at == apart_end => piece.is_apart[1],
+                _ => piece.starts[at],
+            };
+            (to & 1 == start & 1).then_some(i32::from(place))
         };
         if let Op::Jump(to) = instruction.op {
             let place = maker.out.size as i32;
@@ -453,43 +488,29 @@ pub fn write(
         let following = piece
             .all
             .get(i + 1)
-            .filter(|_| i + 1 < count && targets >> (i + 1) & 1 == 0);
+            .filter(|_| i + 1 < count && limits >> (i + 1) & 1 == 0);
         maker.end = End::Goes;
-        if i + 1 == count && instruction.when == ALWAYS && maker.call_out(&instruction) {
-            piece.ends[i] = maker.end;
-            continue;
-        }
         is_done = maker.one(&instruction, after[i], following);
         piece.ends[i] = maker.end;
     }
     if let Some((_, place)) = open {
         maker.out.land(place);
     }
-    piece.starts[count] = maker.tail.unwrap_or(maker.out.size) as u16;
+    piece.starts[count] = maker.out.size as u16;
+    if maker.apart.is_some() {
+        piece.is_apart[1] = piece.starts[count];
+    }
     if last.when != ALWAYS || !is_end(&last.op) {
         maker.link(next);
     }
     for i in 0..maker.count {
-        let (place, to) = maker.leaves[i];
+        let (place, to, is_apart) = maker.leaves[i];
         maker.out.land(place);
+        maker.apart = is_apart.then_some(apart);
         maker.link(to);
     }
     piece.size = maker.out.size;
     !maker.out.is_full
-}
-
-/// Which instructions of a piece others go back to, one in each bit.
-fn targets(piece: &Piece, start: u32) -> u64 {
-    let mut out = 0;
-    for i in 0..piece.count {
-        if let Op::Jump(to) = piece.all[i].op
-            && to & 1 == start & 1
-            && let Some(at) = piece.all[..=i].iter().position(|p| p.at == to & !1)
-        {
-            out |= 1 << at;
-        }
-    }
-    out
 }
 
 /// Whether an instruction only writes a register, and nothing goes wrong if it is done for nothing.
@@ -520,6 +541,7 @@ enum Carry {
 impl Maker<'_> {
     /// Goes to an address of the program that is always the same.
     fn link(&mut self, to: u32) {
+        self.put_back();
         self.call(self.stubs.link);
         self.out.put(to);
         self.end = End::Again;
@@ -554,7 +576,7 @@ impl Maker<'_> {
 
     /// Goes out if `jump`, which is written with nowhere to go, does.
     fn leave(&mut self, to: u32, jump: impl FnOnce(&mut Out<'_>)) {
-        self.leaves[self.count] = (self.out.size, to);
+        self.leaves[self.count] = (self.out.size, to, self.apart.is_some());
         self.count += 1;
         jump(&mut self.out);
     }
@@ -569,69 +591,8 @@ impl Maker<'_> {
         self.out.put(0x9400_0000 | far);
     }
 
-    /// Calls a function, as the last thing of a piece. Where it goes back to is noted, for the
-    /// processor to know it before it is there. `false` if it is another instruction.
-    fn call_out(&mut self, i: &Instruction) -> bool {
-        let next = i.at.wrapping_add(i.size.into()) | self.thumb;
-        let lr = X::from(LR);
-        // stp x14, x17, [x25, #-16]!
-        const NOTE: u32 = 0xa9bf_0000 | B << 10 | RETURNS << 5 | LR as u32;
-        // adr x17, where the code goes on
-        let after = |far: u32| 0x1000_0000 | far << 5 | B;
-        match i.op {
-            Op::Call(to) => {
-                self.out.number(lr, next);
-                self.out.put(after(3));
-                self.out.put(NOTE);
-                self.call(self.stubs.call);
-                self.tail = Some(self.out.size);
-                self.link(next);
-                self.out.put(to);
-                self.out.put(to);
-                self.end = End::Again;
-            }
-            Op::JumpTo(m, true) if m != PC => {
-                // The address goes with the one that has the program after, so that is known first.
-                let size = if next >> 16 == 0 { 1 } else { 2 };
-                self.out.put(after(3 + size + LEAVES as u32));
-                let place = self.out.size;
-                self.out.mov(A, m.into());
-                self.out.number(lr, next);
-                while self.out.size < place + 1 + size as usize {
-                    self.out.put(0xd503_201f);
-                }
-                self.out.put(NOTE);
-                self.go_with(true);
-                self.tail = Some(self.out.size);
-                self.link(next);
-                self.end = End::Leaves;
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    /// Goes back from a function, to the address that is in [`A`].
-    fn go_back(&mut self) {
-        // ldp x17, x15, [x25], #16
-        self.out.put(0xa8c1_0000 | D << 10 | RETURNS << 5 | B);
-        self.out.simple(Pair::Eor, B, B, A);
-        self.out.jump_if(false, B, 2);
-        // ret x15
-        self.out.put(0xd65f_0000 | D << 5);
-        // It is not the one that was noted, so the others would not be either.
-        self.out
-            .put(0xf940_0000 | (place::RETURNS_TOP / 8) << 10 | STATE << 5 | RETURNS);
-        self.go();
-        self.end = End::Back;
-    }
-
     /// Goes to the address that is in [`A`].
     fn go(&mut self) {
-        self.go_with(false);
-    }
-
-    fn go_with(&mut self, calls: bool) {
         // The code of the address, if it is the one that is there: half of what there is is the
         // address, and the other half how far its code is.
         self.out.take(B, A, 1, TABLE_BITS);
@@ -641,9 +602,8 @@ impl Maker<'_> {
         self.out.jump_if(false, D, 3);
         // add x17, CODE, x17, lsr #32
         self.out.put(0x8b40_8000 | B << 16 | CODE << 5 | B);
-        // br x17, or blr
-        let code = if calls { 0xd63f_0000 } else { 0xd61f_0000 };
-        self.out.put(code | B << 5);
+        // br x17
+        self.out.put(0xd61f_0000 | B << 5);
         let far = self.far(self.stubs.find);
         self.out.put(0x1400_0000 | far);
         self.end = End::Leaves;
@@ -651,12 +611,14 @@ impl Maker<'_> {
 
     /// Leaves an instruction for a function of here.
     fn slow(&mut self, at: u32) {
+        self.put_back();
         self.out.number(A, at | self.thumb);
         self.call(self.stubs.slow);
         self.end = End::Again;
     }
 
     fn trap(&mut self, at: u32, signal: u32) {
+        self.put_back();
         self.out.number(A, at | self.thumb);
         self.out.number(B, signal);
         self.call(self.stubs.trap);
@@ -873,10 +835,7 @@ impl Maker<'_> {
         if is_jump {
             match what {
                 // As a jump does.
-                Alu::Mov if self.thumb == 0 => match value_of_lr(i) {
-                    true => self.go_back(),
-                    false => self.go(),
-                },
+                Alu::Mov if self.thumb == 0 => self.go(),
                 _ => self.jump_with_state(),
             }
         }
@@ -1096,7 +1055,7 @@ impl Maker<'_> {
                 self.out.mov(A, F);
             }
             return match to.base {
-                SP if to.keeps => self.go_back(),
+                SP if to.keeps => self.go(),
                 _ => self.go(),
             };
         }
@@ -1162,7 +1121,7 @@ impl Maker<'_> {
             self.out.mov(base, B);
         }
         if reads && many.list >> PC != 0 {
-            self.go_back();
+            self.go();
         }
     }
 
@@ -1592,7 +1551,7 @@ impl Maker<'_> {
                     self.out.number(x(LR), next);
                 }
                 match m == x(LR) && !calls {
-                    true => self.go_back(),
+                    true => self.go(),
                     false => self.go(),
                 }
             }
@@ -1700,8 +1659,54 @@ impl Maker<'_> {
         A
     }
 
+    /// Gives a vector alone to each of some floats.
+    fn put_apart(&mut self, apart: &Apart) {
+        for (i, unit) in apart.units().iter().enumerate() {
+            let (v, lane, log) = lane_of_float(unit.double, unit.n);
+            let to = ALONE + i as u32;
+            match lane {
+                0 => self.move_float(unit.double, to, v),
+                _ => self.out.lane_alone(to, v, lane, log),
+            }
+        }
+        self.copies.clear();
+        self.apart = Some(*apart);
+    }
+
+    /// Puts those that are apart where the program has them.
+    fn put_back(&mut self) {
+        let Some(apart) = self.apart else {
+            return;
+        };
+        for i in 0..apart.count.into() {
+            if apart.written >> i & 1 != 0 {
+                self.out.put(back(&apart.units[i], i));
+            }
+        }
+    }
+
+    fn move_float(&mut self, double: bool, d: u32, n: u32) {
+        // fmov
+        let kind = u32::from(double) << 22;
+        self.out.put(0x1e20_4000 | kind | n << 5 | d);
+    }
+
+    /// The one of a float that is apart.
+    fn vector_of(&self, double: bool, n: u8) -> Option<u32> {
+        let place = self.apart.as_ref()?.find(double, n)?;
+        Some(ALONE + place as u32)
+    }
+
+    /// Where to leave the result that will be [settled](Self::settle) in a float.
+    fn result(&mut self, double: bool, d: u8) -> u32 {
+        self.vector_of(double, d).unwrap_or_else(|| self.fresh())
+    }
+
     /// The vector that has a float, alone at its start.
     fn scalar(&mut self, double: bool, n: u8) -> u32 {
+        if let Some(v) = self.vector_of(double, n) {
+            return v;
+        }
         let (first, count) = singles(double, n);
         if let Some(v) = self.copies.find(first, count) {
             return v;
@@ -1725,6 +1730,12 @@ impl Maker<'_> {
 
     /// Puts what is at the start of a vector of here in its place. The rest stays.
     fn settle(&mut self, double: bool, d: u8, from: u32) {
+        if let Some(v) = self.vector_of(double, d) {
+            if v != from {
+                self.move_float(double, v, from);
+            }
+            return;
+        }
         let (v, lane, log) = lane_of_float(double, d);
         self.out.lane(v, lane, from, 0, log);
         let (first, count) = singles(double, d);
@@ -1738,7 +1749,7 @@ impl Maker<'_> {
     fn settle_reg(&mut self, double: bool, d: u8, from: X) {
         // fmov
         let kind = if double { 0x9e67_0000 } else { 0x1e27_0000 };
-        let v = self.fresh();
+        let v = self.result(double, d);
         self.out.put(kind | from << 5 | v);
         self.settle(double, d, v);
     }
@@ -1787,7 +1798,7 @@ impl Maker<'_> {
                     _ => None,
                 };
                 if let Some(code) = one {
-                    let to = self.fresh();
+                    let to = self.result(double, d);
                     self.out.put(code | kind | m << 5 | to);
                     self.settle(double, d, to);
                     return true;
@@ -1805,13 +1816,13 @@ impl Maker<'_> {
                     _ => None,
                 };
                 if let Some(code) = alone {
-                    let to = self.fresh();
+                    let to = self.result(double, d);
                     self.out.put(two(code, to));
                     self.settle(double, d, to);
                     return true;
                 }
                 let old = self.scalar(double, d);
-                let to = self.fresh();
+                let to = self.result(double, d);
                 let once = match what {
                     Float::Fma => Some(0x1f00_0000),
                     Float::Fms => Some(0x1f00_8000),
@@ -1843,7 +1854,7 @@ impl Maker<'_> {
             Op::FloatSelect(when, double, d, n, m) => {
                 let (n, m) = (self.scalar(double, n), self.scalar(double, m));
                 let when = u32::from(when) << 12;
-                let to = self.fresh();
+                let to = self.result(double, d);
                 self.out
                     .put(0x1e20_0c00 | kind(double) | m << 16 | when | n << 5 | to);
                 self.settle(double, d, to);
@@ -1855,7 +1866,7 @@ impl Maker<'_> {
                 } else {
                     0x1e22_c000
                 };
-                let to = self.fresh();
+                let to = self.result(!from_double, d);
                 self.out.put(code | m << 5 | to);
                 self.settle(!from_double, d, to);
             }
@@ -1906,10 +1917,9 @@ impl Maker<'_> {
             }
             Op::IntToFloat(signed, double, d, m) => {
                 let unsigned = u32::from(!signed);
-                let to = self.fresh();
+                let to = self.result(double, d);
                 if double {
-                    self.out
-                        .lane_to(A, u32::from(m) >> 2, 2, u32::from(m) & 3, false);
+                    self.single_to(A, m);
                     self.out.put(0x1e62_0000 | unsigned << 16 | A << 5 | to);
                 } else {
                     let m = self.scalar(false, m);
@@ -1974,10 +1984,7 @@ impl Maker<'_> {
                 }
                 match to {
                     true => self.settle_reg(false, s, x(t)),
-                    false => {
-                        self.out
-                            .lane_to(x(t), u32::from(s) >> 2, 2, u32::from(s) & 3, false);
-                    }
+                    false => self.single_to(x(t), s),
                 }
             }
             Op::FloatMoveTwo {
@@ -1987,6 +1994,10 @@ impl Maker<'_> {
                 t,
                 t2,
             } => {
+                if self.apart.is_some() {
+                    self.move_two(to, double, m, x(t), x(t2));
+                    return true;
+                }
                 let first = if double { m * 2 } else { m };
                 if to {
                     self.copies.forget(first, 2);
@@ -2044,6 +2055,44 @@ impl Maker<'_> {
         true
     }
 
+    /// A single to a register.
+    fn single_to(&mut self, t: X, s: u8) {
+        match self.vector_of(false, s) {
+            // fmov
+            Some(v) => self.out.put(0x1e26_0000 | v << 5 | t),
+            None => {
+                let (v, lane, log) = lane_of_float(false, s);
+                self.out.lane_to(t, v, log, lane, false);
+            }
+        }
+    }
+
+    /// Between two registers and floats that are apart.
+    fn move_two(&mut self, to: bool, double: bool, m: u8, t: X, t2: X) {
+        match (to, double) {
+            (true, true) => {
+                // orr x16, t, t2, lsl #32
+                self.out.put(0xaa00_8000 | t2 << 16 | t << 5 | A);
+                self.settle_reg(true, m, A);
+            }
+            (true, false) => {
+                self.settle_reg(false, m, t);
+                self.settle_reg(false, m + 1, t2);
+            }
+            (false, true) => {
+                let from = self.scalar(true, m);
+                // fmov x16, d; lsr t2, x16, #32
+                self.out.put(0x9e66_0000 | from << 5 | A);
+                self.out.mov(t, A);
+                self.out.put(0xd360_fc00 | A << 5 | t2);
+            }
+            (false, false) => {
+                self.single_to(t, m);
+                self.single_to(t2, m + 1);
+            }
+        }
+    }
+
     /// The same in all the parts. `code` is for 16 bytes, and has no result yet.
     fn spread(&mut self, code: u32, quad: bool, d: u8) {
         if quad {
@@ -2062,6 +2111,13 @@ impl Maker<'_> {
             (base, far) = (A, 0);
         }
         let (mut at, end) = (first, first + count);
+        while at < end && self.apart.is_some() {
+            let double = self.vector_of(false, at as u8).is_none();
+            let n = if double { at / 2 } else { at };
+            self.part(writes, double, n as u8, base, far);
+            at += 1 + u32::from(double);
+            far += 4 + 4 * i32::from(double);
+        }
         while at < end {
             let left = end - at;
             let (v, lane) = (at >> 2, at & 3);
@@ -2092,7 +2148,7 @@ impl Maker<'_> {
             let from = self.scalar(double, d);
             return self.memory(code, log, from, base, far);
         }
-        let to = self.fresh();
+        let to = self.result(double, d);
         self.memory(code | 1 << 22, log, to, base, far);
         self.settle(double, d, to);
     }
@@ -2575,6 +2631,19 @@ impl Maker<'_> {
     }
 }
 
+/// The instruction that puts one of the floats that are apart where the program has it.
+pub fn back(unit: &Unit, place: usize) -> u32 {
+    let mut code = [0];
+    let mut out = Out {
+        code: &mut code,
+        size: 0,
+        is_full: false,
+    };
+    let (v, lane, log) = lane_of_float(unit.double, unit.n);
+    out.lane(v, lane, ALONE + place as u32, 0, log);
+    code[0]
+}
+
 /// The first single of a float, and how many it has.
 fn singles(double: bool, n: u8) -> (u8, u8) {
     if double { (n * 2, 2) } else { (n, 1) }
@@ -2588,11 +2657,6 @@ fn lane_of_float(double: bool, n: u8) -> (u32, u32, u32) {
     } else {
         (n >> 2, n & 3, 2)
     }
-}
-
-/// Whether an instruction goes to where a function was called.
-fn value_of_lr(i: &Instruction) -> bool {
-    matches!(i.op, Op::Data(Alu::Mov, _, _, _, Value::Reg(LR, _, 0)))
 }
 
 /// Whether an instruction with only one vector notes that something does not fit.

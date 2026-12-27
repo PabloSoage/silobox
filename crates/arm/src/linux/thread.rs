@@ -10,6 +10,7 @@ use linux_raw_sys::general::*;
 use crate::calls::{self, After};
 use crate::decode;
 use crate::emit;
+use crate::floats::Apart;
 use crate::load;
 use crate::op::ALWAYS;
 use crate::raw::{self, Lock, ask, get, put};
@@ -22,8 +23,7 @@ pub const SIGNALS: usize = 64;
 /// All of them.
 pub const EVERY: u64 = u64::MAX;
 /// How much memory the engine needs for each thread.
-const STACK: u64 = 320 * 1024;
-const PAGE: u64 = 4096;
+const STACK: u64 = 256 * 1024;
 
 const SIG_DFL: u32 = 0;
 const SIG_IGN: u32 = 1;
@@ -226,7 +226,12 @@ mod context {
     pub const MASK: usize = 5;
     pub const REGS: usize = 23;
     pub const PC: usize = REGS + 32;
+    pub const FLOATS: usize = 58;
+    pub const VECTORS: usize = FLOATS + 2;
 }
+
+/// What goes before the vectors.
+const FPSIMD_MAGIC: u32 = 0x4650_8001;
 
 /// What the kernel calls. The program is never in the middle of anything when its own function
 /// starts: here it is only seen where it was, and it stops as soon as it can.
@@ -245,12 +250,22 @@ unsafe extern "C" fn on_signal(signal: u32, info: *const [u64; 16], context: *mu
             return;
         }
         let state = &raw mut (*thread).state;
-        if is_fault && returns_end(&*state, info[2]) {
-            // Too many functions inside others: those that are noted start again.
-            reg(25).write((*state).returns_top);
-            return;
-        }
-        let found = run::found(&*state, pc.read(), reg(16).read() as u32, is_fault);
+        let mut put_back = |apart: &Apart| {
+            if context.add(context::FLOATS).cast::<u32>().read() != FPSIMD_MAGIC {
+                raw::fail("no vectors in a signal");
+            }
+            let all = context.add(context::VECTORS);
+            for (i, unit) in apart.units().iter().enumerate() {
+                let from = all.add((emit::ALONE as usize + i) * 2);
+                let n = usize::from(unit.n);
+                match unit.double {
+                    true => all.add(n).write(from.read()),
+                    false => all.cast::<u32>().add(n).write(from.cast::<u32>().read()),
+                }
+            }
+        };
+        let target = reg(16).read() as u32;
+        let found = run::found(&*state, pc.read(), target, is_fault, &mut put_back);
         if is_fault && matches!(found, Found::Outside) {
             tell(signal, SIG_DFL.into(), 0);
             raw::fail("a mistake in the engine");
@@ -281,27 +296,6 @@ unsafe extern "C" fn on_signal(signal: u32, info: *const [u64; 16], context: *mu
                 }
             }
         }
-    }
-}
-
-/// How much memory there is for where functions go back to.
-const RETURNS: u64 = 64 * 1024;
-
-/// Whether an address is in the page after all that memory.
-fn returns_end(state: &State, at: u64) -> bool {
-    let end = state.returns_top.wrapping_sub(RETURNS);
-    state.returns_top != 0 && (end.wrapping_sub(PAGE)..end).contains(&at)
-}
-
-/// Gets it ready at the start of some memory.
-fn start_returns(state: &mut State, memory: u64) {
-    // SAFETY: it is new memory, for this.
-    unsafe {
-        ask(__NR_mprotect, [memory, PAGE, PROT_NONE.into(), 0, 0, 0]);
-        let top = memory + PAGE + RETURNS;
-        // No function goes back there.
-        (top as *mut u64).write(1);
-        (state.returns, state.returns_top) = (top, top);
     }
 }
 
@@ -594,7 +588,7 @@ impl Thread {
                 // SAFETY: it is the code for where this one is.
                 unsafe { run::enter(state, code) };
                 let next = match state.reason {
-                    why::LINK | why::CALL => run::link_of(state),
+                    why::LINK => run::link_of(state),
                     why::STALE => run::stale_of(state),
                     _ => break,
                 };
@@ -612,6 +606,8 @@ impl Thread {
                 why::SLOW => self.slow_all(),
                 why::TRAP => {
                     let (at, signal) = (state.regs[15] & !1, state.extra);
+                    #[cfg(feature = "counts")]
+                    crate::counts::say("trap at", at.into(), 16);
                     self.fault(signal, 1, at);
                 }
                 _ => {}
@@ -780,7 +776,6 @@ impl Thread {
                 memory,
             });
             (*new).state.slot = slot;
-            start_returns(&mut (*new).state, memory);
             (*new).start_child(flags, stack, tls);
             clone_thread(a.as_ptr(), top)
         };
@@ -814,15 +809,6 @@ impl Thread {
     /// Starts with a program that is in memory.
     pub fn start(&mut self) -> ! {
         self.state.slot = run::take_slot().unwrap_or(0);
-        let how = u64::from(PROT_READ | PROT_WRITE);
-        let kind = u64::from(MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE);
-        let size = PAGE * 2 + RETURNS;
-        // SAFETY: it is new memory.
-        let memory = unsafe { ask(__NR_mmap, [0, size, how, kind, u64::MAX, 0]) };
-        if memory < 1 << 32 {
-            raw::fail("no memory");
-        }
-        start_returns(&mut self.state, memory.cast_unsigned());
         set_current(self);
         start_signals();
         self.run()

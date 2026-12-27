@@ -15,6 +15,7 @@ pub mod asm;
 pub mod decode;
 pub mod emit;
 pub mod flags;
+pub mod floats;
 pub mod op;
 pub mod slow;
 pub mod state;

@@ -22,7 +22,7 @@ T("ints",ints(60000000));T("fib",fib(33));
 int*v=malloc(4000000);for(int i=0;i<1000000;i++)v[i]=(i*7919u)%1000003;t=now();qsort(v,1000000,4,cmp);printf("%-8s %7.1f\n","qsort",(now()-t)*1000);
 T("matrix",mat(20));uint8_t*p=malloc(1<<24);for(int i=0;i<1<<24;i++)p[i]=i*7;T("crc",crc(p,1<<24));
 T("calls",vm(20000000));T("switch",sw(30000000));T("vectors",vec(10000));
-t=now();for(int i=0;i<40;i++)memcpy(p+(1<<23),p,1<<23);printf("%-8s %7.1f\n","memcpy",(now()-t)*1000);
+t=now();for(int i=0;i<40;i++){memcpy(p+(1<<23),p,1<<23);__asm__ volatile("":::"memory");}printf("%-8s %7.1f\n","memcpy",(now()-t)*1000);
 t=now();char b[64];int s=0;for(int i=0;i<300000;i++)s+=snprintf(b,64,"%d %s %x %.3f",i,"abc",i*3,i*.5);printf("%-8s %7.1f\n","printf",(now()-t)*1000);
 struct timespec q;t=now();for(int i=0;i<1000000;i++)clock_gettime(CLOCK_MONOTONIC,&q);printf("%-8s %7.1f ns\n","clock",(now()-t)*1000);
 extern int getppid(void);t=now();for(int i=0;i<1000000;i++)getppid();printf("%-8s %7.1f ns\n","getppid",(now()-t)*1000);}

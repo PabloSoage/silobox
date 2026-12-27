@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use linux_raw_sys::general::*;
 
 use crate::emit::{self, End, MOST, Piece, Stubs, TABLE_BITS};
+use crate::floats::{Apart, UNITS};
 use crate::raw::{self, Lock};
 use crate::state::{State, place, why};
 
@@ -22,7 +23,7 @@ const STEPS: usize = 1 << 21;
 /// How many threads there may be at once.
 pub const THREADS: usize = 4096;
 /// How many instructions each one has for itself, to end the one that a signal stopped.
-const OWN: usize = 64;
+const OWN: usize = 96;
 /// Where those are.
 const OWN_FIRST: usize = 64;
 /// Where the pieces start.
@@ -51,6 +52,9 @@ struct Known {
     /// Another one in the same page of the program, and one more than its number, or zero. The second
     /// is for the page where it ends, if it is not the same.
     next: [u32; 2],
+    /// Which floats are apart, and between which two places of its code.
+    apart: Apart,
+    is_apart: [u16; 2],
 }
 
 /// An instruction of the program in a piece.
@@ -175,7 +179,6 @@ impl Cache {
             why::TRAP,
             why::SIGNAL,
             why::STALE,
-            why::CALL,
         ];
         const EACH: usize = 4;
         const FAR: usize = 48;
@@ -196,7 +199,6 @@ impl Cache {
             *self.stubs.get() = Stubs {
                 link: stub(why::LINK),
                 find: stub(why::FIND),
-                call: stub(why::CALL),
                 system: stub(why::SYSTEM),
                 slow: stub(why::SLOW),
                 trap: stub(why::TRAP),
@@ -309,6 +311,8 @@ impl Cache {
             count: piece.count as u32,
             is_good: 1,
             next: [before[0], if is_two { before[1] } else { 0 }],
+            apart: piece.apart,
+            is_apart: piece.is_apart,
         };
         // SAFETY: the same.
         unsafe {
@@ -341,6 +345,12 @@ impl Cache {
         let all = self.known();
         let after = all.partition_point(|known| known.code <= code);
         all[..after].last().filter(|known| code < known.end)
+    }
+
+    /// Which one a piece is.
+    fn number_of(&self, known: &Known) -> u32 {
+        let far = core::ptr::from_ref(known).addr() - self.known.get().addr();
+        (far / size_of::<Known>()) as u32
     }
 
     /// Writes an instruction that others may be about to run.
@@ -489,8 +499,6 @@ pub fn leave_cache(state: &mut State) {
         }
     }
     state.code = 0;
-    // They were in it.
-    state.returns = state.returns_top;
 }
 
 /// Another thread that starts with the state of this one.
@@ -548,13 +556,7 @@ fn keep_near(cache: &Cache, start: u32, code: u32) -> *const u32 {
 /// The address of the program that goes after a call to the stub that links.
 pub fn link_of(state: &State) -> u32 {
     // SAFETY: the code leaves it there, and does not change.
-    unsafe {
-        let after = state.from as *const u32;
-        match state.reason {
-            why::CALL => after.add(2).read(),
-            _ => after.read(),
-        }
-    }
+    unsafe { (state.from as *const u32).read() }
 }
 
 /// Where a piece that is no longer right starts in the program.
@@ -576,7 +578,7 @@ pub fn join_call(state: &State, code: *const u32) {
         return;
     };
     // It may be wrong already: then it goes to where it would be made again.
-    cache.patch(from, branch(state.reason == why::CALL, from, to));
+    cache.patch(from, branch(false, from, to));
 }
 
 /// What was left of the last `it` after the instruction that a thread had to end.
@@ -597,8 +599,15 @@ pub enum Found {
 }
 
 /// Looks at where a thread was stopped: `pc`, and what [`A`](crate::emit) has. If it is for a
-/// mistake of that instruction, `is_fault`, it says which one.
-pub fn found(state: &State, pc: u64, target: u32, is_fault: bool) -> Found {
+/// mistake of that instruction, `is_fault`, it says which one. `put_back` is called if some floats of
+/// the program are apart then.
+pub fn found(
+    state: &State,
+    pc: u64,
+    target: u32,
+    is_fault: bool,
+    put_back: &mut dyn FnMut(&Apart),
+) -> Found {
     let far = pc.wrapping_sub(state.code) / 4;
     if state.code == 0 || far >= ROOM as u64 {
         return Found::Outside;
@@ -610,10 +619,15 @@ pub fn found(state: &State, pc: u64, target: u32, is_fault: bool) -> Found {
         let own = OWN_FIRST + state.slot as usize * OWN;
         // SAFETY: only this thread writes there.
         let [at, block] = unsafe { cache.base().add(own + OWN - 2).cast::<[u32; 2]>().read() };
-        return match is_fault {
-            true => Found::Between(at, block as u8),
-            false => Found::Outside,
-        };
+        // SAFETY: the same.
+        let number = unsafe { cache.base().add(own + OWN - 3).read() };
+        if !is_fault {
+            return Found::Outside;
+        }
+        if number != 0 {
+            put_back(&cache.known()[number as usize - 1].apart);
+        }
+        return Found::Between(at, block as u8);
     }
     let Some(known) = cache.piece_of(far as u32) else {
         return Found::Outside;
@@ -630,25 +644,45 @@ pub fn found(state: &State, pc: u64, target: u32, is_fault: bool) -> Found {
     };
     let whole = (known.tail - known.code) as usize;
     if inside >= whole {
-        // After the last one, where each jump goes with its address.
-        let place = whole + (inside - whole) / 2 * 2;
+        // After the last one, where each jump goes with its address. Some put floats back before.
+        let mut place = inside;
+        while word(place) >> 26 & 0x1f != 5 {
+            place += 1;
+        }
+        if place != inside {
+            put_back(&known.apart);
+        }
         return Found::Between(word(place + 1), 0);
     }
+    let [from, to] = known.is_apart.map(usize::from);
+    let is_apart = (from..to).contains(&inside);
     // The last one that starts before: the others that start there have no code.
     let after = steps.partition_point(|s| usize::from(s.code) <= inside);
     let first = usize::from(steps[after - 1].code);
-    let number = steps.partition_point(|s| usize::from(s.code) < first);
     let own_step = after - 1;
     let end = steps.get(after).map_or(whole, |s| usize::from(s.code));
     let step = steps[own_step];
     let (at, block) = at_step(own_step);
     if !is_fault && inside == first {
-        // Those without code have nothing to do, but for what `it` says.
-        let (at, block) = at_step(number);
+        if is_apart {
+            put_back(&known.apart);
+        }
+        return Found::Between(at, block);
+    }
+    // While floats go to where they are apart, or back, nothing of the instruction is done.
+    let starts = own_step == usize::from(known.apart.first) && inside <= from;
+    let stops = own_step == usize::from(known.apart.end) && inside <= to;
+    if !is_fault && known.apart.count != 0 && (starts || stops) {
+        if is_apart {
+            put_back(&known.apart);
+        }
         return Found::Between(at, block);
     }
     let boundary = Found::Between(at, block);
     if is_fault || step.end == End::Again {
+        if is_apart {
+            put_back(&known.apart);
+        }
         return boundary;
     }
     let leaves = step.end.leaves();
@@ -664,13 +698,20 @@ pub fn found(state: &State, pc: u64, target: u32, is_fault: bool) -> Found {
         core::slice::from_raw_parts_mut(cache.base().add(own), OWN)
     };
     let count = until - first;
-    if count > OWN - 8 {
+    if count > OWN - 8 - UNITS {
         raw::fail("an instruction is too long");
     }
     for (i, place) in own[..count].iter_mut().enumerate() {
         *place = word(first + i);
     }
     let mut size = count;
+    let ends_apart = known.apart.has(own_step);
+    if ends_apart {
+        for (i, unit) in known.apart.units().iter().enumerate() {
+            own[size] = emit::back(unit, i);
+            size += 1;
+        }
+    }
     if !goes {
         // mov w16, next
         own[size] = 0x5280_0000 | (next & 0xffff) << 5 | 16;
@@ -680,6 +721,11 @@ pub fn found(state: &State, pc: u64, target: u32, is_fault: bool) -> Found {
     let here = OWN_FIRST + state.slot as usize * OWN + size;
     own[size] = branch(false, here, why::SIGNAL as usize * 4);
     size += 1;
+    own[OWN - 3] = if ends_apart {
+        cache.number_of(known) + 1
+    } else {
+        0
+    };
     own[OWN - 2] = at;
     own[OWN - 1] = u32::from(block) | u32::from(if goes { 0 } else { next_block }) << 8;
     publish(own.as_ptr(), size);
@@ -708,7 +754,6 @@ pub unsafe extern "C" fn enter(state: *mut State, code: *const u32) {
         "mov x17, x1",
         "mov x2, sp",
         "str x2, [x28, #{stack}]",
-        "ldr x25, [x28, #{returns}]",
         "ldr x26, [x28, #{code}]",
         "ldr x27, [x28, #{table}]",
         "add x3, x28, #{vectors}",
@@ -744,7 +789,6 @@ pub unsafe extern "C" fn enter(state: *mut State, code: *const u32) {
         "b {leave}",
         stack = const place::STACK,
         code = const place::CODE,
-        returns = const place::RETURNS,
         table = const place::TABLE,
         vectors = const place::VECTORS,
         flags = const place::FLAGS,
@@ -769,7 +813,6 @@ pub unsafe extern "C" fn leave() {
         "str w15, [x28, #{reason}]",
         "str w17, [x28, #{extra}]",
         "str x30, [x28, #{from}]",
-        "str x25, [x28, #{returns}]",
         "mrs x15, nzcv",
         "str w15, [x28, #{flags}]",
         "add x3, x28, #{vectors}",
@@ -797,7 +840,6 @@ pub unsafe extern "C" fn leave() {
         reason = const place::REASON,
         extra = const place::EXTRA,
         from = const place::FROM,
-        returns = const place::RETURNS,
         flags = const place::FLAGS,
         vectors = const place::VECTORS,
         stack = const place::STACK,

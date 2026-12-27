@@ -33,7 +33,8 @@ pub fn count(reason: u32, at: u32) {
     }
 }
 
-fn say(name: &str, value: u64, base: u64) {
+/// Tells one number.
+pub fn say(name: &str, value: u64, base: u64) {
     let mut text = [b' '; 40];
     text[..name.len()].copy_from_slice(name.as_bytes());
     let mut left = value;
