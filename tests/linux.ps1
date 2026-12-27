@@ -400,6 +400,11 @@ print(seen > 25, good)
     Test 'wine' '\b64\s+32\b' (& $program run --rm -e WINEDEBUG=-all test-wine sh -c $wine 2>$null)
     if ($failed) { $log }
     sb rmi test-wine | Out-Null
+    # A program of Linux by itself, with a file of another folder.
+    New-Item -ItemType Directory "$folder\tool" | Out-Null
+    Set-Content -NoNewline "$folder\tool\count" "#!/bin/sh`nwc -c < `"`$1`"; exit 4`n"
+    Set-Content -NoNewline "$folder\five.txt" '12345'
+    Test 'app' '^5 4$' "$(sb app "$folder\tool\count" "$folder\five.txt") $LASTEXITCODE"
     Set-Content "$folder\compose.yaml" @(
         'name: silobox-test'
         'services:'

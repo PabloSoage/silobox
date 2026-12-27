@@ -20,7 +20,7 @@ files that it is given
 
 Usage: silobox app [OPTION...] FILE [ARGUMENT...]
 
-Those of Windows (.exe, .msi, .bat) run with Wine, on Linux, macOS and Android. The first time it is
+Those of Windows (.exe, .msi, .bat) run with Wine, on Linux and Android. The first time it is
 put in an image. Those of Linux run in Debian, or in the image that you say. They have to be for
 the processor of this computer; with Wine on x86-64, also those of 32 bits.
 
