@@ -1026,6 +1026,7 @@ fn read_service(
             }
         }
     }
+    settings.extra.no_host = fields.take("x-no-host") == Some(&Value::Bool(true));
     if cfg!(any(target_os = "linux", target_os = "android")) {
         read_extra(&mut fields, &mut settings.extra)?;
     }

@@ -2,23 +2,32 @@
 
 use crate::types::Error;
 use std::ffi::{OsStr, c_void};
+use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LUID,
-    LocalFree, SetHandleInformation,
+    CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, LUID, LocalFree, SetHandleInformation,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
-    SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    AdjustTokenPrivileges, IsWellKnownSid, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+    OWNER_SECURITY_INFORMATION, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
-use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+};
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
@@ -131,9 +140,72 @@ pub fn enable_layer_privileges() -> Result<(), Error> {
 
 /// Creates a directory only administrators and the system can enter. What it will hold is
 /// trusted by an administrator later, so other users must not be able to plant files in it.
-/// An existing directory is left as it is.
+/// An existing directory is left as it is, but it has to be theirs: anybody can make one in
+/// `%ProgramData%` before silobox does, and would go on being its owner.
 pub fn create_private_dir(path: &Path) -> Result<(), Error> {
-    create_dir_with(path, "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+    if std::fs::symlink_metadata(path).is_err() {
+        create_dir_with(path, "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?;
+    }
+    if is_of_administrators(path)? {
+        return Ok(());
+    }
+    Err(Error::Windows {
+        call: format!("open {}", path.display()),
+        source: io::Error::other(
+            "somebody who is not an administrator made it, and could change what is in it; \
+             delete it if it is not yours",
+        ),
+    })
+}
+
+/// Whether a directory, and not a link to one, belongs to the administrators or to the system.
+fn is_of_administrators(path: &Path) -> Result<bool, Error> {
+    let failed = || last_error(format!("open {}", path.display()));
+    // SAFETY: the path is NUL-terminated, and the other pointers may be null.
+    let handle = unsafe {
+        CreateFileW(
+            wide(path).as_ptr(),
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(failed());
+    }
+    // SAFETY: just opened, and nobody else has it.
+    let file = unsafe { File::from_raw_handle(handle) };
+    let about = file.metadata()?;
+    if !about.is_dir() || about.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(false);
+    }
+    let (mut owner, mut descriptor) = (null_mut(), null_mut());
+    // SAFETY: the handle is open, and the pointers for what is not asked for may be null.
+    let code = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code as i32).into());
+    }
+    let known = [WinBuiltinAdministratorsSid, WinLocalSystemSid];
+    // SAFETY: the owner is in the descriptor, which is freed once, after it is looked at.
+    unsafe {
+        let is_theirs = known.iter().any(|k| IsWellKnownSid(owner, *k) != 0);
+        LocalFree(descriptor);
+        Ok(is_theirs)
+    }
 }
 
 /// Creates a directory for the data of containers, which their two standard users can also
@@ -183,5 +255,24 @@ pub fn keep_console_private() {
         // SAFETY: an invalid or missing handle only makes the second call fail, and then there
         // is nothing to pass on.
         unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_is_of_administrators_is_trusted() {
+        let data = std::env::var_os("ProgramData").unwrap();
+        assert!(is_of_administrators(Path::new(&data)).unwrap());
+        // It is a link to that one, and it is of the system too.
+        let link = Path::new(&std::env::var_os("ALLUSERSPROFILE").unwrap())
+            .ancestors()
+            .nth(1)
+            .unwrap()
+            .join(r"Users\All Users");
+        assert!(!is_of_administrators(&link).unwrap());
+        assert!(!is_of_administrators(&std::env::current_exe().unwrap()).unwrap());
     }
 }

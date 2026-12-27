@@ -299,6 +299,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 reader.value()?;
                 reader.leave_out();
             }
+            "--no-host" => settings.extra.no_host = true,
             name @ ("--init" | "--privileged" | "--read-only") => {
                 if cfg!(any(target_os = "linux", target_os = "android")) {
                     add_extra(&mut settings.extra, &name[2..], "true")?;
@@ -478,6 +479,10 @@ pub fn settle_extra(settings: &mut Settings) -> Result<(), UsageError> {
             swap.checked_sub(memory)
                 .ok_or("--memory-swap is less than --memory")?,
         );
+    }
+    if extra.no_host && (extra.same_network || cfg!(target_os = "android")) {
+        let why = "--no-host cannot be with the network of the computer, nor in Android";
+        return Err(UsageError(why.into()));
     }
     if extra.same_network {
         if settings.group.is_some() || !settings.ports.is_empty() {

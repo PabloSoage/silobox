@@ -222,6 +222,8 @@ pub struct Net {
     pub name: String,
     /// Whether there is nothing outside.
     pub alone: bool,
+    /// Whether this computer is not to be found at [`HOST`].
+    pub no_host: bool,
     /// The address where other containers find this one, if they do.
     pub address: Option<Ipv4Addr>,
     /// Ports where they can come to, now.
@@ -241,6 +243,11 @@ impl Net {
             IpAddr::V4(ip) => ip.is_loopback() || ip == self.own() || ip.is_unspecified(),
             IpAddr::V6(ip) => ip.is_loopback() || ip.is_unspecified(),
         }
+    }
+
+    /// Whether nothing can be sent there, which is not inside.
+    pub fn is_closed(&self, ip: IpAddr) -> bool {
+        self.alone || self.no_host && ip.to_canonical() == IpAddr::V4(HOST)
     }
 
     /// Whether somebody listens at a port for others to come.
@@ -1435,7 +1442,7 @@ impl Call<'_> {
         let listener = match &address {
             Address::Net(to) if socket.borrow().family != UNIX => {
                 if !self.net.is_inside(to.ip()) {
-                    if self.net.alone {
+                    if self.net.is_closed(to.ip()) {
                         return Err(Errno::NETUNREACH);
                     }
                     self.bind_any(&socket, &address)?;
@@ -1976,7 +1983,7 @@ impl Call<'_> {
                 self.named(path)?
             }
             Address::Net(to) if !self.net.is_inside(to.ip()) => {
-                if self.net.alone {
+                if self.net.is_closed(to.ip()) {
                     return Err(Errno::NETUNREACH);
                 }
                 // For the outside, the address that goes with the packet is where it goes to.
@@ -2705,7 +2712,7 @@ mod tests {
 
     #[test]
     fn what_is_inside() {
-        let net = Net {
+        let mut net = Net {
             address: Some([172, 30, 0, 9].into()),
             ..Net::default()
         };
@@ -2714,6 +2721,11 @@ mod tests {
         assert!(net.is_inside("172.30.0.9".parse().unwrap()));
         assert!(!net.is_inside("172.30.0.8".parse().unwrap()));
         assert!(!net.is_inside("1.1.1.1".parse().unwrap()));
+        assert!(!net.is_closed(HOST.into()));
+        net.no_host = true;
+        assert!(net.is_closed(HOST.into()));
+        assert!(net.is_closed(HOST.to_ipv6_mapped().into()));
+        assert!(!net.is_closed("1.1.1.1".parse().unwrap()));
     }
 
     #[test]

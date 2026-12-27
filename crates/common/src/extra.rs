@@ -130,6 +130,8 @@ pub struct Extra {
     pub names: Vec<String>,
     /// Whether it has the network of the computer, and not one of its own.
     pub same_network: bool,
+    /// Whether it cannot come to what only listens inside the computer.
+    pub no_host: bool,
 }
 
 impl Extra {

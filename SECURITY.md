@@ -17,6 +17,9 @@ last version gets corrections.
 - On Android, and on Linux with `SILOBOX_PLAIN`, containers are **not closed at all**: what they see is made up inside
   their own processes, and a program that wants to can get around it and do what silobox can do. In Android that is what
   the application can: its own files and the network, but nothing of the other applications.
+- Linux containers find the computer at `host.docker.internal`, and with it what only listens in `127.0.0.1`, as in Docker
+  Desktop; in Docker for Linux they do not. So services of yours without a password are within their reach. `--no-host`,
+  or `x-no-host: true` in a Compose file, closes that way, and `--network none` all of them.
 - There is no service listening: silobox runs with the rights of who starts it, and only opens the ports asked for with `-p`.
 
 ## What is done about it

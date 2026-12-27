@@ -359,7 +359,9 @@ fn start_this_pasta(
         .arg(if is_root { Path::new(LENT_NOTE) } else { &note })
         .stdin(Stdio::null())
         .current_dir("/");
-    if is_new {
+    if program.extra.no_host {
+        pasta.arg("--no-map-gw");
+    } else if is_new {
         pasta.args([TO_COMPUTER, &HOST.to_string()]);
     }
     if is_root {

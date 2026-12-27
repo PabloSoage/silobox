@@ -91,6 +91,9 @@ try {
     sb run -d --name test-web -p 127.0.0.1:18080:80 nginx:alpine | Out-Null
     $get = { curl.exe -s -m 2 http://127.0.0.1:18080/ }
     Test 'published port' 'Welcome to nginx' (Wait-For 'Welcome' $get)
+    $ask = 'wget -T 5 -qO- http://host.docker.internal:18080/ || echo closed'
+    Test 'to the computer' 'Welcome to nginx' (sb run --rm alpine sh -c $ask)
+    Test 'not to the computer' '\bclosed\b' (sb run --rm --no-host alpine sh -c $ask)
     Test 'exec' 'nginx' (sb exec test-web cat /etc/hostname /proc/1/cmdline)
     Test 'logs' 'start worker process' (sb logs test-web)
     $capture = Start-Process $silobox 'capture', '-w', "`"$folder\web.pcap`"", 'test-web' -PassThru -NoNewWindow `
@@ -399,7 +402,12 @@ print(seen > 25, good)
         'RUN apk add -q --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community wine')
     $log = sb build -q -t test-wine "$folder\wine"
     $wine = 'wine cmd /c echo 64; wine C:\\windows\\syswow64\\cmd.exe /c echo 32'
-    Test 'wine' '\b64\s+32\b' (& $program run --rm -e WINEDEBUG=-all test-wine sh -c $wine 2>$null)
+    $env:SILOBOX_TIMINGS = 1
+    $said = & $program run --rm -e WINEDEBUG=-all test-wine sh -c $wine 2>"$folder\wine\said"
+    Remove-Item env:SILOBOX_TIMINGS
+    Test 'wine' '\b64\s+32\b' $said
+    # It has failed once without anybody knowing why.
+    if ("$said" -notmatch '\b64\s+32\b') { Get-Content "$folder\wine\said" -Tail 40 }
     if ($failed) { $log }
     sb rmi test-wine | Out-Null
     # A program of Linux by itself, with a file of another folder.

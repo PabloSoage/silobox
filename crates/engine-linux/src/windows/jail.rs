@@ -378,7 +378,7 @@ impl Cell {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         // Nothing else of this environment is any of their business.
         let mut environment = Vec::new();
-        for name in ["SystemRoot", "SILOBOX_TRACE"] {
+        for name in ["SystemRoot", "SILOBOX_TIMINGS", "SILOBOX_TRACE"] {
             if let Some(value) = std::env::var_os(name) {
                 environment.extend(name.encode_utf16().chain([u16::from(b'=')]));
                 environment.extend(wide(value));

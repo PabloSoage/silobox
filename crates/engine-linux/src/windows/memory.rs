@@ -280,10 +280,13 @@ fn windows(ok: bool) -> Result<(), Errno> {
     }
     // `ERROR_COMMITMENT_LIMIT`: unlike Linux, Windows does not promise memory that it does not have.
     // Many programs only say that they failed, or not even that.
-    if std::io::Error::last_os_error().raw_os_error() == Some(1455) {
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(1455) {
         TOLD.call_once(|| {
             eprintln!("silobox: no memory left, in the computer or in what -m gives");
         });
+    } else if std::env::var_os("SILOBOX_TIMINGS").is_some() {
+        eprintln!("silobox: Windows does not give memory: {error}");
     }
     // Windows only refuses for lack of memory: the ranges are ours.
     Err(Errno::NOMEM)

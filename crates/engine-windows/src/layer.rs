@@ -308,7 +308,7 @@ impl Current {
         source: &mut impl Read,
     ) -> Result<Self, Error> {
         let (name, mut writer) = match self {
-            Self::Waiting(mut job) if job.size + size <= IN_MEMORY => {
+            Self::Waiting(mut job) if job.size.saturating_add(size) <= IN_MEMORY => {
                 let mut data = Vec::with_capacity(size as usize);
                 source.take(size).read_to_end(&mut data)?;
                 if data.len() as u64 != size {

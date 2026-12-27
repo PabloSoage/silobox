@@ -228,6 +228,9 @@ fn send(input: &mut dyn Write, from: &Path, name: &str, is_directory: bool) -> R
 
 fn take(from: &Inside, to: &str) -> Result<(), Failure> {
     let (directory, name) = place(&from.path, from.separators());
+    if name == ".." {
+        return Err(format!("{}: say the name of the directory", from.path).into());
+    }
     if to == "-" {
         if !from.runs {
             return read(from, &name, raw(false)?);
@@ -265,7 +268,9 @@ fn take(from: &Inside, to: &str) -> Result<(), Failure> {
         } else {
             partial.join(&name)
         };
-        settle(&whole, &target)
+        // What the user has written may be a link, but not what an earlier copy brought.
+        let follows = target == to;
+        settle(&whole, &target, follows)
     });
     let _ = fs::remove_dir_all(&partial);
     result
@@ -306,17 +311,27 @@ fn receive(output: impl Read, to: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Moves something to its place. A directory joins the one that is there.
-fn settle(from: &Path, to: &Path) -> Result<(), Failure> {
-    let is_directory = fs::symlink_metadata(from).is_ok_and(|m| m.is_dir());
-    if is_directory && to.is_dir() {
-        for entry in fs::read_dir(from)? {
-            let entry = entry?;
-            settle(&entry.path(), &to.join(entry.file_name()))?;
+/// Moves something to its place. A directory joins the one that is there. A link to one is only
+/// as good as it if it `follows`: it may be of the same container, and lead anywhere.
+fn settle(from: &Path, to: &Path, follows: bool) -> Result<(), Failure> {
+    let failed = |e: io::Error| format!("{}: {e}", to.display());
+    let is_directory = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    if is_directory(from) {
+        if is_directory(to) || follows && to.is_dir() {
+            for entry in fs::read_dir(from)? {
+                let entry = entry?;
+                settle(&entry.path(), &to.join(entry.file_name()), false)?;
+            }
+            return Ok(());
         }
-        return Ok(());
+        if fs::symlink_metadata(to).is_ok_and(|m| m.is_symlink()) {
+            // In Windows those to directories are deleted as such.
+            fs::remove_file(to)
+                .or_else(|_| fs::remove_dir(to))
+                .map_err(failed)?;
+        }
     }
-    fs::rename(from, to).map_err(|e| format!("{}: {e}", to.display()).into())
+    Ok(fs::rename(from, to).map_err(failed)?)
 }
 
 #[cfg(test)]
@@ -330,6 +345,30 @@ mod tests {
         for here in [r"C:\x", "file", r".\a:b", "./a:b", "-"] {
             assert_eq!(split(here), None, "{here}");
         }
+    }
+
+    /// A container that sends a link, and later a directory with its name.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_does_not_go_through_links_of_another() {
+        use std::os::unix::fs::symlink;
+        let top = std::env::temp_dir().join(format!("silobox-settle-{}", std::process::id()));
+        for folder in ["new/x", "own", "to"] {
+            fs::create_dir_all(top.join(folder)).unwrap();
+        }
+        fs::write(top.join("new/x/f"), "").unwrap();
+        symlink("../own", top.join("to/x")).unwrap();
+        settle(&top.join("new"), &top.join("to"), true).unwrap();
+        assert!(!top.join("own/f").exists());
+        assert!(top.join("to/x/f").is_file());
+
+        // The user may write in a link of theirs.
+        fs::create_dir(top.join("again")).unwrap();
+        fs::write(top.join("again/g"), "").unwrap();
+        symlink("own", top.join("mine")).unwrap();
+        settle(&top.join("again"), &top.join("mine"), true).unwrap();
+        assert!(top.join("own/g").is_file());
+        fs::remove_dir_all(top).unwrap();
     }
 
     #[test]

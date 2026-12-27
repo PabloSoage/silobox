@@ -39,6 +39,14 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           Set-Alias sb "$pwd\target\release\silobox.exe"
           $image = 'nanoserver:ltsc2025'
+          # A folder that somebody without rights has made before is not to be trusted.
+          $data = New-Item -ItemType Directory "$env:ProgramData\silobox"
+          icacls $data.FullName /setowner "NT AUTHORITY\LOCAL SERVICE" | Out-Null
+          $PSNativeCommandUseErrorActionPreference = $false
+          $text = (sb pull --platform windows $image 2>&1) -join ' '
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($text -notmatch 'not an administrator') { throw "planted folder: $text" }
+          Remove-Item $data
           $text = sb run $image cmd /c 'echo hello& ping -n 1 -w 1 127.0.0.1 >nul'
           if ($text -notmatch 'hello') { throw $text }
           sb run -d --name one $image cmd /c 'echo log line& ping -t 127.0.0.1 >nul'
@@ -62,6 +70,8 @@ jobs:
           Get-Process silobox | Stop-Process -Force
           sb startup on --platform windows
           if ((sb startup --platform windows) -ne 'on') { throw 'startup' }
+          # The system runs it, so not from where anybody could change it.
+          if (-not ((schtasks /query /tn silobox /xml) -match 'ProgramData\\silobox\\bin\\silobox.exe')) { throw 'startup program' }
           schtasks /run /tn silobox
           $clock = [Diagnostics.Stopwatch]::StartNew()
           foreach ($i in 1..600) { if ((sb ps) -match ' up ') { break }; Start-Sleep -Milliseconds 200 }
