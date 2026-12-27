@@ -241,7 +241,7 @@ impl Session<'_> {
         let terminal = record.process.emulate_console;
         let (last, next) = changes(&self.path);
         // In Linux it is there where it is all the time.
-        let is_saved = record.keep || cfg!(target_os = "linux");
+        let is_saved = record.keep || cfg!(any(target_os = "linux", target_os = "android"));
         if is_saved {
             fs::create_dir_all(&self.path)?;
         }

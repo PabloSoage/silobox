@@ -1,0 +1,361 @@
+//! Containers where Linux does not let this user have namespaces, as in Android: the processes are
+//! some more of the computer, and what makes each of them see the files of the container is the
+//! program `silobox-guest`, which loads the others in itself.
+//!
+//! **It does not keep anybody in.** Programs see the network, the processes and the devices that
+//! this user sees, and one that wants to can go around it. In Android what protects the rest is
+//! that each application is already alone. In other places it has to be asked for.
+
+use std::ffi::CString;
+use std::fs;
+use std::io;
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::thread;
+
+use silobox_common::{FILES, Program, account, encode};
+
+use crate::sys;
+use crate::wire::Start;
+
+/// What asks for it, where Linux has something better.
+const ASKED: &str = "SILOBOX_PLAIN";
+/// What the program is called: alone, and in an application of Android, that only gets to run what
+/// looks like a library.
+const NAMES: [&str; 2] = ["silobox-guest", "libsilobox-guest.so"];
+
+/// Whether containers are of this kind.
+pub fn is_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(target_os = "android") || std::env::var_os(ASKED).is_some())
+}
+
+/// The program, which is beside this one.
+pub fn guest() -> Result<PathBuf, String> {
+    let own = std::env::current_exe().map_err(|e| e.to_string())?;
+    let folder = own.parent().unwrap_or(Path::new("/"));
+    let mut all = NAMES.iter().map(|n| folder.join(n));
+    all.find(|p| p.is_file())
+        .ok_or_else(|| format!("{} is not beside silobox", NAMES[0]))
+}
+
+/// The files of an image in only one folder, from the first layer on. The ones that have several
+/// are put together once.
+pub fn together(layers: &[PathBuf]) -> Result<PathBuf, String> {
+    let bad = |e: io::Error| format!("the files of the image: {e}");
+    let [first, others @ ..] = layers else {
+        return Err("the image has nothing".into());
+    };
+    if others.is_empty() {
+        return Ok(first.join(FILES));
+    }
+    // The name of a layer is the one of what it has.
+    let names = layers.iter().filter_map(|l| l.file_stem());
+    let text: Vec<_> = names.map(|n| n.to_string_lossy()).collect();
+    let mut sum = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in text.join(":").bytes() {
+        sum = (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+    }
+    let last = text.last().map_or("", |t| t.get(..32).unwrap_or(t));
+    let folder = first.parent().unwrap_or(Path::new("."));
+    let whole = folder.join(format!("{last}-{sum:016x}.whole"));
+    if whole.is_dir() {
+        return Ok(whole);
+    }
+    let part = whole.with_extension(format!("part{}", std::process::id()));
+    silobox_common::flatten(layers, &part).map_err(bad)?;
+    match fs::rename(&part, &whole) {
+        Ok(()) => {}
+        // Another one has been quicker.
+        Err(_) if whole.is_dir() => fs::remove_dir_all(&part).map_err(bad)?,
+        Err(e) => return Err(bad(e)),
+    }
+    Ok(whole)
+}
+
+/// How a container sees its files and its network, for `silobox-guest`.
+pub struct View {
+    lower: PathBuf,
+    upper: PathBuf,
+    name: String,
+    places: Vec<Vec<u8>>,
+    network: String,
+    guest: PathBuf,
+    /// What has been made for something to be seen there.
+    pub made: Vec<String>,
+}
+
+impl View {
+    /// The one of a container that starts.
+    pub fn new(start: &Start) -> io::Result<Self> {
+        let program = &start.program;
+        let lower = start.layers.first().ok_or(io::ErrorKind::NotFound)?;
+        // As the kernel says them, which is how the paths of what is open come back.
+        let changes = start.changes.canonicalize()?;
+        let mut out = Self {
+            lower: lower.canonicalize()?,
+            upper: changes.join(FILES),
+            name: start.name.clone(),
+            places: Vec::new(),
+            network: network(program),
+            guest: start.guest.clone().ok_or(io::ErrorKind::NotFound)?,
+            made: Vec::new(),
+        };
+        let own = changes.join("own");
+        for (how, inside, outside) in [
+            ('s', "proc", "/proc"),
+            ('k', "sys", "/sys"),
+            ('s', "dev", "/dev"),
+        ] {
+            out.add(how, inside, Path::new(outside), true)?;
+        }
+        let empty = ["dev/shm".to_owned()].into_iter();
+        for (i, path) in empty.chain(program.empty.iter().cloned()).enumerate() {
+            let folder = own.join(format!("empty{i}"));
+            if folder.exists() {
+                fs::remove_dir_all(&folder)?;
+            }
+            fs::create_dir_all(&folder)?;
+            out.add('w', &path, &folder, true)?;
+        }
+        for (from, to) in &start.own {
+            out.add('w', to, from, false)?;
+        }
+        for folder in &program.folders {
+            let how = if folder.read_only { 'r' } else { 'w' };
+            let is_folder = folder.path.is_dir();
+            if folder.fill && is_folder && fs::read_dir(&folder.path)?.next().is_none() {
+                let target = encode(folder.target.trim_matches('/')).into_owned();
+                let target = PathBuf::from(std::ffi::OsStr::from_bytes(&target));
+                for from in [&out.lower, &out.upper].map(|f| f.join(&target)) {
+                    if from.is_dir() {
+                        silobox_common::lay(&from, &folder.path)?;
+                    }
+                }
+            }
+            out.add(how, &folder.target, &folder.path, is_folder)?;
+        }
+        Ok(out)
+    }
+
+    /// Something of outside, at a path of the container.
+    fn add(&mut self, how: char, inside: &str, outside: &Path, is_folder: bool) -> io::Result<()> {
+        let inside = inside.trim_matches('/');
+        // For it to be in the list of the folder where it is.
+        let mut so_far = String::new();
+        let parts: Vec<_> = inside.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.iter().any(|p| matches!(*p, "." | "..")) {
+            return Err(io::Error::other("a path with .."));
+        }
+        let is_of_system = parts.first() == Some(&"dev") && parts.len() > 1;
+        for (i, part) in parts.iter().enumerate().filter(|_| !is_of_system) {
+            if i > 0 {
+                so_far.push('/');
+            }
+            so_far += part;
+            let name = PathBuf::from(std::ffi::OsStr::from_bytes(&encode(&so_far)));
+            let is_there = |folder: &Path| folder.join(&name).symlink_metadata().is_ok();
+            if is_there(&self.upper) || is_there(&self.lower) {
+                continue;
+            }
+            // Those over it may only be in the image.
+            for above in name.ancestors().skip(1).collect::<Vec<_>>().iter().rev() {
+                let (old, new) = (self.lower.join(above), self.upper.join(above));
+                if !new.is_dir() {
+                    fs::create_dir(&new)?;
+                    fs::set_permissions(&new, fs::metadata(old)?.permissions())?;
+                }
+            }
+            let path = self.upper.join(&name);
+            if i + 1 == parts.len() && !is_folder {
+                fs::write(path, "")?;
+            } else {
+                fs::create_dir(path)?;
+            }
+            self.made.push(so_far.clone());
+        }
+        let mut place = vec![how as u8, b'/'];
+        place.extend(&*encode(&parts.join("/")));
+        place.push(b'=');
+        // Those of the system have links that are different for each process.
+        let real = match how {
+            's' | 'k' => outside.to_owned(),
+            _ => outside.canonicalize()?,
+        };
+        place.extend(real.as_os_str().as_bytes());
+        self.places.push(place);
+        Ok(())
+    }
+
+    /// A file of the container, for this process to know its users.
+    fn read(&self, path: &str) -> String {
+        let read = |folder: &Path| fs::read_to_string(folder.join(path)).ok();
+        read(&self.upper)
+            .or_else(|| read(&self.lower))
+            .unwrap_or_default()
+    }
+
+    /// Becomes a program of it. Only comes back if it could not.
+    pub fn enter(&self, program: &Program) -> Result<(), String> {
+        let who = account(
+            &self.read("etc/passwd"),
+            &self.read("etc/group"),
+            &program.user,
+        )?;
+        let (user, group) = who.user;
+        let name = program.arguments.first().ok_or("nothing to run")?;
+        let mut state = b"SILOBOX_FIRST=".to_vec();
+        for part in [&self.upper, &self.lower] {
+            state.extend(part.as_os_str().as_bytes());
+            state.push(1);
+        }
+        let mut groups = who.groups.clone();
+        for name in &program.extra.groups {
+            let one = account("", &self.read("etc/group"), &format!("0:{name}"))?;
+            groups.push(one.user.1);
+        }
+        // More of them would not be kept.
+        groups.truncate(64);
+        let count = groups.len();
+        let mut users = format!("{user}:{user}:{user}:{group}:{group}:{group}:{count}");
+        for group in groups {
+            users += &format!(":{group}");
+        }
+        users += &format!("\x01{}\x01", self.name);
+        state.extend(users.bytes());
+        state.extend(self.places.join(&2));
+        state.extend(format!("\x01{}\x01", self.network).bytes());
+        state.extend(&*encode(name));
+        state.push(1);
+        state.extend(&*encode(&program.directory));
+        let mut environment = vec![state];
+        environment.extend(program.environment.iter().map(|v| encode(v).into_owned()));
+        if !program.environment.iter().any(|v| v.starts_with("HOME=")) {
+            environment.push(format!("HOME={}", who.home).into_bytes());
+        }
+        let texts = |all: Vec<Vec<u8>>| -> Result<Vec<CString>, String> {
+            let all = all.into_iter().map(CString::new).collect::<Result<_, _>>();
+            all.map_err(|_| "a text with a NUL".to_owned())
+        };
+        let arguments = program.arguments.iter().map(|a| encode(a).into_owned());
+        let (arguments, environment) = (texts(arguments.collect())?, texts(environment)?);
+        let pointers = |all: &[CString]| -> Vec<_> {
+            let all = all.iter().map(|a| a.as_ptr());
+            all.chain([std::ptr::null()]).collect()
+        };
+        let guest = &self.guest;
+        let path = CString::new(guest.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        sys::reset_signals();
+        // SAFETY: the texts end in NUL and the lists in a null, and they live until the end.
+        unsafe {
+            libc::umask(0o022);
+            libc::execve(
+                path.as_ptr(),
+                pointers(&arguments).as_ptr(),
+                pointers(&environment).as_ptr(),
+            )
+        };
+        Err(format!(
+            "{}: {}",
+            guest.display(),
+            io::Error::last_os_error()
+        ))
+    }
+}
+
+/// How the addresses of the containers start here. All those of `127.` are of this computer, and
+/// one for each lets several have the same port, and find each other.
+const START: &str = "127.30.";
+/// How they start where they have a network.
+const USUAL: &str = "172.30.";
+
+/// The address of a container.
+fn address(program: &Program) -> String {
+    match program.address {
+        Some(address) => address.to_string().replacen(USUAL, START, 1),
+        None => {
+            // Nobody looks for it: only not the one of another one.
+            let [_, a, b, c] = std::process::id().to_be_bytes();
+            format!("127.{}.{b}.{c}", 64 + a % 64)
+        }
+    }
+}
+
+/// The same, for the names that containers know.
+pub fn hosts(text: &str) -> String {
+    let lines = text.lines().map(|l| match l.strip_prefix(USUAL) {
+        Some(rest) => format!("{START}{rest}\n"),
+        None => format!("{l}\n"),
+    });
+    lines.collect()
+}
+
+/// Offers in the address of a container the ports that it has for others somewhere else, for the
+/// containers that look for it by its name.
+pub fn share_ports(program: &Program) {
+    if program.address.is_none() || program.alone || program.extra.same_network {
+        return;
+    }
+    for (from, to) in program.ports.clone() {
+        let port = if to < 1024 { to + LOW } else { to };
+        if from.ip().is_unspecified() && from.port() == port {
+            continue;
+        }
+        let target = if from.ip().is_unspecified() {
+            SocketAddr::from(([127, 0, 0, 1], from.port()))
+        } else {
+            from
+        };
+        let address = address(program);
+        thread::spawn(move || {
+            let Ok(listener) = TcpListener::bind((address.as_str(), port)) else {
+                return;
+            };
+            for one in listener.incoming().flatten() {
+                thread::spawn(move || join(&one, &TcpStream::connect(target)?));
+            }
+        });
+    }
+}
+
+/// Where `silobox-guest` puts the ports that only root can have.
+const LOW: u16 = 20_000;
+
+/// Gives each of two what comes from the other.
+fn join(one: &TcpStream, other: &TcpStream) -> io::Result<()> {
+    let carry = |mut from: &TcpStream, mut to: &TcpStream| {
+        // Without going through this process: the standard library asks the kernel to do it.
+        let _ = io::copy(&mut from, &mut to);
+        let _ = to.shutdown(Shutdown::Write);
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| carry(one, other));
+        carry(other, one);
+    });
+    Ok(())
+}
+
+/// How it is in the network, for `silobox-guest`.
+fn network(program: &Program) -> String {
+    if program.alone {
+        return "n".into();
+    }
+    if program.extra.same_network {
+        return "h".into();
+    }
+    let mut out = format!("o0={}:0,", address(program));
+    for (from, to) in program.ports.iter().chain(&program.packets) {
+        let address = match from.ip() {
+            IpAddr::V4(ip) => ip,
+            IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv4Addr::UNSPECIFIED,
+            IpAddr::V6(_) => continue,
+        };
+        let port = format!("{to}={address}:{},", from.port());
+        if !out.contains(&port) {
+            out += &port;
+        }
+    }
+    out
+}

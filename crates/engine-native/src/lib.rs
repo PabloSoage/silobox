@@ -11,16 +11,21 @@
 //! Who uses this crate [looks after](guard) one container. To start a program in it, another
 //! process that has only one thread [goes in](inside), as Linux wants.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "android"))]
 
+#[cfg(target_os = "android")]
+mod bionic;
 mod bus;
 mod files;
+#[cfg(not(target_os = "android"))]
+use libc as bionic;
 mod gpu;
 mod groups;
 mod guard;
 mod hub;
 mod inside;
 mod net;
+mod plain;
 mod seccomp;
 mod sys;
 mod wire;
@@ -42,6 +47,9 @@ pub const WORKER: &str = "linux-worker";
 /// then on, it is root for the containers and their files, and only for them.
 pub fn prepare() -> Result<(), String> {
     if std::env::args().nth(1).is_some_and(|a| a == WORKER) {
+        return Ok(());
+    }
+    if plain::is_on() {
         return Ok(());
     }
     hub::enter()

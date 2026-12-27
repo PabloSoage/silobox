@@ -276,7 +276,9 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
             "--network" | "--net" => match reader.value()? {
                 "nat" | "bridge" | "default" => settings.network = true,
                 "none" => settings.network = false,
-                "host" if cfg!(target_os = "linux") => settings.extra.same_network = true,
+                "host" if cfg!(any(target_os = "linux", target_os = "android")) => {
+                    settings.extra.same_network = true
+                }
                 "host" => {
                     let why = "--network host: not supported; publish its ports with -p";
                     return Err(UsageError(why.into()));
@@ -298,7 +300,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 reader.leave_out();
             }
             name @ ("--init" | "--privileged" | "--read-only") => {
-                if cfg!(target_os = "linux") {
+                if cfg!(any(target_os = "linux", target_os = "android")) {
                     add_extra(&mut settings.extra, &name[2..], "true")?;
                 } else {
                     reader.leave_out();
@@ -308,7 +310,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
             | "--device" | "--dns" | "--memory-swap" | "--pids-limit" | "--cpuset-cpus"
             | "--sysctl" | "--group-add") => {
                 let (name, value) = (name[2..].to_owned(), reader.value()?.to_owned());
-                if cfg!(target_os = "linux") {
+                if cfg!(any(target_os = "linux", target_os = "android")) {
                     add_extra(&mut settings.extra, &name, &value)?;
                 } else {
                     reader.leave_out();
@@ -991,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn folders_and_files_go_where_they_are_told() {
         let base = Some(Path::new("/usr"));
         for (text, host, read_only) in [
@@ -1109,7 +1111,7 @@ mod tests {
             "-p 80:81:x image",
             "-p 1:70000 image",
             "-p 1:1/x image",
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             "--network host image",
             "--network host -p 1:1 image",
             "--gpus 0 image",

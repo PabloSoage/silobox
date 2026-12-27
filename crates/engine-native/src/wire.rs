@@ -16,15 +16,19 @@ pub enum Order {
     Start(Box<Start>),
     /// To run another one in the container of this process.
     Join(i32, Box<Program>),
+    /// The same in one without namespaces, that has to be told all again.
+    Enter(Box<Start>),
 }
 
 /// What a container is made of.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Start {
     /// What to run.
     pub program: Program,
     /// Its name.
     pub name: String,
+    /// What loads its programs, if it has no namespaces.
+    pub guest: Option<PathBuf>,
     /// The layers of its image, nearest first.
     pub layers: Vec<PathBuf>,
     /// The one that it changes.

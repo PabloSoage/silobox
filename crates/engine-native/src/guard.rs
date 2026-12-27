@@ -18,7 +18,7 @@ use silobox_common::{FILES, ProcessInfo, Program, Streams, Usage, WORK};
 
 use crate::groups::Group;
 use crate::wire::{Order, Reply, Start, receive, send};
-use crate::{WORKER, gpu, inside, net, sys};
+use crate::{WORKER, gpu, inside, net, plain, sys};
 
 /// The files of a container, before it starts.
 #[derive(Default)]
@@ -89,6 +89,8 @@ struct Running {
     changes: PathBuf,
     made: Vec<String>,
     address: Ipv4Addr,
+    /// What it was started with, if it has no namespaces.
+    plain: Option<Start>,
 }
 
 static RUNNING: OnceLock<Running> = OnceLock::new();
@@ -220,7 +222,15 @@ impl Coming {
         let program = match PROGRAM.get() {
             Some(program) => program,
             None => {
-                let made = sys::own_program().map_err(bad)?;
+                // Android only starts what came in the application.
+                let made = if plain::is_on() {
+                    std::env::current_exe()
+                        .and_then(File::open)
+                        .map(OwnedFd::from)
+                } else {
+                    sys::own_program()
+                };
+                let made = made.map_err(bad)?;
                 PROGRAM.get_or_init(|| made)
             }
         };
@@ -331,6 +341,10 @@ impl Started {
         if let Ok(running) = running() {
             hold(&running.programs).remove(&self.number);
         }
+        if self.number == FIRST && running().is_ok_and(|r| r.plain.is_some()) {
+            // Any of them can still have its output.
+            end_all();
+        }
         for carrier in self.carriers {
             let _ = carrier.join();
         }
@@ -350,7 +364,21 @@ impl Started {
 /// Starts another program in the container that this process runs.
 pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
     let running = running()?;
-    let order = Order::Join(running.first, Box::new(program.clone()));
+    let order = match &running.plain {
+        None => Order::Join(running.first, Box::new(program.clone())),
+        Some(start) => {
+            let mut start = start.clone();
+            let all = std::mem::replace(&mut start.program, program.clone());
+            start.program.folders = all.folders;
+            start.program.empty = all.empty;
+            start.program.ports = all.ports;
+            start.program.packets = all.packets;
+            start.program.alone = all.alone;
+            start.program.address = all.address;
+            start.program.extra.same_network = all.extra.same_network;
+            Order::Enter(Box::new(start))
+        }
+    };
     let mut coming = Coming::new(&order, program.terminal.is_some(), streams)?;
     let process = coming.number;
     let number = process as u32;
@@ -444,6 +472,9 @@ fn hosts(own: Ipv4Addr, name: &str, more: &[(String, String)]) -> String {
     for (name, address) in more {
         hosts += &format!("{address}\t{name}\n");
     }
+    if plain::is_on() {
+        return plain::hosts(&hosts);
+    }
     hosts
 }
 
@@ -506,6 +537,9 @@ pub fn resize(number: u32, size: (u16, u16)) {
 /// The processes of the container, by the numbers that they have here, with what Linux says of
 /// each.
 fn members(running: &Running) -> Result<Vec<(i32, String)>, String> {
+    if running.plain.is_some() {
+        return Ok(below());
+    }
     let bad = |e: io::Error| format!("the programs of the container: {e}");
     let space = |process: i32| fs::read_link(format!("/proc/{process}/ns/pid"));
     let own = space(running.first).map_err(bad)?;
@@ -522,6 +556,49 @@ fn members(running: &Running) -> Result<Vec<(i32, String)>, String> {
         }
     }
     Ok(all)
+}
+
+/// All that comes from this process, with what Linux says of each. Those that lose the one that
+/// started them come to this one.
+fn below() -> Vec<(i32, String)> {
+    let all = fs::read_dir("/proc").into_iter().flatten().flatten();
+    let all: HashMap<i32, (i32, String)> = all
+        .filter_map(|entry| {
+            let number = entry.file_name().to_str()?.parse().ok()?;
+            let status = fs::read_to_string(format!("/proc/{number}/status")).ok()?;
+            let above = status.lines().find_map(|l| l.strip_prefix("PPid:"))?;
+            Some((number, (above.trim().parse().ok()?, status)))
+        })
+        .collect();
+    let own = std::process::id() as i32;
+    let is_below = |mut number: i32| {
+        while let Some((above, _)) = all.get(&number) {
+            if *above == own {
+                return true;
+            }
+            number = *above;
+        }
+        false
+    };
+    let found = all
+        .iter()
+        .filter(|(n, (_, status))| is_below(**n) && !status.contains("\nState:\tZ"));
+    found.map(|(n, (_, status))| (*n, status.clone())).collect()
+}
+
+/// Ends all that a container without namespaces has left, as its own would do.
+fn end_all() {
+    for _ in 0..100 {
+        let left = below();
+        if left.is_empty() {
+            return;
+        }
+        for (process, _) in left {
+            // SAFETY: takes numbers.
+            unsafe { libc::kill(process, libc::SIGKILL) };
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// The time of the processors that a process has used.
@@ -708,14 +785,25 @@ pub fn run(
         fs::write(own.join(name), text).map_err(bad)?;
         mounts.push((own.join(name), format!("etc/{name}")));
     }
-    let order = Order::Start(Box::new(Start {
+    let is_plain = plain::is_on();
+    let layers = if is_plain {
+        // Those that lose the one that started them come here.
+        sys::process_control(libc::PR_SET_CHILD_SUBREAPER, 1).map_err(|e| e.to_string())?;
+        vec![plain::together(&setup.layers)?]
+    } else {
+        setup.layers.iter().rev().cloned().collect()
+    };
+    let start = Start {
         program: program.clone(),
         name: setup.name.clone(),
-        layers: setup.layers.iter().rev().cloned().collect(),
+        guest: is_plain.then(plain::guest).transpose()?,
+        layers,
         changes: changes.clone(),
         own: mounts,
         graphics,
-    }));
+    };
+    let plain = is_plain.then(|| start.clone());
+    let order = Order::Start(Box::new(start));
     let mut coming = Coming::new(&order, program.terminal.is_some(), streams)?;
     let first = coming.number;
     let folder = changes.parent().unwrap_or(&changes);
@@ -723,6 +811,11 @@ pub fn run(
     let start = || {
         // While it mounts its files, it gets its network and its group.
         let (group, network) = thread::scope(|scope| {
+            if is_plain {
+                plain::share_ports(&program);
+                let group = Group::new(first, &unit, &program);
+                return (group, Ok(Ok(net::Connection::none())));
+            }
             let network = scope.spawn(|| net::connect(first, &program, folder));
             let group = Group::new(first, &unit, &program);
             (group, network.join())
@@ -734,7 +827,11 @@ pub fn run(
             || program.processor.is_some()
             || program.extra.processes.is_some();
         let group = match group {
-            Err(why) if limited => return Err(Problem::Ours(why)),
+            Err(why) if limited && !is_plain => return Err(Problem::Ours(why)),
+            Err(why) if limited => {
+                eprintln!("silobox: nothing limits what this container uses: {why}");
+                None
+            }
             group => group.ok(),
         };
         let running = Running {
@@ -747,6 +844,7 @@ pub fn run(
             changes: changes.clone(),
             made,
             address,
+            plain,
         };
         let copy = terminal.as_ref().map(OwnedFd::try_clone).transpose();
         if let Some(copy) = copy.map_err(|e| e.to_string())? {

@@ -117,6 +117,19 @@ jobs:
         with:
           name: window-${{ matrix.os }}
           path: window.png
+      - name: What loads the programs where nobody can have namespaces
+        working-directory: crates/guest
+        run: |
+          cargo clippy --release --locked -- -D warnings
+          cargo build --release --locked
+          cp target/release/silobox-guest ../../target/release/
+      - name: Containers without namespaces, as in Android
+        run: |
+          # What the kernel does not give in Android is not to be given here either.
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=1
+          export XDG_DATA_HOME="$RUNNER_TEMP/plain"
+          bash tests/plain.sh target/release/silobox
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - name: Containers of root
         run: sudo env -u XDG_RUNTIME_DIR PATH="$PATH" bash tests/linux.sh target/release/silobox
 

@@ -1,0 +1,101 @@
+#!/bin/bash
+# Containers without namespaces, as in Android: what they do, and what they cannot.
+# Usage: plain.sh SILOBOX, with silobox-guest beside it.
+# Nothing here uses much of anything: there may be nothing to limit it.
+export SILOBOX_PLAIN=1
+s=$(realpath "$1"); bad=0; good=0
+here=$(realpath "$(dirname "$0")")
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+check() { # name, wanted, got
+    if [[ "$3" == $2 ]]; then good=$((good+1)); else bad=$((bad+1)); echo "FAIL $1: wanted [$2], got [$3]"; fi
+}
+clean() { $s rm -f pt1 pt2 pt3 >/dev/null 2>&1; $s rmi pt-image pt-build >/dev/null 2>&1; }
+clean
+$s pull alpine >/dev/null 2>&1
+check code 7 "$($s run --rm alpine sh -c 'exit 7'; echo $?)"
+check signal 137 "$($s run --rm alpine sh -c 'sh -c "kill -9 \$\$"; exit $?'; echo $?)"
+check missing "*not found*127" "$($s run --rm alpine nothing-like-this 2>&1; echo $?)"
+check forbidden "*cannot be run*126" "$($s run --rm alpine /etc/passwd 2>&1; echo $?)"
+check input "HELLO" "$(echo hello | $s run --rm -i alpine tr a-z A-Z)"
+check streams "e" "$($s run --rm alpine sh -c 'echo o; echo e >&2' 2>&1 >/dev/null)"
+check big "104857600" "$($s run --rm alpine head -c 104857600 /dev/zero | wc -c)"
+check user "1000:1000" "$($s run --rm -u 1000:1000 alpine sh -c 'echo $(id -u):$(id -g)')"
+check directory "/some/where" "$($s run --rm -w /some/where alpine pwd)"
+check variable "b c" "$($s run --rm -e 'A=b c' alpine sh -c 'echo $A')"
+check host "nt.host" "$($s run --rm --hostname nt.host alpine hostname)"
+check mount "*denied*" "$($s run --rm alpine mount -t tmpfs x /mnt 2>&1)"
+check reads-image "*denied*" "$($s run --rm -u 1000 alpine sh -c 'cat /etc/shadow' 2>&1)"
+check terminal "*/dev/pts/*" "$(script -qec "$s run --rm -it alpine tty" /dev/null)"
+check image-is-kept "no" "$($s run --rm alpine rm /etc/motd; $s run --rm alpine sh -c '[ -e /etc/motd ] || echo gone; echo no')"
+check owner "1000:1000" "$($s run --rm -u 1000:1000 alpine sh -c 'touch /tmp/a; mkdir /tmp/b; stat -c %u:%g /tmp/a')"
+check forbids "*denied*" "$($s run --rm -u 1000 alpine touch /etc/new 2>&1)"
+check groups "10 12" "$($s run --rm -u 1000:10 --group-add 12 alpine id -G)"
+# Folders and volumes.
+mkdir "$work/d"; echo one > "$work/d/f"
+check folder "one" "$($s run --rm -v "$work/d:/d" alpine cat /d/f)"
+$s run --rm -v "$work/d:/d" alpine sh -c 'echo two > /d/g'
+check writes "two $(id -un)" "$(cat "$work/d/g") $(stat -c %U "$work/d/g")"
+check only-read "*ead-only*" "$($s run --rm -v "$work/d:/d:ro" alpine sh -c 'echo x > /d/h' 2>&1)"
+check a-file "one" "$($s run --rm -v "$work/d/f:/etc/f" alpine cat /etc/f)"
+$s run --rm -v pt-volume:/etc/apk alpine true
+check fills "*repositories*" "$($s run --rm -v pt-volume:/x alpine ls /x)"
+$s volume rm pt-volume >/dev/null
+check tmpfs "0" "$($s run --rm --tmpfs /x alpine sh -c 'touch /x/a; rm /x/a; ls /x | wc -l')"
+check ulimit "100 200" "$($s run --rm --ulimit nofile=100:200 alpine sh -c 'echo $(ulimit -Sn) $(ulimit -Hn)')"
+# Its life.
+$s run -d --name pt1 alpine sh -c 'echo up; echo kept > /kept; exec sleep 100' >/dev/null
+check running "pt1" "$($s ps --filter name=pt1 --format '{{.Names}}')"
+check exec "kept" "$($s exec pt1 cat /kept)"
+check exec-user "405" "$($s exec -u guest pt1 id -u)"
+check top "*sleep 100*" "$($s top pt1)"
+check logs "up" "$($s logs pt1)"
+echo in > "$work/in"; $s cp "$work/in" pt1:/tmp/in
+check copied "in" "$($s exec pt1 cat /tmp/in)"
+$s cp pt1:/kept "$work/out"; check taken "kept" "$(cat "$work/out")"
+check changes "*A /kept*" "$($s diff pt1)"
+$s stop -t 1 pt1 >/dev/null; $s start pt1 >/dev/null
+check again "kept" "$($s exec pt1 cat /kept)"
+$s exec pt1 rm -r /etc/apk; $s exec pt1 chown 7:8 /kept; $s exec pt1 chmod 4640 /kept
+$s commit pt1 pt-image >/dev/null
+check kept "7 8 4640 no" "$($s run --rm pt-image sh -c 'echo $(stat -c "%u %g %a" /kept) $([ -e /etc/apk ] && echo yes || echo no)')"
+$s kill pt1 >/dev/null 2>&1; $s rm -f pt1 >/dev/null
+check nothing-left "" "$(pgrep -f '^sleep 100$')"
+$s run --rm --name pt1 alpine sh -c 'setsid sleep 101 & sleep 0.2'
+check nothing-lost "" "$(pgrep -f '^sleep 101$')"
+# Building.
+mkdir "$work/b"; printf 'FROM alpine\nRUN apk add --no-cache gcc musl-dev && adduser -D me\nCOPY --chown=me a.c /\nRUN gcc -O2 /a.c -o /usr/bin/a && chmod 4755 /usr/bin/a && rm /a.c\nUSER me\nCMD ["a"]\n' > "$work/b/Dockerfile"
+printf '#include <stdio.h>\n#include <unistd.h>\nint main(){printf("built %%d %%d\\n",getuid(),geteuid());}\n' > "$work/b/a.c"
+$s build -t pt-build "$work/b" >"$work/log" 2>&1 || tail -5 "$work/log"
+check built "built 1000 0" "$($s run --rm pt-build)"
+check built-without "*No such file*" "$($s run --rm pt-build ls /a.c 2>&1)"
+# Linux seen from inside. Those that are not said are not the same as with namespaces.
+if gcc -O2 -static -pthread "$here/stopped.c" -o "$work/d/stopped" 2>/dev/null; then
+    check stopped "*many signals*" "$(timeout 60 $s run --rm -v "$work/d:/d" alpine /d/stopped 2>&1)"
+fi
+cp "$here/ends.go" "$here/newer.c" "$work/d/"
+check go "*done*" "$(timeout 300 $s run --rm -v "$work/d:/d" -w /d golang:1.25-alpine sh -c 'go build -o /tmp/e ends.go && /tmp/e' 2>&1 | tail -3)"
+check glibc "Debian*" "$($s run --rm debian:stable-slim sh -c '. /etc/os-release; echo $NAME' 2>/dev/null)"
+check apt "0" "$($s run --rm debian:stable-slim sh -c 'apt-get update && apt-get install -y --no-install-recommends file && file /bin/sh' >"$work/log" 2>&1; echo $?)"
+[[ -s "$work/log" ]] && grep -E "^(E|W|dpkg)" "$work/log" | head -5
+# The network.
+check internet "*latest-stable*" "$($s run --rm alpine wget -qO- https://dl-cdn.alpinelinux.org/alpine/ 2>&1)"
+check no-network "*bad address*" "$($s run --rm --network none alpine wget -T 3 -qO- http://dl-cdn.alpinelinux.org/ 2>&1)"
+$s run -d --name pt1 -p 127.0.0.1:18080:80 alpine sh -c 'while true; do echo -e "HTTP/1.0 200 OK\n\none" | nc -l -p 80; done' >/dev/null
+sleep 1; check port "one" "$(curl -s --max-time 5 http://127.0.0.1:18080/)"
+# Only where all the addresses that start with 127 are of the computer. In WSL they may not be.
+if python3 - <<'END'
+import socket
+s = socket.create_server(("127.30.0.5", 0)); socket.create_connection(s.getsockname(), 2)
+END
+then
+    serve='while true; do echo -e "HTTP/1.0 200 OK\n\nother" | nc -l -p 80; done'
+    $s run -d --name pt2 alpine sh -c "$serve" >/dev/null; sleep 1
+    check own "other" "$($s exec pt2 wget -T 5 -qO- http://localhost/)"
+    $s network create pt-net >/dev/null 2>&1
+    $s run -d --name pt3 --network pt-net alpine sh -c "$serve" >/dev/null; sleep 1
+    check by-name "other" "$($s run --rm --network pt-net alpine wget -T 5 -qO- http://pt3/)"
+    $s rm -f pt2 pt3 >/dev/null; $s network rm pt-net >/dev/null 2>&1
+fi
+clean
+echo "$good good, $bad bad"
+[ $bad -eq 0 ]

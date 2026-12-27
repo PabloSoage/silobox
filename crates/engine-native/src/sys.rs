@@ -95,7 +95,7 @@ pub fn copy_tree(at: &impl AsRawFd, path: &CStr, whole: bool) -> Result<OwnedFd>
 pub fn restrict(tree: &OwnedFd, flags: u64, whole: bool) -> Result {
     let below = if whole { libc::AT_RECURSIVE } else { 0 };
     // SAFETY: zero is good for this structure.
-    let mut wanted: libc::mount_attr = unsafe { std::mem::zeroed() };
+    let mut wanted: crate::bionic::mount_attr = unsafe { std::mem::zeroed() };
     wanted.attr_set = flags;
     // SAFETY: the structure has the size that is said, and the text ends in NUL.
     check(unsafe {
@@ -137,9 +137,9 @@ pub fn open_at(at: RawFd, path: &CStr, flags: c_int, mode: u32) -> Result<OwnedF
 /// Opens what a path of the container is, seen from its root, whatever its links say.
 pub fn open_in(root: &impl AsRawFd, path: &CStr, flags: c_int) -> Result<OwnedFd> {
     // SAFETY: zero is good for this structure.
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    let mut how: crate::bionic::open_how = unsafe { std::mem::zeroed() };
     how.flags = (flags | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS;
+    how.resolve = crate::bionic::RESOLVE_IN_ROOT | crate::bionic::RESOLVE_NO_MAGICLINKS;
     // SAFETY: the text ends in NUL, and the structure has the size that is said.
     owned(unsafe {
         libc::syscall(

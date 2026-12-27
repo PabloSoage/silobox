@@ -1,7 +1,7 @@
 //! Command line of silobox.
 
 // In Linux it is its kernel who runs them, and this offers the same.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 extern crate silobox_engine_native as silobox_engine_linux;
 
 mod archive;

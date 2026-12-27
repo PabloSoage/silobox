@@ -14,6 +14,7 @@ use std::os::unix::net::UnixStream;
 use silobox_common::{Account, Program, account, encode};
 
 use crate::files::{self, Root};
+use crate::plain::View;
 use crate::wire::{Order, Reply, Start, receive, send};
 use crate::{seccomp, sys};
 
@@ -42,6 +43,11 @@ pub fn run() -> Result<(), String> {
     let done = match &order {
         Order::Start(start) => begin(&line, start),
         Order::Join(first, program) => join(&line, *first, program),
+        Order::Enter(start) => go_on(&line, 0).and_then(|()| {
+            let mut view = View::new(start).map_err(about("the files of the container"))?;
+            view.made.clear();
+            enter(&line, &view, &start.program, Vec::new())
+        }),
     };
     if let Err((why, code)) = done {
         let _ = send(&line, &Reply::Failed(why, code), None);
@@ -60,6 +66,9 @@ fn go_on(line: &UnixStream, namespaces: c_int) -> Result<(), Failure> {
 }
 
 fn begin(line: &UnixStream, start: &Start) -> Result<(), Failure> {
+    if start.guest.is_some() {
+        return begin_plain(line, start);
+    }
     let program = &start.program;
     let extra = &program.extra;
     let mut namespaces =
@@ -123,6 +132,35 @@ fn begin(line: &UnixStream, start: &Start) -> Result<(), Failure> {
     become_program(program, terminal, true)
 }
 
+/// The same without namespaces.
+fn begin_plain(line: &UnixStream, start: &Start) -> Result<(), Failure> {
+    go_on(line, 0)?;
+    let program = &start.program;
+    let mut view = View::new(start).map_err(about("the files of the container"))?;
+    let made = std::mem::take(&mut view.made);
+    enter(line, &view, program, made)
+}
+
+/// Becomes a program that sees the files of a container without namespaces.
+fn enter(
+    line: &UnixStream,
+    view: &View,
+    program: &Program,
+    made: Vec<String>,
+) -> Result<(), Failure> {
+    let terminal = program.terminal.map(|size| open_terminal(size, false));
+    let terminal = terminal.transpose().map_err(about("its terminal"))?;
+    let master = terminal.as_ref().map(|t| &t.0);
+    send(line, &Reply::Ready(made), master).map_err(about("what looks after it"))?;
+    wait_for_the_word(line);
+    take_terminal(terminal)?;
+    for &(what, soft, hard) in &program.extra.limits {
+        sys::limit(what, soft, hard).map_err(about("a limit larger than the one of silobox"))?;
+    }
+    sys::process_control(libc::PR_SET_PDEATHSIG, libc::SIGKILL as _).map_err(about("its end"))?;
+    view.enter(program).map_err(|why| (why, None))
+}
+
 fn join(line: &UnixStream, first: i32, program: &Program) -> Result<(), Failure> {
     let gone = |_| ("the container has ended".to_owned(), None);
     let container = sys::open_process(first).map_err(gone)?;
@@ -166,11 +204,15 @@ fn open_terminal(size: (u16, u16), is_first: bool) -> io::Result<(OwnedFd, Owned
     let unlock: c_int = 0;
     // SAFETY: each call takes what is given, which lives until it ends.
     let slave = unsafe {
-        sys::check(libc::ioctl(master.as_raw_fd(), libc::TIOCSPTLCK, &unlock))?;
+        sys::check(libc::ioctl(
+            master.as_raw_fd(),
+            crate::bionic::TIOCSPTLCK,
+            &unlock,
+        ))?;
         sys::check(libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size))?;
         sys::check(libc::ioctl(
             master.as_raw_fd(),
-            libc::TIOCGPTPEER,
+            crate::bionic::TIOCGPTPEER,
             how | libc::O_CLOEXEC,
         ))?
     };
@@ -202,6 +244,24 @@ fn text(text: &str) -> Result<CString, Failure> {
     sys::text(&*encode(text)).map_err(about("a text with a NUL"))
 }
 
+/// Becomes the first of its session, with its terminal if it has one.
+fn take_terminal(terminal: Option<(OwnedFd, OwnedFd)>) -> Result<(), Failure> {
+    // SAFETY: takes no arguments. If it already is the first of its session, nothing changes.
+    unsafe { libc::setsid() };
+    if let Some((master, slave)) = terminal {
+        drop(master);
+        // SAFETY: take numbers.
+        unsafe {
+            sys::check(libc::ioctl(slave.as_raw_fd(), libc::TIOCSCTTY, 0))
+                .map_err(about("its terminal"))?;
+            for number in 0..3 {
+                libc::dup2(slave.as_raw_fd(), number);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn become_program(
     program: &Program,
     terminal: Option<(OwnedFd, OwnedFd)>,
@@ -217,19 +277,7 @@ fn become_program(
     if !environment.iter().any(|v| v.starts_with("HOME=")) {
         environment.push(format!("HOME={home}"));
     }
-    // SAFETY: takes no arguments. If it already is the first of its session, nothing changes.
-    unsafe { libc::setsid() };
-    if let Some((master, slave)) = terminal {
-        drop(master);
-        // SAFETY: take numbers.
-        unsafe {
-            sys::check(libc::ioctl(slave.as_raw_fd(), libc::TIOCSCTTY, 0))
-                .map_err(about("its terminal"))?;
-            for number in 0..3 {
-                libc::dup2(slave.as_raw_fd(), number);
-            }
-        }
-    }
+    take_terminal(terminal)?;
     for number in 0..3 {
         // Whoever it becomes can open again what it has, as `/dev/stdout`.
         // SAFETY: takes numbers. It does not matter for what has no owner.
@@ -324,7 +372,7 @@ fn execute(arguments: &[String], environment: &[String]) -> Result<(), Failure> 
             libc::SYS_close_range,
             LINE,
             u32::MAX,
-            libc::CLOSE_RANGE_CLOEXEC,
+            crate::bionic::CLOSE_RANGE_CLOEXEC,
         )
     };
     let mut error = io::Error::from_raw_os_error(libc::ENOENT);
