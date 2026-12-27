@@ -8,7 +8,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::Failure;
-use crate::home::Os;
+use crate::container::new_id;
+use crate::home::{Home, Os};
 
 /// The name of the task, and of the shortcut.
 const NAME: &str = "silobox";
@@ -19,6 +20,7 @@ pub fn turn_on(os: Os) -> Result<(), Failure> {
     match os {
         Os::Linux => Ok(std::fs::write(shortcut()?, link(&program))?),
         Os::Windows => {
+            let program = guarded(&program)?;
             let line = format!("\"{}\" startup now --platform windows", program.display());
             let whole = [
                 "/create", "/f", "/tn", NAME, "/tr", &line, "/sc", "onstart", "/ru", "SYSTEM",
@@ -27,6 +29,30 @@ pub fn turn_on(os: Os) -> Result<(), Failure> {
             tasks(&whole)
         }
     }
+}
+
+/// A copy of this program where only administrators can change it. The system itself is going to
+/// run it, and this one may be in a folder where any program of the user can put another.
+fn guarded(program: &Path) -> Result<PathBuf, Failure> {
+    let folder = Home::windows()?.folder("bin");
+    std::fs::create_dir_all(&folder)?;
+    let copy = folder.join("silobox.exe");
+    if same_file(program, &copy) {
+        return Ok(copy);
+    }
+    for entry in std::fs::read_dir(&folder)? {
+        // Those that look after a container go on until it ends.
+        let _ = std::fs::remove_file(entry?.path());
+    }
+    if copy.exists() {
+        std::fs::rename(&copy, folder.join(format!("{}.old", new_id())))?;
+    }
+    std::fs::copy(program, &copy)?;
+    Ok(copy)
+}
+
+fn same_file(one: &Path, other: &Path) -> bool {
+    matches!((one.canonicalize(), other.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Undoes [`turn_on`].

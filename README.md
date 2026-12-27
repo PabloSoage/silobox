@@ -138,7 +138,7 @@ options. Some things differ from Docker:
   `silobox` process. After Windows restarts, containers stay stopped until `silobox start`, unless
   you run `silobox startup on` once: then those with `--restart always` start when you sign in. It is
   only a shortcut in your Startup folder. For those of Windows images it is a scheduled task, with
-  `--platform windows`.
+  `--platform windows`; it runs a copy of silobox that only administrators can change, so turn it on again after updating.
   On Linux it is a unit of systemd, of your user, and on macOS an agent of your user.
 - **On Linux**, `run` also takes `--cap-add`, `--cap-drop`, `--privileged`, `--read-only`, `--init`, `--device`,
   `--ulimit`, `--pids-limit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
