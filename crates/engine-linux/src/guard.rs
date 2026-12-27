@@ -11,7 +11,7 @@
     allow(clippy::unnecessary_cast, reason = "handles are pointers in Windows")
 )]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::codes::Spot;
 use crate::disk::{self, SEPARATOR};
 use crate::errno::Errno;
 use crate::jail::{Cell, Jail, Prisoner};
@@ -29,7 +30,7 @@ use crate::outside::{Held, echo, hold_place, name_servers};
 use crate::pack::{self, codes_of};
 use crate::shared::{self, SLOTS};
 use crate::wire::{self, Command, Echoed, HANDLE, Order, Raw, Reply, Section, Start, Step, Want};
-use crate::{Folder, ProcessInfo, Program, Streams, Usage, WORKER, gpu, limits, thread};
+use crate::{Folder, ProcessInfo, Program, Streams, Usage, WORKER, again, gpu, limits, thread};
 
 fn hold<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
@@ -100,9 +101,13 @@ impl Setup {
     /// The files in a pack, over the ones there are.
     pub fn add_layer(&mut self, path: &Path) -> Result<(), String> {
         // A damaged one is of no use, and that is all.
-        let codes = codes_of(path).0;
-        let codes = codes.iter().filter_map(|c| pack::section(c).ok()).collect();
-        self.steps.push(Step::Layer(pack::section(path)?, codes));
+        let open = |known| {
+            let all = codes_of(path, known).0.into_iter();
+            all.filter_map(|c| pack::section(&c).ok()).collect()
+        };
+        let (codes, known) = (open(false), open(true));
+        self.steps
+            .push(Step::Layer(pack::section(path)?, codes, known));
         self.layers.push(path.to_owned());
         Ok(())
     }
@@ -126,7 +131,7 @@ impl Setup {
 
     fn sections(&self) -> impl Iterator<Item = HANDLE> {
         let all = self.steps.iter().flat_map(|step| match step {
-            Step::Layer(layer, codes) => [&[*layer][..], codes].concat(),
+            Step::Layer(layer, codes, known) => [&[*layer][..], codes, known].concat(),
             Step::Changes(layer) => vec![*layer],
             Step::System(..) => Vec::new(),
         });
@@ -167,10 +172,14 @@ struct Guard {
     save: Option<PathBuf>,
     /// Where to leave a copy of them.
     copy: Mutex<Option<PathBuf>>,
-    /// The files of code that are being written.
-    codes: Mutex<HashMap<usize, PathBuf>>,
+    /// The files with what is known of the code that are being written.
+    known: Mutex<HashMap<usize, PathBuf>>,
+    /// The layers whose code has been left for others.
+    done: Mutex<HashSet<usize>>,
     /// Where other containers find this one. While it is held, they know that it is there.
     place: Option<(Ipv4Addr, Option<Held>)>,
+    /// Whether the container has no network.
+    alone: bool,
     /// No program has run yet. Until then the folders that are only to be read can be filled.
     fills: AtomicBool,
 }
@@ -258,9 +267,10 @@ impl Guard {
                 }
                 Want::Watch(path) => return self.watch(&path, &mut to),
                 Want::Echo(whom, hops, what) => answer!(self.echo(whom, hops, &what)),
-                Want::Code(layer) => answer!(self.code(layer)),
-                Want::CodeDone(layer, well) => {
-                    self.code_done(layer, well);
+                Want::Codes(layer, places, all) => answer!(self.codes(layer, places, all)),
+                Want::Known(layer) => answer!(self.known(layer)),
+                Want::KnownDone(layer, well) => {
+                    self.known_done(layer, well);
                     answer!(Ok::<_, Errno>(()))
                 }
                 Want::Changes(copy) => answer!(self.changes(copy)),
@@ -335,6 +345,9 @@ impl Guard {
     fn echo(&self, to: Ipv4Addr, hops: u8, data: &[u8]) -> Result<Echoed, Errno> {
         /// IP_DEST_HOST_UNREACHABLE
         const NOBODY: u32 = 11_003;
+        if self.alone {
+            return Err(Errno::NETUNREACH);
+        }
         if let Some((own, _)) = self.place
             && own.octets()[..3] == to.octets()[..3]
             && hold_place(to).is_some()
@@ -350,17 +363,34 @@ impl Guard {
         echo(to, hops, data)
     }
 
-    fn code(&self, layer: usize) -> Result<usize, Errno> {
+    fn codes(&self, layer: usize, places: Vec<Spot>, all: bool) -> Result<(), Errno> {
+        // Once for each, when the container ends.
+        if !hold(&self.done).insert(layer) {
+            return Err(Errno::BUSY);
+        }
         let path = self.layers.get(layer).ok_or(Errno::INVAL)?;
-        let partial = pack::new_code(path);
+        let partial = pack::new_code(path, false);
+        let done = again::make(path, places, &File::create(&partial)?);
+        if let Err(error) = &done
+            && std::env::var_os("SILOBOX_TIMINGS").is_some()
+        {
+            eprintln!("silobox: the changed code is not kept: {error}");
+        }
+        pack::keep_code(path, &partial, done.is_ok(), all);
+        Ok(())
+    }
+
+    fn known(&self, layer: usize) -> Result<usize, Errno> {
+        let path = self.layers.get(layer).ok_or(Errno::INVAL)?;
+        let partial = pack::new_code(path, true);
         let given = self.give(&File::create(&partial)?)?;
-        hold(&self.codes).insert(layer, partial);
+        hold(&self.known).insert(layer, partial);
         Ok(given)
     }
 
-    fn code_done(&self, layer: usize, well: bool) {
-        if let Some(partial) = hold(&self.codes).remove(&layer) {
-            pack::keep_code(&self.layers[layer], &partial, well);
+    fn known_done(&self, layer: usize, well: bool) {
+        if let Some(partial) = hold(&self.known).remove(&layer) {
+            pack::keep_code(&self.layers[layer], &partial, well, true);
         }
     }
 
@@ -620,7 +650,7 @@ pub fn run(
     let (their_from, to) = wire::pipe().map_err(bad)?;
     let (mut errors, their_errors) = wire::pipe().map_err(bad)?;
     all.extend([&their_orders, &their_from, &their_to].map(Raw::raw));
-    let own = cell.for_supervisor(limits::own_job()?, all, their_errors)?;
+    let own = cell.for_supervisor(limits::own_job()?, all, their_errors, program.alone)?;
     let number = (their_orders.raw() as usize).to_string();
     let inner = own.start(&[WORKER, crate::inner::NAME, &number])?;
     let line = (their_from.raw() as usize, their_to.raw() as usize);
@@ -647,8 +677,10 @@ pub fn run(
         layers: std::mem::take(&mut setup.layers),
         save: program.save.clone(),
         copy: Mutex::default(),
-        codes: Mutex::default(),
+        known: Mutex::default(),
+        done: Mutex::default(),
         place,
+        alone: program.alone,
         fills: AtomicBool::new(true),
     });
     let sent = wire::send(&mut orders, &start);

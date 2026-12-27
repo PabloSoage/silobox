@@ -198,6 +198,28 @@ pub fn section_for_all(path: &Path) -> std::io::Result<(usize, usize)> {
     Ok((file.into_raw_fd() as usize, size))
 }
 
+/// Puts a file in the memory of this process alone, for ever, and returns its contents.
+pub fn look_at((section, size): (usize, usize)) -> Result<&'static [u8], String> {
+    if size == 0 {
+        return Ok(&[]);
+    }
+    let (rights, kind) = (libc::PROT_READ, libc::MAP_PRIVATE);
+    // SAFETY: the system chooses where, or it fails. Nobody changes the file nor takes it away.
+    unsafe {
+        let there = libc::mmap(std::ptr::null_mut(), size, rights, kind, section as i32, 0);
+        if there == libc::MAP_FAILED {
+            return Err(failed());
+        }
+        Ok(std::slice::from_raw_parts(there.cast(), size))
+    }
+}
+
+/// Lets go of a section that this process does not need any more.
+pub fn close_section((section, _): (usize, usize)) {
+    // SAFETY: whoever calls this made it, and nobody else has it.
+    drop(unsafe { std::fs::File::from_raw_fd(section as i32) });
+}
+
 /// Puts a file in the memory of all the processes, for ever, and returns its contents. Only
 /// before there are any.
 pub fn add_section((section, size): (usize, usize)) -> Result<&'static [u8], String> {

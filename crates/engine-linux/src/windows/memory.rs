@@ -273,6 +273,11 @@ pub fn has_libraries(address: u64) -> bool {
     is_apart(address) && !LOW.contains(&address)
 }
 
+/// Whether code changes in the same way at two addresses.
+pub fn is_same_kind(a: u64, b: u64) -> bool {
+    is_apart(a) == is_apart(b) && has_libraries(a) == has_libraries(b)
+}
+
 fn windows(ok: bool) -> Result<(), Errno> {
     static TOLD: Once = Once::new();
     if ok {
@@ -1363,7 +1368,7 @@ impl Memory {
             }
             return Ok(start);
         }
-        if self.map_image(start, size, rights, codes.images(&origin))? {
+        if self.map_image(start, size, rights, codes.images(&origin, start))? {
             return Ok(start);
         }
         // The first time: a copy, that is changed and kept.
@@ -1384,7 +1389,7 @@ impl Memory {
             detours = (at, plan.apply(code, at).ok_or(Errno::NOEXEC)?);
         }
         codes.keep_image(origin, code, start, (detours.0, &detours.1))?;
-        if self.map_image(start, size, rights, codes.images(&origin))? {
+        if self.map_image(start, size, rights, codes.images(&origin, start))? {
             Ok(start)
         } else {
             Err(Errno::NOMEM)

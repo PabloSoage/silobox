@@ -10,7 +10,7 @@ pub use crate::codes::*;
 use crate::{low, thread};
 
 /// Changes when code made by another silobox cannot be used.
-pub const VERSION: u32 = 1005;
+pub const VERSION: u32 = 1006;
 
 /// The size of a detour. None is in two pages, nor in two pieces of this size.
 pub const DETOUR: usize = 32;

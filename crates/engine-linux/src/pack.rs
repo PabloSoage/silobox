@@ -29,18 +29,23 @@ pub fn open(section: Section) -> Result<(Vec<Item>, &'static [u8]), String> {
     Ok((items, all))
 }
 
-/// Where the layers of this container are in the store.
-static LAYERS: Mutex<Vec<Range<u64>>> = Mutex::new(Vec::new());
+/// Where the layers of this container are in the store, and how many files with code each has.
+static LAYERS: Mutex<Vec<(Range<u64>, usize)>> = Mutex::new(Vec::new());
 
-fn layers() -> MutexGuard<'static, Vec<Range<u64>>> {
+fn layers() -> MutexGuard<'static, Vec<(Range<u64>, usize)>> {
     LAYERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The files with code for a layer that this Windows and this silobox can use, and the start of
-/// the name of a new one. Takes away those of other versions of silobox.
-pub fn codes_of(layer: &Path) -> (Vec<PathBuf>, String) {
+/// The files with code for a layer that this Windows and this silobox can use, or with what is `known`
+/// of it, and the start of the name of a new one. Takes away those of other versions of silobox.
+pub fn codes_of(layer: &Path, known: bool) -> (Vec<PathBuf>, String) {
     let name = layer.file_name().unwrap_or_default().to_string_lossy();
-    let start = format!("{name}.code-{}-", Codes::mark());
+    let kind = if known { "known-" } else { "" };
+    let start = format!("{name}.code-{}-{kind}", Codes::mark());
+    let is_it = |found: &str| {
+        let rest = found.strip_prefix(&start);
+        rest.is_some_and(|rest| known || !rest.starts_with("known-"))
+    };
     let folder = layer.parent().unwrap_or(Path::new("."));
     let mut out: Vec<_> = std::fs::read_dir(folder)
         .into_iter()
@@ -53,7 +58,7 @@ pub fn codes_of(layer: &Path) -> (Vec<PathBuf>, String) {
                 let _ = std::fs::remove_file(e.path());
             }
         })
-        .filter(|e| e.file_name().to_string_lossy().starts_with(&start))
+        .filter(|e| is_it(&e.file_name().to_string_lossy()))
         .map(|e| e.path())
         .filter(|p| p.extension().is_none_or(|e| e != "new"))
         .collect();
@@ -62,21 +67,23 @@ pub fn codes_of(layer: &Path) -> (Vec<PathBuf>, String) {
 }
 
 /// Where to write code for a layer.
-pub fn new_code(layer: &Path) -> PathBuf {
+pub fn new_code(layer: &Path, known: bool) -> PathBuf {
     let folder = layer.parent().unwrap_or(Path::new("."));
     let time = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos());
-    folder.join(format!("{}{time:x}.new", codes_of(layer).1))
+    folder.join(format!("{}{time:x}.new", codes_of(layer, known).1))
 }
 
-/// Leaves for others the code that has been written there, if it went well.
-pub fn keep_code(layer: &Path, partial: &Path, well: bool) {
+/// Leaves for others the code that has been written there, if it went well. If it is `all` that there
+/// is, instead of the files that there were.
+pub fn keep_code(layer: &Path, partial: &Path, well: bool, all: bool) {
     if !well {
         let _ = std::fs::remove_file(partial);
         return;
     }
-    let old = codes_of(layer).0;
-    if std::fs::rename(partial, partial.with_extension("")).is_ok() {
-        // The new one has them all. Those that others are using stay for now.
+    let name = partial.file_name().unwrap_or_default().to_string_lossy();
+    let old = codes_of(layer, name.contains("-known-")).0;
+    if std::fs::rename(partial, partial.with_extension("")).is_ok() && all {
+        // Those that others are using stay for now.
         for old in old {
             let _ = std::fs::remove_file(old);
         }
@@ -86,15 +93,31 @@ pub fn keep_code(layer: &Path, partial: &Path, well: bool) {
 /// Leaves the code that has been changed for this container, for the next ones not to do it
 /// again. It does not matter if it cannot be done.
 pub fn save_codes() {
+    /// With so many files for a layer, one with all takes their place.
+    const MANY: usize = 6;
+    /// The most that fit in a question.
+    const MOST: usize = 20_000;
     let layers = layers();
-    for (i, range) in layers.iter().enumerate() {
+    for (i, (range, files)) in layers.iter().enumerate() {
+        let all = *files >= MANY;
+        let mut places = shared::kernel(|k| {
+            let places = k.codes.places(range, all);
+            shared::privately(|| places.clone())
+        });
+        places.truncate(MOST);
+        if !places.is_empty() {
+            let _ = wire::ask::<()>(&Want::Codes(i, places, all));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(last) = layers.len().checked_sub(1) {
         let make = || {
-            let file = wire::ask_file(&Want::Code(i));
+            let file = wire::ask_file(&Want::Known(last));
             file.map_err(|_| std::io::ErrorKind::PermissionDenied.into())
         };
-        let done = shared::kernel(|k| k.codes.save(range.clone(), i + 1 == layers.len(), make));
+        let done = shared::kernel(|k| k.codes.save_known(make));
         if !matches!(done, Ok(false)) {
-            let _ = wire::ask::<()>(&Want::CodeDone(i, done.is_ok()));
+            let _ = wire::ask::<()>(&Want::KnownDone(last, done.is_ok()));
         }
     }
 }
@@ -102,7 +125,7 @@ pub fn save_codes() {
 /// What each layer has, and the address where it starts.
 pub fn lists() -> Vec<(Vec<Item>, u64)> {
     let all = layers();
-    let lists = all.iter().filter_map(|range| {
+    let lists = all.iter().filter_map(|(range, _)| {
         let start = STORE + range.start as usize;
         let size = (range.end - range.start) as usize;
         // SAFETY: the layer is there until the process ends, and does not change.
@@ -116,13 +139,21 @@ pub fn lists() -> Vec<(Vec<Item>, u64)> {
 pub fn fill(k: &mut Kernel, steps: Vec<Step>) -> Result<(), String> {
     for step in steps {
         match step {
-            Step::Layer(layer, codes) => {
+            Step::Layer(layer, codes, known) => {
                 let all = add(k, layer)?;
                 let start = (all.as_ptr() as usize - STORE) as u64;
+                let files = codes.len();
                 for code in codes {
                     let _ = k.codes.load(start, code);
                 }
-                shared::privately(|| layers().push(start..start + all.len() as u64));
+                #[cfg(target_os = "macos")]
+                for section in known {
+                    let _ = k.codes.load_known(section);
+                }
+                #[cfg(not(target_os = "macos"))]
+                drop(known);
+                let range = start..start + all.len() as u64;
+                shared::privately(|| layers().push((range, files)));
             }
             Step::Changes(layer) => drop(add(k, layer)?),
             Step::System(name, hosts, servers) => {

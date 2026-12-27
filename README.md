@@ -23,7 +23,7 @@ It runs two kinds of images, side by side:
 
 - **Linux images** (x86-64), without being an administrator or turning anything on. Tried with Alpine,
   Debian, nginx, PostgreSQL, MariaDB, Redis, SQL Server, Java, Python, Node.js, Go and Wine, for
-  Windows programs of 64 and 32 bits
+  Windows programs of 64 and 32 bits. Programs of Linux of 32 bits (i386) only run on Linux
   ([test](tests/linux.ps1)).
 - **Windows images**, for which Windows asks for an administrator and its `Containers` feature.
 
@@ -217,7 +217,8 @@ On Linux a container has namespaces of its own, and its root is a user without a
 `newgidmap` of the distribution when it starts.
 
 On Windows and macOS, they share memory with a process that serves them, so a program written to attack silobox could take
-that one over. It cannot open anything of the computer either, except the network. What it needs of
+that one over. It cannot open anything of the computer either, except the network, and not even that with
+`--network none`. Nothing that it says that is code reaches other containers. What it needs of
 your files it asks from the `silobox` process that you started, which never sees that memory, and only
 opens what is in the folders given with `-v`, without following links out of them.
 

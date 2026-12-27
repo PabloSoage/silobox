@@ -261,6 +261,27 @@ pub fn section_for_all(path: &Path) -> std::io::Result<(usize, usize)> {
     Ok((section as usize, size))
 }
 
+/// Puts a file in the memory of this process alone, for ever, and returns its contents.
+pub fn look_at((section, size): (usize, usize)) -> Result<&'static [u8], String> {
+    if size == 0 {
+        return Ok(&[]);
+    }
+    // SAFETY: Windows chooses where, or it fails. Nobody changes the file nor takes it away.
+    unsafe {
+        let view = MapViewOfFileEx(section as HANDLE, FILE_MAP_READ, 0, 0, size, null());
+        if view.Value.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(std::slice::from_raw_parts(view.Value.cast(), size))
+    }
+}
+
+/// Lets go of a section that this process does not need any more.
+pub fn close_section((section, _): (usize, usize)) {
+    // SAFETY: whoever calls this made it, and nobody else has it.
+    unsafe { CloseHandle(section as HANDLE) };
+}
+
 /// Puts a file in the memory of all the processes, for ever, and returns its contents. Only
 /// before there are any.
 pub fn add_section((section, size): (usize, usize)) -> Result<&'static [u8], String> {

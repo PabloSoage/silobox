@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::Program;
+use crate::codes::Spot;
 use crate::disk::{Owner, What};
 use crate::errno::Errno;
 use crate::shared;
@@ -62,10 +63,13 @@ pub enum Want {
     Watch(String),
     /// An echo of the network: to whom, for how many hops, and what to say.
     Echo(Ipv4Addr, u8, Vec<u8>),
-    /// A file for the code of a layer, by its number.
-    Code(usize),
+    /// To leave for others the code of a layer, by its number, that is in these places. Whether they
+    /// are all that there is.
+    Codes(usize, Vec<Spot>, bool),
+    /// A file for what is known of the code of a layer, by its number.
+    Known(usize),
     /// It is written, or it could not be.
-    CodeDone(usize, bool),
+    KnownDone(usize, bool),
     /// A file for what the container has changed, to go on from there or as a copy.
     Changes(bool),
     /// It is written.
@@ -134,8 +138,8 @@ pub type Section = (usize, usize);
 /// What to put in the files of a container.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Step {
-    /// A layer, and the code that others have left for it.
-    Layer(Section, Vec<Section>),
+    /// A layer, the code that there already is for it, and what others know of it.
+    Layer(Section, Vec<Section>, Vec<Section>),
     /// What the container had changed.
     Changes(Section),
     /// What every container has: its name, other names with their addresses, and the servers of

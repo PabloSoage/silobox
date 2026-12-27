@@ -1,15 +1,18 @@
 //! The code of programs that has already been changed, for others to have it.
 
 use std::collections::HashMap;
+#[cfg(target_os = "macos")]
 use std::fs::File;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
 
+use serde::{Deserialize, Serialize};
 use silobox_common::{Item, Piece, Writer};
 
 use crate::data::{Data, Pages};
 use crate::errno::Errno;
+use crate::memory::is_same_kind;
 use crate::rewrite::VERSION;
 use crate::thread;
 use crate::wire::Section;
@@ -44,6 +47,25 @@ pub fn trap(address: u64) -> Option<u64> {
 /// contents from the ones that there have been there before.
 pub type Origin = (u64, usize, u64);
 
+/// Code of a layer that has been changed: what is needed to do it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Spot {
+    /// From the start of the layer.
+    pub at: u64,
+    pub size: u64,
+    /// The address where it was.
+    pub base: u64,
+    /// From there to its detours.
+    pub distance: u64,
+}
+
+/// What there is of these ranges from `start` on, from there.
+pub fn after(ranges: &[Range<u64>], start: u64) -> Vec<Range<usize>> {
+    let from = |at: u64| at.saturating_sub(start) as usize;
+    let ranges = ranges.iter().map(|r| from(r.start)..from(r.end));
+    ranges.filter(|r| !r.is_empty()).collect()
+}
+
 /// Code of a file as it is after the changes, for processes to have it without a copy.
 #[derive(Clone)]
 pub struct Image {
@@ -53,6 +75,8 @@ pub struct Image {
     pub detours: Option<Rc<Pages>>,
     /// The same.
     pub distance: u64,
+    /// Where it was when it was changed.
+    base: u64,
     traps: Rc<Vec<(u64, u64)>>,
 }
 
@@ -96,7 +120,37 @@ struct Ready {
 }
 
 /// How what is known of the code that runs in another place is called.
+#[cfg(target_os = "macos")]
 const KNOWN: &str = "known";
+
+/// Writes code after its changes, for [`Codes::load`]. `detours` tells where they are, and what they
+/// have.
+pub fn write(
+    writer: &mut Writer,
+    place: Spot,
+    code: &[u8],
+    detours: (u64, &[u8]),
+) -> std::io::Result<()> {
+    let all: Vec<u8> = traps_of(code, place.base)
+        .iter()
+        .flat_map(|t| [t.0.to_le_bytes(), t.1.to_le_bytes()])
+        .flatten()
+        .collect();
+    let at = writer.pages(code)?;
+    let numbers = [
+        place.at,
+        place.size,
+        detours.0.wrapping_sub(place.base),
+        writer.pages(detours.1)?,
+        detours.1.len() as u64,
+        writer.pages(&all)?,
+        all.len() as u64 / 16,
+        place.base,
+    ];
+    let path = numbers.map(|n| n.to_string()).join(":");
+    writer.add(item(path, Piece::File(at, place.size)));
+    Ok(())
+}
 
 fn item(path: String, what: Piece) -> Item {
     Item {
@@ -142,9 +196,7 @@ impl Codes {
     /// The same for what is `after` that start.
     pub fn parts(&self, after: u64) -> Option<Vec<Range<usize>>> {
         let (parts, offset) = self.parts.as_ref()?;
-        let from = |at: u64| at.saturating_sub(offset + after) as usize;
-        let parts = parts.iter().map(|p| from(p.start)..from(p.end));
-        Some(parts.filter(|p| !p.is_empty()).collect())
+        Some(self::after(parts, offset + after))
     }
 
     /// Where the functions that the file tells about are, in the same way.
@@ -152,10 +204,7 @@ impl Codes {
         let Some((_, offset)) = &self.parts else {
             return Vec::new();
         };
-        let from = |at: u64| at.saturating_sub(offset + after) as usize;
-        let all = crate::elf::functions(&self.file).into_iter();
-        let all = all.map(|f| from(f.start)..from(f.end));
-        all.filter(|f| !f.is_empty()).collect()
+        self::after(&crate::elf::functions(&self.file), offset + after)
     }
 
     /// The whole pages, of the first `size` bytes, out of which there is no code.
@@ -229,16 +278,23 @@ impl Codes {
         mark.split('-').next() != Some(VERSION.to_string().as_str())
     }
 
-    /// Takes the code that other containers have left for the layer that starts at `start`.
-    pub fn load(&mut self, start: u64, section: Section) -> Option<()> {
+    /// Takes what other containers know of the code that runs in another place.
+    #[cfg(target_os = "macos")]
+    pub fn load_known(&mut self, section: Section) -> Option<()> {
         let (items, all) = crate::pack::open(section).ok()?;
         for item in items {
-            #[cfg(target_os = "macos")]
             if let (KNOWN, Piece::File(at, size)) = (item.path.as_str(), &item.what) {
                 let end = at.checked_add(*size)?;
                 self.known.load(all.get(*at as usize..end as usize)?);
-                continue;
             }
+        }
+        Some(())
+    }
+
+    /// Takes the code that there is already for the layer that starts at `start`.
+    pub fn load(&mut self, start: u64, section: Section) -> Option<()> {
+        let (items, all) = crate::pack::open(section).ok()?;
+        for item in items {
             let numbers: Vec<u64> = item
                 .path
                 .split(':')
@@ -252,6 +308,7 @@ impl Codes {
                 detours_size,
                 traps,
                 traps_count,
+                base,
             ] = &numbers[..]
             else {
                 return None;
@@ -269,6 +326,7 @@ impl Codes {
                     _ => Some(Pages::fixed(get(detours, detours_size)?)?),
                 },
                 distance,
+                base,
                 traps: Rc::new(words.as_chunks().0.iter().map(|&[a, b]| (a, b)).collect()),
             };
             let origin = (start + offset, size as usize, 0);
@@ -277,67 +335,50 @@ impl Codes {
         Some(())
     }
 
-    /// Leaves the code of a layer for other containers, if there is something new. The `last` one
-    /// also has what is of no layer.
-    pub fn save(
+    /// The code of a layer that this container has changed, if there is any. With `all`, also the one
+    /// that was changed before, if there is something new.
+    pub fn places(&self, layer: &Range<u64>, all: bool) -> Vec<Spot> {
+        // Only what is as in any other program.
+        let is_common = |o: &Origin| layer.contains(&o.0) && o.2 >> 63 == 0;
+        let images = self.images.iter().filter(|(o, _)| is_common(o));
+        let images = images.flat_map(|(o, images)| images.iter().map(move |i| (o, i)));
+        let place = |(origin, image): (&Origin, &Image)| Spot {
+            at: origin.0 - layer.start,
+            size: origin.1 as u64,
+            base: image.base,
+            distance: image.distance,
+        };
+        let (old, mut new): (Vec<_>, Vec<_>) = images.partition(|(_, i)| i.code.is_fixed());
+        if all && !new.is_empty() {
+            new.extend(old);
+        }
+        new.into_iter().map(place).collect()
+    }
+
+    /// Leaves what is known of the code that runs in another place, if there is something new. If it
+    /// is wrong, programs are only slower.
+    #[cfg(target_os = "macos")]
+    pub fn save_known(
         &self,
-        layer: Range<u64>,
-        last: bool,
         make: impl FnOnce() -> std::io::Result<File>,
     ) -> std::io::Result<bool> {
-        let mine = || {
-            // Only what is as in any other program.
-            let is_common = |o: &Origin| layer.contains(&o.0) && o.2 >> 63 == 0;
-            let all = self.images.iter().filter(move |(o, _)| is_common(o));
-            all.flat_map(|(o, images)| images.iter().map(move |i| (o, i)))
-        };
-        #[cfg(target_os = "macos")]
-        let (known, is_new) = if last {
-            self.known.save()
-        } else {
-            Default::default()
-        };
-        #[cfg(not(target_os = "macos"))]
-        let (known, is_new) = (Vec::new(), last && false);
-        if !is_new && mine().all(|(_, image)| image.code.is_fixed()) {
+        let (known, is_new) = self.known.save();
+        if !is_new {
             return Ok(false);
         }
         let mut writer = Writer::new(make()?)?;
-        if !known.is_empty() {
-            let at = writer.pages(&known)?;
-            writer.add(item(KNOWN.into(), Piece::File(at, known.len() as u64)));
-        }
-        for (origin, image) in mine() {
-            let mut put = |bytes: &[u8]| writer.pages(bytes);
-            let code = put(image.code.bytes())?;
-            let detours = image.detours.as_ref().map_or(&[][..], |d| d.bytes());
-            let detours = (put(detours)?, detours.len());
-            let traps: Vec<u8> = image
-                .traps
-                .iter()
-                .flat_map(|t| [t.0.to_le_bytes(), t.1.to_le_bytes()])
-                .flatten()
-                .collect();
-            let traps = (put(&traps)?, image.traps.len());
-            let path = format!(
-                "{}:{}:{}:{}:{}:{}:{}",
-                origin.0 - layer.start,
-                origin.1,
-                image.distance,
-                detours.0,
-                detours.1,
-                traps.0,
-                traps.1
-            );
-            writer.add(item(path, Piece::File(code, origin.1 as u64)));
-        }
+        let at = writer.pages(&known)?;
+        writer.add(item(KNOWN.into(), Piece::File(at, known.len() as u64)));
         writer.finish()?;
         Ok(true)
     }
 
-    /// What there is for the code of a file.
-    pub fn images(&self, origin: &Origin) -> Vec<Image> {
-        self.images.get(origin).cloned().unwrap_or_default()
+    /// What there is for the code of a file that goes to `start`.
+    pub fn images(&self, origin: &Origin, start: u64) -> Vec<Image> {
+        let all = self.images.get(origin).into_iter().flatten();
+        all.filter(|i| is_same_kind(i.base, start))
+            .cloned()
+            .collect()
     }
 
     /// Keeps the code of a file, for all the processes to have the same one. `detours` tells
@@ -356,6 +397,7 @@ impl Codes {
                 bytes => Some(Pages::with(bytes)?),
             },
             distance: detours.0.wrapping_sub(base),
+            base,
             traps: Rc::new(traps_of(code, base)),
         };
         self.images.entry(origin).or_default().push(image);

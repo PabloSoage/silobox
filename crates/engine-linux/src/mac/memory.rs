@@ -187,6 +187,11 @@ pub struct Memory {
     rooms: BTreeMap<u64, usize>,
 }
 
+/// Whether code changes in the same way at two addresses.
+pub fn is_same_kind(_a: u64, _b: u64) -> bool {
+    true
+}
+
 /// Rounds up to whole pages.
 pub fn pages(size: u64) -> Result<u64, Errno> {
     Ok(size.checked_add(PAGE - 1).ok_or(Errno::NOMEM)? & !(PAGE - 1))
@@ -636,7 +641,7 @@ impl Memory {
             }
             return Ok(start);
         }
-        if self.map_image(start, size, rights, codes.images(&origin))? {
+        if self.map_image(start, size, rights, codes.images(&origin, start))? {
             return Ok(start);
         }
         // The first time: a copy, that is changed and kept.
@@ -656,7 +661,7 @@ impl Memory {
             detours = (at, plan.apply(code, at).ok_or(Errno::NOEXEC)?);
         }
         codes.keep_image(origin, code, start, (detours.0, &detours.1))?;
-        if self.map_image(start, size, rights, codes.images(&origin))? {
+        if self.map_image(start, size, rights, codes.images(&origin, start))? {
             // The pages are the same for all the processes, so once is enough.
             settle_code(&range);
             if !detours.1.is_empty() {

@@ -19,7 +19,8 @@ last version gets corrections.
   the application can: its own files and the network, but nothing of the other applications.
 - Linux containers find the computer at `host.docker.internal`, and with it what only listens in `127.0.0.1`, as in Docker
   Desktop; in Docker for Linux they do not. So services of yours without a password are within their reach. `--no-host`,
-  or `x-no-host: true` in a Compose file, closes that way, and `--network none` all of them.
+  or `x-no-host: true` in a Compose file, closes that way, and `--network none` all of them. With `none` Windows and macOS themselves deny the network to all the
+  processes of the container; `--no-host` is only what silobox does.
 - There is no service listening: silobox runs with the rights of who starts it, and only opens the ports asked for with `-p`.
 
 ## What is done about it

@@ -52,6 +52,7 @@ impl Cell {
         _job: HANDLE,
         handles: Vec<HANDLE>,
         errors: File,
+        _alone: bool,
     ) -> Result<Jail, String> {
         Ok(Jail {
             handles,
@@ -347,10 +348,13 @@ pub fn lock_programs() -> Result<(), String> {
     enter(COMMON)
 }
 
-/// For the supervisor, which has the network of the container.
+/// For the supervisor, which has the network of the container, if there is one.
 pub fn lock() -> Result<(), String> {
     end_with_guard();
-    let address = crate::shared::kernel(|k| k.net.address);
+    let (alone, address) = crate::shared::kernel(|k| (k.net.alone, k.net.address));
+    if alone {
+        return enter(COMMON);
+    }
     if let Some(address) = address {
         crate::near::clean(address);
     }

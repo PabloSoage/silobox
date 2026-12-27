@@ -6,7 +6,7 @@ use crate::kernel::{End, Job, Kernel, Key, SUPERVISOR};
 use crate::ports;
 use crate::shared::kernel;
 use crate::wire::HANDLE;
-use crate::{folders, inner, jail, memory, processes, rewrite, shared, thread};
+use crate::{again, folders, inner, jail, memory, processes, rewrite, shared, thread};
 #[cfg(windows)]
 use crate::{gpu, vulkan};
 
@@ -21,6 +21,9 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
     thread::take_slots()?;
     if arguments.first().is_some_and(|a| a == inner::NAME) {
         return inner::run(number(1)?);
+    }
+    if arguments.first().is_some_and(|a| a == again::NAME) {
+        return again::run(number(1)?);
     }
     let (section, slot) = (number(0)? as HANDLE, number(1)?);
     thread::prepare()?;

@@ -9,7 +9,9 @@
 //! in a list.
 //!
 //! The [inner half](crate::inner) of the supervisor is made in the same way, but it can use the
-//! network, and has one more identifier, for the programs not to open it.
+//! network, and has one more identifier, for the programs not to open it. If the container has no
+//! network, it has none either, as another application container: what a program does to the memory
+//! that both share cannot get it one.
 //!
 //! Not even the libraries of Windows can be loaded that way, so their first thread starts with
 //! more rights, and [`lock`] takes them away before any program runs.
@@ -156,6 +158,8 @@ pub struct Cell {
     supervisor: (String, Local),
     /// The application container of the programs.
     package: (String, Local),
+    /// The one of the supervisor, if there is no network.
+    alone: (String, Local),
 }
 
 /// How some processes of a container are made.
@@ -214,6 +218,7 @@ impl Cell {
             supervisor: named(format!("S-1-9-{}", numbers[1]))?,
             // The identifiers of application containers have this start and this length.
             package: named(format!("S-1-15-2-{}", numbers[0]))?,
+            alone: named(format!("S-1-15-2-{}", numbers[1]))?,
         })
     }
 
@@ -224,19 +229,27 @@ impl Cell {
         handles: Vec<HANDLE>,
         graphics: bool,
     ) -> Result<Jail, String> {
-        self.jail(false, job, (handles, errors()), graphics)
+        self.jail(
+            false,
+            job,
+            (handles, errors()),
+            graphics,
+            Some(&self.package),
+        )
     }
 
-    /// For the half of the supervisor that has no rights. It can use the network, and the
-    /// processes of the programs, which cannot use it.
+    /// For the half of the supervisor that has no rights. It can use the network, unless it is
+    /// `alone`, and the processes of the programs, which cannot use it.
     pub fn for_supervisor(
         &self,
         job: HANDLE,
         handles: Vec<HANDLE>,
         errors: std::fs::File,
+        alone: bool,
     ) -> Result<Jail, String> {
         let errors = Owned(errors.into_raw_handle());
-        self.jail(true, job, (handles, Some(errors)), false)
+        let package = alone.then_some(&self.alone);
+        self.jail(true, job, (handles, Some(errors)), false, package)
     }
 
     fn jail(
@@ -245,6 +258,7 @@ impl Cell {
         job: HANDLE,
         (mut handles, errors): (Vec<HANDLE>, Option<Owned>),
         graphics: bool,
+        package: Option<&(String, Local)>,
     ) -> Result<Jail, String> {
         let own = &self.own;
         let user = ask(own.0, TokenUser)?;
@@ -270,12 +284,12 @@ impl Cell {
             String::from_utf16_lossy(std::slice::from_raw_parts(start, length))
         };
         let mut access = format!("D:(A;;GA;;;SY)(A;;GA;;;{user_name})");
-        let names = if supervises {
-            vec![&self.supervisor]
+        let name = if supervises {
+            &self.supervisor
         } else {
-            vec![&self.programs, &self.package]
+            &self.programs
         };
-        for (name, _) in names {
+        for (name, _) in [name].into_iter().chain(package) {
             access += &format!("(A;;GA;;;{name})");
         }
         access += &format!("S:(ML;;NW;;;{UNTRUSTED})");
@@ -313,10 +327,9 @@ impl Cell {
         }
         let limit = |only: &[SID_AND_ATTRIBUTES]| {
             let token = restrict(own.0, only)?;
-            if supervises {
-                Ok(token)
-            } else {
-                confine(&token, &self.package.1)
+            match package {
+                Some(package) => confine(&token, &package.1),
+                None => Ok(token),
             }
         };
         let token = limit(&only)?;
@@ -891,7 +904,11 @@ mod tests {
         assert_eq!(tries(&programs), [false; 4]);
         // The supervisor has the network.
         let errors = std::fs::File::open("NUL").unwrap();
-        let supervisor = cell.for_supervisor(null_mut(), Vec::new(), errors).unwrap();
-        assert_eq!(tries(&supervisor), [false, false, true, false]);
+        let supervisor = cell.for_supervisor(null_mut(), Vec::new(), errors, false);
+        assert_eq!(tries(&supervisor.unwrap()), [false, false, true, false]);
+        // Not when there is none for the container.
+        let errors = std::fs::File::open("NUL").unwrap();
+        let supervisor = cell.for_supervisor(null_mut(), Vec::new(), errors, true);
+        assert_eq!(tries(&supervisor.unwrap()), [false; 4]);
     }
 }
