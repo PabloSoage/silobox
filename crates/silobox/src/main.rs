@@ -4,6 +4,7 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 extern crate silobox_engine_native as silobox_engine_linux;
 
+mod app;
 mod archive;
 mod arguments;
 mod attach;
@@ -56,6 +57,7 @@ Usage: silobox <command>
 
 Containers:
   run      Run a command in a new container
+  app      Run a program of another system: a .exe on Linux, one of Linux on Windows
   create   Make a container without starting it, with the options of run
   ps       List running containers; -a, all; -q, only identifiers; --filter
            name=TEXT, only those whose name has it, status=running or
@@ -332,6 +334,12 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 return home.run(&run.request);
             }
             print_line(&home.run_behind(&run.request)?);
+        }
+        "app" => {
+            return match app::app(rest)? {
+                Some(run) => dispatch("run", &run),
+                None => Ok(ExitCode::SUCCESS),
+            };
         }
         "exec" => {
             let exec = parse_exec(rest)?;
@@ -708,6 +716,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         }
         "help" | "--help" | "-h" => print_line(match rest.first().map(String::as_str) {
             Some("run") => RUN_USAGE,
+            Some("app") => app::USAGE,
             Some("exec") => EXEC_USAGE,
             Some("build") => BUILD_USAGE,
             Some("compose") => COMPOSE_USAGE,
