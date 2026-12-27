@@ -211,6 +211,16 @@ impl Drop for Connection {
     }
 }
 
+impl Connection {
+    /// For a container that uses the one of the computer.
+    pub fn none() -> Self {
+        Self {
+            pasta: None,
+            has_ports: false,
+        }
+    }
+}
+
 /// Connects the container whose first process is this one. `folder` is for a file of `pasta`.
 pub fn connect(process: i32, program: &Program, folder: &Path) -> Result<Connection, String> {
     let bad = |what: &str| {
@@ -428,8 +438,13 @@ fn lend_network(pasta: &mut Command, network: &str, folder: &Path) -> Result<(),
 /// The text of `/etc/resolv.conf`: who knows the names, and how this computer looks for them.
 pub fn names(extra: &Extra) -> String {
     let own = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    if extra.same_network && extra.names.is_empty() {
-        return own;
+    if (extra.same_network || crate::plain::is_on()) && extra.names.is_empty() {
+        // Android does not say it, and these are the ones that it uses itself when it knows none.
+        return if own.contains("nameserver") {
+            own
+        } else {
+            "nameserver 8.8.8.8\nnameserver 8.8.4.4\n".into()
+        };
     }
     let mut out = String::new();
     for address in &extra.names {

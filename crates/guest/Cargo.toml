@@ -1,0 +1,39 @@
+# Apart from the others: it has no standard library, and so it is made in another way.
+[workspace]
+
+[package]
+name = "silobox-guest"
+description = "The first code of each process of a container where Linux does not let anybody make one, as in Android"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+authors = ["Pablo Soage <p.soage@udc.es>"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/PabloSoage/silobox"
+publish = false
+
+[[bin]]
+name = "silobox-guest"
+test = false
+bench = false
+
+[dependencies]
+linux-raw-sys = { version = "0.12.1", default-features = false, features = ["general", "errno", "no_std", "auxvec", "prctl"] }
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1
+opt-level = 2
+strip = true

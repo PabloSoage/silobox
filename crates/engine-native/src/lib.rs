@@ -21,6 +21,7 @@ mod guard;
 mod hub;
 mod inside;
 mod net;
+mod plain;
 mod seccomp;
 mod sys;
 mod wire;
@@ -42,6 +43,9 @@ pub const WORKER: &str = "linux-worker";
 /// then on, it is root for the containers and their files, and only for them.
 pub fn prepare() -> Result<(), String> {
     if std::env::args().nth(1).is_some_and(|a| a == WORKER) {
+        return Ok(());
+    }
+    if plain::is_on() {
         return Ok(());
     }
     hub::enter()

@@ -1,0 +1,1389 @@
+//! Answers the calls that the filter stops. They come as a signal of the kernel, in the stack of
+//! the thread or in the one that it has for signals, which can be very small: so this goes on in
+//! one of its own.
+
+#![allow(
+    non_upper_case_globals,
+    reason = "the names of the calls are those of the kernel"
+)]
+
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+
+use linux_raw_sys::errno::*;
+use linux_raw_sys::general::*;
+
+use crate::path::Path;
+use crate::raw::{Result, own};
+use crate::state::{GROUPS, Network, USERS, groups, state, user, write};
+use crate::tree::{self, File, Found, From, dress, from_real, inside_of, is_tag, resolve, tag};
+
+const AT: u64 = AT_FDCWD as i64 as u64;
+/// What a stack takes.
+const STACK: usize = 256 << 10;
+/// The signal of the filter, in a set of them.
+const OURS: u64 = 1 << (SIGSYS - 1);
+
+/// A stack to answer in. All of them are in a list, and none goes away.
+#[repr(C, align(16))]
+struct Room {
+    next: *mut Room,
+    /// The thread that uses it, or 0.
+    owner: AtomicU32,
+}
+
+static ROOMS: AtomicPtr<Room> = AtomicPtr::new(core::ptr::null_mut());
+
+/// How the kernel wants to know of a handler.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Action {
+    handler: u64,
+    flags: u64,
+    restorer: u64,
+    held: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn restore() {
+    core::arch::naked_asm!("mov eax, 15", "syscall")
+}
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn restore() {
+    core::arch::naked_asm!("mov x8, #139", "svc #0")
+}
+
+/// Starts to listen to the signal of the filter.
+pub fn listen() -> Result<()> {
+    const RESTORER: u64 = 0x0400_0000;
+    let action = Action {
+        handler: trap as *const () as u64,
+        flags: RESTORER | u64::from(SA_SIGINFO | SA_ONSTACK | SA_NODEFER | SA_RESTART),
+        restorer: restore as *const () as u64,
+        held: 0,
+    };
+    let set = OURS;
+    // SAFETY: the structures are the ones of these calls.
+    unsafe {
+        own(
+            __NR_rt_sigaction,
+            [SIGSYS.into(), &raw const action as u64, 0, 8, 0],
+        )?;
+        own(
+            __NR_rt_sigprocmask,
+            [SIG_UNBLOCK.into(), &raw const set as u64, 0, 8, 0],
+        )?;
+    }
+    Ok(())
+}
+
+fn thread() -> u32 {
+    // SAFETY: takes nothing.
+    unsafe { own(__NR_gettid, [0; 5]) }.unwrap_or(1) as u32
+}
+
+/// Gets a stack that nobody uses.
+fn room() -> Option<&'static Room> {
+    let me = thread();
+    let all = || {
+        let mut at = ROOMS.load(Ordering::Acquire);
+        core::iter::from_fn(move || {
+            // SAFETY: they stay for ever once they are in the list.
+            let room = unsafe { at.as_ref()? };
+            at = room.next;
+            Some(room)
+        })
+    };
+    let take = |room: &Room, old| {
+        room.owner
+            .compare_exchange(old, me, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    };
+    if let Some(room) = all().find(|r| take(r, 0)) {
+        return Some(room);
+    }
+    // Those of who left without coming back: a child that shared this memory and became another
+    // program, or a thread that was ended.
+    let gone = |owner: u32| {
+        // SAFETY: takes numbers; the signal 0 is none.
+        let answer = unsafe { own(__NR_tkill, [owner.into(), 0, 0, 0, 0]) };
+        answer == Err(ESRCH as i32)
+    };
+    let old = all().find(|r| {
+        let owner = r.owner.load(Ordering::Relaxed);
+        owner != 0 && gone(owner) && take(r, owner)
+    });
+    if old.is_some() {
+        return old;
+    }
+    let how = [0, STACK as u64, (PROT_READ | PROT_WRITE).into()];
+    let flags = (MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE).into();
+    // SAFETY: new memory, that nobody else knows.
+    unsafe {
+        let at = crate::raw::ask(__NR_mmap, [how[0], how[1], how[2], flags, u64::MAX, 0]);
+        let new = crate::raw::result(at).ok()? as *mut Room;
+        new.write(Room {
+            next: core::ptr::null_mut(),
+            owner: AtomicU32::new(me),
+        });
+        let mut first = ROOMS.load(Ordering::Relaxed);
+        loop {
+            (*new).next = first;
+            match ROOMS.compare_exchange(first, new, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return Some(&*new),
+                Err(now) => first = now,
+            }
+        }
+    }
+}
+
+/// The registers of a thread at a signal, and the signals that it holds.
+#[repr(C)]
+struct Context {
+    flags: u64,
+    link: u64,
+    stack: [u64; 3],
+    #[cfg(target_arch = "x86_64")]
+    registers: [u64; 32],
+    held: u64,
+    #[cfg(target_arch = "aarch64")]
+    room: [u64; 15],
+    #[cfg(target_arch = "aarch64")]
+    pad: u64,
+    #[cfg(target_arch = "aarch64")]
+    registers: [u64; 35],
+}
+
+#[cfg(target_arch = "aarch64")]
+const _: () = assert!(core::mem::offset_of!(Context, registers) == 176);
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(core::mem::offset_of!(Context, held) == 296);
+
+/// Where the number, the six arguments and the answer are in the registers.
+#[cfg(target_arch = "x86_64")]
+const PLACES: [usize; 8] = [13, 8, 9, 12, 2, 0, 1, 13];
+#[cfg(target_arch = "aarch64")]
+const PLACES: [usize; 8] = [1 + 8, 1, 2, 3, 4, 5, 6, 1];
+
+unsafe extern "C" fn trap(_signal: i32, info: *mut u8, context: *mut u8) {
+    let Some(room) = room() else {
+        crate::raw::fail("there is no memory to go on", b"");
+    };
+    let top = &raw const *room as u64 + STACK as u64;
+    // SAFETY: nobody else has it, and the kernel gives right pointers.
+    unsafe { crate::raw::over(top, answer, info, context) };
+    room.owner.store(0, Ordering::Release);
+}
+
+extern "C" fn answer(info: *mut u8, context: *mut u8) {
+    /// `SYS_SECCOMP`
+    const FILTER: i32 = 1;
+    // SAFETY: the kernel gives right pointers. The code is the third number, and that of the call
+    // is after the address of the instruction.
+    let (code, number, context) = unsafe {
+        let info = info.cast::<i32>();
+        (
+            info.add(2).read(),
+            info.add(6).read(),
+            &mut *context.cast::<Context>(),
+        )
+    };
+    if code != FILTER {
+        return;
+    }
+    let a = core::array::from_fn(|i| context.registers[PLACES[i + 1]]);
+    let done = serve(number as u32, a, &mut context.held);
+    context.registers[PLACES[7]] = match done {
+        Ok(value) => value as u64,
+        Err(why) => i64::from(-why) as u64,
+    };
+}
+
+/// A structure of the program.
+///
+/// # Safety
+///
+/// The program says that it is there.
+unsafe fn read<T: Copy>(at: u64) -> Result<T> {
+    if at < 4096 {
+        return Err(EFAULT as i32);
+    }
+    // SAFETY: who calls this says so.
+    Ok(unsafe { (at as *const T).read_unaligned() })
+}
+
+/// Leaves one where it wants it.
+///
+/// # Safety
+///
+/// The same.
+unsafe fn put<T>(at: u64, value: T) -> Result {
+    if at < 4096 {
+        return Err(EFAULT as i32);
+    }
+    // SAFETY: who calls this says so.
+    unsafe { (at as *mut T).write_unaligned(value) };
+    Ok(0)
+}
+
+/// What a program asks for by a path, or by a file that it has open if the path is empty and
+/// `flags` say so.
+fn find(at: u64, path: u64, flags: u64) -> Result<Found> {
+    let path = if path == 0 {
+        Path::new()
+    } else {
+        Path::read(path)?
+    };
+    let followed = flags & u64::from(AT_SYMLINK_NOFOLLOW) == 0;
+    if path.is_empty() && flags & u64::from(AT_EMPTY_PATH) != 0 {
+        return resolve(at as i32, &Path::of(b".")?, followed);
+    }
+    resolve(at as i32, &path, followed)
+}
+
+/// The path of the kernel for a file that is open.
+fn open_path(file: u64) -> Result<Path> {
+    let mut path = Path::of(b"/proc/self/fd/")?;
+    path.add(crate::state::decimal(file as u32, &mut [0; 10]))?;
+    Ok(path)
+}
+
+fn is_empty(path: u64) -> bool {
+    // SAFETY: the program says that there is a text.
+    path == 0 || unsafe { (path as *const u8).read() } == 0
+}
+
+fn serve(number: u32, a: [u64; 6], held: &mut u64) -> Result {
+    #[cfg(target_arch = "x86_64")]
+    let (number, a) = renew(number, a);
+    let nofollow = u64::from(AT_SYMLINK_NOFOLLOW);
+    // SAFETY: here and in what follows, the paths end in a zero, and what is of the program is where
+    // it says: if it is not, it gets the signal that it would have got with its own hands.
+    let own = |number, a| unsafe { own(number, a) };
+    match number {
+        __NR_openat => open(a),
+        __NR_newfstatat | __NR_statx => {
+            let is_new = number == __NR_statx;
+            let flags = if is_new { a[2] } else { a[3] };
+            if is_empty(a[1]) && flags & u64::from(AT_EMPTY_PATH) != 0 {
+                let empty = c"".as_ptr() as u64;
+                own(number, [a[0], empty, a[2], a[3], a[4]])?;
+                return show(if is_new { a[4] } else { a[2] }, is_new, &open_path(a[0])?);
+            }
+            let found = find(a[0], a[1], flags)?;
+            if found.from == From::Nowhere {
+                return Err(ENOENT as i32);
+            }
+            // Those of the system can have links in the end that are the kernel's to follow.
+            let flags = match found.from {
+                From::Outside(_) => flags,
+                _ => flags | nofollow,
+            };
+            if is_new {
+                own(number, [AT, found.real.at(), flags, a[3], a[4]])?;
+                show(a[4], true, &found.real)
+            } else {
+                own(number, [AT, found.real.at(), a[2], flags, 0])?;
+                show(a[2], false, &found.real)
+            }
+        }
+        __NR_fstat => {
+            own(number, [a[0], a[1], 0, 0, 0])?;
+            show(a[1], false, &open_path(a[0])?)
+        }
+        __NR_readlinkat => read_link(a),
+        __NR_faccessat | __NR_faccessat2 => {
+            let flags = if number == __NR_faccessat { 0 } else { a[3] };
+            let found = find(a[0], a[1], flags)?;
+            if found.from == From::Nowhere {
+                return Err(ENOENT as i32);
+            }
+            if a[2] & u64::from(W_OK) != 0 && found.from == From::Outside(true) {
+                return Err(EROFS as i32);
+            }
+            // For root, only what nobody can run cannot be run.
+            let mode = tag(&found.real).map_or(found.mode, |t| t[2]);
+            let is_folder = mode & S_IFMT == S_IFDIR;
+            if a[2] & u64::from(X_OK) != 0 && !is_folder && mode & 0o111 == 0 {
+                return Err(EACCES as i32);
+            }
+            found.allows(a[2] as u32 & 7, flags & u64::from(AT_EACCESS) == 0)?;
+            match found.from {
+                From::Outside(_) => own(__NR_faccessat, [AT, found.real.at(), a[2], 0, 0]),
+                _ => Ok(0),
+            }
+        }
+        __NR_mkdirat => {
+            let mut found = find(a[0], a[1], nofollow)?;
+            found.allows_change()?;
+            found.make_room()?;
+            own(number, [AT, found.real.at(), a[2] | 0o700, 0, 0])?;
+            found.cover()?;
+            found.give().map(|()| 0)
+        }
+        __NR_mknodat => {
+            let mut found = find(a[0], a[1], nofollow)?;
+            found.allows_change()?;
+            found.make_room()?;
+            let kind = a[2] as u32 & S_IFMT;
+            if matches!(kind, S_IFCHR | S_IFBLK) {
+                return Err(EPERM as i32);
+            }
+            own(number, [AT, found.real.at(), a[2] | 0o600, a[3], 0])?;
+            found.give().map(|()| 0)
+        }
+        __NR_symlinkat => {
+            let mut found = find(a[1], a[2], nofollow)?;
+            found.allows_change()?;
+            found.make_room()?;
+            own(number, [a[0], AT, found.real.at(), 0, 0])
+        }
+        __NR_linkat => {
+            let followed = a[4] & u64::from(AT_SYMLINK_FOLLOW) != 0;
+            let how = a[4] & u64::from(AT_EMPTY_PATH) | if followed { 0 } else { nofollow };
+            let mut from = find(a[0], a[1], how)?;
+            let mut to = find(a[2], a[3], nofollow)?;
+            from.raise(true)?;
+            to.allows_change()?;
+            to.make_room()?;
+            // One that is open and may have no name has to be reached through its number.
+            let through = if tree::is_open(&from.real) {
+                AT_SYMLINK_FOLLOW
+            } else {
+                0
+            };
+            match own(
+                number,
+                [AT, from.real.at(), AT, to.real.at(), through.into()],
+            ) {
+                // Android does not let it: another file with the same.
+                Err(e) if matches!(e as u32, EACCES | EPERM) => {
+                    tree::copy(&from.real, &to.real, true).map(|()| 0)
+                }
+                done => done,
+            }
+        }
+        __NR_unlinkat => {
+            let is_folder = a[2] & u64::from(AT_REMOVEDIR) != 0;
+            let mut found = find(a[0], a[1], nofollow)?;
+            if found.from != From::Nowhere {
+                found.allows_change()?;
+            }
+            found.remove(is_folder).map(|()| 0)
+        }
+        __NR_renameat2 => {
+            let mut from = find(a[0], a[1], nofollow)?;
+            let mut to = find(a[2], a[3], nofollow)?;
+            if from.from != From::Nowhere {
+                from.allows_change()?;
+                to.allows_change()?;
+            }
+            from.rename(&mut to, a[4] as u32).map(|()| 0)
+        }
+        #[cfg(target_arch = "aarch64")]
+        __NR_renameat => serve(__NR_renameat2, [a[0], a[1], a[2], a[3], 0, 0], held),
+        __NR_fchmodat | __NR_fchmodat2 => {
+            let flags = if number == __NR_fchmodat { 0 } else { a[3] };
+            let mut found = find(a[0], a[1], flags)?;
+            found.raise(true)?;
+            set_mode(&found.real, a[2] as u32)
+        }
+        __NR_fchmod => set_mode(&open_path(a[0])?, a[1] as u32),
+        __NR_fchownat => {
+            let mut found = find(a[0], a[1], a[4])?;
+            found.raise(true)?;
+            set_owner(&found.real, a[2] as u32, a[3] as u32)
+        }
+        __NR_fchown => set_owner(&open_path(a[0])?, a[1] as u32, a[2] as u32),
+        __NR_truncate => {
+            let mut found = find(AT, a[0], 0)?;
+            found.raise(true)?;
+            own(number, [found.real.at(), a[1], 0, 0, 0])
+        }
+        __NR_utimensat => {
+            if a[1] == 0 {
+                return own(number, [a[0], 0, a[2], a[3], 0]);
+            }
+            let mut found = find(a[0], a[1], a[3])?;
+            found.raise(true)?;
+            own(number, [AT, found.real.at(), a[2], nofollow, 0])
+        }
+        __NR_chdir => {
+            let found = find(AT, a[0], 0)?;
+            if found.from == From::Nowhere {
+                return Err(ENOENT as i32);
+            }
+            own(number, [found.real.at(), 0, 0, 0, 0])
+        }
+        __NR_getcwd => {
+            let here = inside_of(AT_FDCWD).map_err(|_| ENOENT as i32)?;
+            let here: &[u8] = if here.is_empty() { b"/" } else { here.text() };
+            if (a[1] as usize) <= here.len() {
+                return Err(ERANGE as i32);
+            }
+            // SAFETY: the program says that there is so much room.
+            unsafe {
+                core::ptr::copy_nonoverlapping(here.as_ptr(), a[0] as *mut u8, here.len());
+                (a[0] as *mut u8).add(here.len()).write(0);
+            }
+            Ok(here.len() + 1)
+        }
+        __NR_chroot => {
+            let found = find(AT, a[0], 0)?;
+            if found.inside.is_empty() {
+                Ok(0)
+            } else {
+                Err(EPERM as i32)
+            }
+        }
+        __NR_execve => run(find(AT, a[0], 0)?, a[0], a[1], a[2]),
+        __NR_execveat => {
+            let flags = a[4] & u64::from(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW);
+            run(find(a[0], a[1], flags)?, a[1], a[2], a[3])
+        }
+        __NR_statfs => {
+            let found = find(AT, a[0], 0)?;
+            own(number, [found.real.at(), a[1], 0, 0, 0])
+        }
+        __NR_inotify_add_watch => {
+            let how = if a[2] & u64::from(IN_DONT_FOLLOW) != 0 {
+                nofollow
+            } else {
+                0
+            };
+            let found = find(AT, a[1], how)?;
+            own(number, [a[0], found.real.at(), a[2], 0, 0])
+        }
+        __NR_getdents64 => tree::read_folder(a[0] as i32, a[1], a[2]),
+        __NR_getxattr | __NR_lgetxattr | __NR_listxattr | __NR_llistxattr => {
+            let is_link = matches!(number, __NR_lgetxattr | __NR_llistxattr);
+            let found = find(AT, a[0], if is_link { nofollow } else { 0 })?;
+            if matches!(number, __NR_getxattr | __NR_lgetxattr) {
+                if is_tag(Path::read(a[1])?.text()) {
+                    return Err(tree::NO_ATTRIBUTE);
+                }
+                return own(__NR_lgetxattr, [found.real.at(), a[1], a[2], a[3], 0]);
+            }
+            let size = own(__NR_llistxattr, [found.real.at(), a[1], a[2], 0, 0])?;
+            Ok(if a[2] == 0 {
+                size
+            } else {
+                without_tag(a[1], size)
+            })
+        }
+        __NR_setxattr | __NR_lsetxattr | __NR_removexattr | __NR_lremovexattr => {
+            let is_link = matches!(number, __NR_lsetxattr | __NR_lremovexattr);
+            let mut found = find(AT, a[0], if is_link { nofollow } else { 0 })?;
+            if is_tag(Path::read(a[1])?.text()) {
+                return Err(EPERM as i32);
+            }
+            found.raise(true)?;
+            let sets = matches!(number, __NR_setxattr | __NR_lsetxattr);
+            let number = if sets {
+                __NR_lsetxattr
+            } else {
+                __NR_lremovexattr
+            };
+            own(number, [found.real.at(), a[1], a[2], a[3], a[4]])
+        }
+        __NR_socket => {
+            if matches!(state().network, Network::None) && matches!(a[0] as u16, INTERNET | NEWER) {
+                return Err(EACCES as i32);
+            }
+            own(number, [a[0], a[1], a[2], 0, 0])
+        }
+        __NR_bind | __NR_connect => socket(number, a),
+        __NR_getsockname => {
+            own(number, [a[0], a[1], a[2], 0, 0])?;
+            // SAFETY: the kernel has just written both.
+            unsafe { tell_port(a[1], a[2]) }
+        }
+        __NR_sendto => {
+            // The mark does not go in this one. The other one is the same, and does not come here.
+            let part = [a[1], a[2]];
+            let send = |address, size| {
+                let message = [address, size, &raw const part as u64, 1, 0, 0, 0];
+                own(__NR_sendmsg, [a[0], &raw const message as u64, a[3], 0, 0])
+            };
+            // SAFETY: the program says that it is there.
+            let family = unsafe { family(a[4], a[5])? };
+            if matches!(family, INTERNET | NEWER) {
+                reach(a[4], a[5], family, a[0], false, send)
+            } else {
+                send(a[4], a[5])
+            }
+        }
+        __NR_uname => {
+            own(number, [a[0], 0, 0, 0, 0])?;
+            let name = &state().name[..state().name.len().min(64)];
+            // SAFETY: the second of the texts of 65 bytes.
+            unsafe {
+                let to = (a[0] as *mut u8).add(65);
+                to.write_bytes(0, 65);
+                core::ptr::copy_nonoverlapping(name.as_ptr(), to, name.len());
+            }
+            Ok(0)
+        }
+        __NR_rt_sigaction => {
+            if a[0] == u64::from(SIGSYS) {
+                return Ok(0);
+            }
+            if a[1] == 0 {
+                return own(number, [a[0], 0, a[2], a[3], 0]);
+            }
+            // SAFETY: the program says that it is there.
+            let mut action: Action = unsafe { read(a[1])? };
+            action.held &= !OURS;
+            own(number, [a[0], &raw const action as u64, a[2], a[3], 0])
+        }
+        __NR_rt_sigprocmask => {
+            let before = *held;
+            if a[1] != 0 {
+                // SAFETY: the same.
+                let set: u64 = unsafe { read(a[1])? };
+                let set = set & !OURS;
+                *held = match a[0] as u32 {
+                    SIG_BLOCK => before | set,
+                    SIG_UNBLOCK => before & !set,
+                    SIG_SETMASK => set,
+                    _ => return Err(EINVAL as i32),
+                };
+            }
+            if a[2] != 0 {
+                // SAFETY: the same.
+                unsafe { put(a[2], before)? };
+            }
+            Ok(0)
+        }
+        __NR_rt_sigsuspend => {
+            // SAFETY: the same.
+            let set = unsafe { read::<u64>(a[0])? } & !OURS;
+            own(number, [&raw const set as u64, 8, 0, 0, 0])
+        }
+        __NR_ppoll => {
+            if a[3] == 0 {
+                return own(number, [a[0], a[1], a[2], 0, 0]);
+            }
+            // SAFETY: the same.
+            let set = unsafe { read::<u64>(a[3])? } & !OURS;
+            own(number, [a[0], a[1], a[2], &raw const set as u64, 8])
+        }
+        __NR_pselect6 => {
+            // SAFETY: the same: the address of the set and its size.
+            let set = unsafe { read::<u64>(a[5])? };
+            holding(set, || {
+                // SAFETY: as it came, without the last argument.
+                crate::raw::result(unsafe {
+                    crate::raw::ask(number, [a[0], a[1], a[2], a[3], a[4], 0])
+                })
+            })
+        }
+        __NR_epoll_pwait => holding(a[4], || {
+            // SAFETY: the same.
+            crate::raw::result(unsafe { crate::raw::ask(number, [a[0], a[1], a[2], a[3], 0, 8]) })
+        }),
+        __NR_close_range => close(a),
+        __NR_mount | __NR_umount2 | __NR_mount_setattr | __NR_sethostname => Err(EPERM as i32),
+        __NR_seccomp => Err(EINVAL as i32),
+        _ => users(number, a).unwrap_or(Err(ENOSYS as i32)),
+    }
+}
+
+/// Does something with other signals held, if the program gave them.
+fn holding(set: u64, what: impl FnOnce() -> Result) -> Result {
+    if set == 0 {
+        return what();
+    }
+    let mut old = 0_u64;
+    // SAFETY: the program says that they are there, and there is room for the ones of before.
+    unsafe {
+        let new = read::<u64>(set)? & !OURS;
+        let how = [
+            SIG_SETMASK.into(),
+            &raw const new as u64,
+            &raw mut old as u64,
+            8,
+            0,
+        ];
+        own(__NR_rt_sigprocmask, how)?;
+    }
+    let done = what();
+    // SAFETY: it is there.
+    unsafe {
+        let how = [SIG_SETMASK.into(), &raw const old as u64, 0, 8, 0];
+        own(__NR_rt_sigprocmask, how)?;
+    }
+    done
+}
+
+/// The calls that newer processors do not have, as the ones that they do.
+#[cfg(target_arch = "x86_64")]
+fn renew(number: u32, a: [u64; 6]) -> (u32, [u64; 6]) {
+    let nofollow = u64::from(AT_SYMLINK_NOFOLLOW);
+    match number {
+        __NR_open => (__NR_openat, [AT, a[0], a[1], a[2], 0, 0]),
+        __NR_creat => {
+            let how = (O_CREAT | O_WRONLY | O_TRUNC).into();
+            (__NR_openat, [AT, a[0], how, a[1], 0, 0])
+        }
+        __NR_stat => (__NR_newfstatat, [AT, a[0], a[1], 0, 0, 0]),
+        __NR_lstat => (__NR_newfstatat, [AT, a[0], a[1], nofollow, 0, 0]),
+        __NR_readlink => (__NR_readlinkat, [AT, a[0], a[1], a[2], 0, 0]),
+        __NR_access => (__NR_faccessat, [AT, a[0], a[1], 0, 0, 0]),
+        __NR_mkdir => (__NR_mkdirat, [AT, a[0], a[1], 0, 0, 0]),
+        __NR_rmdir => (__NR_unlinkat, [AT, a[0], AT_REMOVEDIR.into(), 0, 0, 0]),
+        __NR_unlink => (__NR_unlinkat, [AT, a[0], 0, 0, 0, 0]),
+        __NR_rename => (__NR_renameat2, [AT, a[0], AT, a[1], 0, 0]),
+        __NR_renameat => (__NR_renameat2, [a[0], a[1], a[2], a[3], 0, 0]),
+        __NR_link => (__NR_linkat, [AT, a[0], AT, a[1], 0, 0]),
+        __NR_symlink => (__NR_symlinkat, [a[0], AT, a[1], 0, 0, 0]),
+        __NR_chmod => (__NR_fchmodat, [AT, a[0], a[1], 0, 0, 0]),
+        __NR_chown => (__NR_fchownat, [AT, a[0], a[1], a[2], 0, 0]),
+        __NR_lchown => (__NR_fchownat, [AT, a[0], a[1], a[2], nofollow, 0]),
+        __NR_mknod => (__NR_mknodat, [AT, a[0], a[1], a[2], 0, 0]),
+        _ => (number, a),
+    }
+}
+
+fn open(a: [u64; 6]) -> Result {
+    let how = a[2] as u32;
+    let makes = how & O_CREAT != 0;
+    let is_alone = makes && how & O_EXCL != 0;
+    let is_link = how & O_NOFOLLOW != 0 || is_alone;
+    let mut found = find(
+        a[0],
+        a[1],
+        if is_link {
+            AT_SYMLINK_NOFOLLOW.into()
+        } else {
+            0
+        },
+    )?;
+    let real = |found: &Found, how: u32| {
+        // SAFETY: the path ends in a zero.
+        unsafe { own(__NR_openat, [AT, found.real.at(), how.into(), a[3], 0]) }
+    };
+    let writes = how & O_ACCMODE != O_RDONLY || how & O_TRUNC != 0;
+    match found.from {
+        From::Nowhere if !makes => Err(ENOENT as i32),
+        From::Nowhere if Path::read(a[1])?.text().ends_with(b"/") => Err(EISDIR as i32),
+        From::Nowhere => {
+            found.allows_change()?;
+            found.make_room()?;
+            // SAFETY: the same.
+            let file = unsafe {
+                own(
+                    __NR_openat,
+                    [AT, found.real.at(), how.into(), a[3] | 0o600, 0],
+                )?
+            };
+            found.give()?;
+            Ok(file)
+        }
+        _ if is_alone => Err(EEXIST as i32),
+        From::Outside(true) if writes => Err(EROFS as i32),
+        From::Outside(_) => real(&found, how),
+        _ => {
+            // Also a file with no name, that needs a folder to be in.
+            const NAMELESS: u32 = O_TMPFILE & !O_DIRECTORY;
+            if how & O_PATH == 0 {
+                let what = match how & O_ACCMODE {
+                    _ if how & NAMELESS != 0 => 3,
+                    O_RDONLY => 4,
+                    O_WRONLY => 2,
+                    _ => 6,
+                };
+                found.allows(what | if how & O_TRUNC != 0 { 2 } else { 0 }, false)?;
+            }
+            if how & O_PATH == 0 && (writes || how & NAMELESS != 0) {
+                if found.mode & S_IFMT == S_IFDIR && how & NAMELESS == 0 {
+                    return Err(EISDIR as i32);
+                }
+                found.raise(how & O_TRUNC == 0)?;
+            }
+            real(&found, how & !(O_CREAT | O_EXCL))
+        }
+    }
+}
+
+/// Changes what the kernel has said of a file into what the container has to see.
+fn show(at: u64, is_new: bool, real: &Path) -> Result {
+    // Nothing else would know the ones of the kernel, as pipes: they have none.
+    let tag = tag(real);
+    // SAFETY: the kernel has just written it there.
+    unsafe {
+        if is_new {
+            let out = &mut *(at as *mut statx);
+            let mut mode = out.stx_mode.into();
+            dress(&mut out.stx_uid, &mut out.stx_gid, &mut mode, None, tag);
+            out.stx_mode = mode as u16;
+        } else {
+            let out = &mut *(at as *mut stat);
+            dress(
+                &mut out.st_uid,
+                &mut out.st_gid,
+                &mut out.st_mode,
+                None,
+                tag,
+            );
+        }
+    }
+    Ok(0)
+}
+
+/// The mark of a file, or the one that it would have.
+fn tag_of(real: &Path) -> Result<tree::Tag> {
+    if let Some(tag) = tag(real) {
+        return Ok(tag);
+    }
+    // SAFETY: all of it can be zero.
+    let mut found: stat = unsafe { core::mem::zeroed() };
+    let flags = if tree::is_open(real) {
+        0
+    } else {
+        AT_SYMLINK_NOFOLLOW.into()
+    };
+    // SAFETY: the path ends in a zero, and there is room.
+    unsafe {
+        own(
+            __NR_newfstatat,
+            [AT, real.at(), &raw mut found as u64, flags, 0],
+        )?
+    };
+    dress(
+        &mut found.st_uid,
+        &mut found.st_gid,
+        &mut found.st_mode,
+        None,
+        None,
+    );
+    Ok([found.st_uid, found.st_gid, found.st_mode, 0])
+}
+
+fn set_mode(real: &Path, mode: u32) -> Result {
+    let mut new = tag_of(real)?;
+    let mode = mode & 0o7777;
+    new[2] = new[2] & S_IFMT | mode;
+    let least = if new[2] & S_IFMT == S_IFDIR {
+        0o700
+    } else {
+        0o600
+    };
+    // SAFETY: the path ends in a zero.
+    unsafe { own(__NR_fchmodat, [AT, real.at(), (mode | least).into(), 0, 0])? };
+    // Only if the kernel does not already say so.
+    if tag(real).is_some() || mode & least != least {
+        tree::set_tag(real, &new)?;
+    }
+    Ok(0)
+}
+
+fn set_owner(real: &Path, user: u32, group: u32) -> Result {
+    let mut new = tag_of(real)?;
+    let old = new;
+    for (to, from) in new.iter_mut().zip([user, group]) {
+        if from != u32::MAX {
+            *to = from;
+        }
+    }
+    if new != old {
+        // Links cannot have one, and nobody looks at whose they are.
+        match tree::set_tag(real, &new) {
+            Err(e) if e == EPERM as i32 && new[2] & S_IFMT == S_IFLNK => {}
+            done => done?,
+        }
+    }
+    Ok(0)
+}
+
+fn read_link(a: [u64; 6]) -> Result {
+    if is_empty(a[1]) {
+        // SAFETY: the program says that there is room.
+        return unsafe { own(__NR_readlinkat, [a[0], c"".as_ptr() as u64, a[2], a[3], 0]) };
+    }
+    let found = find(a[0], a[1], AT_SYMLINK_NOFOLLOW.into())?;
+    if found.from == From::Nowhere {
+        return Err(ENOENT as i32);
+    }
+    let give = |text: &[u8]| {
+        let size = text.len().min(a[3] as usize);
+        // SAFETY: the program says that there is so much room.
+        unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), a[2] as *mut u8, size) };
+        Ok(size)
+    };
+    let mut to = Path::new();
+    if matches!(found.from, From::Outside(_)) {
+        let all = state().places.iter().flatten();
+        let mut places =
+            all.filter_map(|p| Some((p, crate::path::under(found.inside.text(), p.inside)?)));
+        if places.any(|(place, rest)| tree::is_program(place, rest)) {
+            return give(state().program);
+        }
+    }
+    // SAFETY: the path ends in a zero, and there is room.
+    to.fill(|at, size| unsafe { own(__NR_readlinkat, [AT, found.real.at(), at, size, 0]) })?;
+    if found.inside.text().starts_with(b"/proc/")
+        && let Some(inside) = from_real(to.text())
+    {
+        return give(if inside.is_empty() {
+            b"/"
+        } else {
+            inside.text()
+        });
+    }
+    give(to.text())
+}
+
+/// Takes the mark out of a list of names.
+fn without_tag(at: u64, size: usize) -> usize {
+    // SAFETY: the kernel has just left so many bytes there.
+    let all = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, size) };
+    let (mut from, mut to) = (0, 0);
+    while from < size {
+        let end = all[from..]
+            .iter()
+            .position(|b| *b == 0)
+            .map_or(size, |e| from + e + 1);
+        if !is_tag(&all[from..end - 1]) {
+            all.copy_within(from..end, to);
+            to += end - from;
+        }
+        from = end;
+    }
+    to
+}
+
+/// The kinds of addresses of the internet, the old ones and the others.
+const INTERNET: u16 = 2;
+const NEWER: u16 = 10;
+/// Where the ports that only root can have are.
+const MOVED: u16 = 20_000;
+/// How an old address starts as a new one.
+const MAPPED: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+/// How the addresses of the containers start, and which one of them is this computer.
+const CONTAINERS: [u8; 2] = [127, 30];
+const COMPUTER: [u8; 4] = [127, 30, 0, 1];
+
+/// Does `call` with an address of the internet, as it is for this computer.
+///
+/// All the addresses that start with 127 are of this computer, so each container has one of them:
+/// two can have the same port, and those that know its address find it. What they offer to all is
+/// only in that one, but for the ports that were asked for, that are where others look for them.
+fn reach(
+    from: u64,
+    size: u64,
+    family: u16,
+    socket: u64,
+    is_bind: bool,
+    call: impl Fn(u64, u64) -> Result,
+) -> Result {
+    let mut address = [0_u8; 28];
+    let size = (size as usize).min(address.len());
+    let host = if family == INTERNET { 4..8 } else { 8..24 };
+    if size < host.end {
+        return Err(EINVAL as i32);
+    }
+    // SAFETY: the program says that it is there.
+    unsafe { core::ptr::copy_nonoverlapping(from as *const u8, address.as_mut_ptr(), size) };
+    let host = &mut address[host];
+    let mut is_only_new = false;
+    if let Network::Own(own_address, ports) = &state().network {
+        let old: Option<[u8; 4]> = match host.len() {
+            4 => host.first_chunk().copied(),
+            _ if host[..12] == MAPPED => host.last_chunk().copied(),
+            _ if host[..15] == [0; 15] && host[15] == 0 => Some([0; 4]),
+            _ if host[..15] == [0; 15] && host[15] == 1 => Some([127, 0, 0, 1]),
+            _ => None,
+        };
+        let port = u16::from_be_bytes([address[2], address[3]]);
+        let low = if port != 0 && port < 1024 {
+            port + MOVED
+        } else {
+            port
+        };
+        let to = match old {
+            // Those that ask for any port are going to look for others, maybe out of this computer.
+            Some([0, 0, 0, 0]) if is_bind && port == 0 => None,
+            Some(COMPUTER) if !is_bind => Some(([127, 0, 0, 1], port)),
+            Some([0, 0, 0, 0] | [127, 0, 0, 1]) => {
+                Some(meet(*own_address, ports, port, low, is_bind))
+            }
+            Some(old) if old == *own_address => Some(meet(old, ports, port, low, is_bind)),
+            Some(old) if old[..2] == CONTAINERS => Some((old, low)),
+            _ => None,
+        };
+        if let Some((to, port)) = to {
+            address[2..4].copy_from_slice(&port.to_be_bytes());
+            if family == INTERNET {
+                address[4..8].copy_from_slice(&to);
+            } else if to == [0; 4] {
+                address[8..24].fill(0);
+            } else {
+                address[8..20].copy_from_slice(&MAPPED);
+                address[20..24].copy_from_slice(&to);
+                is_only_new = is_bind && only_new(socket);
+            }
+        }
+    }
+    if is_only_new {
+        // An old address is not for it. This one is of all the containers: if another one has the
+        // port, this one can only be found by its old address, as most do.
+        address[8..23].fill(0);
+        address[23] = 1;
+    }
+    let done = call(address.as_ptr() as u64, size as u64);
+    if is_only_new && done == Err(EADDRINUSE as i32) {
+        address[2..4].fill(0);
+        return call(address.as_ptr() as u64, size as u64);
+    }
+    done
+}
+
+/// Where a port of this container is.
+fn meet(
+    own: [u8; 4],
+    ports: &[Option<crate::state::Port>],
+    port: u16,
+    low: u16,
+    is_bind: bool,
+) -> ([u8; 4], u16) {
+    match ports.iter().flatten().find(|p| p.inside == port) {
+        Some(known) if !is_bind && known.address == [0; 4] => ([127, 0, 0, 1], known.outside),
+        Some(known) => (known.address, known.outside),
+        None => (own, low),
+    }
+}
+
+/// The kind of an address, or zero if there is none.
+///
+/// # Safety
+///
+/// The program has to say that it is there.
+unsafe fn family(at: u64, size: u64) -> Result<u16> {
+    if size < 2 {
+        return Ok(0);
+    }
+    // SAFETY: who calls this says so.
+    unsafe { read(at) }
+}
+
+/// Whether a socket is only for new addresses.
+fn only_new(socket: u64) -> bool {
+    let (mut value, mut size) = (0_u32, 4_u32);
+    let to = [
+        socket,
+        IPPROTO_IPV6,
+        V6_ONLY,
+        &raw mut value as u64,
+        &raw mut size as u64,
+    ];
+    const IPPROTO_IPV6: u64 = 41;
+    const V6_ONLY: u64 = 26;
+    // SAFETY: both numbers are there.
+    unsafe { own(__NR_getsockopt, to) }.is_ok() && value != 0
+}
+
+/// The port that the program knows, where the kernel has left the one that there is.
+unsafe fn tell_port(address: u64, size: u64) -> Result {
+    // SAFETY: the kernel has just written both.
+    unsafe {
+        if let Network::Own(_, ports) = &state().network
+            && read::<u32>(size)? >= 4
+            && matches!(read::<u16>(address)?, INTERNET | NEWER)
+        {
+            let port = u16::from_be(read(address + 2)?);
+            let known = ports.iter().flatten().find(|p| p.outside == port);
+            let old = match known {
+                Some(known) => known.inside,
+                None if (MOVED..MOVED + 1024).contains(&port) => port - MOVED,
+                None => port,
+            };
+            put(address + 2, old.to_be())?;
+        }
+    }
+    Ok(0)
+}
+
+/// `bind` and `connect`: the sockets that are files have paths.
+fn socket(number: u32, a: [u64; 6]) -> Result {
+    const UNIX: u16 = 1;
+    let size = a[2] as usize;
+    // SAFETY: the program says that it is there.
+    let family = unsafe { family(a[1], a[2])? };
+    if matches!(family, INTERNET | NEWER) {
+        // SAFETY: the address is there.
+        let call = |at, size| unsafe { own(number, [a[0], at, size, 0, 0]) };
+        return reach(a[1], a[2], family, a[0], number == __NR_bind, call);
+    }
+    // Without a path, or with one that is only a name.
+    // SAFETY: the same.
+    if family != UNIX || size <= 2 || unsafe { read::<u8>(a[1] + 2)? } == 0 {
+        // SAFETY: as it came.
+        return unsafe { own(number, [a[0], a[1], a[2], 0, 0]) };
+    }
+    // SAFETY: the same: the path may not end in a zero.
+    let text = unsafe { core::slice::from_raw_parts((a[1] + 2) as *const u8, (size - 2).min(108)) };
+    let end = text.iter().position(|b| *b == 0).unwrap_or(text.len());
+    let mut found = resolve(AT_FDCWD, &Path::of(&text[..end])?, true)?;
+    if number == __NR_bind {
+        match found.make_room() {
+            Err(e) if e == EEXIST as i32 => return Err(EADDRINUSE as i32),
+            done => done?,
+        }
+    } else if found.from == From::Nowhere {
+        return Err(ENOENT as i32);
+    }
+    // There is not much room, and the path of the kernel can be much longer.
+    let folder = Path::of(&found.real.text()[..found.real.above()])?;
+    let folder = File::open(&folder, O_PATH | O_DIRECTORY, 0)?;
+    let mut short = open_path(folder.0 as u64)?;
+    short.add(&found.real.text()[found.real.above()..])?;
+    if short.text().len() >= 108 {
+        return Err(ENAMETOOLONG as i32);
+    }
+    let mut address = [0_u8; 110];
+    address[..2].copy_from_slice(&UNIX.to_ne_bytes());
+    address[2..2 + short.text().len()].copy_from_slice(short.text());
+    let size = short.text().len() as u64 + 3;
+    // SAFETY: it is there.
+    unsafe { own(number, [a[0], address.as_ptr() as u64, size, 0, 0]) }
+}
+
+/// `close_range`, that Android stops.
+fn close(a: [u64; 6]) -> Result {
+    // SAFETY: takes numbers.
+    let done = unsafe { own(__NR_close_range, [a[0], a[1], a[2], 0, 0]) };
+    if done != Err(ENOSYS as i32) || a[2] != 0 {
+        return done;
+    }
+    for file in a[0]..=a[1].min(4095) {
+        // SAFETY: the same.
+        let _ = unsafe { own(__NR_close, [file, 0, 0, 0, 0]) };
+    }
+    Ok(0)
+}
+
+/// Those that ask who the program is, or change it: everybody is who it says.
+fn users(number: u32, a: [u64; 6]) -> Option<Result> {
+    const SAME: u32 = u32::MAX;
+    let set = |first: usize, new: [u32; 3]| {
+        // Only root can be anybody.
+        let old = [user(first), user(first + 1), user(first + 2)];
+        let is_root = user(1) == 0;
+        if !is_root && new.iter().any(|n| *n != SAME && !old.contains(n)) {
+            return Err(EPERM as i32);
+        }
+        for (place, new) in USERS[first..].iter().zip(new) {
+            if new != SAME {
+                place.store(new, Ordering::Relaxed);
+            }
+        }
+        Ok(0)
+    };
+    let one = |first: usize| {
+        let new = a[0] as u32;
+        let saved = if user(1) == 0 { new } else { SAME };
+        set(first, [saved, new, saved])
+    };
+    let three = |first: usize| {
+        for (i, to) in a[..3].iter().enumerate() {
+            // SAFETY: the program says that there is room.
+            unsafe { put(*to, user(first + i))? };
+        }
+        Ok(0)
+    };
+    Some(match number {
+        __NR_getuid => Ok(user(0) as usize),
+        __NR_geteuid => Ok(user(1) as usize),
+        __NR_getgid => Ok(user(3) as usize),
+        __NR_getegid => Ok(user(4) as usize),
+        __NR_getresuid => three(0),
+        __NR_getresgid => three(3),
+        __NR_setuid => one(0),
+        __NR_setgid => one(3),
+        __NR_setreuid => set(0, [a[0] as u32, a[1] as u32, a[1] as u32]),
+        __NR_setregid => set(3, [a[0] as u32, a[1] as u32, a[1] as u32]),
+        __NR_setresuid => set(0, [a[0] as u32, a[1] as u32, a[2] as u32]),
+        __NR_setresgid => set(3, [a[0] as u32, a[1] as u32, a[2] as u32]),
+        __NR_setfsuid => Ok(user(1) as usize),
+        __NR_setfsgid => Ok(user(4) as usize),
+        __NR_getgroups => {
+            let count = user(6) as usize;
+            if a[0] == 0 {
+                Ok(count)
+            } else if (a[0] as usize) < count {
+                Err(EINVAL as i32)
+            } else {
+                for (i, group) in groups().enumerate() {
+                    // SAFETY: the program says that there is room.
+                    if let Err(e) = unsafe { put(a[1] + i as u64 * 4, group) } {
+                        return Some(Err(e));
+                    }
+                }
+                Ok(count)
+            }
+        }
+        __NR_setgroups if user(1) != 0 => Err(EPERM as i32),
+        __NR_setgroups => {
+            let count = (a[0] as usize).min(GROUPS);
+            for i in 0..count {
+                // SAFETY: the program says that they are there.
+                match unsafe { read(a[1] + i as u64 * 4) } {
+                    Ok(group) => USERS[7 + i].store(group, Ordering::Relaxed),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            USERS[6].store(count as u32, Ordering::Relaxed);
+            Ok(0)
+        }
+        _ => return None,
+    })
+}
+
+/// Becomes the first program of the container, as it was asked for.
+pub fn first(arguments: u64, environment: u64) -> ! {
+    let name = state().program;
+    let folder = state().folder;
+    let mut why = ENOENT as i32;
+    let mut start = || {
+        go_to(if folder.is_empty() { b"/" } else { folder })?;
+        if name.contains(&b'/') {
+            return Path::of(name)
+                .and_then(|p| run(resolve(AT_FDCWD, &p, true)?, p.at(), arguments, environment));
+        }
+        let mut at = environment as *const u64;
+        let mut all: &[u8] = b"/bin:/usr/bin";
+        // SAFETY: the list ends in a zero, and has texts.
+        unsafe {
+            while at.read() != 0 {
+                let text = core::ffi::CStr::from_ptr(at.read() as *const core::ffi::c_char);
+                if let Some(folders) = text.to_bytes().strip_prefix(b"PATH=") {
+                    all = folders;
+                }
+                at = at.add(1);
+            }
+        }
+        for folder in all.split(|b| *b == b':') {
+            let mut path = Path::of(if folder.is_empty() { b"." } else { folder })?;
+            path.add(b"/")?;
+            path.add(name)?;
+            let done = resolve(AT_FDCWD, &path, true)
+                .and_then(|f| run(f, path.at(), arguments, environment));
+            if let Err(e) = done
+                && !matches!(e as u32, ENOENT | ENOTDIR)
+            {
+                why = e;
+            }
+        }
+        Err(why)
+    };
+    let why: Result = start();
+    let what: &[u8] = match why.err().unwrap_or(0) as u32 {
+        ENOENT | ENOTDIR => b": not found",
+        _ => b": it cannot be run",
+    };
+    crate::raw::tell(&[name, what]);
+    crate::raw::end(if what == b": not found" { 127 } else { 126 })
+}
+
+/// Goes to a folder, making those that are missing.
+fn go_to(folder: &[u8]) -> Result<()> {
+    let mut path = Path::new();
+    for part in folder.split(|b| *b == b'/').filter(|p| !p.is_empty()) {
+        path.add(b"/")?;
+        path.add(part)?;
+        let mut found = resolve(AT_FDCWD, &path, true)?;
+        if found.from == From::Nowhere {
+            found.make_room()?;
+            // SAFETY: the path ends in a zero.
+            unsafe { own(__NR_mkdirat, [AT, found.real.at(), 0o755, 0, 0])? };
+        }
+    }
+    let to = if path.is_empty() {
+        Path::of(b"/")?
+    } else {
+        path
+    };
+    let found = resolve(AT_FDCWD, &to, true)?;
+    // SAFETY: the same.
+    unsafe { own(__NR_chdir, [found.real.at(), 0, 0, 0, 0]).map(drop) }
+}
+
+/// `execve`: the engine again, with the program in what it has to know.
+fn run(mut found: Found, name: u64, arguments: u64, environment: u64) -> Result {
+    /// More than what most programs get.
+    const NEAR: usize = 4096;
+    let mut path = Path::read(name)?;
+    // What goes before the arguments of the program, if it is a script.
+    let mut scripts = [const {
+        Script {
+            text: [0; 256],
+            size: [0; 2],
+        }
+    }; 4];
+    let mut depth = 0;
+    loop {
+        match found.from {
+            From::Nowhere => return Err(ENOENT as i32),
+            _ if found.mode & S_IFMT != S_IFREG => return Err(EACCES as i32),
+            _ => {}
+        }
+        if tag(&found.real).map_or(found.mode, |t| t[2]) & 0o111 == 0 {
+            return Err(EACCES as i32);
+        }
+        found.allows(1, false)?;
+        let mut first = [0_u8; 256];
+        let file = File::open(&found.real, O_RDONLY, 0)?;
+        // SAFETY: there is room.
+        let size = unsafe {
+            let [at, size] = [first.as_mut_ptr() as u64, first.len() as u64];
+            own(__NR_pread64, [file.0 as u64, at, size, 0, 0])?
+        };
+        let first = &first[..size];
+        if crate::elf::is_program(first) {
+            break;
+        }
+        let Some(line) = first.strip_prefix(b"#!") else {
+            return Err(ENOEXEC as i32);
+        };
+        if depth == scripts.len() {
+            return Err(ELOOP as i32);
+        }
+        let end = line.iter().position(|b| *b == b'\n').unwrap_or(line.len());
+        let line = line[..end].trim_ascii();
+        let end = line
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(line.len());
+        let (program, argument) = (&line[..end], line[end..].trim_ascii());
+        let script = &mut scripts[depth];
+        script.text[..program.len()].copy_from_slice(program);
+        let start = program.len() + 1;
+        script.text[start..start + argument.len()].copy_from_slice(argument);
+        script.size = [program.len(), argument.len()];
+        depth += 1;
+        found = resolve(AT_FDCWD, &Path::of(program)?, true)?;
+    }
+    let count = |mut at: u64| {
+        let mut count = 0;
+        // SAFETY: the program says that it ends in a zero.
+        while at != 0 && unsafe { (at as *const u64).read() } != 0 {
+            at += 8;
+            count += 1;
+        }
+        count
+    };
+    let (old, variables) = (count(arguments), count(environment));
+    let all = old + variables + scripts.len() * 2 + 6;
+    let mut near = [0_u64; NEAR];
+    // Many: they need their own memory. It goes away with this program.
+    let far = if all > NEAR {
+        let flags = (MAP_PRIVATE | MAP_ANONYMOUS).into();
+        let how = (PROT_READ | PROT_WRITE).into();
+        // SAFETY: new memory.
+        let at =
+            unsafe { crate::raw::ask(__NR_mmap, [0, all as u64 * 8, how, flags, u64::MAX, 0]) };
+        crate::raw::result(at)?
+    } else {
+        0
+    };
+    let room = match far {
+        0 => &mut near[..],
+        // SAFETY: it has just been made that long.
+        at => unsafe { core::slice::from_raw_parts_mut(at as *mut u64, all) },
+    };
+    let mut size = 0;
+    let mut add = |word: u64| {
+        room[size] = word;
+        size += 1;
+    };
+    for script in scripts[..depth].iter().rev() {
+        add(script.text.as_ptr() as u64);
+        if script.size[1] > 0 {
+            add(script.text.as_ptr() as u64 + script.size[0] as u64 + 1);
+        }
+    }
+    let mut from = 0;
+    if depth > 0 {
+        // The path of the script, as it was asked for.
+        if path.text()[0] != b'/' && !path.text().contains(&b'/') {
+            path.put_first(b"./")?;
+        }
+        add(path.at());
+        from = 1;
+    }
+    for i in from..old {
+        // SAFETY: they have been counted.
+        add(unsafe { (arguments as *const u64).add(i).read() });
+    }
+    add(0);
+    let mut text = [0_u8; 16 << 10];
+    let mut program = Path::of(found.inside.text())?;
+    if tree::is_open(&found.real) || found.mode & S_IFMT == S_IFREG && is_number(&found) {
+        // It may be the only thing that keeps it, and be closed when the new program starts.
+        let file = File::open(&found.real, O_RDONLY, 0)?;
+        // SAFETY: takes numbers.
+        let kept = unsafe { own(__NR_fcntl, [file.0 as u64, F_DUPFD.into(), 0, 0, 0])? };
+        let mut digits = [0; 10];
+        program.cut(0);
+        program.add(b"/proc/self/fd/")?;
+        program.add(crate::state::decimal(kept as u32, &mut digits))?;
+    }
+    // Those that are to be run as their owner.
+    let mut who = users_now();
+    if let Some([user, group, mode, _]) = tag(&found.real).or(Some([0, 0, found.mode, 0]))
+        && matches!(found.from, From::Upper | From::Lower)
+    {
+        if mode & S_ISUID != 0 {
+            (who[1], who[2]) = (user, user);
+        }
+        if mode & (S_ISGID | 0o010) == S_ISGID | 0o010 {
+            (who[4], who[5]) = (group, group);
+        }
+    }
+    write(&program, &who[..7 + who[6] as usize], &mut text)?;
+    let start = size;
+    let mut add = |word: u64| {
+        room[size] = word;
+        size += 1;
+    };
+    add(text.as_ptr() as u64);
+    for i in 0..variables {
+        // SAFETY: the same.
+        add(unsafe { (environment as *const u64).add(i).read() });
+    }
+    add(0);
+    let place = room.as_ptr() as u64;
+    let own_path = c"/proc/self/exe".as_ptr() as u64;
+    // SAFETY: both lists end in a zero.
+    let done = unsafe {
+        own(
+            __NR_execve,
+            [own_path, place, place + start as u64 * 8, 0, 0],
+        )
+    };
+    if far != 0 {
+        // SAFETY: nobody else has it.
+        let _ = unsafe { own(__NR_munmap, [far as u64, all as u64 * 8, 0, 0, 0]) };
+    }
+    done
+}
+
+/// Whether a file was asked for by the number that it has in a program.
+fn is_number(found: &Found) -> bool {
+    let text = found.inside.text();
+    let rest = text.strip_prefix(b"/proc/").or(text.strip_prefix(b"/dev/"));
+    rest.is_some_and(|r| r.windows(3).any(|w| w == b"fd/"))
+}
+
+/// Who this process is, for the container.
+fn users_now() -> [u32; USERS.len()] {
+    core::array::from_fn(user)
+}
+
+/// The first line of a script: who runs it, and what it says to it.
+struct Script {
+    text: [u8; 256],
+    size: [usize; 2],
+}

@@ -27,7 +27,7 @@ pub use extra::{Extra, limit, rights};
 #[cfg(not(target_os = "linux"))]
 pub use file::{MAP_FROM, list, read_list};
 #[cfg(target_os = "linux")]
-pub use folder::{FILES, WORK, close, copy, reopen};
+pub use folder::{FILES, WORK, close, copy, flatten, lay, reopen};
 pub use image::{Change, Image, Kind as ImageKind, Layer, Tag, unpack};
 pub use item::{Device, Item, Piece};
 pub use program::{Folder, ProcessInfo, Program, Streams, Usage};

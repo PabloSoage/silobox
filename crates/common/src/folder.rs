@@ -7,7 +7,7 @@
 //! whatever the links in it say.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{CStr, OsStr};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Take};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -31,6 +31,12 @@ pub const WORK: &str = "work";
 const LIST: &str = "list";
 /// What a directory has when nothing of the layers under it is to be seen.
 const OPAQUE: &str = "user.overlay.opaque";
+
+/// The owner and the permissions of a file, where Linux does not let anybody give them: user, group,
+/// mode and nothing.
+pub const TAG: &str = "user.silobox";
+/// Where the link that says that something has been deleted goes, where nobody can make a device.
+pub const GONE: &str = ".silobox-gone";
 
 /// What is of the engine, and not of the container.
 const OURS: [&str; 6] = [
@@ -147,6 +153,9 @@ impl Found {
                 changed: (status.st_mtime, status.st_mtime_nsec as u32),
                 what: Piece::Directory,
             };
+            if let Some([user, group, mode]) = own_tag(&at, &name, status.st_mode) {
+                (item.user, item.group, item.mode) = (user, group, mode & 0o7777);
+            }
             match FileType::from_raw_mode(status.st_mode) {
                 FileType::Directory => {
                     let how =
@@ -177,7 +186,10 @@ impl Found {
                 }
                 FileType::Symlink => {
                     let to = readlinkat(at, &name, Vec::new())?;
-                    item.what = Piece::Link(decode(to.to_bytes()));
+                    item.what = match to.to_bytes() {
+                        to if to == GONE.as_bytes() => Piece::Gone,
+                        to => Piece::Link(decode(to)),
+                    };
                 }
                 FileType::Fifo => item.what = Piece::Fifo,
                 // Nobody is behind a socket, and nothing else can be made here.
@@ -320,7 +332,11 @@ impl Writer {
                 (Ok(FileType::Directory), _) => hide(at, &last)?,
                 (Err(Errno::NOENT), Piece::Gone) => {
                     let none = Mode::empty();
-                    mknodat(at, &last, FileType::CharacterDevice, none, makedev(0, 0))?;
+                    let kind = FileType::CharacterDevice;
+                    match mknodat(at, &last, kind, none, makedev(0, 0)) {
+                        Err(Errno::PERM | Errno::ACCESS) => symlinkat(GONE, at, &last)?,
+                        done => done?,
+                    }
                 }
                 (Err(Errno::NOENT), _) => {
                     mkdirat(at, &last, Mode::from_raw_mode(0o755))?;
@@ -398,6 +414,8 @@ fn tag(at: &OwnedFd, name: &Path, item: &Item) -> io::Result<()> {
     match chownat(at, name, Some(user), Some(group), AtFlags::SYMLINK_NOFOLLOW) {
         // Without more users for this one than itself, everything is its own.
         Ok(()) | Err(Errno::INVAL) => {}
+        // Not even root is there.
+        Err(Errno::PERM | Errno::ACCESS) => return keep_tag(at, name, item),
         Err(e) => return Err(e.into()),
     }
     if !matches!(item.what, Piece::Link(_)) {
@@ -406,6 +424,116 @@ fn tag(at: &OwnedFd, name: &Path, item: &Item) -> io::Result<()> {
         chmodat(at, name, Mode::from_raw_mode(item.mode), AtFlags::empty())?;
     }
     times(at, name, item)
+}
+
+/// The same, with who it should be of written beside it.
+fn keep_tag(at: &OwnedFd, name: &Path, item: &Item) -> io::Result<()> {
+    if !matches!(item.what, Piece::Link(_)) {
+        let is_folder = item.what == Piece::Directory;
+        let least = if is_folder { 0o700 } else { 0o600 };
+        chmodat(
+            at,
+            name,
+            Mode::from_raw_mode(item.mode | least),
+            AtFlags::empty(),
+        )?;
+        if item.user != 0 || item.group != 0 || item.mode & least != least {
+            let kind = if is_folder {
+                libc_mode::FOLDER
+            } else {
+                libc_mode::FILE
+            };
+            let tag = [item.user, item.group, item.mode | kind, 0].map(u32::to_ne_bytes);
+            let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let file = openat(at, name, how, Mode::empty())?;
+            fsetxattr(&file, TAG, tag.as_flattened(), XattrFlags::empty())?;
+        }
+    }
+    times(at, name, item)
+}
+
+/// The kinds of files in their mode.
+mod libc_mode {
+    pub const FOLDER: u32 = 0o040_000;
+    pub const FILE: u32 = 0o100_000;
+}
+
+/// The user, the group and the mode that something has written beside it.
+fn own_tag(at: &impl AsFd, name: &CStr, mode: u32) -> Option<[u32; 3]> {
+    let kind = FileType::from_raw_mode(mode);
+    if !matches!(kind, FileType::Directory | FileType::RegularFile) {
+        return None;
+    }
+    let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = openat(at, name, how, Mode::empty()).ok()?;
+    let mut tag = [0_u8; 16];
+    (fgetxattr(&file, TAG, &mut tag[..]) == Ok(16)).then(|| {
+        let (words, _) = tag.as_chunks::<4>();
+        std::array::from_fn(|i| u32::from_ne_bytes(words[i]))
+    })
+}
+
+/// Puts layers one over another in a new folder, the first one below, for where Linux does not do it.
+/// Files are the same ones if they can be.
+pub fn flatten(layers: &[PathBuf], to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for layer in layers {
+        lay(&layer.join(FILES), to)?;
+    }
+    Ok(())
+}
+
+/// Puts what there is in a folder over what there is in another one.
+pub fn lay(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let clear = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(found) if found.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(_) => Ok(()),
+    };
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let (old, new) = (entry.path(), to.join(entry.file_name()));
+        let found = entry.metadata()?;
+        let is_device = FileType::from_raw_mode(found.mode()) == FileType::CharacterDevice;
+        if found.is_dir() {
+            let folder = File::open(&old)?;
+            let mut mark = [0; 2];
+            let is_alone = fgetxattr(&folder, OPAQUE, &mut mark[..]) == Ok(1) && mark[0] == b'y';
+            if is_alone || !fs::symlink_metadata(&new).is_ok_and(|n| n.is_dir()) {
+                clear(&new)?;
+                fs::create_dir(&new)?;
+            }
+            lay(&old, &new)?;
+            let folder_to = File::open(&new)?;
+            let mut tag = [0_u8; 16];
+            if fgetxattr(&folder, TAG, &mut tag[..]) == Ok(16) {
+                fsetxattr(&folder_to, TAG, &tag, XattrFlags::empty())?;
+            }
+            fs::set_permissions(&new, found.permissions())?;
+            folder_to.set_modified(found.modified()?)?;
+            continue;
+        }
+        clear(&new)?;
+        if found.is_symlink() {
+            let target = fs::read_link(&old)?;
+            if target.as_os_str() != GONE {
+                symlink(target, &new)?;
+            }
+        } else if found.is_file() && fs::hard_link(&old, &new).is_err() {
+            fs::copy(&old, &new)?;
+            let (file, copy) = (File::open(&old)?, File::open(&new)?);
+            let mut tag = [0_u8; 16];
+            if fgetxattr(&file, TAG, &mut tag[..]) == Ok(16) {
+                fsetxattr(&copy, TAG, &tag, XattrFlags::empty())?;
+            }
+            copy.set_modified(found.modified()?)?;
+        } else if !found.is_file() && !is_device {
+            // A queue: nothing else can be in a layer.
+            mknodat(CWD, &new, FileType::Fifo, Mode::from_raw_mode(0o600), 0)?;
+        }
+    }
+    Ok(())
 }
 
 fn times(at: &OwnedFd, name: &Path, item: &Item) -> io::Result<()> {
