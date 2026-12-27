@@ -22,6 +22,7 @@ use crate::data::{Data, Pages, SMALL};
 use crate::disk::{self, Changes, Entry, Owner, SEPARATOR, SEPARATOR_TEXT, What};
 use crate::errno::Errno;
 use crate::kernel::Kernel;
+use crate::lent;
 use crate::notify;
 use crate::processes::{self, me};
 use crate::shared::{self, kernel};
@@ -160,6 +161,13 @@ pub enum Ask {
     Map(Id, String, u64),
     /// To have in the process that asks the file that is in this place.
     Give(u64),
+    /// To keep a handle that the process that asks has for something of the cards. Answers with
+    /// its number.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    Keep(u64),
+    /// To have in the process that asks what has that number.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    Lend(u64),
     Make(String, What, Owner),
     /// `true` for a directory.
     Remove(String, bool),
@@ -331,7 +339,7 @@ fn owner(node: &Node) -> Owner {
 
 impl Tree {
     /// Asks the disk something, or says what it has answered.
-    fn ask(&self, ask: Ask) -> Result<u64, Errno> {
+    pub fn ask(&self, ask: Ask) -> Result<u64, Errno> {
         let number = number_of(&ask);
         let known = self.answers.0.iter().flatten().find(|a| a.0 == number);
         if let Some((_, answer)) = known
@@ -1144,6 +1152,8 @@ fn look(ask: Ask, process: Option<u32>) -> Result<u64, Errno> {
         }
         Ask::Map(id, _, size) => with_path(id, |path| put_there(id, path, size)),
         Ask::Give(place) => give(place, process),
+        Ask::Keep(handle) => lent::keep(handle, process),
+        Ask::Lend(number) => lent::lend(number, process),
         Ask::Load(id, _, (mut start, end), size) => {
             // With the pages in the hand, for them not to go away.
             let there = kernel(|k| k.tree.there_now(id).cloned());
@@ -1609,6 +1619,7 @@ fn send_to_write() {
             open_files(|all| all.retain(|_, f| f.1.elapsed() < Duration::from_secs(5)));
             turns += 1;
             let_files_go(turns.is_multiple_of(5));
+            lent::let_go();
         }
         kernel(|k| {
             for (id, number) in std::mem::take(&mut k.tree.folders.dirty) {

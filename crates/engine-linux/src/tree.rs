@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::data::Data;
@@ -153,6 +154,9 @@ pub struct Tree {
     pub fresh: Vec<Id>,
     /// The folders of Windows.
     pub folders: Folders,
+    /// What programs share of the cards.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    pub lent: Vec<Rc<u64>>,
     /// What has to be asked before trying again, after `HOST`.
     pub asked: RefCell<Option<Ask>>,
     /// What has been answered to the current call.
@@ -184,6 +188,7 @@ impl Default for Tree {
             wanted: Cell::new(None),
             fresh: Vec::new(),
             folders: Folders::default(),
+            lent: Vec::new(),
             asked: RefCell::new(None),
             answers: Answers::default(),
             watches: Watches::default(),

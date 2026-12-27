@@ -117,6 +117,9 @@ pub enum What {
     Queue(Common<Queue>),
     /// A process: `pidfd_open`.
     Process(Common<Handle>),
+    /// Something of the cards that processes share, by its number.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    Lent(Rc<u64>),
 }
 
 /// An open file. Copies of a descriptor share it, and with it the position.

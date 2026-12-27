@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -14,7 +15,7 @@ use crate::calls::TRACE;
 use crate::errno::Errno;
 use crate::shared::kernel;
 use crate::tree::{Device, Kind, Node, ROOT, Tree};
-use crate::{Answer, elf, processes};
+use crate::{Answer, elf, lent, processes};
 use silobox_common::Folder;
 
 /// The first system call of the ones for graphics cards.
@@ -25,6 +26,8 @@ const DRIVERS: &str = "/usr/lib/wsl/drivers";
 /// `STATUS_NOT_SUPPORTED`.
 const NOT_SUPPORTED: i32 = 0xc000_00bb_u32.cast_signed();
 
+/// `STATUS_INVALID_HANDLE`.
+const BAD_HANDLE: i32 = 0xc000_0008_u32.cast_signed();
 /// `STATUS_INVALID_PARAMETER`.
 const INVALID: i32 = 0xc000_000d_u32.cast_signed();
 
@@ -74,12 +77,12 @@ const FUNCTIONS: &[(&str, &str, u8)] = &[
     ("OfferAllocations", "", 0x27),
     ("OpenAdapterFromLuid", "", 0x01),
     ("OpenKeyedMutex2", "", 0x00),
-    ("OpenResourceFromNtHandle", "", 0x00),
-    ("OpenSyncObjectFromNtHandle2", "", 0x00),
+    (OPEN, "", 0x42),
+    (OPEN_WAIT, "", 0x40),
     (QUERY, "", 0x09),
     ("QueryAllocationResidency", "", 0x2a),
     ("QueryClockCalibration", "", 0x3d),
-    ("QueryResourceInfoFromNtHandle", "", 0x00),
+    (ABOUT, "", 0x41),
     ("QueryStatistics", "", 0x00),
     ("QueryVideoMemoryInfo", "", 0x0a),
     ("ReclaimAllocations2", "", 0x2c),
@@ -89,7 +92,7 @@ const FUNCTIONS: &[(&str, &str, u8)] = &[
     ("SetContextInProcessSchedulingPriority", "", 0x2f),
     ("SetContextSchedulingPriority", "", 0x30),
     ("SetQueuedLimit", "", 0x00),
-    ("ShareObjects", "", 0x00),
+    (SHARE, "", 0x3f),
     (
         "SignalSynchronizationObject2",
         "SignalSynchronizationObject",
@@ -122,6 +125,11 @@ const ENUM_BY_KIND: &str = "EnumAdapters3";
 const TELL: &str = "Escape";
 const QUERY: &str = "QueryAdapterInfo";
 const WAIT: &str = "WaitForSynchronizationObjectFromCpu";
+/// The ones for what several processes share, which Linux has as descriptors.
+const SHARE: &str = "ShareObjects";
+const OPEN: &str = "OpenResourceFromNtHandle";
+const OPEN_WAIT: &str = "OpenSyncObjectFromNtHandle2";
+const ABOUT: &str = "QueryResourceInfoFromNtHandle";
 
 type Function = unsafe extern "system" fn(u64) -> i32;
 
@@ -433,6 +441,55 @@ unsafe fn make_old(function: Function, structure: u64) -> i32 {
     status
 }
 
+/// Makes a descriptor for things of a card. The structure is the one of `ioctl`, which has the
+/// same as the arguments of the function.
+unsafe fn share(function: Function, structure: u64) -> i32 {
+    /// `D3DKMTShareObjects`.
+    type Share =
+        unsafe extern "system" fn(u32, u64, *const OBJECT_ATTRIBUTES, u32, *mut u64) -> i32;
+    // SAFETY: the caller says that it is there, and all of it are numbers.
+    let [count, objects, _, access, to] =
+        unsafe { (structure as *const [u64; 5]).read_unaligned() };
+    let nothing = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        ..Default::default()
+    };
+    let mut handle = 0;
+    // SAFETY: this is the function of that name. What is not of the program is ours.
+    let status = unsafe {
+        let function: Share = std::mem::transmute::<Function, Share>(function);
+        function(count as u32, objects, &nothing, access as u32, &mut handle)
+    };
+    if status < 0 {
+        return status;
+    }
+    match lent::descriptor(handle) {
+        Ok(number) => {
+            // SAFETY: as above.
+            unsafe { (to as *mut u64).write_unaligned(number) };
+            status
+        }
+        Err(_) => INVALID,
+    }
+}
+
+/// Calls a function whose structure has a descriptor of those in that place, with the handle.
+unsafe fn with_shared(function: Function, structure: u64, at: u64) -> i32 {
+    let place = (structure + at) as *mut u64;
+    // SAFETY: the caller says that the structure is in the memory of the program.
+    let descriptor = unsafe { place.read_unaligned() };
+    let status = lent::with_handle(descriptor, |handle| {
+        // SAFETY: as above.
+        unsafe {
+            place.write_unaligned(handle);
+            let status = function(structure);
+            place.write_unaligned(descriptor);
+            status
+        }
+    });
+    status.unwrap_or(BAD_HANDLE)
+}
+
 /// Asks something about a card.
 fn ask<const N: usize>(query: Function, adapter: u32, kind: u32) -> [u32; N] {
     let mut out = [0; N];
@@ -544,9 +601,13 @@ unsafe fn list(list: Function, structure: u64) -> i32 {
 }
 
 /// Serves a system call, if it is one of these.
-pub fn serve(number: u64, structure: u64) -> Option<u64> {
+pub fn serve(number: u64, a: &[u64; 6]) -> Option<u64> {
     let i = number.checked_sub(FIRST)? as usize;
-    let status = (i < FUNCTIONS.len()).then(|| call(i, structure))?;
+    let status = match FUNCTIONS.get(i)?.0 {
+        // The only one without a structure.
+        SHARE => call(i, a.as_ptr() as u64),
+        _ => call(i, a[0]),
+    };
     Some(u64::from(status.cast_unsigned()))
 }
 
@@ -586,6 +647,9 @@ fn call(i: usize, structure: u64) -> i32 {
             ENUM | ENUM_BY_KIND => list(f, at),
             TELL => tell(f, at),
             MAKE_OLD => make_old(f, at),
+            SHARE => share(f, at),
+            OPEN | ABOUT => with_shared(f, at, 8),
+            OPEN_WAIT => with_shared(f, at, 0),
             _ => f(at),
         }
     });
@@ -679,7 +743,12 @@ fn library() -> Vec<u8> {
         .zip(FUNCTIONS)
         .map(|(number, (name, ..))| {
             // mov eax, NUMBER; syscall; ret; and room for what is put in the place of the call.
-            let mut code = vec![0xb8];
+            let mut code = Vec::new();
+            if *name == SHARE {
+                // mov r10, rcx: calls lose the fourth argument there.
+                code.extend([0x49, 0x89, 0xca]);
+            }
+            code.push(0xb8);
             code.extend((number as u32).to_le_bytes());
             code.extend([0x0f, 0x05, 0xc3]);
             code.resize(32, 0xcc);

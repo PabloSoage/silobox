@@ -78,7 +78,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             }
             return;
         }
-        if !is_narrow && let Some(status) = gpu::serve(number, a[0]) {
+        if !is_narrow && let Some(status) = gpu::serve(number, &a) {
             block.registers.set_answer(status);
             return;
         }

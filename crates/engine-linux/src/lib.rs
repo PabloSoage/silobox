@@ -50,6 +50,9 @@ mod ipc;
 #[cfg_attr(target_os = "macos", path = "mac/jail.rs")]
 mod jail;
 mod kernel;
+#[cfg_attr(windows, path = "windows/lent.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/lent.rs")]
+mod lent;
 #[cfg_attr(windows, path = "windows/limits.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/limits.rs")]
 mod limits;

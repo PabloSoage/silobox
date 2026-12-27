@@ -5,7 +5,7 @@ use crate::tree::Tree;
 use crate::{Answer, Folder};
 
 /// The calls that libraries for graphics make.
-pub fn serve(_number: u64, _structure: u64) -> Option<u64> {
+pub fn serve(_number: u64, _arguments: &[u64; 6]) -> Option<u64> {
     None
 }
 

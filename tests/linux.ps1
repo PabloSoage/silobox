@@ -86,6 +86,8 @@ try {
         $cards = @(nvidia-smi -L).Count
         Test 'graphics cards' "^$cards$" (sb run --rm --gpus all debian sh -c 'nvidia-smi -L | grep -c UUID')
         Test 'one graphics card' '^1$' (sb run --rm --gpus device=0 debian sh -c 'nvidia-smi -L | grep -c UUID')
+        Test 'shared memory of a card' '^shared: 0 wrong$' `
+            (sb run --rm --gpus all -v "${PSScriptRoot}:/tests:ro" python:3.12-slim python /tests/cards.py)
     }
 
     sb run -d --name test-web -p 127.0.0.1:18080:80 nginx:alpine | Out-Null

@@ -56,7 +56,7 @@ them, nor images for x86-64.
   changes in them, also from Windows (`inotify`), so servers that reload on save do it.
 - **Graphics cards**: `--gpus all`, with the driver of the computer; the image needs none. CUDA has been tried
   with two NVIDIA cards. Linux images need glibc for it, such as `debian` or `python:slim`: `nvidia-smi` and PyTorch,
-  with `DataLoader` and several processes, `llama.cpp`, and `ffmpeg` with NVENC and NVDEC, work in them, and
+  with `DataLoader`, several processes and NCCL between two cards, `llama.cpp`, and `ffmpeg` with NVENC and NVDEC, work in them, and
   `--gpus device=1` chooses the card. In Windows images, which have to be Server Core and not Nano Server, CUDA,
   `llama.cpp`, Vulkan, Direct3D 11, NVENC and the encoder of a Radeon have been tried. There `--gpus device=1` hides the
   other cards from the programs, but is not a barrier against one that wants to find them.
@@ -71,7 +71,7 @@ them, nor images for x86-64.
 - **`app`**: a program of another system, by itself: `silobox app setup.exe` on Linux and Android, with Wine, or
   `silobox app ./tool` for one of Linux on Windows. It sees its folder, the current one and those of the files that it is given, and keeps
   its settings in a volume. It has to be for the processor of the computer. Applications of
-  Android (`.apk`) are run on Linux and Windows by [Android Translation Layer](https://gitlab.com/android_translation_layer/android_translation_layer), which
+  Android (`.apk`) are run on Linux, Windows and Android by [Android Translation Layer](https://gitlab.com/android_translation_layer/android_translation_layer), which
   is young: simple ones work, and most of those of the shops ask for something that it does not have yet. Windows are shown
   in the screen of the computer on Linux, and in one of silobox where programs of Linux do not know the screen, or with `--screen`:
   then the program does not see the other windows, nor what is written in them. There is no sound there yet. Programs
@@ -125,7 +125,8 @@ For images of 32 bits on ARM, put `silobox-arm` there too: `cargo build --releas
 You need Android 12 or later, for arm64 or x86-64. [`crates/android/build.sh`](crates/android/build.sh) makes the application, which has
 the same window as `silobox-gui` and a terminal. It needs no root, no virtual machine and no other application. Tried only in
 emulators of x86-64 with Android 12, 15 and 17, with Alpine, Debian with `apt`, gcc, Python, Go, nginx and Wine ([test](tests/android/containers.sh)); the programs of arm64 have been
-tried on Linux. Containers go on with the application out of sight. In them:
+tried on Linux. Containers go on with the application out of sight. `Open`, or opening or sharing an `.apk` or a program of
+Windows with it from another application, runs it with `silobox app`, after asking. In containers:
 
 - Programs are not closed: they can do what the application can. Do not run what you would not install.
 - There are no limits of memory or CPU, no networks of their own (each container has another address of the telephone itself), and
