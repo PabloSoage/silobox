@@ -82,7 +82,7 @@ if [ -n "$platform" ]; then
         mkdir -p lib/armeabi-v7a
         echo 'int Java_dev_silobox_hello_Main_bits(void) { return 8 * sizeof(void *); }' > hello.c
         arm-linux-gnueabihf-gcc -march=armv7-a -mfloat-abi=softfp -shared -fPIC -nostdlib hello.c -o lib/armeabi-v7a/libhello.so
-        cp hello.apk narrow.apk; jar uf narrow.apk lib
+        cp hello.apk narrow.apk; jar uf narrow.apk lib/armeabi-v7a/libhello.so
         application narrow.apk "its library says 32"
     fi
 else
