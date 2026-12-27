@@ -5,6 +5,8 @@
 //! and to ask for the ones of others.
 
 use std::collections::HashMap;
+use std::mem::MaybeUninit;
+use std::ptr::NonNull;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::shared::SLOTS;
@@ -238,13 +240,13 @@ pub fn be_filled() -> bool {
 fn top() -> Option<Right> {
     static TOP: OnceLock<Option<Right>> = OnceLock::new();
     *TOP.get_or_init(|| {
-        let (mut ports, mut count) = (std::ptr::null_mut(), 0);
-        // SAFETY: there is room for both, and the list has as many as it says.
+        let (mut ports, mut count) = (MaybeUninit::<*mut Right>::uninit(), 0);
+        // SAFETY: there is room for both. If it goes well there is a list, with as many as it says.
         unsafe {
-            let result = mach_ports_lookup(own(), &mut ports, &mut count);
-            if result != 0 || count == 0 || ports.is_null() {
+            if mach_ports_lookup(own(), ports.as_mut_ptr(), &mut count) != 0 || count == 0 {
                 return None;
             }
+            let ports = NonNull::new(ports.assume_init())?;
             Some(ports.read()).filter(|&p| p != 0 && p != u32::MAX)
         }
     })
