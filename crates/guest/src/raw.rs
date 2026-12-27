@@ -189,6 +189,14 @@ mod needed {
         to
     }
 
+    /// What rust brings for atomics asks with this if the processor has the newer ones. The older
+    /// ones are in all.
+    #[cfg(target_arch = "aarch64")]
+    #[unsafe(no_mangle)]
+    extern "C" fn getauxval(_: u64) -> u64 {
+        0
+    }
+
     #[unsafe(no_mangle)]
     unsafe extern "C" fn memmove(to: *mut u8, from: *const u8, size: usize) -> *mut u8 {
         // SAFETY: who calls this says so. Backwards, if what is left to read would be written.

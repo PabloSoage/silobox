@@ -186,14 +186,21 @@ struct Frame<'a> {
     held: &'a mut u64,
     /// How far its stack is used, or the one for signals if it has one.
     stack: u64,
+    /// Its registers.
+    #[cfg(target_arch = "aarch64")]
+    registers: *const u64,
 }
 
 /// Something that may take long.
+#[repr(C)]
 struct Order {
-    number: u32,
+    number: u64,
     a: [u64; 6],
     held: u64,
     answer: i64,
+    /// All the signals, and the mark of the calls of this code.
+    #[cfg(target_arch = "aarch64")]
+    ends: [u64; 2],
 }
 
 impl Frame<'_> {
@@ -201,20 +208,31 @@ impl Frame<'_> {
     /// can be interrupted. It is done from its stack, for the kernel to know which part is free.
     fn wait(&self, number: u32, a: [u64; 6], held: Option<u64>) -> Result {
         let mut order = Order {
-            number,
+            number: number.into(),
             a,
             held: held.unwrap_or(*self.held) & !OURS,
             answer: 0,
+            #[cfg(target_arch = "aarch64")]
+            ends: [ALL, crate::raw::MARK],
         };
         // The compilers use up to 128 bytes further without saying so.
         let top = (self.stack - 128) & !15;
-        let null = core::ptr::null_mut();
         // SAFETY: nothing of what is under there is of anybody, and the order lives until the end.
-        unsafe { crate::raw::over(top, obey, (&raw mut order).cast(), null) };
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let null = core::ptr::null_mut();
+            crate::raw::over(top, obey, (&raw mut order).cast(), null);
+        }
+        // SAFETY: the same, and the registers are all there.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            obey(&raw mut order, self.registers, top);
+        }
         crate::raw::result(order.answer)
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 extern "C" fn obey(order: *mut u8, _: *mut u8, _: u64) {
     // SAFETY: `wait` gives a right one.
     let order = unsafe { &mut *order.cast::<Order>() };
@@ -225,9 +243,75 @@ extern "C" fn obey(order: *mut u8, _: *mut u8, _: u64) {
     };
     hold(&order.held);
     // SAFETY: as who asks says.
-    order.answer = unsafe { crate::raw::ask(order.number, order.a) };
+    order.answer = unsafe { crate::raw::ask(order.number as u32, order.a) };
     hold(&ALL);
 }
+
+/// The same. The code for signals of Go takes from x28 what it is doing, and so those that a function
+/// has to leave as they were are the ones of the program for as long as signals can come.
+///
+/// # Safety
+///
+/// The order and the registers have to be there, and what is under `top` has to be of nobody.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn obey(order: *mut Order, registers: *const u64, top: u64) {
+    core::arch::naked_asm!(
+        "stp x29, x30, [sp, #-96]!",
+        "stp x19, x20, [sp, #16]",
+        "stp x21, x22, [sp, #32]",
+        "stp x23, x24, [sp, #48]",
+        "stp x25, x26, [sp, #64]",
+        "stp x27, x28, [sp, #80]",
+        // The kernel changes none but x0. Before that of x0 there is the address of a mistake.
+        "mov x9, x0",
+        "mov x10, sp",
+        "ldp x19, x20, [x1, #160]",
+        "ldp x21, x22, [x1, #176]",
+        "ldp x23, x24, [x1, #192]",
+        "ldp x25, x26, [x1, #208]",
+        "ldp x27, x28, [x1, #224]",
+        "ldr x29, [x1, #240]",
+        "mov sp, x2",
+        "add x1, x9, #56",
+        "bl 2f",
+        "ldp x0, x1, [x9, #8]",
+        "ldp x2, x3, [x9, #24]",
+        "ldp x4, x5, [x9, #40]",
+        "ldr x8, [x9]",
+        "svc #0",
+        "str x0, [x9, #64]",
+        "add x1, x9, #72",
+        "bl 2f",
+        "mov sp, x10",
+        "ldp x19, x20, [sp, #16]",
+        "ldp x21, x22, [sp, #32]",
+        "ldp x23, x24, [sp, #48]",
+        "ldp x25, x26, [sp, #64]",
+        "ldp x27, x28, [sp, #80]",
+        "ldp x29, x30, [sp], #96",
+        "ret",
+        // Holds the signals of x1.
+        "2:",
+        "mov x0, #{set}",
+        "mov x2, xzr",
+        "mov x3, #8",
+        "mov x4, xzr",
+        "ldr x5, [x9, #80]",
+        "mov x8, #{mask}",
+        "svc #0",
+        "ret",
+        set = const SIG_SETMASK,
+        mask = const __NR_rt_sigprocmask,
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(offset_of!(Order, a) == 8 && offset_of!(Order, held) == 56);
+    assert!(offset_of!(Order, answer) == 64 && offset_of!(Order, ends) == 72);
+};
 
 extern "C" fn answer(info: *mut u8, context: *mut u8, stack: u64) {
     /// `SYS_SECCOMP`
@@ -252,6 +336,8 @@ extern "C" fn answer(info: *mut u8, context: *mut u8, stack: u64) {
         &mut Frame {
             held: &mut context.held,
             stack,
+            #[cfg(target_arch = "aarch64")]
+            registers: context.registers.as_ptr(),
         },
     );
     context.registers[PLACES[7]] = match done {

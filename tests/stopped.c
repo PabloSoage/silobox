@@ -14,7 +14,13 @@ static atomic_int done, seen;
 static void handler(int signal) { (void)signal; atomic_fetch_add(&seen, 1); }
 
 static void *bother(void *number) {
-    while (!atomic_load(&done)) syscall(SYS_tgkill, getpid(), *(int *)number, SIGURG);
+    unsigned pause = 1;
+    while (!atomic_load(&done)) {
+        syscall(SYS_tgkill, getpid(), *(int *)number, SIGURG);
+        // Without a rest, slower processors never get to finish what a page needs.
+        pause = pause * 1103515245 + 12345;
+        for (volatile unsigned i = pause >> 16 & 0x7fff; i > 0; i--) {}
+    }
     return NULL;
 }
 
