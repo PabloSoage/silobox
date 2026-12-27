@@ -346,6 +346,13 @@ struct Desk<'a> {
 
 /// Serves the call in the registers of `block`.
 pub fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
+    const EXIT: u64 = 1;
+    if number == EXIT {
+        let desk = std::mem::take(&mut block.registers.desk);
+        if desk != 0 {
+            let _ = kernel(|k| me(k, |p| p.memory.unmap(desk..desk + DESK)));
+        }
+    }
     let mut desk = Desk {
         block,
         used: 0,

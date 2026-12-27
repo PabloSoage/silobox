@@ -258,6 +258,8 @@ pub struct Memory {
     libraries: bool,
     /// Whether there is, or was, memory left for [later](Contents::Later).
     later: bool,
+    /// Exceptions of this program do not fit in its stacks, though Windows could write them there.
+    has_short_stacks: bool,
     /// The last piece of it that was given, as asking Windows again is slower than most calls.
     now: Cell<(u64, u64)>,
 }
@@ -895,6 +897,7 @@ impl Memory {
             more: Vec::new(),
             libraries: false,
             later: false,
+            has_short_stacks: false,
             now: Cell::default(),
         }
     }
@@ -1749,7 +1752,7 @@ impl Memory {
 
     /// Whether the process has to be [watched](crate::deep).
     pub fn is_deep(&self) -> bool {
-        self.later || self.libraries
+        self.later || self.libraries || self.has_short_stacks
     }
 
     /// Makes sure that there is memory in `range`, if it was left for later.
@@ -1797,11 +1800,12 @@ impl Memory {
     }
 
     /// To be told, before anything else, that the program is of 32 bits. Returns where it can call.
-    pub fn be_narrow(&mut self) -> Result<u64, Errno> {
+    pub fn be_narrow(&mut self, has_short_stacks: bool) -> Result<u64, Errno> {
         if !self.low {
             return Err(Errno::NOEXEC);
         }
         self.narrow = true;
+        self.has_short_stacks = has_short_stacks;
         self.put_detours(DOOR, PAGE, &crate::thread::door())?;
         Ok(DOOR)
     }
@@ -2538,6 +2542,30 @@ fn commit(range: &Range<u64>, rights: Rights) -> Result<(), Errno> {
 
 fn set_rights(range: &Range<u64>, rights: Rights, own: bool) -> Result<(), Errno> {
     set_rights_in(own_process(), range, rights, own)
+}
+
+/// Changes a byte of the code that this thread was running, which goes on being so meanwhile for
+/// others. No other process sees it. Returns whether it could.
+pub fn change_code(at: u64, value: u8) -> bool {
+    // First as for files, which have to stay as they are.
+    [PAGE_EXECUTE_WRITECOPY, PAGE_EXECUTE_READWRITE]
+        .into_iter()
+        .any(|rights| {
+            let mut old = 0;
+            let place = at as *const c_void;
+            // SAFETY: the page is there, as its code was running, and it can still be run. A byte
+            // is written at once.
+            unsafe {
+                if VirtualProtectEx(own_process(), place, 1, rights, &mut old) == 0 {
+                    return false;
+                }
+                (*(at as *const std::sync::atomic::AtomicU8))
+                    .store(value, std::sync::atomic::Ordering::SeqCst);
+                VirtualProtectEx(own_process(), place, 1, old, &mut old);
+                FlushInstructionCache(GetCurrentProcess(), place, 1);
+            }
+            true
+        })
 }
 
 fn set_rights_in(

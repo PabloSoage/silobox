@@ -25,7 +25,7 @@ const AROUND: usize = 4;
 /// How many to look at before a call that is in no function that is known.
 const LOOK: usize = 12;
 /// To be changed each time that this file makes code in another way.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 22;
 /// The most a detour can take: a few instructions, larger when they move, and the way out.
 const DETOUR: usize = 160;
 
@@ -123,6 +123,12 @@ pub fn plan(
             .map(|_| AtomicU64::new(0))
             .collect(),
     };
+    // Others may get to where a function starts.
+    for start in reader.functions.iter().map(|f| f.start) {
+        if let Some(bits) = reader.targets.get(start / 64) {
+            bits.fetch_or(1 << (start % 64), Ordering::Relaxed);
+        }
+    }
     let Found {
         calls,
         pointers,
@@ -548,6 +554,19 @@ pub unsafe fn is_narrow_call_at(at: u64) -> bool {
     is_narrow_call(&unsafe { instruction_at(at, true) })
 }
 
+/// Where to write what in the instruction at an address, of 32 bits, for it to use `fs` and not
+/// `gs`. `None` if it does not use it.
+///
+/// # Safety
+/// There has to be an instruction.
+pub unsafe fn segment_at(at: u64) -> Option<(u64, u8)> {
+    // SAFETY: as here.
+    let instruction = unsafe { instruction_at(at, true) };
+    // SAFETY: it was just read.
+    let code = unsafe { std::slice::from_raw_parts(at as *const u8, instruction.len()) };
+    segment(&instruction, code)
+}
+
 /// Where the byte that tells `gs` is in an instruction of 32 bits, `code` from its start on, and
 /// what it has to be for `fs`.
 fn segment(i: &Instruction, code: &[u8]) -> Option<(u64, u8)> {
@@ -604,8 +623,6 @@ fn may_be_narrow(i: &Instruction) -> bool {
             | Mnemonic::Les
             | Mnemonic::Lds
             | Mnemonic::Salc
-            | Mnemonic::Popa
-            | Mnemonic::Popad
             | Mnemonic::Enter
     );
     let is_far = matches!(
@@ -900,7 +917,9 @@ fn surround(
     // Before it there is usually the number of the call: five bytes, and enough.
     while size(first, last) < JUMP && first > 0 && !is_target(&list[first]) {
         let previous = &list[first - 1];
-        if !can_move(previous) || previous.ip() < taken {
+        // What fills the room before a function that is not known does nothing.
+        let is_room = previous.mnemonic() == Mnemonic::Nop;
+        if is_room || !can_move(previous) || previous.ip() < taken {
             break;
         }
         first -= 1;

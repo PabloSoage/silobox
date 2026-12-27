@@ -46,6 +46,8 @@ struct Elf {
     headers: (u64, u64),
     /// Path of the program that loads this one.
     interpreter: Option<String>,
+    /// Made by the compiler of Go, whose threads have stacks of a few kilobytes.
+    is_go: bool,
 }
 
 fn number(bytes: &[u8], at: usize, size: usize) -> Result<u64, Errno> {
@@ -131,6 +133,7 @@ fn read(file: &[u8]) -> Result<Elf, Errno> {
         parts: Vec::new(),
         headers: (0, count),
         interpreter: None,
+        is_go: false,
     };
     for i in 0..count as usize {
         let at = table + i * layout.part;
@@ -167,6 +170,8 @@ fn read(file: &[u8]) -> Result<Elf, Errno> {
                 let path = file[contents].split(|&b| b == 0).next();
                 elf.interpreter = path.map(|p| String::from_utf8_lossy(p).into_owned());
             }
+            // A note: sizes of its author and of the rest, its kind, and its author.
+            4 => elf.is_go |= file[contents].get(12..16) == Some(b"Go\0\0"),
             _ => {}
         }
     }
@@ -510,7 +515,7 @@ pub fn load(
     let file = contents(tree, path)?;
     let elf = read(file.0)?;
     let door = match elf.is_narrow {
-        true => Some(memory.be_narrow()?),
+        true => Some(memory.be_narrow(elf.is_go)?),
         false => None,
     };
     let base = place(memory, codes, file, &elf, true)?;

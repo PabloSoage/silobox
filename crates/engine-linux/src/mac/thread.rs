@@ -193,6 +193,18 @@ impl Block {
         self.way = BACK;
     }
 
+    /// To see the signals when all the vector registers can be kept, which here is always.
+    #[expect(clippy::unused_self, reason = "as in Windows")]
+    pub fn look_later(&self, _call: Option<u64>) -> bool {
+        false
+    }
+
+    /// Nor does a call that is made again after a handler need anything else.
+    #[expect(clippy::unused_self, reason = "as in Windows")]
+    pub fn make_again(&self) -> bool {
+        false
+    }
+
     /// Everything as it is at a system call.
     pub fn state(&self) -> State {
         let r = &self.registers;

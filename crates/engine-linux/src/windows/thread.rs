@@ -66,6 +66,8 @@ pub struct Block {
     wrong: [u64; 4],
     /// What an exception found, for [`after_exception`].
     found: Option<(State, Option<Info>)>,
+    /// For [`see_signals`], the number of the call that a signal interrupted.
+    interrupted: Option<u64>,
 }
 
 /// The places of the table of the processor that Linux has for the segments of each thread.
@@ -84,6 +86,10 @@ const EXACT: u64 = 2;
 const EXACT_WITH_VECTORS: u64 = 3;
 /// Go back, as after any system call, to a program of 32 bits.
 const BACK_NARROW: u64 = 4;
+/// See the signals, now that all the vector registers are as the program left them.
+const SIGNALS: u64 = 5;
+/// Make the call in the registers, with the vector registers as told.
+const AGAIN: u64 = 6;
 
 /// The registers of the program.
 #[repr(C)]
@@ -177,6 +183,8 @@ impl Registers {
         Self {
             rax: 0,
             rsp: if stack == 0 { self.rsp } else { stack },
+            // Each thread has its own.
+            desk: 0,
             ..self.clone()
         }
     }
@@ -185,7 +193,11 @@ impl Registers {
 impl Block {
     /// The registers of a child, with this stack if it is not 0.
     pub fn for_child(&self, stack: u64) -> Registers {
-        self.registers.of_child(stack)
+        // It has a copy of everything, also of that.
+        Registers {
+            desk: self.registers.desk,
+            ..self.registers.of_child(stack)
+        }
     }
 
     /// Ends the program when the current system call is over.
@@ -249,6 +261,25 @@ impl Block {
             true => BACK_NARROW,
             false => BACK,
         };
+    }
+
+    /// To see the signals that there are when nothing of this language runs. Until then the handler
+    /// would not have where to keep the vector registers of the program, as only some of them were
+    /// saved. `call` is the number of the call that they interrupted. Returns whether it will be so.
+    pub fn look_later(&mut self, call: Option<u64>) -> bool {
+        self.interrupted = call;
+        self.way = SIGNALS;
+        true
+    }
+
+    /// To make a call again after a handler, that found other vector registers. Returns whether it
+    /// will be so.
+    pub fn make_again(&mut self) -> bool {
+        let is_known = self.way == EXACT_WITH_VECTORS;
+        if is_known {
+            self.way = AGAIN;
+        }
+        is_known
     }
 
     /// Everything as it is at a system call.
@@ -611,9 +642,25 @@ unsafe extern "C" fn enter_narrow_here() {
 }
 
 /// The opposite of [`enter_narrow_here`].
+///
+/// The segment that Windows gives to `fs` ends after some kilobytes, and these programs have things
+/// before where it starts, which is the other end of 4 GB. So they have the one of the rest of the
+/// memory, with its start changed. Windows puts back its own now and then.
 #[unsafe(naked)]
 unsafe extern "C" fn back_narrow() {
     naked_asm!(
+        "mov eax, fs",
+        "cmp eax, {data}",
+        "je 2f",
+        "mov eax, {data}",
+        "mov fs, eax",
+        "mov rax, [r11 + {pointer}]",
+        "wrfsbase rax",
+        "2:",
+        // After a system call of Windows, processors of AMD may have a stack that is only good for
+        // code of 64 bits, though its number is right.
+        "mov eax, {data}",
+        "mov ss, eax",
         "mov eax, [r11 + {r8}]",
         "mov [r11 + {far}], eax",
         "mov eax, [r11 + {rax}]",
@@ -627,6 +674,8 @@ unsafe extern "C" fn back_narrow() {
         // jmp far [r11 + FAR]
         ".byte 0x41, 0xff, 0xab",
         ".long {far}",
+        data = const DATA,
+        pointer = const offset_of!(Block, pointer),
         far = const offset_of!(Block, far),
         rax = const REGISTERS + offset_of!(Registers, rax),
         rbx = const REGISTERS + offset_of!(Registers, rbx),
@@ -950,6 +999,19 @@ unsafe extern "C" fn other_way() {
         "je {back_narrow}",
         "cmp qword ptr [r11 + {way}], {end}",
         "je {leave}",
+        "cmp qword ptr [r11 + {way}], {signals}",
+        "je {before_signals}",
+        "cmp qword ptr [r11 + {way}], {again}",
+        "jne 4f",
+        "mov eax, 0xe7",
+        "xor edx, edx",
+        "xrstor64 [r11 + {vectors}]",
+        "movzx eax, byte ptr [r11 + {is_narrow}]",
+        "shl eax, 2",
+        "mov [r11 + {way}], rax",
+        "mov eax, [r11 + {rax}]",
+        "jmp {common}",
+        "4:",
         "cmp qword ptr [r11 + {way}], {vectors_too}",
         "jne 2f",
         "mov eax, 0xe7",
@@ -960,6 +1022,12 @@ unsafe extern "C" fn other_way() {
         "movzx eax, byte ptr [r11 + {is_narrow}]",
         "shl eax, 2",
         "mov [r11 + {way}], rax",
+        "jz 3f",
+        "mov eax, {data}",
+        "mov fs, eax",
+        "mov rax, [r11 + {pointer}]",
+        "wrfsbase rax",
+        "3:",
         "mov rax, [r11 + {rax}]",
         "mov rbx, [r11 + {rbx}]",
         "mov rcx, [r11 + {rcx}]",
@@ -980,6 +1048,12 @@ unsafe extern "C" fn other_way() {
         "iretq",
         way = const offset_of!(Block, way),
         end = const LEAVE,
+        signals = const SIGNALS,
+        before_signals = sym before_signals,
+        again = const AGAIN,
+        common = sym enter_common,
+        data = const DATA,
+        pointer = const offset_of!(Block, pointer),
         narrow = const BACK_NARROW,
         back_narrow = sym back_narrow,
         is_narrow = const REGISTERS + offset_of!(Registers, is_narrow),
@@ -1003,6 +1077,50 @@ unsafe extern "C" fn other_way() {
         r14 = const REGISTERS + offset_of!(Registers, r14),
         r15 = const REGISTERS + offset_of!(Registers, r15),
     )
+}
+
+/// Keeps all the vector registers, sees the signals, and goes on as that says. `r11` is the block.
+#[unsafe(naked)]
+unsafe extern "C" fn before_signals() {
+    naked_asm!(
+        "mov rbx, r11",
+        // What tells which ones there are.
+        "xor eax, eax",
+        "mov [rbx + {vectors} + 512], rax",
+        "mov [rbx + {vectors} + 520], rax",
+        "mov [rbx + {vectors} + 528], rax",
+        "mov [rbx + {vectors} + 536], rax",
+        "mov [rbx + {vectors} + 544], rax",
+        "mov [rbx + {vectors} + 552], rax",
+        "mov [rbx + {vectors} + 560], rax",
+        "mov [rbx + {vectors} + 568], rax",
+        "mov eax, 0xe7",
+        "xor edx, edx",
+        "xsave64 [rbx + {vectors}]",
+        "mov rcx, rbx",
+        "call {see}",
+        "mov r11, rbx",
+        "jmp {other}",
+        vectors = const offset_of!(Block, vectors),
+        see = sym see_signals,
+        other = sym other_way,
+    )
+}
+
+/// Sees the signals at the end of a call, for [`before_signals`].
+unsafe extern "C" fn see_signals(block: *mut Block) {
+    // SAFETY: the block of this thread, that nobody else uses now.
+    let block = unsafe { &mut *block };
+    let mut state = block.state();
+    let there = u64::from_le_bytes(std::array::from_fn(|i| block.vectors[512 + i])) | 3;
+    let used = parts().filter(|&(i, ..)| there & 1 << i != 0);
+    let size = used.fold(576, |all, (_, place, size)| all.max(place + size));
+    state.vectors = block.vectors[..size].to_vec();
+    mark(&mut state.vectors, there);
+    let call = block.interrupted.take();
+    if processes::deal_with_signals(block, state, call) {
+        block.way = AGAIN;
+    }
 }
 
 /// Where the supervisor sends a thread that was calculating, for it to see its signals.
@@ -1098,6 +1216,7 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
         stopped: [0; 2],
         wrong: [0; 4],
         found: None,
+        interrupted: None,
     });
     block.go_back();
     if block.registers.is_narrow {
@@ -1234,8 +1353,15 @@ pub unsafe fn rescue(
         if GetThreadContext(thread, &mut context.0) == 0 {
             return false;
         }
+        let stop_place = stop as *const () as u64;
+        if context.0.Rip == stop_place && record.ExceptionAddress as u64 != stop_place {
+            // The supervisor has [stopped](interrupt) it since then. When it goes on it will do the
+            // same again, and have the same exception.
+            return true;
+        }
         let stack = context.0.Rsp;
-        if memory::is_writable(process, stack.saturating_sub(NEEDED)..stack) {
+        let is_narrow = context.0.SegCs == NARROW_CODE;
+        if !is_narrow && memory::is_writable(process, stack.saturating_sub(NEEDED)..stack) {
             return false;
         }
         // As in [`exception`]: not if it is a mistake of this engine.
@@ -1250,6 +1376,10 @@ pub unsafe fn rescue(
         let Some(host) = read(block + offset_of!(Block, host_stack) as u64) else {
             return false;
         };
+        if record.ExceptionCode == EXCEPTION_BREAKPOINT {
+            // The processor leaves the one that follows.
+            context.0.Rip = record.ExceptionAddress as u64;
+        }
         let what = [
             marked(&context.0),
             stack,
@@ -1305,15 +1435,20 @@ unsafe fn vectors(context: &CONTEXT) -> Vec<u8> {
                 out[place..place + size].copy_from_slice(std::slice::from_raw_parts(from, size));
             }
         }
-        out[512..520].copy_from_slice(&there.to_le_bytes());
-        let size = out.len() as u32;
-        out[464..468].copy_from_slice(&0x4650_5853_u32.to_le_bytes());
-        out[468..472].copy_from_slice(&(size + 4).to_le_bytes());
-        out[472..480].copy_from_slice(&there.to_le_bytes());
-        out[480..484].copy_from_slice(&size.to_le_bytes());
-        out.extend(0x4650_5845_u32.to_le_bytes());
+        mark(&mut out, there);
     }
     out
+}
+
+/// Adds the marks of Linux to what `xsave` writes: which ones there are, and the size.
+fn mark(out: &mut Vec<u8>, there: u64) {
+    out[512..520].copy_from_slice(&there.to_le_bytes());
+    let size = out.len() as u32;
+    out[464..468].copy_from_slice(&0x4650_5853_u32.to_le_bytes());
+    out[468..472].copy_from_slice(&(size + 4).to_le_bytes());
+    out[472..480].copy_from_slice(&there.to_le_bytes());
+    out[480..484].copy_from_slice(&size.to_le_bytes());
+    out.extend(0x4650_5845_u32.to_le_bytes());
 }
 
 fn words(c: &CONTEXT) -> [u64; 18] {
@@ -1408,18 +1543,32 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     let Some(block) = (unsafe { block.as_mut() }) else {
         return EXCEPTION_CONTINUE_SEARCH;
     };
-    let code = record.ExceptionCode;
+    let mut code = record.ExceptionCode;
+    let mut told = [
+        record.ExceptionInformation[0],
+        record.ExceptionInformation[1],
+    ];
     // The supervisor may also stop a thread when it already had an exception, of which Windows was
     // about to tell. Then it comes with the registers changed. For a breakpoint it takes one from
     // the address, as the processor leaves the one that follows.
     let stop = stop as *const () as u64;
     let is_break = code == EXCEPTION_BREAKPOINT;
-    let stopped = context.Rip == stop || is_break && context.Rip == stop - 1;
+    let mut stopped = context.Rip == stop || is_break && context.Rip == stop - 1;
+    if stopped && is_break && block.wrong[0] != 0 && block.stopped[0] & NARROW != 0 {
+        // One that was [taken](rescue) from its stack. Only these registers were changed, so from
+        // here on it is as if it had come by itself.
+        let [_, first, kind, address] = std::mem::take(&mut block.wrong);
+        (code, told) = (first as i32, [kind as usize, address as usize]);
+        [context.Rip, context.Rsp] = block.stopped;
+        context.Rip &= !NARROW;
+        context.SegCs = NARROW_CODE;
+        stopped = false;
+    }
     if code == EXCEPTION_BREAKPOINT
         && let Some(detour) = rewrite::trap(context.Rip)
     {
         context.Rip = detour;
-        return EXCEPTION_CONTINUE_EXECUTION;
+        return go_on(block, context);
     }
     let (bottom, top): (u64, u64);
     // SAFETY: only reads where the stack of Windows is, from what it documents (`NT_TIB`) and from
@@ -1444,7 +1593,7 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
         shared::tell(&format!(
             "exception {code:x} at {:x} for {:x?} from {callers:x?}",
             context.Rip.wrapping_sub(base),
-            &record.ExceptionInformation[..2],
+            told,
         ));
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -1453,16 +1602,21 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: only reads a register, which `prepare` made sure there is.
         unsafe { asm!("rdfsbase {}", out(reg) current) };
         // Windows forgot it when another thread had its turn. The program tries again.
+        let runs = told[0] == EXECUTE;
+        // For a program of 32 bits it also puts back its segment.
+        let is_other = context.SegFs != DATA && block.registers.is_narrow;
         // Only for what uses it: with a debugger, Windows forgets it at every exception.
-        let runs = record.ExceptionInformation[0] == EXECUTE;
-        // SAFETY: it was running, so it is there. An instruction may end in another page, but not
-        // its prefixes.
-        if current != block.pointer && !runs && unsafe { rewrite::is_with_pointer(context.Rip) } {
+        if (current != block.pointer || is_other)
+            && !runs
+            // SAFETY: it was running, so it is there. An instruction may end in another page, but
+            // not its prefixes.
+            && unsafe { rewrite::is_with_pointer(context.Rip) }
+        {
             // SAFETY: Windows does not use this register.
             unsafe { asm!("wrfsbase {}", in(reg) block.pointer) };
             return go_on(block, context);
         }
-        let is_unknown = record.ExceptionInformation[1] == usize::MAX;
+        let is_unknown = told[1] == usize::MAX;
         let is_narrow = context.SegCs == NARROW_CODE;
         let may_call = is_unknown && !stopped && is_narrow && block.registers.is_narrow;
         // SAFETY: the instruction was running.
@@ -1474,6 +1628,17 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
             context.EFlags = 0x202;
             be_wide(context);
             return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Not all of what looks like it was changed. This is sure, because it runs.
+        if !stopped
+            && is_narrow
+            && !runs
+            && block.registers.is_narrow
+            // SAFETY: as above.
+            && let Some((at, value)) = unsafe { rewrite::segment_at(context.Rip) }
+            && memory::change_code(at, value)
+        {
+            return go_on(block, context);
         }
         // SAFETY: as above.
         if is_unknown && !stopped && unsafe { use_segment(block, context) } {
@@ -1506,11 +1671,7 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
             false => None,
         }
     } else {
-        let [kind, address] = [
-            record.ExceptionInformation[0],
-            record.ExceptionInformation[1],
-        ]
-        .map(|n| n as u64);
+        let [kind, address] = told.map(|n| n as u64);
         let Some(info) = explain(code, kind, address, &mut state) else {
             return EXCEPTION_CONTINUE_SEARCH;
         };
@@ -1554,6 +1715,11 @@ unsafe extern "C" fn narrow() {
     naked_asm!(
         // Those of the block have nothing now.
         "mov [r11 + {rax}], rax",
+        "cmp byte ptr [r11 + {is_narrow}], 0",
+        "je 2f",
+        "mov eax, {data}",
+        "mov fs, eax",
+        "2:",
         "mov rax, [r11 + {pointer}]",
         "wrfsbase rax",
         "mov rax, [r11 + {rax}]",
@@ -1561,6 +1727,8 @@ unsafe extern "C" fn narrow() {
         "mov r11, [r11 + {r11}]",
         "iretq",
         rax = const REGISTERS + offset_of!(Registers, rax),
+        is_narrow = const REGISTERS + offset_of!(Registers, is_narrow),
+        data = const DATA,
         pointer = const offset_of!(Block, pointer),
         exact = const offset_of!(Block, exact),
         r11 = const offset_of!(Block, r11),

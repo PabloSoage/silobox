@@ -951,11 +951,15 @@ fn resolve(
 
 /// Changes the program of this process. Returns the registers to start with.
 pub fn exec(path: &str, arguments: &[String], environment: &[String]) -> Result<Registers, Errno> {
-    settle(|k| {
+    let start = settle(|k| {
         let start = k.retry(|k| exec_in(k, path, arguments, environment));
         k.tree.root = ROOT;
         start
-    })
+    })?;
+    if kernel(|k| me(k, |p| p.memory.is_deep())) {
+        be_watched();
+    }
+    Ok(start)
 }
 
 fn exec_in(

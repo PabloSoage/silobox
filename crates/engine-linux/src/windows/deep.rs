@@ -6,6 +6,9 @@
 //! for the processes of those programs, which are the ones that have libraries of Windows inside.
 //! It lets all exceptions go on, and the ones without a stack are taken to
 //! [another](crate::thread::rescue).
+//!
+//! The same goes for programs of Go of 32 bits. Theirs have a stack, but of a few kilobytes, and
+//! what Windows writes would go over what is under it.
 
 use std::collections::HashMap;
 use std::sync::mpsc;

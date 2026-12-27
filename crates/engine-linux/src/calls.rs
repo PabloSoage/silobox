@@ -72,7 +72,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
         }
         if !is_narrow && let Some((answer, look)) = vulkan::serve(block) {
             block.registers.set_answer(answer);
-            if look && processes::has_signals() {
+            if look && processes::has_signals() && !block.look_later(None) {
                 let state = block.state();
                 processes::deal_with_signals(block, state, None);
             }
@@ -112,8 +112,11 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
                     }
                     if again {
                         // The registers are the ones of the call.
-                        block.go_back();
                         block.registers.set_place(next);
+                        if block.make_again() {
+                            return;
+                        }
+                        block.go_back();
                         continue;
                     }
                 }
@@ -166,6 +169,9 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
         });
         if processes::has_signals() {
             let call = (answer == Err(Errno::INTR)).then_some(number);
+            if block.look_later(call) {
+                return;
+            }
             let state = block.state();
             if processes::deal_with_signals(block, state, call) {
                 continue;
