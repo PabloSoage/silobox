@@ -64,6 +64,12 @@ them, nor images for x86-64.
   Some programs compile their CUDA code the first time, which can take a minute, and the driver keeps it in a folder
   that goes away with the container. A volume and `CUDA_CACHE_PATH` keep it, as in
   `-v nvcache:/nvcache -e CUDA_CACHE_PATH=/nvcache`: `llama.cpp` for Linux goes from 41 s to 1.4 s.
+- **`app`**: a program of another system, by itself: `silobox app setup.exe` on Linux and Android, with Wine, or
+  `silobox app ./tool` for one of Linux on Windows. It sees its folder, the current one and those of the files that it is given, and keeps
+  its settings in a volume. It has to be for the processor of the computer. Applications of
+  Android (`.apk`) are run on Linux and Windows by [Android Translation Layer](https://gitlab.com/android_translation_layer/android_translation_layer), which
+  is young: simple ones work, and most of those of the shops ask for something that it does not have yet. On Windows,
+  what has a window needs an X server at port 6000 of the computer, such as VcXsrv. Programs of macOS are not run yet.
 - **`ui`**: everything at a glance in the terminal, in the manner of [lazydocker](https://github.com/jesseduffield/lazydocker):
   projects, containers, images, volumes and networks, with logs, graphs of CPU and memory, programs and settings, and
   keys or the mouse to stop, start, open a shell, delete or free space. `watch` prints the same as JSON, a line each second.
@@ -108,8 +114,8 @@ Where nobody can have namespaces, `SILOBOX_PLAIN=1` makes containers without the
 ### On Android
 
 You need Android 12 or later, for arm64 or x86-64. [`crates/android/build.sh`](crates/android/build.sh) makes the application, which has
-the same window as `silobox-gui` and a terminal. It needs no root, no virtual machine and no other application. Tried only in an
-emulator of x86-64, with Alpine, Debian with `apt`, gcc, Python, Go and nginx ([test](tests/android/containers.sh)); the programs of arm64 have been
+the same window as `silobox-gui` and a terminal. It needs no root, no virtual machine and no other application. Tried only in
+emulators of x86-64 with Android 12, 15 and 17, with Alpine, Debian with `apt`, gcc, Python, Go, nginx and Wine ([test](tests/android/containers.sh)); the programs of arm64 have been
 tried on Linux. Containers go on with the application out of sight. In them:
 
 - Programs are not closed: they can do what the application can. Do not run what you would not install.

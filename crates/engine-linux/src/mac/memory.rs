@@ -11,8 +11,8 @@ use std::sync::Once;
 
 use crate::data::{Pages, STORE};
 use crate::errno::Errno;
-pub use crate::low::there;
 use crate::low::{self, Change, Known};
+pub use crate::low::{is_there, there};
 use crate::ports::{self, Right};
 use crate::rewrite::{self, Codes, Image};
 use crate::shared;
@@ -939,6 +939,10 @@ impl Memory {
         }
         let range = at..at.checked_add(old).ok_or(Errno::FAULT)?;
         self.check(&range).map_err(|_| Errno::FAULT)?;
+        // There is nothing here for the program: musl looks for it to know the size of the stack.
+        if (self.stack.start.saturating_sub(UNDER_STACK)..self.stack.start).contains(&at) {
+            return Err(Errno::FAULT);
+        }
         let region = self.overlapping(&(at..at + 1)).next();
         let region = region.ok_or(Errno::FAULT)?.1.clone();
         if how.to.is_none() && !how.leaves {

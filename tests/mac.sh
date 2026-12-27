@@ -134,6 +134,7 @@ check python-pip "*2.*" '$s run python:3.12-slim sh -c "pip install -q numpy 2>/
 check calls "" '$s run -v "$here/calls.py:/calls.py:ro" python:3.12-alpine python -W ignore /calls.py > "$work/calls"; diff "$here/calls.txt" "$work/calls"'
 check ports "" '$s run -v "$here/ports.py:/ports.py:ro" python:3.12-alpine python /ports.py > "$work/ports"; diff "$here/ports.txt" "$work/ports"'
 check newer "" '$s run -v "$here/newer.c:/newer.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -pthread -o /newer /newer.c && /newer" > "$work/newer"; diff "$here/newer.txt" "$work/newer"'
+check first "" '$s run -v "$here/first.c:/first.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -o /first /first.c && /first" > "$work/first"; [ "$(tr "\n" " " < "$work/first")" = "stack 1 1 child 1 1 clock 0: 0 clock 1: 0 clock 7: 0 clock 2: 0 clock 3: 0 " ]'
 # Jumps to pages of code that are not ready while signals come, also in the memory below 4 GB.
 for how in "" "-static -no-pie"; do export how
     check "stopped$how" "19200 pages, many signals" '$s run -v "$here/stopped.c:/s.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -O2 -pthread $how -o /s /s.c && /s"'

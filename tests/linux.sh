@@ -161,6 +161,9 @@ services:
 END
 (cd "$work/c"; $s compose -p ntc up -d >/dev/null 2>&1; sleep 1.5; check compose "*from-web*" "$($s compose -p ntc logs ask)"; $s compose -p ntc down >/dev/null 2>&1; echo "$bad $good" > "$work/n")
 read bad good < "$work/n"
+# Programs of Windows.
+mkdir "$work/e"; printf 'type %%1\r\ncd\r\nexit 5\r\n' > "$work/e/a.bat"; echo of-windows > "$work/e/f.txt"
+check windows "*of-windows*files*5" "$(cd "$work/e"; $s app a.bat f.txt 2>&1 </dev/null; echo $?)"
 clean
 # Nothing is left.
 check left "" "$(pgrep -af 'pasta.*ns/net' | grep -v pgrep)"

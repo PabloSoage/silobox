@@ -47,6 +47,9 @@ check port "other" "$($s run --rm --network host alpine wget -T 5 -qO- http://12
 $s run -d --name pt3 alpine sh -c "$serve" >/dev/null; sleep 1
 check own "other" "$($s exec pt3 wget -T 5 -qO- http://localhost/)"
 $s rm -f pt2 pt3 >/dev/null
+# Programs of Windows.
+mkdir $work/e; printf 'type %%1\r\ncd\r\nexit 5\r\n' > $work/e/a.bat; echo of-windows > $work/e/f.txt
+check windows "*of-windows*files*5" "$(cd $work/e; $s app a.bat f.txt 2>&1 </dev/null; echo $?)"
 # What Android does not let applications see.
 check hidden "cpu *Linux version*" "$($s run --rm alpine sh -c 'cat /proc/stat /proc/loadavg /proc/version' 2>&1)"
 check tools "*load average*" "$($s run --rm alpine uptime 2>&1)"

@@ -703,6 +703,10 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
             }
             Ok(0)
         }
+        __NR_mprotect => match own(number, [a[0], a[1], a[2], 0, 0]) {
+            Err(e) if e == EACCES as i32 => apart(a[0], a[1], a[2]),
+            done => done,
+        },
         __NR_rt_sigsuspend => {
             // SAFETY: the same.
             let set = unsafe { read::<u64>(a[0])? } & !OURS;
@@ -738,6 +742,33 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
             }
             users(number, a).unwrap_or(Err(ENOSYS as i32))
         }
+    }
+}
+
+/// The size of the pages.
+pub static PAGE: AtomicU32 = AtomicU32::new(4096);
+
+/// Lets memory be code when Android does not, as what comes from a file and has been changed. The
+/// same without a file can be. Wine does it with all of its libraries.
+fn apart(at: u64, size: u64, how: u64) -> Result {
+    let size = size.next_multiple_of(PAGE.load(Ordering::Relaxed).into());
+    let (reads, writes) = (PROT_READ.into(), (PROT_READ | PROT_WRITE).into());
+    let flags = (MAP_PRIVATE | MAP_ANONYMOUS).into();
+    // SAFETY: the memory is there, as the first of these says, and the new one is of nobody else
+    // until it takes its place.
+    unsafe {
+        own(__NR_mprotect, [at, size, reads, 0, 0])?;
+        let new = crate::raw::ask(__NR_mmap, [0, size, writes, flags, u64::MAX, 0]);
+        let new = crate::raw::result(new)? as u64;
+        core::ptr::copy_nonoverlapping(at as *const u8, new as *mut u8, size as usize);
+        let moved = own(__NR_mprotect, [new, size, how, 0, 0]).and_then(|_| {
+            let how = (MREMAP_MAYMOVE | MREMAP_FIXED).into();
+            own(__NR_mremap, [new, size, size, how, at])
+        });
+        if moved.is_err() {
+            let _ = own(__NR_munmap, [new, size, 0, 0, 0]);
+        }
+        moved.map(|_| 0)
     }
 }
 

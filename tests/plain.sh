@@ -77,6 +77,9 @@ check go "*done*" "$(timeout 300 $s run --rm -v "$work/d:/d" -w /d golang:1.25-a
 check glibc "Debian*" "$($s run --rm debian:stable-slim sh -c '. /etc/os-release; echo $NAME' 2>/dev/null)"
 check apt "0" "$($s run --rm debian:stable-slim sh -c 'apt-get update && apt-get install -y --no-install-recommends file && file /bin/sh' >"$work/log" 2>&1; echo $?)"
 [[ -s "$work/log" ]] && grep -E "^(E|W|dpkg)" "$work/log" | head -5
+# Programs of Windows.
+mkdir "$work/e"; printf 'type %%1\r\ncd\r\nexit 5\r\n' > "$work/e/a.bat"; echo of-windows > "$work/e/f.txt"
+check windows "*of-windows*files*5" "$(cd "$work/e"; $s app a.bat f.txt 2>&1 </dev/null; echo $?)"
 # The network.
 check internet "*latest-stable*" "$($s run --rm alpine wget -qO- https://dl-cdn.alpinelinux.org/alpine/ 2>&1)"
 check no-network "*bad address*" "$($s run --rm --network none alpine wget -T 3 -qO- http://dl-cdn.alpinelinux.org/ 2>&1)"

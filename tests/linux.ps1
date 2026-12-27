@@ -320,6 +320,8 @@ print(seen > 25, good)
     # None of its threads may keep the state of the container.
     $text = sb run --rm -v "$PSScriptRoot\ends.go:/ends.go:ro" golang:1-alpine sh -c 'go build -o /ends /ends.go && /ends 2>&1'
     Test 'processes that end while their threads start' 'done$' ($text -join ' ')
+    $text = sb run --rm -v "$PSScriptRoot\first.c:/first.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -o /first /first.c && /first'
+    Test 'first stack and clocks' '^stack 1 1 child 1 1 clock 0: 0 clock 1: 0 clock 7: 0 clock 2: 0 clock 3: 0$' ($text -join ' ')
     $text = sb run --rm -v "$PSScriptRoot\newer.c:/newer.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -pthread -o /newer /newer.c && /newer'
     Test 'newer calls' "^$([regex]::Escape((Get-Content "$PSScriptRoot\newer.txt") -join ' '))$" ($text -join ' ')
     $text = sb run --rm -v "$PSScriptRoot\stopped.c:/s.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -pthread -o /s /s.c && /s'
@@ -400,6 +402,11 @@ print(seen > 25, good)
     Test 'wine' '\b64\s+32\b' (& $program run --rm -e WINEDEBUG=-all test-wine sh -c $wine 2>$null)
     if ($failed) { $log }
     sb rmi test-wine | Out-Null
+    # A program of Linux by itself, with a file of another folder.
+    New-Item -ItemType Directory "$folder\tool" | Out-Null
+    [IO.File]::WriteAllText("$folder\tool\count", "#!/bin/sh`nwc -c < `"`$1`"; exit 4`n")
+    [IO.File]::WriteAllText("$folder\five.txt", '12345')
+    Test 'app' '(^| )5 4$' "$(sb app "$folder\tool\count" "$folder\five.txt") $LASTEXITCODE"
     Set-Content "$folder\compose.yaml" @(
         'name: silobox-test'
         'services:'

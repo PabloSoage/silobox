@@ -231,6 +231,7 @@ unsafe fn start(program: &Path, stack: *mut u64, mut auxiliary: *mut [u64; 2]) -
         0
     };
     let page = find(AT_PAGESZ).max(4096);
+    serve::PAGE.store(page as u32, core::sync::atomic::Ordering::Relaxed);
     let loaded = match elf::load(program, page) {
         Ok(loaded) => loaded,
         Err(_) => fail("cannot be run: ", program.text()),

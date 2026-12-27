@@ -11,6 +11,7 @@ use crate::memory::{Mapped, Memory, PAGE, Rights, UNDER_STACK};
 use crate::rewrite::Codes;
 use crate::tree::{Kind, ROOT, Tree};
 use crate::users::User;
+use crate::vdso;
 
 const STACK: u64 = 8 << 20;
 const FILE_HEADER: usize = 64;
@@ -198,12 +199,40 @@ pub fn frames(file: &[u8]) -> Option<(u64, Range<u64>)> {
     Some((address, start..start.checked_add(size)?))
 }
 
+/// The same as [`functions`], by their names. The machine for Java of Android makes files with these
+/// alone, and with tables between them.
+fn named_functions(file: &[u8]) -> Option<Vec<Range<u64>>> {
+    const SYMBOL: usize = 24;
+    let (_, run, _) = all_sections(file)?;
+    let get = |at: u64, size| number(file, at as usize, size).ok();
+    let mut table = sections(file)?.step_by(64);
+    let table = table.find(|&at| get(at + 4, 4) == Some(2))?;
+    let (start, size) = (get(table + 24, 8)?, get(table + 32, 8)?);
+    let names = file.get(start as usize..start.checked_add(size)? as usize)?;
+    let mut found = Vec::new();
+    for name in names.as_chunks::<SYMBOL>().0 {
+        let first = number(name, 8, 8).ok()?;
+        let end = first.saturating_add(number(name, 16, 8).ok()?);
+        let section = run.iter().find(|s| (s.1..s.1 + s.3).contains(&first));
+        if let Some(&(_, address, place, size)) = section
+            && name[4] & 0xf == 2
+            && end > first
+        {
+            found.push(first - address + place..end.min(address + size) - address + place);
+        }
+    }
+    found.sort_unstable_by_key(|f| (f.start, f.end));
+    // Some have several names.
+    found.dedup_by_key(|f| f.start);
+    Some(found)
+}
+
 /// Where the functions of a file are in it, in order, by what it says of how to leave them. What
 /// is out of them may be tables, also among the code. Nothing if it does not say.
 pub fn functions(file: &[u8]) -> Vec<Range<u64>> {
     let mut found = Vec::new();
     let Some((address, place)) = frames(file) else {
-        return found;
+        return named_functions(file).unwrap_or_default();
     };
     let Some((_, run, _)) = all_sections(file) else {
         return found;
@@ -451,6 +480,9 @@ pub fn load(
     words.push(0);
     words.extend(environment);
     words.push(0);
+    if let Some(quick) = vdso::start() {
+        words.extend([33, quick]);
+    }
     for (key, value) in [
         (3, base.wrapping_add(elf.headers.0)),
         (4, PART_HEADER as u64),

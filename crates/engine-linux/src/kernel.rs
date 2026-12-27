@@ -241,7 +241,10 @@ pub struct Kernel {
     /// How many are starting.
     pub starting: usize,
     /// What [`crate::thread::slot_numbers`] says in the first process.
-    pub thread_slots: [u64; 5],
+    pub thread_slots: [u64; 7],
+    /// What functions put in the stack to see if somebody writes over it. The same for all the
+    /// processes, as one can start in the middle of a function, with `fork`.
+    pub canary: u64,
     /// Events that no thread has.
     pub events: Vec<usize>,
     /// Threads that may be calculating and have a signal, for the supervisor to stop them.

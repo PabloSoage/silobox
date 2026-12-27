@@ -12,7 +12,9 @@ use std::rc::Rc;
 use std::sync::{Once, OnceLock};
 
 use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, WriteProcessMemory};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    FlushInstructionCache, ReadProcessMemory, WriteProcessMemory,
+};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
     MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
@@ -60,6 +62,22 @@ const TOLD_APART: Range<u64> = 0x6fff_0000..0x7000_0000;
 /// Where the contents of an address are, for this program.
 pub fn there(address: u64) -> u64 {
     address
+}
+
+/// Whether there is a word at an address that can be read right now. When it says no, it may only
+/// be that nobody has used it yet.
+pub fn is_there(address: u64) -> bool {
+    let mut word = 0_u32;
+    // SAFETY: Windows looks at the address before it reads, and it writes four bytes here.
+    unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as _,
+            (&raw mut word).cast(),
+            4,
+            std::ptr::null_mut(),
+        ) != 0
+    }
 }
 
 /// Where something that a program wants in the page that Windows keeps is.
@@ -1783,6 +1801,10 @@ impl Memory {
         }
         let range = at..at.checked_add(old).ok_or(Errno::FAULT)?;
         self.check(&range).map_err(|_| Errno::FAULT)?;
+        // There is nothing here for the program: musl looks for it to know the size of the stack.
+        if (self.stack.start.saturating_sub(UNDER_STACK)..self.stack.start).contains(&at) {
+            return Err(Errno::FAULT);
+        }
         let region = self
             .overlapping(&(at..at + 1))
             .next()
