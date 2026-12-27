@@ -569,8 +569,13 @@ pub fn port() -> u32 {
 
 /// Notes that this thread runs the program, or that it does not any more.
 fn note(runs: bool) {
-    let port = if runs { port() } else { 0 };
-    THREADS[processes::event()].store(port, Ordering::SeqCst);
+    let place = &THREADS[processes::event()];
+    if runs {
+        place.store(port(), Ordering::SeqCst);
+    } else {
+        // Its event was given back when it ended, and another thread may be there by now.
+        let _ = place.compare_exchange(port(), 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
 }
 
 /// The size of the stack where exceptions are told.
@@ -771,16 +776,33 @@ fn is_in_detour(place: u64) -> bool {
     if is_in_long_detour(place) {
         return true;
     }
-    let start = place & !(DETOUR as u64 - 1);
-    // SAFETY: the thread was running there, and it is all in the same page.
-    let words = unsafe { (start as *const [u32; DETOUR / 4]).read() };
-    words.into_iter().any(is_of_detour)
+    // It is all in the same page.
+    let words = read_code::<{ DETOUR / 4 }>(place & !(DETOUR as u64 - 1));
+    words.is_some_and(|words| words.into_iter().any(is_of_detour))
+}
+
+/// Some instructions, if they are there. A thread that has just jumped to a page that is not ready
+/// can be stopped before it finds out, and macOS would repeat for ever a read of it in the handler
+/// of a signal. It has not run any detour of that page.
+fn read_code<const N: usize>(at: u64) -> Option<[u32; N]> {
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn mach_vm_read_overwrite(task: u32, at: u64, size: u64, to: u64, done: *mut u64) -> i32;
+    }
+    let mut words = [0_u32; N];
+    let size = size_of_val(&words) as u64;
+    let mut done = 0;
+    // SAFETY: it writes in `words`, which has that size, and tells if it cannot read.
+    let answer = unsafe {
+        let to = words.as_mut_ptr() as u64;
+        mach_vm_read_overwrite(mach_task_self_, at, size, to, &mut done)
+    };
+    (answer == 0 && done == size).then_some(words)
 }
 
 /// The same for those of programs [below 4 GB](low), which have their own pages.
 fn is_in_long_detour(place: u64) -> bool {
-    // SAFETY: the thread was running there, so there is something in the page.
-    low::is_active() && unsafe { ((place & !(memory::PAGE - 1)) as *const u32).read() } == low::MARK
+    low::is_active() && read_code(place & !(memory::PAGE - 1)) == Some([low::MARK])
 }
 
 /// The first of the instructions of [`call_code`]: `stp x16, x30, [sp, #-48]`.

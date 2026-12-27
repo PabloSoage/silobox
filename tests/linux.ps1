@@ -322,6 +322,8 @@ print(seen > 25, good)
     Test 'processes that end while their threads start' 'done$' ($text -join ' ')
     $text = sb run --rm -v "$PSScriptRoot\newer.c:/newer.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -pthread -o /newer /newer.c && /newer'
     Test 'newer calls' "^$([regex]::Escape((Get-Content "$PSScriptRoot\newer.txt") -join ' '))$" ($text -join ' ')
+    $text = sb run --rm -v "$PSScriptRoot\stopped.c:/s.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -pthread -o /s /s.c && /s'
+    Test 'signals at new pages' '^19200 pages, many signals$' $text
     $text = sb run --rm -v "$PSScriptRoot\overflow.c:/overflow.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O1 -pthread -o /overflow /overflow.c && /overflow'
     Test 'a stack that overflows' 'recovered 3 times the child, 3 the threads, 12 without a handler, signal 11$' ($text -join ' ')
     # What was cut and grew again is zeros in the disk too, and not what it had.
