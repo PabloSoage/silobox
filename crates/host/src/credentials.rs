@@ -68,15 +68,17 @@ impl Credentials {
                 _ => Err(error),
             };
         }
+        if found.is_null() {
+            return Ok(None);
+        }
         // SAFETY: Windows returned a valid credential, whose name may be null and whose password
         // has the size it says. Both are copied before it is freed, once.
         let (user, password) = unsafe {
             let credential = &*found;
-            let password = match credential.CredentialBlobSize {
-                0 => Vec::new(),
-                size => {
-                    std::slice::from_raw_parts(credential.CredentialBlob, size as usize).to_vec()
-                }
+            let (at, size) = (credential.CredentialBlob, credential.CredentialBlobSize);
+            let password = match at.is_null() {
+                true => Vec::new(),
+                false => std::slice::from_raw_parts(at, size as usize).to_vec(),
             };
             let mut user = Vec::new();
             let mut next = credential.UserName.cast_const();

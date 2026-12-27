@@ -195,6 +195,9 @@ fn routes() -> Result<Vec<Subnet>, Error> {
             source: io::Error::from_raw_os_error(code as i32),
         });
     }
+    if table.is_null() {
+        return Ok(Vec::new());
+    }
     // SAFETY: on success the table holds `NumEntries` rows, all for IPv4 as asked, and it is
     // freed once, after copying what is needed.
     unsafe {

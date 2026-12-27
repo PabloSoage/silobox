@@ -2181,7 +2181,9 @@ impl Memory {
             return Ok(true);
         }
         let Some((start, region)) = found.filter(|(_, r)| r.kind == Contents::Either) else {
-            return Ok(false);
+            // Another thread was changing it, which Windows does in several steps and Linux in
+            // one. It had the lock, so now it is done.
+            return Ok(can(page, how));
         };
         if !runs {
             // One that writes in its own page needs both. It has already been looked at.
@@ -2447,6 +2449,27 @@ fn is_lent(range: &Range<u64>, write: bool) -> bool {
         at = found.BaseAddress as u64 + found.RegionSize as u64;
     }
     true
+}
+
+/// Whether Windows lets the program do that in a page.
+fn can(page: u64, how: Access) -> bool {
+    const WRITE: u32 =
+        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    const RUN: u32 = PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    const READ: u32 = PAGE_READONLY | PAGE_EXECUTE_READ | WRITE;
+    let mut found = MEMORY_BASIC_INFORMATION::default();
+    let size = size_of_val(&found);
+    // SAFETY: `found` can be written, and any address can be asked about.
+    let done = unsafe { VirtualQuery(page as *const c_void, &mut found, size) };
+    let needed = match how {
+        Access::Read => READ,
+        Access::Write => WRITE,
+        Access::Run => RUN,
+    };
+    done != 0
+        && found.State == MEM_COMMIT
+        && found.Protect & PAGE_GUARD == 0
+        && found.Protect & needed != 0
 }
 
 fn length(range: &Range<u64>) -> usize {
