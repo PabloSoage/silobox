@@ -39,6 +39,8 @@ pub const WIDE_CODE: u16 = 0x33;
 pub const NARROW_CODE: u16 = 0x23;
 /// The one of the stack and of the rest.
 pub const DATA: u16 = 0x2b;
+/// The one that Windows puts in `fs`. It is smaller.
+pub const WINDOWS_DATA: u16 = 0x53;
 
 /// Places in [`State::words`].
 const RDI: usize = 8;
@@ -186,7 +188,8 @@ impl State {
             put(44, number as u32);
         }
         // The segments: those of the thread as Linux has them, and the rest.
-        for (place, value) in [(0, 0x63), (8, DATA.into()), (12, DATA.into())] {
+        let data = [4, 8, 12].map(|place| (place, DATA.into()));
+        for (place, value) in data.into_iter().chain([(0, 0x63)]) {
             put(place, value);
         }
         put(48, kind as u32);

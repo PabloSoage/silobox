@@ -345,7 +345,7 @@ print(seen > 25, good)
         'RUN apt-get update -q && apt-get install -qy --no-install-recommends gcc libc6-dev'
         'COPY *.c /'
         'RUN gcc -O2 -pthread -o /narrow /narrow.c && gcc -O2 -static -pthread -o /alone /narrow.c'
-        'RUN gcc -O2 -static -pthread -o /vectors /vectors.c')
+        'RUN gcc -O2 -msse2 -static -pthread -o /vectors /vectors.c')
     $log = sb build --platform linux/386 -t test-narrow "$folder\narrow"
     if ($LASTEXITCODE) { $log }
     Test 'an image of 32 bits' '^386$' (sb inspect -f '{{.Architecture}}' test-narrow)

@@ -54,7 +54,9 @@ const FAR: [Range<u64>; 3] = [
 /// Where programs that cannot be moved go. Windows keeps a page of its own at 0x7ffe0000.
 const LOW: Range<u64> = 0x40_0000..0x7000_0000;
 /// The same in containers whose programs are all of 32 bits: what is before is of Windows, which has
-/// the first thread there. Those programs start at 0x8048000, or anywhere.
+/// the first thread there, and in a jail nobody can ask it for another place. Those programs start at
+/// 0x8048000, or anywhere. What is lost is where Wine puts old programs of Windows that cannot be
+/// moved.
 const LOW_FOR_NARROW: Range<u64> = 0x400_0000..LOW.end;
 static IS_FOR_NARROW: AtomicBool = AtomicBool::new(false);
 

@@ -14,6 +14,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT,
     EXCEPTION_DATATYPE_MISALIGNMENT, EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_INT_DIVIDE_BY_ZERO,
     EXCEPTION_INT_OVERFLOW, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_SINGLE_STEP, HANDLE,
+    STATUS_WX86_BREAKPOINT, STATUS_WX86_SINGLE_STEP,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_XSTATE_AMD64,
@@ -27,7 +28,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_SUSPEND_RESUME, TlsAlloc, TlsFree, TlsGetValue, TlsSetValue,
 };
 
-use crate::frame::{DATA, NARROW_CODE, PC, SP, State, WIDE_CODE};
+use crate::frame::{DATA, NARROW_CODE, PC, SP, State, WIDE_CODE, WINDOWS_DATA};
 use crate::signals::Info;
 use crate::{calls, memory, processes, rewrite, shared};
 
@@ -47,8 +48,12 @@ pub struct Block {
     pub registers: Registers,
     /// The stack of Windows, to go on from.
     host_stack: u64,
-    /// Address of what belongs to the thread, as the program set it.
+    /// What `fs` has: the address of what belongs to the thread, as the program set it, but for the
+    /// next one.
     pointer: u64,
+    /// That address, in [containers](memory::is_for_narrow) of 32 bits whose program has something
+    /// else in `fs`, as Wine.
+    apart: Option<u64>,
     /// How to go on after a system call: one of the constants below.
     way: u64,
     /// What [`Registers`] do not have, for when everything has to be as it was.
@@ -308,6 +313,11 @@ impl Block {
     /// Notes where a segment starts, which may be `u32::MAX` for any that is free. Returns which one
     /// it is.
     pub fn set_segment(&mut self, which: u32, start: u32) -> Option<u32> {
+        // The one that `fs` really has, as a program sees if it looks.
+        if memory::is_for_narrow() && [DATA, WINDOWS_DATA].contains(&((which << 3 | 3) as u16)) {
+            self.set_apart(start.into());
+            return Some(which);
+        }
         let place = match which {
             u32::MAX => self.segments.iter().position(|&s| s == 0)?,
             which => (which as usize).checked_sub(SEGMENTS.start)?,
@@ -318,14 +328,24 @@ impl Block {
 
     /// Sets the address of what belongs to the thread. It takes effect on going back.
     pub fn set_pointer(&mut self, address: u64) {
-        self.pointer = address;
+        match &mut self.apart {
+            // Zero is for a new program, that has nothing yet.
+            Some(apart) if address != 0 => *apart = address,
+            _ => (self.pointer, self.apart) = (address, None),
+        }
         // SAFETY: the slot is ours.
         unsafe { TlsSetValue(slots().pointer, address as *const _) };
     }
 
     /// The address that [`Block::set_pointer`] set.
     pub fn pointer(&self) -> u64 {
-        self.pointer
+        self.apart.unwrap_or(self.pointer)
+    }
+
+    /// Sets what `fs` has, when that is not the same.
+    fn set_apart(&mut self, address: u64) {
+        self.apart = Some(self.pointer());
+        self.pointer = address;
     }
 }
 
@@ -1224,6 +1244,7 @@ pub fn run(registers: Registers, pointer: u64) -> Result<(), String> {
         registers,
         host_stack: 0,
         pointer: 0,
+        apart: None,
         way: BACK,
         r11: 0,
         exact: [0; 5],
@@ -1395,7 +1416,8 @@ pub unsafe fn rescue(
         let Some(host) = read(block + offset_of!(Block, host_stack) as u64) else {
             return false;
         };
-        if record.ExceptionCode == EXCEPTION_BREAKPOINT {
+        let code = same_code(record);
+        if code == EXCEPTION_BREAKPOINT {
             // The processor leaves the one that follows.
             context.0.Rip = record.ExceptionAddress as u64;
         }
@@ -1403,7 +1425,7 @@ pub unsafe fn rescue(
             marked(&context.0),
             stack,
             1,
-            u64::from(record.ExceptionCode as u32),
+            u64::from(code as u32),
             record.ExceptionInformation[0] as u64,
             record.ExceptionInformation[1] as u64,
         ];
@@ -1562,7 +1584,7 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     let Some(block) = (unsafe { block.as_mut() }) else {
         return EXCEPTION_CONTINUE_SEARCH;
     };
-    let mut code = record.ExceptionCode;
+    let mut code = same_code(record);
     let mut told = [
         record.ExceptionInformation[0],
         record.ExceptionInformation[1],
@@ -1615,6 +1637,15 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
             told,
         ));
         return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if code == EXCEPTION_ILLEGAL_INSTRUCTION
+        && !stopped
+        && context.SegCs == NARROW_CODE
+        && memory::is_for_narrow()
+        // SAFETY: there is an instruction, that the processor does not know.
+        && unsafe { use_segment(block, context) }
+    {
+        return go_on(block, context);
     }
     if code == EXCEPTION_ACCESS_VIOLATION {
         let current: u64;
@@ -1707,6 +1738,15 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     EXCEPTION_CONTINUE_EXECUTION
 }
 
+/// What kind of exception it is: Windows has other numbers for two of those of code of 32 bits.
+fn same_code(record: &EXCEPTION_RECORD) -> i32 {
+    match record.ExceptionCode {
+        STATUS_WX86_BREAKPOINT => EXCEPTION_BREAKPOINT,
+        STATUS_WX86_SINGLE_STEP => EXCEPTION_SINGLE_STEP,
+        code => code,
+    }
+}
+
 /// Goes on with the program after an exception, with what `context` says.
 fn go_on(block: &mut Block, context: &mut CONTEXT) -> i32 {
     if context.SegCs == NARROW_CODE {
@@ -1794,17 +1834,25 @@ unsafe fn use_segment(block: &mut Block, context: &mut CONTEXT) -> bool {
         context.Rip += instruction.len() as u64;
         return true;
     }
+    let is_apart = is_narrow && memory::is_for_narrow();
+    // SAFETY: as above.
+    let own = is_apart.then(|| unsafe { rewrite::load_of_gs(context.Rip) });
+    let own = own.flatten();
+    let instruction = own.unwrap_or(instruction);
     let is_load = matches!(
         instruction.code(),
         Code::Mov_Sreg_rm16 | Code::Mov_Sreg_r32m16 | Code::Mov_Sreg_r64m16
     );
-    if !is_load || instruction.op0_register() != Register::FS {
+    if !is_load || own.is_none() && instruction.op0_register() != Register::FS {
         return false;
     }
-    let pointer = block.pointer;
+    let (in_fs, in_gs) = match is_apart {
+        true => (block.pointer, block.pointer()),
+        false => (block.pointer, other_pointer()),
+    };
     let value = |register: Register| match register {
-        Register::FS => Some(pointer),
-        Register::GS => Some(other_pointer()),
+        Register::FS => Some(in_fs),
+        Register::GS => Some(in_gs),
         r if r.is_segment_register() => Some(0),
         r => general(context, r),
     };
@@ -1819,14 +1867,23 @@ unsafe fn use_segment(block: &mut Block, context: &mut CONTEXT) -> bool {
     let Some(selector) = selector.map(|s| s as u16 as usize) else {
         return false;
     };
+    if own.is_some() && [DATA, WINDOWS_DATA].contains(&(selector as u16)) {
+        // What it has now, as the program has read.
+        context.Rip += instruction.len() as u64;
+        return true;
+    }
     // The rest are of the computer, or of the process.
     if selector & 7 != 3 || !SEGMENTS.contains(&(selector >> 3)) {
         return false;
     }
     let address = block.segments[(selector >> 3) - SEGMENTS.start];
-    block.set_pointer(address);
+    if is_apart && own.is_none() {
+        block.set_apart(address);
+    } else {
+        block.set_pointer(address);
+    }
     // SAFETY: Windows does not use this register.
-    unsafe { asm!("wrfsbase {}", in(reg) address) };
+    unsafe { asm!("wrfsbase {}", in(reg) block.pointer) };
     context.Rip += instruction.len() as u64;
     true
 }

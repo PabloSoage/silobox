@@ -25,7 +25,7 @@ const AROUND: usize = 4;
 /// How many to look at before a call that is in no function that is known.
 const LOOK: usize = 12;
 /// To be changed each time that this file makes code in another way.
-pub const VERSION: u32 = 23;
+pub const VERSION: u32 = 26;
 /// The most a detour can take: a few instructions, larger when they move, and the way out.
 const DETOUR: usize = 160;
 
@@ -165,7 +165,9 @@ pub fn plan(
             site.is_narrow = is_narrow;
             // Too short to change. The processor does it, as long as Windows does not forget. And a
             // call of 32 bits is an exception.
-            if site.call.code() != Code::Syscall && ((site.end() - site.start()) as usize) < JUMP {
+            let has_trap = site.call.code() == Code::Syscall
+                || is_narrow && memory::is_for_narrow() && !is_narrow_call(&site.call);
+            if !has_trap && ((site.end() - site.start()) as usize) < JUMP {
                 let place = (site.call.ip() - base) as usize;
                 segments.extend(
                     is_narrow
@@ -599,12 +601,8 @@ fn segment(i: &Instruction, code: &[u8]) -> Option<(u64, u8)> {
     };
     let prefixes = bytes.iter().take_while(is_prefix).count();
     if i.segment_prefix() == Register::GS {
-        let has_memory = (0..i.op_count()).any(|n| {
-            !matches!(
-                i.op_kind(n),
-                OpKind::Register | OpKind::NearBranch32 | OpKind::Immediate8 | OpKind::Immediate32
-            )
-        });
+        // Not those for texts, that nobody writes like this: they are in tables.
+        let has_memory = (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory);
         let at = bytes[..prefixes].iter().rposition(|&b| b == 0x65)?;
         return has_memory.then_some((i.ip() + at as u64, 0x64));
     }
@@ -612,7 +610,15 @@ fn segment(i: &Instruction, code: &[u8]) -> Option<(u64, u8)> {
     match i.code() {
         // `mov` has it in the middle of its second byte, from 0 to 5.
         Code::Mov_Sreg_rm16 | Code::Mov_Sreg_r32m16 if i.op0_register() == Register::GS => {
-            Some((at(1), bytes[prefixes + 1] & !0x38 | 4 << 3))
+            // Where `fs` is for something else, it is an [instruction](load_of_gs) that there is not.
+            let to = if memory::is_for_narrow() { 1 } else { 4 };
+            Some((at(1), bytes[prefixes + 1] & !0x38 | to << 3))
+        }
+        Code::Mov_rm16_Sreg | Code::Mov_r32m16_Sreg | Code::Pushw_GS | Code::Pushd_GS
+            if memory::is_for_narrow() =>
+        {
+            // It is always the same number.
+            None
         }
         Code::Mov_rm16_Sreg | Code::Mov_r32m16_Sreg if i.op1_register() == Register::GS => {
             Some((at(1), bytes[prefixes + 1] & !0x38 | 4 << 3))
@@ -674,7 +680,8 @@ fn in_slot(i: &Instruction, code: &[u8]) -> Option<Vec<(u64, u8)>> {
 /// The same instruction of 32 bits, with the address of the thread from its slot. Neither the flags
 /// nor the stack can change.
 fn without_segment_narrow(i: &Instruction, address: u64) -> Option<Vec<u8>> {
-    if i.flow_control() != FlowControl::Next
+    if i.segment_prefix() != Register::GS
+        || i.flow_control() != FlowControl::Next
         || i.is_vsib()
         || (0..i.op_count()).all(|n| i.op_kind(n) != OpKind::Memory)
         || i.memory_displ_size() == 2
@@ -709,6 +716,16 @@ fn without_segment_narrow(i: &Instruction, address: u64) -> Option<Vec<u8>> {
     let mut list = Vec::new();
     let mut new = *i;
     new.set_segment_prefix(Register::None);
+    // The short ones have only an address.
+    new.set_code(match i.code() {
+        Code::Mov_AL_moffs8 => Code::Mov_r8_rm8,
+        Code::Mov_AX_moffs16 => Code::Mov_r16_rm16,
+        Code::Mov_EAX_moffs32 => Code::Mov_r32_rm32,
+        Code::Mov_moffs8_AL => Code::Mov_rm8_r8,
+        Code::Mov_moffs16_AX => Code::Mov_rm16_r16,
+        Code::Mov_moffs32_EAX => Code::Mov_rm32_r32,
+        code => code,
+    });
     let base = i.memory_base();
     if base == Register::None {
         new.set_memory_base(free);
@@ -1097,13 +1114,15 @@ impl Plan {
             }
             let start = detours + out.len() as u64;
             let is_call = site.call.code() == Code::Syscall;
+            // It would find what is of Windows.
+            let is_needed = site.is_narrow && !is_narrow_call(&site.call);
             let mut site = site;
             let alone;
             let mut detour = site.detour(start);
-            if detour.is_none() && is_call {
+            if detour.is_none() && (is_call || is_needed) {
                 // What is around it cannot be moved: it is not code, or not what it seems.
                 alone = Site {
-                    is_narrow: false,
+                    is_narrow: site.is_narrow,
                     before: Vec::new(),
                     call: site.call,
                     after: Vec::new(),
@@ -1113,7 +1132,7 @@ impl Plan {
             }
             match detour {
                 Some(detour) => out.extend(detour),
-                None if is_call => return None,
+                None if is_call || is_needed => return None,
                 // The processor does it, as long as Windows does not forget.
                 None => continue,
             }
@@ -1221,6 +1240,48 @@ pub unsafe fn instruction_at(at: u64, is_narrow: bool) -> Instruction {
     }
 }
 
+/// What loads `gs` in 32 bits, if that was at an address before [`segment`] changed it to what would
+/// load `cs`.
+///
+/// # Safety
+/// There has to be one there.
+pub unsafe fn load_of_gs(at: u64) -> Option<Instruction> {
+    const LONGEST: usize = 15;
+    let mut code = [0; LONGEST];
+    let mut start = 0;
+    let mut end = LONGEST;
+    while start < end {
+        // SAFETY: only what is before the end of the instruction, which was running.
+        code[start] = unsafe { *((at + start as u64) as *const u8) };
+        let is_prefix = |b| matches!(b, 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66);
+        if end == LONGEST && !is_prefix(code[start]) {
+            if code[start] != 0x8e {
+                return None;
+            }
+            // SAFETY: as above, for the one that tells how long the rest is.
+            let form = unsafe { *((at + start as u64 + 1) as *const u8) };
+            if form >> 3 & 7 != 1 {
+                return None;
+            }
+            code[start + 1] = form | 5 << 3;
+            let has_more = form >> 6 != 3 && form & 7 == 4;
+            // SAFETY: as above.
+            let more = has_more.then(|| unsafe { *((at + start as u64 + 2) as *const u8) });
+            let address = match (form >> 6, form & 7, more.map(|m| m & 7)) {
+                (3, ..) => 0,
+                (0, 5, _) | (0, _, Some(5)) | (2, ..) => 4,
+                (1, ..) => 1,
+                _ => 0,
+            };
+            end = start + 2 + usize::from(has_more) + address;
+            start += 1;
+        }
+        start += 1;
+    }
+    let decoded = Decoder::with_ip(32, &code[..end], at, DecoderOptions::NONE).decode();
+    (decoded.op0_register() == Register::GS).then_some(decoded)
+}
+
 /// Whether the instruction at an address uses the register of the thread, `fs`.
 ///
 /// # Safety
@@ -1288,9 +1349,11 @@ mod tests {
 
     #[test]
     fn what_is_of_the_thread_is_found_without_a_segment() {
-        // sub eax, gs:0x14; mov gs:[ecx], eax; mov eax, gs:[eax+ecx*4-8]
+        // mov eax, gs:0x14; mov gs:0x18, eax; sub eax, gs:0x14; mov gs:[ecx], eax; mov eax, gs:[eax+ecx*4-8]
         for (code, count) in [
-            (&[0x65, 0x2b, 5, 0x14, 0, 0, 0][..], 4),
+            (&[0x65, 0xa1, 0x14, 0, 0, 0][..], 4),
+            (&[0x65, 0xa3, 0x18, 0, 0, 0], 4),
+            (&[0x65, 0x2b, 5, 0x14, 0, 0, 0], 4),
             (&[0x65, 0x89, 1], 4),
             (&[0x65, 0x8b, 0x44, 0x88, 0xf8], 5),
         ] {
