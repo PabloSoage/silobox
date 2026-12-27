@@ -35,9 +35,9 @@ pub struct Setup {
 impl Setup {
     /// The files in a tar, over the ones there are.
     pub fn add_tar(&mut self, tar: impl Read) -> io::Result<()> {
-        let name = format!("silobox-{}-{}", std::process::id(), self.own.len());
-        let path = std::env::temp_dir().join(name);
-        self.own.push(path.clone());
+        let folder = silobox_common::private_folder()?;
+        self.own.push(folder.clone());
+        let path = folder.join("layer");
         silobox_common::pack(tar, &path)?;
         self.layers.push(path);
         Ok(())
@@ -757,10 +757,9 @@ pub fn run(
     let changes = match &program.save {
         Some(path) => path.clone(),
         None => {
-            let name = format!("silobox-{}-changes", std::process::id());
-            let path = std::env::temp_dir().join(name);
-            setup.own.push(path.clone());
-            path
+            let folder = silobox_common::private_folder().map_err(bad)?;
+            setup.own.push(folder.clone());
+            folder.join("changes")
         }
     };
     open_changes(setup.changes.as_deref(), &changes).map_err(bad)?;

@@ -18,8 +18,9 @@ use file as store;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use folder as store;
 
+use std::hash::BuildHasher;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub use account::{Account, Pair, account};
 pub use below::{Below, below, direct, remove};
@@ -34,6 +35,31 @@ pub use program::{Folder, ProcessInfo, Program, Streams, Usage};
 pub use store::{Pack, Part, Writer, discard, is_settled, settle};
 pub use text::{decode, encode};
 
+/// Makes a folder for a while, that only this user can enter. Others may write where it is, so its
+/// name cannot be known before, and one that is already there is never used.
+pub fn private_folder() -> std::io::Result<PathBuf> {
+    const TRIES: u32 = 16;
+    let how = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    let how = {
+        let mut how = how;
+        std::os::unix::fs::DirBuilderExt::mode(&mut how, 0o700);
+        how
+    };
+    let mut last = std::io::ErrorKind::AlreadyExists.into();
+    for i in 0..TRIES {
+        // Each one has other random numbers in it.
+        let random = std::hash::RandomState::new().hash_one((std::process::id(), i));
+        let path = std::env::temp_dir().join(format!("silobox-{random:016x}"));
+        match how.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
 /// Makes a pack at `target` with what there is in a tar.
 pub fn pack(tar: impl Read, target: &Path) -> std::io::Result<()> {
     let mut writer = Writer::create(target)?;
@@ -45,4 +71,22 @@ pub fn pack(tar: impl Read, target: &Path) -> std::io::Result<()> {
         }
     }
     writer.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_folder_for_a_while_is_new_and_only_of_this_user() {
+        let two = [(); 2].map(|()| super::private_folder().unwrap());
+        assert_ne!(two[0], two[1]);
+        for path in two {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700);
+            }
+            std::fs::remove_dir(path).unwrap();
+        }
+    }
 }

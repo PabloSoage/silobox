@@ -117,7 +117,7 @@ pub use guard::{
 };
 pub use silobox_common::{
     Change, Extra, Folder, Image, ImageKind, Layer, ProcessInfo, Program, Streams, Tag, Usage,
-    discard, is_settled, limit, pack, rights, settle, unpack,
+    discard, is_settled, limit, pack, private_folder, rights, settle, unpack,
 };
 
 pub use worker::worker;

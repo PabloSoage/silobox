@@ -318,8 +318,7 @@ fn make(image: &str, how: &str) -> Result<(), Failure> {
         return Ok(());
     }
     eprintln!("silobox: making the image {image}, only this time");
-    let folder = std::env::temp_dir().join(format!("{image}-{}", std::process::id()));
-    std::fs::create_dir_all(&folder)?;
+    let folder = silobox_engine_linux::private_folder()?;
     std::fs::write(folder.join("Dockerfile"), how)?;
     let mut build = Command::new(&own);
     let built = build
