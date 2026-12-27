@@ -37,7 +37,7 @@ fn main() {
         out.extend(code[..piece.size].iter().flat_map(|w| w.to_le_bytes()));
         out.extend([0x1f, 0x20, 0x03, 0xd5].repeat(2));
         let last = &piece.all[piece.count - 1];
-        at = last.at + u32::from(last.size) | at & 1;
+        at = (last.at + u32::from(last.size)) | at & 1;
     }
     std::fs::File::create(&args[4])
         .and_then(|mut file| file.write_all(&out))

@@ -315,21 +315,31 @@ fn is_end(op: &Op) -> bool {
 
 /// Which flags the code at an address needs, as far as can be seen soon.
 fn needed(at: u32, fetch: &dyn Fn(u32) -> Option<u16>) -> u8 {
-    const FAR: usize = 8;
+    const FAR: u32 = 8;
+    needed_in(at, FAR, fetch)
+}
+
+/// The same, with so many instructions at most.
+fn needed_in(at: u32, far: u32, fetch: &dyn Fn(u32) -> Option<u16>) -> u8 {
     let (mut unknown, mut needs) = (flags::ALL, 0);
     let mut walk = Walk::new(at);
-    for _ in 0..FAR {
+    for left in (0..far).rev() {
         let Some(next) = walk.next(fetch) else {
             break;
         };
         needs |= flags::before(&next, 0) & unknown;
-        if next.when == ALWAYS {
-            unknown &= !flags::written(&next.op);
-            if is_end(&next.op) {
-                break;
+        match next.op {
+            // There are two ways to go on.
+            Op::JumpIf(_, _, to) => needs |= needed_in(to, left / 2, fetch) & unknown,
+            Op::Jump(to) if next.when != ALWAYS => {
+                needs |= needed_in(to, left / 2, fetch) & unknown;
             }
+            Op::Jump(to) => walk = Walk::new(to),
+            ref op if is_end(op) => break,
+            ref op if next.when == ALWAYS => unknown &= !flags::written(op),
+            _ => {}
         }
-        if unknown == 0 {
+        if unknown & !needs == 0 {
             break;
         }
     }
@@ -364,9 +374,8 @@ pub fn write(
         let instruction = &piece.all[i];
         // Where it may go meanwhile.
         live |= match instruction.op {
-            Op::Jump(to) | Op::JumpIf(_, _, to) | Op::Call(to)
-                if i + 1 < count || instruction.when != ALWAYS =>
-            {
+            Op::JumpIf(_, _, to) => needed(to, fetch),
+            Op::Jump(to) | Op::Call(to) if i + 1 < count || instruction.when != ALWAYS => {
                 needed(to, fetch)
             }
             ref op if is_end(op) => flags::ALL,
@@ -412,6 +421,7 @@ pub fn write(
     let mut open: Option<(u8, usize)> = None;
     let mut copies = Copies::default();
     let mut is_done = false;
+    #[allow(clippy::needless_range_loop, reason = "it is of many tables")]
     for i in 0..count {
         let instruction = piece.all[i];
         let before = i.checked_sub(1).map(|i| &piece.all[i]);

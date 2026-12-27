@@ -15,6 +15,7 @@ use crate::raw::{ask, ask_long, get, put};
 use crate::run::forget;
 use crate::space::{self, PAGE};
 use crate::thread::{Action, EVERY, SIGNALS, Thread, action, narrow_info, set_mask, wide_info};
+use crate::told;
 
 /// What the program sees after a call.
 pub enum After {
@@ -423,9 +424,7 @@ fn other(thread: &mut Thread, number: u32, a: [u32; 6]) -> Answer {
                 0 => None,
                 at => Some(read(at).ok_or(EFAULT as i32)?).map(|[l, h]| joined(l, h)),
             };
-            let mut old = 0_u64;
-            let (set, to) = (pointer(&new), (&raw mut old) as u64);
-            long(thread, __NR_rt_sigprocmask, [w[0], set, to, 8, 0, 0])?;
+            let old = thread.change_mask(a[0], new)?;
             if a[2] != 0 {
                 match is_long {
                     true => give(a[2], &[old as u32, (old >> 32) as u32])?,
@@ -499,7 +498,8 @@ fn other(thread: &mut Thread, number: u32, a: [u32; 6]) -> Answer {
         }
 
         // Files, by names that go from where the process is.
-        n::OPEN => long(thread, __NR_openat, [HERE, w[0], w[1], w[2], 0, 0]),
+        n::OPEN => open(thread, [HERE, w[0], w[1], w[2], 0, 0]),
+        n::OPENAT => open(thread, w),
         n::CREAT => {
             let how = u64::from(O_CREAT | O_WRONLY | O_TRUNC);
             long(thread, __NR_openat, [HERE, w[0], how, w[1], 0, 0])
@@ -945,6 +945,17 @@ fn other(thread: &mut Thread, number: u32, a: [u32; 6]) -> Answer {
         }
         _ => error(ENOSYS),
     }
+}
+
+/// Opens a file, that may be one that is [told](told) here.
+fn open(thread: &Thread, a: Raw) -> Answer {
+    let mut path = [0; exec::LONGEST];
+    if let Ok(size) = exec::path(a[1] as u32, &mut path)
+        && let Some(out) = told::open(&path[..size], a[2] as u32)
+    {
+        return result(out);
+    }
+    long(thread, __NR_openat, a)
 }
 
 /// What a link says. The one of the program itself says the program, and not this engine.

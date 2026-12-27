@@ -171,7 +171,7 @@ pub fn map(at: u32, size: u32, protection: u32, flags: u32, file: u32, from: u64
             .checked_add(count)
             .is_some_and(|end| end <= END / PAGE);
     if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
-        if at % PAGE != 0 {
+        if !at.is_multiple_of(PAGE) {
             return Err(EINVAL as i32);
         }
         if !fits {
@@ -219,7 +219,7 @@ pub fn map(at: u32, size: u32, protection: u32, flags: u32, file: u32, from: u64
 pub fn unmap(at: u32, size: u32) -> Result {
     let count = pages(size).ok_or(EINVAL as i32)?;
     let first = at / PAGE;
-    if at % PAGE != 0 || first + count > END / PAGE {
+    if !at.is_multiple_of(PAGE) || first + count > END / PAGE {
         return Err(EINVAL as i32);
     }
     with(|space| {
@@ -252,7 +252,7 @@ pub fn remap(at: u32, old: u32, new: u32, flags: u32, to: u32) -> Result {
     let count = pages(new).ok_or(EINVAL as i32)?;
     let old_count = old.div_ceil(PAGE);
     let first = at / PAGE;
-    if at % PAGE != 0 || first + old_count.max(1) > END / PAGE {
+    if !at.is_multiple_of(PAGE) || first + old_count.max(1) > END / PAGE {
         return Err(EINVAL as i32);
     }
     let size = u64::from(count * PAGE);
@@ -271,7 +271,7 @@ pub fn remap(at: u32, old: u32, new: u32, flags: u32, to: u32) -> Result {
             Ok(to)
         };
         if flags & MREMAP_FIXED != 0 {
-            if to % PAGE != 0 || to / PAGE + count > END / PAGE {
+            if !to.is_multiple_of(PAGE) || to / PAGE + count > END / PAGE {
                 return Err(EINVAL as i32);
             }
             return moves(space, to, flags);

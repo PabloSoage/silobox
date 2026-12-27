@@ -8,6 +8,7 @@ use crate::clock;
 use crate::raw::{ask, put};
 use crate::space::{self, PAGE};
 use crate::state::State;
+use crate::told;
 
 type Result<T> = core::result::Result<T, i32>;
 
@@ -218,7 +219,7 @@ fn image(path: &[u8], wanted: u32, loader: Option<&mut [u8; LONGEST]>) -> Result
         return Err(ENOEXEC as i32);
     }
     let pieces = || {
-        table.chunks_exact(EACH).map(|p| {
+        table.as_chunks::<EACH>().0.iter().map(|p| {
             let all = [0, 4, 8, 16, 20, 24].map(|at| word(p, at));
             // What it is, where it is in the file, where it goes, its bytes there and in memory, and
             // what can be done with it.
@@ -457,9 +458,14 @@ pub fn load(
     let name = stack.text(path.as_ptr())?;
     let platform = stack.bytes(b"v7l\0")?;
     let seed = stack.bytes(&random[..16])?;
-    // The texts go first, and their addresses are read again when all is known.
+    // The texts go first, one after another, and their addresses when all is known.
     let mut texts = stack.0;
-    for &text in arguments[0].iter().chain(arguments[1]).chain(environment) {
+    for &text in environment.iter().rev() {
+        texts = stack.text(text)?;
+    }
+    let arguments_end = texts;
+    let of_program = arguments[1].iter().rev().chain(arguments[0].iter().rev());
+    for &text in of_program {
         texts = stack.text(text)?;
     }
     // SAFETY: none of them needs anything.
@@ -498,15 +504,14 @@ pub fn load(
         at += 4;
     };
     push(arguments_size as u32);
-    // Each one goes before the last.
-    let mut place = seed;
+    let mut place = texts;
     let mut put_all = |all: &[*const u8], push: &mut dyn FnMut(u32)| {
         for &text in all {
+            push(place);
             // SAFETY: as above.
-            place -= unsafe { core::ffi::CStr::from_ptr(text.cast()) }
+            place += unsafe { core::ffi::CStr::from_ptr(text.cast()) }
                 .to_bytes_with_nul()
                 .len() as u32;
-            push(place);
         }
     };
     put_all(arguments[0], &mut push);
@@ -518,6 +523,8 @@ pub fn load(
         push(what);
         push(value);
     }
+    let size = auxiliary.len() as u32 * 8;
+    told::note([texts, arguments_end - texts], [at - size, size]);
     state.regs = [0; 16];
     state.regs[13] = first;
     state.regs[15] = entry;

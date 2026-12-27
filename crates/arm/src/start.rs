@@ -9,6 +9,7 @@ use silobox_arm::exec::NAMED;
 use silobox_arm::load;
 use silobox_arm::raw::fail;
 use silobox_arm::thread::Thread;
+use silobox_arm::told;
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
@@ -103,7 +104,11 @@ unsafe extern "C" fn begin(stack: *const *const u8, dynamic: *const [u64; 2], ba
     let mut thread = Thread::NEW;
     let loaded = load::load(&mut thread.state, text(path), [&first, rest], environment);
     match loaded {
-        Ok(()) => thread.start(),
+        Ok(()) => {
+            // SAFETY: they have been copied.
+            unsafe { told::hide(arguments, [&first, rest]) };
+            thread.start()
+        }
         Err(error) if error == ENOENT as i32 => fail("there is no such program, or what loads it"),
         Err(_) => fail("the program cannot be loaded"),
     }

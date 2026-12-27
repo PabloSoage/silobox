@@ -243,6 +243,22 @@ impl Cache {
         }
     }
 
+    /// The same for one that starts in the middle of an `it`, that only its page knows. The lock has
+    /// to be taken.
+    fn look_in_block(&self, start: u32, block: u8) -> Option<u32> {
+        let page = start >> 12;
+        let mut at = self.pages[page as usize].load(Ordering::Relaxed);
+        while at != 0 {
+            let known = &self.known()[at as usize - 1];
+            let is_it = known.start == start && known.is_good != 0;
+            if is_it && self.steps(known)[0].block == block {
+                return Some(known.code);
+            }
+            at = known.next[usize::from(known.start >> 12 != page)];
+        }
+        None
+    }
+
     fn is_strict(&self) -> bool {
         self.is_strict.load(Ordering::Relaxed) != 0
     }
@@ -326,7 +342,7 @@ impl Cache {
         for page in pages {
             self.pages[page].store(number + 1, Ordering::Relaxed);
         }
-        // One that starts in the middle of an `it` is only for this time.
+        // Code never goes to the middle of an `it` alone: only signals leave a program there.
         if block == 0 {
             let mut at = hash(start);
             // If there was one, it is no longer right.
@@ -511,8 +527,8 @@ pub fn share(state: &State) {
 /// The code for where the program is, made if there was none. `None` if there is no memory there.
 pub fn code_for(state: &mut State) -> Option<*const u32> {
     let start = state.regs[15];
+    // It stays there until the code starts: a signal may stop it before.
     let block = state.block as u8;
-    state.block = 0;
     if state.code != 0 && block == 0 {
         let cache = cache_of(state);
         if cache.is_strict() == wants_strict(state)
@@ -525,7 +541,10 @@ pub fn code_for(state: &mut State) -> Option<*const u32> {
     join(state);
     let cache = cache_of(state);
     // Another thread may have made it meanwhile.
-    let old = if block == 0 { cache.look(start) } else { None };
+    let old = match block {
+        0 => cache.look(start),
+        _ => cache.look_in_block(start, block),
+    };
     let code = match old {
         Some(code) => code,
         None => cache.make_piece(start, block)?,
@@ -799,6 +818,10 @@ pub unsafe extern "C" fn enter(state: *mut State, code: *const u32) {
 }
 
 /// Where all the code goes when it stops.
+///
+/// # Safety
+///
+/// Only that code can go there, with its registers as it has them.
 #[unsafe(naked)]
 pub unsafe extern "C" fn leave() {
     naked_asm!(

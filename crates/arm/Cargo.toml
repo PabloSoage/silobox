@@ -24,7 +24,7 @@ bench = false
 # Counts how many times the code stops, and tells it at the end.
 counts = []
 
-[dependencies]
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
 linux-raw-sys = { version = "0.12.1", default-features = false, features = ["general", "errno", "no_std", "auxvec", "prctl"] }
 
 [lints.rust]

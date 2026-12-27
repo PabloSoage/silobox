@@ -4,7 +4,7 @@ use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
 use core::sync::atomic::Ordering;
 
-use linux_raw_sys::errno::{EINTR, ENOMEM};
+use linux_raw_sys::errno::{EINTR, EINVAL, ENOMEM};
 use linux_raw_sys::general::*;
 
 use crate::calls::{self, After};
@@ -90,6 +90,9 @@ pub struct Thread {
     pending: [u64; 16],
     /// Those that did not come when it did.
     mask: u64,
+    /// Those for mistakes that the program does not want now. The kernel does not know: here they are
+    /// always needed, to see whether an address is good.
+    hidden: u64,
     /// The stack for signals: where, how large, and its flags.
     pub other_stack: [u32; 3],
     /// The list of locks to leave if it dies.
@@ -141,7 +144,9 @@ fn current() -> *mut Thread {
 
 fn set_current(thread: *mut Thread) {
     // SAFETY: the same.
-    unsafe { asm!("msr tpidr_el0, {}", in(reg) thread, options(nomem, nostack)) };
+    unsafe {
+        asm!("msr tpidr_el0, {}", in(reg) thread.expose_provenance(), options(nomem, nostack))
+    };
 }
 
 /// Changes which signals wait, and says which did.
@@ -274,7 +279,7 @@ unsafe extern "C" fn on_signal(signal: u32, info: *const [u64; 16], context: *mu
         if (*state).waits == 0 {
             (*thread).pending = info;
             let mask = context.add(context::MASK);
-            (*thread).mask = mask.read();
+            (*thread).mask = mask.read() | (*thread).hidden;
             mask.write(EVERY & !of_code());
             (&raw mut (*state).waits).write_volatile(1);
         }
@@ -364,6 +369,7 @@ impl Thread {
         state: State::NEW,
         pending: [0; 16],
         mask: 0,
+        hidden: 0,
         other_stack: [0, 0, 2],
         locks: 0,
         is_borrowed: false,
@@ -386,7 +392,7 @@ impl Thread {
         if self.state.waits != 0 {
             return;
         }
-        self.mask = set_mask(EVERY & !of_code());
+        self.mask = set_mask(EVERY & !of_code()) | self.hidden;
         self.pending = [0; 16];
         self.pending[0] = signal.into();
         self.pending[1] = code.into();
@@ -394,8 +400,32 @@ impl Thread {
         self.state.waits = 1;
     }
 
+    /// Changes which signals the program does not want now.
+    fn set_mask(&mut self, mask: u64) {
+        self.hidden = mask & of_code();
+        set_mask(mask & !of_code());
+    }
+
+    /// The same, as the program asks for it. Gives those of before.
+    pub fn change_mask(&mut self, how: u32, change: Option<u64>) -> Result<u64, i32> {
+        let old = set_mask(EVERY & !of_code()) | self.hidden;
+        let new = match (change, how) {
+            (None, _) => Ok(old),
+            (Some(change), SIG_BLOCK) => Ok(old | change),
+            (Some(change), SIG_UNBLOCK) => Ok(old & !change),
+            (Some(change), SIG_SETMASK) => Ok(change),
+            _ => Err(EINVAL as i32),
+        };
+        self.set_mask(new.unwrap_or(old));
+        new.map(|_| old)
+    }
+
     /// Ends as the kernel would do with a signal that nobody wants.
     fn die(&self, signal: u32) -> ! {
+        #[cfg(feature = "counts")]
+        for reg in self.state.regs {
+            crate::counts::say("register", reg.into(), 16);
+        }
         tell(signal, SIG_DFL.into(), 0);
         set_mask(!bit(signal));
         // SAFETY: neither changes memory.
@@ -430,7 +460,7 @@ impl Thread {
             SIG_DFL => {
                 // It has just been changed: the kernel knows what to do.
                 self.state.waits = 0;
-                set_mask(mask);
+                self.set_mask(mask);
                 // SAFETY: it does not change memory.
                 unsafe {
                     let process = ask(__NR_getpid, [0; 6]) as u64;
@@ -440,7 +470,7 @@ impl Thread {
             }
             SIG_IGN => {
                 self.state.waits = 0;
-                set_mask(mask);
+                self.set_mask(mask);
                 return;
             }
             _ => {}
@@ -459,7 +489,7 @@ impl Thread {
             now |= bit(signal);
         }
         self.state.waits = 0;
-        set_mask(now);
+        self.set_mask(now);
     }
 
     /// Puts all that a function of the program needs. `false` if there is no memory for it.
@@ -489,7 +519,13 @@ impl Thread {
             control: slow::control(&self.state, &mut Processor),
             more: [0; 5],
         };
-        for (to, from) in frame.vectors.chunks_exact_mut(4).zip(self.state.vectors) {
+        for (to, from) in frame
+            .vectors
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(self.state.vectors)
+        {
             for (i, to) in to.iter_mut().enumerate() {
                 *to = (from >> (i * 32)) as u32;
             }
@@ -532,7 +568,11 @@ impl Thread {
         state.regs[15] = frame.regs[15] & !1 | frame.status >> 5 & 1;
         state.block = frame.status >> 25 & 3 | (frame.status >> 10 & 63) << 2;
         if frame.magic == VECTORS {
-            for (to, from) in state.vectors.iter_mut().zip(frame.vectors.chunks_exact(4)) {
+            for (to, from) in state
+                .vectors
+                .iter_mut()
+                .zip(frame.vectors.as_chunks::<4>().0)
+            {
                 *to = from
                     .iter()
                     .rev()
@@ -543,16 +583,17 @@ impl Thread {
         if is_new {
             self.other_stack = [frame.stack[0], frame.stack[2], frame.stack[1]];
         }
-        set_mask(u64::from(frame.mask[0]) | u64::from(frame.mask[1]) << 32);
+        self.set_mask(u64::from(frame.mask[0]) | u64::from(frame.mask[1]) << 32);
     }
 
     /// Does an instruction that has no code.
-    fn slow(&mut self) {
+    fn slow(&mut self) -> bool {
         let start = self.state.regs[15];
         let (at, thumb) = (start & !1, start & 1 != 0);
         let half = |far: u32| raw::peek(at.wrapping_add(far));
         let (Some(first), second) = (half(0), half(2).unwrap_or(0)) else {
-            return self.fault(SIGSEGV, 1, at);
+            self.fault(SIGSEGV, 1, at);
+            return false;
         };
         // The code was only for when its condition holds.
         let instruction = match thumb {
@@ -565,9 +606,11 @@ impl Thread {
             },
         };
         if !slow::step(&mut self.state, &instruction, thumb, &mut Processor) {
-            return self.fault(SIGILL, 1, at);
+            self.fault(SIGILL, 1, at);
+            return false;
         }
         self.state.regs[15] = start.wrapping_add(instruction.size.into());
+        true
     }
 
     /// Runs the program, until this thread ends.
@@ -587,6 +630,9 @@ impl Thread {
             loop {
                 // SAFETY: it is the code for where this one is.
                 unsafe { run::enter(state, code) };
+                if state.reason != why::SIGNAL {
+                    state.block = 0;
+                }
                 let next = match state.reason {
                     why::LINK => run::link_of(state),
                     why::STALE => run::stale_of(state),
@@ -601,10 +647,25 @@ impl Thread {
             }
             #[cfg(feature = "counts")]
             crate::counts::count(state.reason, state.regs[15]);
+            // What is left of an `it` around the instruction, and after it.
+            let block = match state.reason {
+                why::SYSTEM | why::SLOW | why::TRAP => run::block_before(state),
+                _ => 0,
+            };
+            let after = |is_done: bool| match is_done {
+                true => u32::from(emit::next_block(block)),
+                false => u32::from(block),
+            };
             match state.reason {
-                why::SYSTEM => self.system(),
-                why::SLOW => self.slow_all(),
+                why::SYSTEM => {
+                    state.block = after(true);
+                    if !self.system() {
+                        self.state.block = after(false);
+                    }
+                }
+                why::SLOW => self.state.block = after(self.slow()),
                 why::TRAP => {
+                    state.block = after(false);
                     let (at, signal) = (state.regs[15] & !1, state.extra);
                     #[cfg(feature = "counts")]
                     crate::counts::say("trap at", at.into(), 16);
@@ -615,16 +676,8 @@ impl Thread {
         }
     }
 
-    /// The instruction that has no code, with what is left of an `it` around it.
-    fn slow_all(&mut self) {
-        let block = run::block_before(&self.state);
-        self.slow();
-        if self.state.waits == 0 {
-            self.state.block = emit::next_block(block).into();
-        }
-    }
-
-    fn system(&mut self) {
+    /// The call that the program asks for. `false` if it has to be asked again.
+    fn system(&mut self) -> bool {
         let next = self.state.regs[15];
         let after = calls::call(self);
         match after {
@@ -637,13 +690,14 @@ impl Thread {
                     if again {
                         let size = if next & 1 != 0 { 2 } else { 4 };
                         self.state.regs[15] = next - size;
-                        return;
+                        return false;
                     }
                 }
                 self.state.regs[0] = value.cast_unsigned();
             }
             After::Nothing => {}
         }
+        true
     }
 
     /// Ends this thread.
@@ -759,13 +813,14 @@ impl Thread {
         let new = top as *mut Self;
         run::share(&self.state);
         // Signals wait until the other one knows which it is.
-        let mask = set_mask(EVERY);
+        let mask = set_mask(EVERY & !of_code());
         // SAFETY: there is room, and it is of the other one, that takes its own mask from there.
         let out = unsafe {
             new.write(Self {
                 state: core::ptr::read(&raw const self.state),
                 pending: [0; 16],
                 mask,
+                hidden: self.hidden,
                 other_stack: if flags & CLONE_VFORK != 0 {
                     self.other_stack
                 } else {
@@ -811,6 +866,7 @@ impl Thread {
         self.state.slot = run::take_slot().unwrap_or(0);
         set_current(self);
         start_signals();
+        self.set_mask(set_mask(EVERY));
         self.run()
     }
 }

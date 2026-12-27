@@ -228,6 +228,7 @@ pub const GETPGRP: u32 = 65;
 pub const SYMLINK: u32 = 83;
 pub const READLINK: u32 = 85;
 pub const READLINKAT: u32 = 332;
+pub const OPENAT: u32 = 322;
 pub const LLSEEK: u32 = 140;
 pub const NEWSELECT: u32 = 142;
 pub const POLL: u32 = 168;
