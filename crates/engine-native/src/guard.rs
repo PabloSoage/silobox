@@ -711,7 +711,7 @@ fn open_changes(last: Option<&Path>, path: &Path) -> io::Result<()> {
 
 /// Takes away what was only there for something to be mounted on it, if nobody has used it.
 fn clean(changes: &Path, made: &[String]) {
-    let Ok(root) = File::open(changes.join(FILES)) else {
+    let Ok(root) = File::open(changes.join(FILES)).map(OwnedFd::from) else {
         return;
     };
     for path in made.iter().rev() {

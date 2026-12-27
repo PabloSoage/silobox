@@ -274,8 +274,19 @@ pub fn resolve(at: i32, path: &Path, followed: bool) -> Result<Found> {
         } else {
             look(&out.real)
         };
-        if let Ok(found) = found {
-            out.mode = found.st_mode;
+        match found {
+            Ok(found) => out.mode = found.st_mode,
+            Err(e) if e == EACCES as i32 && place.inside == b"/proc" => {
+                // Android does not let applications see much of it, and there are copies.
+                let mut copy = Path::of(state().upper)?;
+                copy.up();
+                copy.add(b"/own/proc")?;
+                copy.add(rest)?;
+                if let Ok(found) = look(&copy) {
+                    (out.real, out.mode) = (copy, found.st_mode);
+                }
+            }
+            Err(_) => {}
         }
     } else {
         let (from, found) = find(&inside, &mut out.real)?;

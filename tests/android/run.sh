@@ -1,0 +1,26 @@
+#!/bin/bash
+# Installs an application made with SILOBOX_TEST=1 and tests its containers in it:
+# run.sh APK [SCRIPT]. It needs adb and only one device, or the one of ANDROID_SERIAL.
+set -eo pipefail
+here=$(dirname "$0"); script=${2:-$here/containers.sh}
+# An emulator that has just started takes a while to have a network.
+for _ in $(seq 60); do
+    adb shell ping -c 1 -W 2 registry-1.docker.io >/dev/null 2>&1 && break
+    sleep 2
+done
+adb uninstall dev.silobox >/dev/null 2>&1 || true
+adb install "$1" | tail -1
+as() { MSYS_NO_PATHCONV=1 adb shell "run-as dev.silobox $1"; }
+MSYS_NO_PATHCONV=1 adb shell "run-as dev.silobox sh -c 'mkdir -p files; cat > files/script'" < "$script"
+MSYS_NO_PATHCONV=1 adb shell am start -n dev.silobox/.Test --es script script >/dev/null
+for _ in $(seq 300); do
+    sleep 2
+    [ -n "$(as 'cat files/done' 2>/dev/null)" ] && break
+done
+as "cat files/out"
+code=$(as "cat files/done" | tr -d '\r')
+echo "it has ended with ${code:-nothing in ten minutes}"
+[ "$code" = 0 ] && exit
+# What Android says of the programs that it has ended.
+adb logcat -d -b crash,main | grep -E "seccomp|Cmdline|signal [0-9]+ \(|#0[0-5] pc" | tail -40
+exit 1

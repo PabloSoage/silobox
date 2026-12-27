@@ -2,7 +2,7 @@
 
 Containers without a virtual machine. On Windows, of Linux and Windows images, with no Hyper-V, no WSL and no
 background service. On Linux, without being root and with no service either. On macOS, on Apple Silicon, without the
-virtual machine that others need.
+virtual machine that others need. On Android, in an application like any other, without root.
 One program with a command line that will feel familiar to a Docker user.
 
 ```powershell
@@ -101,6 +101,21 @@ You need Linux for x86-64 or arm64 with kernel 5.13 or later, systemd, and two p
 `sudo apt install uidmap passt`. Build silobox with `cargo build --release -p silobox` and put
 `target/release/silobox` in your `PATH`. `silobox doctor` tells what is missing. Ubuntu 24.04 and later do not let
 programs without a profile make containers without being root, and `doctor` prints the profile to add.
+
+Where nobody can have namespaces, `SILOBOX_PLAIN=1` makes containers without them, as on Android. It needs
+`silobox-guest` beside `silobox`: `cargo build --release` in `crates/guest`. They are not closed, as [SECURITY.md](SECURITY.md) says.
+
+### On Android
+
+You need Android 12 or later, for arm64 or x86-64. [`crates/android/build.sh`](crates/android/build.sh) makes the application, which has
+the same window as `silobox-gui` and a terminal. It needs no root, no virtual machine and no other application. Tried only in an
+emulator of x86-64, with Alpine, Debian with `apt`, gcc, Python, Go and nginx ([test](tests/android/containers.sh)); the programs of arm64 have been
+tried on Linux. Containers go on with the application out of sight. In them:
+
+- Programs are not closed: they can do what the application can. Do not run what you would not install.
+- There are no limits of memory or CPU, no networks of their own (each container has another address of the telephone itself), and
+  programs see the processes of the other containers.
+- Ports below 1024 can only be published at others from 1024 on, as in `-p 8080:80`.
 
 ### On macOS
 

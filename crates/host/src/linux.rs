@@ -60,6 +60,8 @@ pub fn is_root() -> bool {
 pub struct Host {
     /// The version of Linux.
     pub kernel: String,
+    /// Whether containers are made without anything of the kernel, as in Android.
+    pub plain: bool,
     /// Whether it is root who runs silobox.
     pub root: bool,
     /// Whether anybody can make namespaces of users, if Linux says so.
@@ -110,7 +112,12 @@ impl Host {
         }
         needed.retain(|program| !is_there(program));
         Self {
-            kernel: read("/proc/sys/kernel/osrelease"),
+            // Android does not let it be read in `/proc`.
+            kernel: rustix::system::uname()
+                .release()
+                .to_string_lossy()
+                .into_owned(),
+            plain: cfg!(target_os = "android") || std::env::var_os("SILOBOX_PLAIN").is_some(),
             root,
             user_namespaces: read("/proc/sys/user/max_user_namespaces") != "0"
                 && read("/proc/sys/kernel/unprivileged_userns_clone") != "0",
@@ -156,6 +163,28 @@ pub fn checks(host: &Host) -> Vec<Check> {
             detail,
         });
     };
+    if host.plain {
+        if host.version() >= (4, 19) {
+            add("linux", Verdict::Ok, host.kernel.clone());
+        } else {
+            let why = format!("{}: not tried before 4.19", host.kernel);
+            add("linux", Verdict::Warn, why);
+        }
+        let names = ["silobox-guest", "libsilobox-guest.so"];
+        let is_there = names.map(|n| host.program.with_file_name(n).is_file());
+        if is_there.contains(&true) {
+            add("silobox-guest", Verdict::Ok, "beside silobox".into());
+        } else {
+            let why = "missing: it has to be beside silobox".into();
+            add("silobox-guest", Verdict::Fail, why);
+        }
+        add(
+            "isolation",
+            Verdict::Warn,
+            "containers are not closed: their programs can do all that silobox can".into(),
+        );
+        return out;
+    }
     if host.version() >= (5, 13) {
         add("linux", Verdict::Ok, host.kernel.clone());
     } else {
@@ -237,6 +266,7 @@ mod tests {
     fn ready() -> Host {
         Host {
             kernel: "6.18.58-generic".into(),
+            plain: false,
             root: false,
             user_namespaces: true,
             apparmor: true,

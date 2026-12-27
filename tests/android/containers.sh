@@ -1,0 +1,56 @@
+# What containers do in Android, from inside an application. `$s` is silobox.
+good=0; bad=0; work=$PWD/w; rm -rf $work; mkdir -p $work
+check() { case "$3" in $2) good=$((good+1));; *) bad=$((bad+1)); echo "FAIL $1: wanted [$2], got [$3]";; esac; }
+check code 7 "$($s run --rm alpine sh -c 'exit 7'; echo $?)"
+check signal 137 "$($s run --rm alpine sh -c 'sh -c "kill -9 \$\$"; exit $?'; echo $?)"
+check missing "*not found*127" "$($s run --rm alpine nothing-like-this 2>&1; echo $?)"
+check forbidden "*cannot be run*126" "$($s run --rm alpine /etc/passwd 2>&1; echo $?)"
+check input "HELLO" "$(echo hello | $s run --rm -i alpine tr a-z A-Z)"
+check big "104857600" "$($s run --rm alpine head -c 104857600 /dev/zero | wc -c)"
+check user "1000:1000" "$($s run --rm -u 1000:1000 alpine sh -c 'echo $(id -u):$(id -g)')"
+check directory "/some/where" "$($s run --rm -w /some/where alpine pwd)"
+check reads-image "*denied*" "$($s run --rm -u 1000 alpine sh -c 'cat /etc/shadow' 2>&1)"
+mkdir $work/d; echo one > $work/d/f
+check folder "one" "$($s run --rm -v $work/d:/d alpine cat /d/f)"
+check only-read "*ead-only*" "$($s run --rm -v $work/d:/d:ro alpine sh -c 'echo x > /d/h' 2>&1)"
+$s run --rm -v pt-volume:/etc/apk alpine true
+check fills "*repositories*" "$($s run --rm -v pt-volume:/x alpine ls /x)"
+$s run -d --name pt1 alpine sh -c 'echo up; echo kept > /kept; exec sleep 100' >/dev/null; sleep 0.3
+check exec "kept" "$($s exec pt1 cat /kept)"
+check top "*sleep 100*" "$($s top pt1)"
+check changes "*A /kept*" "$($s diff pt1)"
+echo in > $work/in; $s cp $work/in pt1:/tmp/in; check copied "in" "$($s exec pt1 cat /tmp/in)"
+$s stop -t 1 pt1 >/dev/null; $s start pt1 >/dev/null; sleep 0.3; check again "kept" "$($s exec pt1 cat /kept)"
+$s exec pt1 rm -r /etc/apk; $s exec pt1 chown 7:8 /kept; $s exec pt1 chmod 4640 /kept
+$s commit pt1 pt-image >/dev/null
+check kept "7 8 4640 no" "$($s run --rm pt-image sh -c 'echo $(stat -c "%u %g %a" /kept) $([ -e /etc/apk ] && echo yes || echo no)')"
+$s rm -f pt1 >/dev/null
+mkdir $work/b; echo 'FROM alpine
+RUN apk add --no-cache gcc musl-dev python3 && adduser -D me
+COPY --chown=me a.c /
+RUN gcc -O2 /a.c -o /usr/bin/a && chmod 4755 /usr/bin/a && rm /a.c
+USER me
+CMD ["a"]' > $work/b/Dockerfile
+echo '#include <stdio.h>
+#include <unistd.h>
+int main(){printf("built %d %d",getuid(),geteuid());puts("");}' > $work/b/a.c
+time $s build --no-cache -t pt-build $work/b >$work/log 2>&1 || tail -15 $work/log
+check built "built 1000 0" "$($s run --rm pt-build)"
+check python "4950 3" "$($s run --rm pt-build python3 -c 'import subprocess,threading;print(sum(range(100)),len(subprocess.run(["echo","ok"],capture_output=True).stdout))')"
+check debian "Debian*" "$($s run --rm debian:stable-slim sh -c '. /etc/os-release; echo $NAME' 2>/dev/null)"
+$s run --rm debian:stable-slim sh -c 'apt-get update && apt-get install -y --no-install-recommends file && file /bin/sh' >$work/log 2>&1; r=$?
+check apt 0 $r; [ $r = 0 ] || tail -12 $work/log
+check internet "*latest-stable*" "$($s run --rm alpine wget -qO- https://dl-cdn.alpinelinux.org/alpine/ 2>&1)"
+serve='while true; do echo -e "HTTP/1.0 200 OK\n\nother" | nc -l -p 80; done'
+$s run -d --name pt2 -p 127.0.0.1:18080:80 alpine sh -c "$serve" >/dev/null; sleep 1
+check port "other" "$($s run --rm --network host alpine wget -T 5 -qO- http://127.0.0.1:18080/)"
+$s run -d --name pt3 alpine sh -c "$serve" >/dev/null; sleep 1
+check own "other" "$($s exec pt3 wget -T 5 -qO- http://localhost/)"
+$s rm -f pt2 pt3 >/dev/null
+# What Android does not let applications see.
+check hidden "cpu *Linux version*" "$($s run --rm alpine sh -c 'cat /proc/stat /proc/loadavg /proc/version' 2>&1)"
+check tools "*load average*" "$($s run --rm alpine uptime 2>&1)"
+$s rmi -f pt-image pt-build >/dev/null 2>&1; $s volume rm pt-volume >/dev/null
+i=0; time while [ $i -lt 20 ]; do $s run --rm alpine true; i=$((i+1)); done
+echo "$good good, $bad bad"
+[ $bad = 0 ]

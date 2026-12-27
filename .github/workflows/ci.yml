@@ -133,12 +133,42 @@ jobs:
       - name: Containers of root
         run: sudo env -u XDG_RUNTIME_DIR PATH="$PATH" bash tests/linux.sh target/release/silobox
 
+  # The application for Android, and its containers in the oldest version that it is for and in a newer one.
+  android:
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [31, 35]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android, x86_64-linux-android, aarch64-unknown-linux-gnu
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build
+        run: |
+          sudo apt-get update -q; sudo apt-get install -qy gcc-aarch64-linux-gnu
+          SILOBOX_TEST=1 bash crates/android/build.sh
+          # Emulators are quicker with the virtualization of the processor.
+          sudo chmod 666 /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: ${{ matrix.version }}
+          arch: x86_64
+          target: google_apis
+          disk-size: 6G
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -dns-server 8.8.8.8,1.1.1.1
+          script: bash tests/android/run.sh target/android/silobox-v*.apk
+
   # The one that the rules of `main` ask for: all the others of Linux.
   linux:
     if: always()
-    needs: linux-containers
+    needs: [linux-containers, android]
     runs-on: ubuntu-latest
     steps:
-      - run: test "$RESULT" = success
+      - run: test "$RESULT" = "success success"
         env:
-          RESULT: ${{ needs.linux-containers.result }}
+          RESULT: ${{ needs.linux-containers.result }} ${{ needs.android.result }}
