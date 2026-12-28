@@ -30,9 +30,12 @@ def refuses(name, number, what):
 
 
 def find(product):
+    import usb.backend.libusb1
     import usb.core
 
-    device = usb.core.find(idVendor=0x1209, idProduct=product)
+    # In Alpine, Python does not know how to look for it.
+    backend = usb.backend.libusb1.get_backend(find_library=lambda _: "libusb-1.0.so.0")
+    device = usb.core.find(idVendor=0x1209, idProduct=product, backend=backend)
     if device is None:
         sys.exit(f"there is no device {product}")
     return device
@@ -179,9 +182,7 @@ def away():
     print("plug it in", flush=True)
     message = hear(b"add@")
     check("the news that it is back", b"PRODUCT=1209/1/100" in message, message)
-    import usb.core
-
-    device = usb.core.find(idVendor=0x1209, idProduct=1)
+    device = find(1)
     device.write(1, b"again")
     check("it works again", bytes(device.read(0x81, 512, 2000)) == b"again")
 

@@ -26,10 +26,9 @@ use windows_sys::Win32::Devices::Properties::{
     DEVPKEY_Device_InstanceId, DEVPKEY_Device_Service,
 };
 use windows_sys::Win32::Devices::Usb::{
-    GUID_DEVINTERFACE_USB_DEVICE, GUID_DEVINTERFACE_USB_HUB,
-    IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX,
-    IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2, USB_NODE_CONNECTION_INFORMATION_EX,
-    USB_NODE_CONNECTION_INFORMATION_EX_V2,
+    GUID_DEVINTERFACE_USB_HUB, IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION,
+    IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2,
+    USB_NODE_CONNECTION_INFORMATION_EX, USB_NODE_CONNECTION_INFORMATION_EX_V2,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, DEVPROPKEY, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
@@ -394,13 +393,15 @@ fn parts(node: Node, device: &UsbDevice) -> Vec<UsbPart> {
 /// All that is plugged in, but for the hubs.
 pub fn list() -> Vec<UsbDevice> {
     let hubs = paths(&GUID_DEVINTERFACE_USB_HUB, None);
-    let hubs = hubs.iter().filter_map(|p| owner(p)?.name());
-    let mut roots: Vec<_> = hubs.filter(|n| is_root(n)).collect();
+    let hubs: Vec<_> = hubs.iter().filter_map(|p| owner(p)).collect();
+    let names: Vec<_> = hubs.iter().filter_map(|h| h.name()).collect();
+    let mut roots: Vec<_> = names.iter().filter(|n| is_root(n)).cloned().collect();
     roots.sort();
-    let devices = paths(&GUID_DEVINTERFACE_USB_DEVICE, None);
+    // From where they are plugged, as those without a driver are not in any other list.
+    let devices = hubs.iter().flat_map(|h| h.below());
     let mut all: Vec<_> = devices
-        .iter()
-        .filter_map(|path| device(owner(path)?, &roots))
+        .filter(|d| d.name().is_some_and(|n| !names.contains(&n)))
+        .filter_map(|d| device(d, &roots))
         .collect();
     all.sort_by_key(|d| (d.bus, d.ports.clone()));
     all
