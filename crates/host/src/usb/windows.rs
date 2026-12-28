@@ -411,11 +411,27 @@ fn nodes() -> Vec<(Node, UsbDevice)> {
     roots.sort();
     // From where they are plugged, as those without a driver are not in any other list.
     let devices = hubs.iter().flat_map(|h| h.below());
-    devices
+    let mut all: Vec<_> = devices
         .filter(|d| d.name().is_some_and(|n| !names.contains(&n)))
         .filter_map(|d| Some((d, device(d, &roots)?)))
-        .collect()
+        .collect();
+    for i in 0..all.len() {
+        let one = &all[i].1;
+        if one.address == NONE {
+            // Of where it is plugged, for it to be always the same while it is there.
+            let of_ports = one.ports.iter();
+            let of_ports = of_ports.fold(0_u8, |all, p| all.wrapping_mul(7).wrapping_add(*p));
+            let is_used = |n: &u8| all.iter().any(|(_, d)| (d.bus, d.address) == (one.bus, *n));
+            let mut free = (2..=127 - of_ports % 64).rev().filter(|n| !is_used(n));
+            all[i].1.address = free.next().unwrap_or(127);
+        }
+    }
+    all
 }
+
+/// The number of those that Windows does not number, as the simulated ones: that of the computer
+/// itself in Linux, which no other can have.
+const NONE: u8 = 1;
 
 /// Has WinUSB in a device, for programs to have all of it, or has Windows choose its driver again.
 /// Tells whether the computer has to start again for that. Only an administrator can do it.

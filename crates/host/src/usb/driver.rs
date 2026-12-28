@@ -78,10 +78,11 @@ fn install(one: &One, driver: Option<&SP_DRVINFO_DATA_V2_W>, how: u32) -> Result
 
 /// Has a device use WinUSB, whatever it is. Tells whether the computer has to start again.
 pub fn take(node: Node, name: &str) -> Result<bool> {
-    leave_setting(node)?;
     // Only for those without a driver, and so without a class, does Windows look in all of them.
     let first = install(&One::open(name)?, None, DIIDFLAG_INSTALLNULLDRIVER)?;
-    choose(name).map(|again| first || again).inspect_err(|_| {
+    // The other drivers take it away when they go.
+    let done = leave_setting(node).and_then(|()| choose(name));
+    done.map(|again| first || again).inspect_err(|_| {
         // Better the one that it had than none.
         let _ = give(node, name);
     })

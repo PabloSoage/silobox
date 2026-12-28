@@ -1,10 +1,7 @@
 //! The devices of USB of this computer: `silobox usb`.
 
-#[cfg(windows)]
 use silobox_engine_linux::Extra;
-#[cfg(windows)]
-use silobox_host::usb::UsbWanted;
-use silobox_host::usb::{UsbDevice, UsbWay};
+use silobox_host::usb::{UsbDevice, UsbWanted, UsbWay};
 
 use crate::Failure;
 use crate::arguments::{Options, UsageError};
@@ -54,7 +51,6 @@ pub fn usb(arguments: &[String]) -> Result<(), Failure> {
 
 /// The classes of Windows of the devices that a container asks for. Containers of Windows images
 /// get all that there is of a class, and only what is there when they start.
-#[cfg(windows)]
 pub fn classes(extra: &Extra) -> Result<Vec<String>, Failure> {
     /// What all the serial ports are.
     const PORTS: &str = "86e0d1e0-8089-11d0-9ce4-08003e301f73";

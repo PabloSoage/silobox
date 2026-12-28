@@ -66,10 +66,10 @@ try {
     # A container of Windows gets all that there is of the class.
     '--- Windows'
     $image = 'nanoserver:ltsc2025'
-    $text = sb run --rm --network none --usb 1209:0003 $image cmd /c "mode $port" | Out-String
-    Test 'a port in Windows' ($text -match "$port\W") $text
-    $text = sb run --rm --network none $image cmd /c "mode $port" | Out-String
-    Test 'and not without asking' ($text -notmatch 'Baud') $text
+    $text = sb run --rm --network none --usb 1209:0003 $image cmd /c "echo x> \\.\$port && echo good" | Out-String
+    Test 'a port in Windows' ($text -match 'good') $text
+    $text = sb run --rm --network none $image cmd /c "echo x> \\.\$port && echo good" | Out-String
+    Test 'and not without asking' ($text -notmatch 'good') $text
     foreach ($kind in '1209:0001', '1209:0002') {
         $found = (sb usb --format json | ConvertFrom-Json) | Where-Object { $_.texts[2] -eq "S$($kind.Substring(5))" }
         $way = $found.parts[0].way
@@ -78,7 +78,7 @@ try {
             $usb = $asks ? ('--usb', $kind) : @()
             # What it says tells whether it is there: it is not to be read so.
             $text = sb run --rm --network none @usb $image cmd /c "type `"$path`"" | Out-String
-            Test "$kind in Windows, asked for: $asks" (($text -match 'cannot find|not find') -ne $asks) $text
+            Test "$kind in Windows, asked for: $asks" (($text -match 'cannot find|not find|path is invalid') -ne $asks) $text
         }
     }
     # One that goes away and comes back.
