@@ -689,9 +689,19 @@ impl Target {
         why == Why::Signal(libc::SIGTRAP)
             && !self.slow.is_empty()
             && self.threads.get(&number).is_some_and(|t| !t.is_step)
-            && self
-                .info(number)
-                .is_ok_and(|i| i[8] == STEPPED || i[8] == 1 && cfg!(target_arch = "x86_64"))
+            && self.has_stepped(number)
+    }
+
+    /// Whether it stopped because it has done one instruction. Of one that asks for something, Linux
+    /// tells in another way, that depends on the processor.
+    fn has_stepped(&self, number: i32) -> bool {
+        self.info(number).is_ok_and(|i| match i[8] {
+            STEPPED => true,
+            1 => cfg!(target_arch = "x86_64"),
+            // As if somebody had sent it, but nobody has.
+            0 => cfg!(target_arch = "aarch64") && i[9..12] == [0; 3] && i[16..20] == [0; 4],
+            _ => false,
+        })
     }
 
     fn trapped(&self, number: i32) -> Why {
@@ -704,8 +714,11 @@ impl Target {
         };
         let start = place.wrapping_sub(after);
         // A step may end just after one that has not been reached.
-        let sent = self.info(number).map_or(0, |i| i[8]);
-        if sent != STEPPED && self.breaks.contains_key(&start) {
+        let is_step = match cfg!(target_arch = "aarch64") {
+            true => self.has_stepped(number),
+            false => self.info(number).is_ok_and(|i| i[8] == STEPPED),
+        };
+        if !is_step && self.breaks.contains_key(&start) {
             if after != 0 {
                 let _ = self.set_place(number, start);
             }
