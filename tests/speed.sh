@@ -22,6 +22,10 @@ inside() { # program, command
     for _ in 1 2 3 4 5; do $1 exec speed sh -c "time -p sh -c '$2' >/dev/null" 2>&1 | awk '/^real/ {print $2}'; done |
         sort -n | awk '{a[NR]=$1} END {if (NR < 5) print "failed"; else print a[3] " s (" a[1] " to " a[5] ")"}'
 }
+# What the disk itself takes, in the same folder and without any container.
+echo "$shared" | grep -q " " || for _ in 1 2 3 4 5; do
+    ( time -p sh -c "mkdir $shared/m; i=0; while [ \$i -lt 2000 ]; do echo \$i > $shared/m/\$i; i=\$((i+1)); done; cat $shared/m/*; rm -r $shared/m" >/dev/null ) 2>&1 | awk '/^real/ {print $2}'
+done | sort -n | awk '{a[NR]=$1} END {print "outside: 2000 files in the folder " a[3] " s (" a[1] " to " a[5] ")"}'
 for p in "$@"; do
     case $p in docker*) d=${p##* } ;; *) d=$(basename "${p%% *}") ;; esac
     say() { printf '%s: %-24s %s\n' "$d" "$1" "$2"; }
