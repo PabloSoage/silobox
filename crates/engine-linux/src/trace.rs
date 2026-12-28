@@ -4,21 +4,16 @@
 //! something wrong, and where it sees its signals. It leaves them in the state of the container, for
 //! [whoever looks at it](requests) to read and change, and waits there until it may go on.
 
-#![cfg_attr(
-    target_os = "macos",
-    allow(dead_code, reason = "nobody can ask for it there yet")
-)]
-
 use std::cell::Cell;
 
 use crate::frame::{self, ANSWER, PC, State};
 use crate::kernel::{End, Kernel, Key, Process, SUPERVISOR, Thread};
+use crate::looked;
 use crate::processes::{self, me, split};
 use crate::shared::{self, kernel};
 use crate::signals::{CHILD, Info, KILL};
 use crate::thread::Block;
 
-#[cfg(windows)]
 pub mod requests;
 
 /// The signal of whatever is told that is not one.
@@ -26,9 +21,9 @@ pub const TRAP: u32 = 5;
 /// What goes with it when a thread that was seized stops because it was asked to.
 const ASKED: u32 = 128 << 8;
 /// What a call that a signal interrupted answers for the one who looks. The program never sees it.
-const INTERRUPTED: u64 = -512_i64 as u64;
+pub const INTERRUPTED: u64 = -512_i64 as u64;
 /// The number of the call when there is none.
-const NO_CALL: u64 = u64::MAX;
+pub const NO_CALL: u64 = u64::MAX;
 /// In place of the number of the call that a signal interrupted: that it has not been made yet.
 pub const BEFORE: u64 = u64::MAX - 1;
 
@@ -116,6 +111,7 @@ pub struct Traced {
     /// Nobody looks from then on.
     pub leaves: bool,
     /// The debug registers.
+    #[cfg(windows)]
     pub debug: [u64; 8],
 }
 
@@ -229,6 +225,8 @@ fn stop(state: &mut State, status: u32, info: Info, moment: Moment, call: u64) -
                 };
                 if let Some(stop) = traced.stop.take() {
                     *state = shared::privately(|| stop.state.clone());
+                    #[cfg(target_os = "macos")]
+                    crate::thread::set_own_pointer(stop.bases[0]);
                     if state.words[PC] == stop.shown {
                         state.words[PC] = stop.place;
                     }
@@ -287,6 +285,8 @@ pub struct Seen {
     pub is_changed: bool,
     /// The call that was interrupted, if it still has to be made again.
     pub call: Option<u64>,
+    /// Whether it has stopped. What it was let go for since then is not done yet.
+    has_stopped: bool,
 }
 
 impl Seen {
@@ -294,6 +294,7 @@ impl Seen {
         Self {
             is_changed: false,
             call,
+            has_stopped: false,
         }
     }
 
@@ -308,21 +309,17 @@ impl Seen {
     ) -> (u32, Info) {
         let answer = state.words[ANSWER];
         let number = self.call.unwrap_or(call);
+        let mut place = None;
         if self.call.is_some() {
-            state.words[ANSWER] = INTERRUPTED;
+            place = (moment != Moment::CallEnds).then_some(state.words[PC]);
+            looked::show_again(state, moment);
         }
         let goes = stop(state, status, info, moment, number);
-        let is_again = state.words[ANSWER] == INTERRUPTED && goes.call != NO_CALL;
+        self.has_stopped = true;
+        self.is_changed |= goes.is_changed;
+        let is_again = looked::hide_again(state, answer, place, self.is_changed);
         if goes.is_changed {
-            self.is_changed = true;
-            self.call = is_again.then_some(goes.call);
-        }
-        if state.words[ANSWER] == INTERRUPTED {
-            state.words[ANSWER] = if self.is_changed {
-                i64::from(-crate::errno::Errno::INTR.0).cast_unsigned()
-            } else {
-                answer
-            };
+            self.call = (is_again && goes.call != NO_CALL).then_some(goes.call);
         }
         let info = if goes.signal == goes.info.signal {
             goes.info
@@ -338,7 +335,8 @@ impl Seen {
     /// Stops for all that there is to tell besides signals. `is_end` tells whether a call is over.
     pub fn stop_for_events(&mut self, state: &mut State, is_end: bool) {
         while TRACED.get() {
-            let found = kernel(|k| me(k, |p| next(split(p).0, is_end)));
+            let is_done = is_end && self.call.is_none() && !self.has_stopped;
+            let found = kernel(|k| me(k, |p| next(split(p).0, is_end, is_done)));
             let Some((status, moment, call)) = found else {
                 return;
             };
@@ -346,7 +344,7 @@ impl Seen {
                 signal: status & 0x7f,
                 code: match status {
                     // As when something wrong is done, and as when it is sent.
-                    TRAP if moment == Moment::Other => 1,
+                    TRAP if moment == Moment::Other => looked::STEPPED,
                     _ if status & 0x7f != TRAP => 0,
                     _ => status.cast_signed(),
                 },
@@ -362,8 +360,9 @@ impl Seen {
     }
 }
 
-/// The next thing to stop for.
-fn next(thread: &mut Thread, is_end: bool) -> Option<(u32, Moment, u64)> {
+/// The next thing to stop for. `is_end` tells whether a call is over, and `is_done`, whether that was
+/// the instruction that it had to do.
+fn next(thread: &mut Thread, is_end: bool, is_done: bool) -> Option<(u32, Moment, u64)> {
     let Some(traced) = &mut thread.traced else {
         TRACED.set(false);
         return None;
@@ -380,7 +379,7 @@ fn next(thread: &mut Thread, is_end: bool) -> Option<(u32, Moment, u64)> {
         {
             return Some((call_status(traced), Moment::CallEnds, call));
         }
-        if traced.way == Way::Step {
+        if is_done && traced.way == Way::Step {
             // The one that it had to do was the call.
             traced.way = Way::Free;
             return Some((TRAP, Moment::Other, inside.unwrap_or(NO_CALL)));
@@ -422,7 +421,11 @@ pub fn tells_start(number: u64) -> bool {
 /// Tells that a call starts. What is asked for may be changed. `false` if the process has to end.
 pub fn start_call(block: &mut Block, mut state: State) -> bool {
     let number = block.registers.number();
-    state.words[ANSWER] = i64::from(-crate::errno::Errno::NOSYS.0).cast_unsigned();
+    // In others it is where the first thing that is given to it goes.
+    #[cfg(windows)]
+    {
+        state.words[ANSWER] = i64::from(-crate::errno::Errno::NOSYS.0).cast_unsigned();
+    }
     let status = kernel(|k| {
         me(k, |p| {
             let traced = split(p).0.traced.as_mut()?;
@@ -446,7 +449,13 @@ pub fn start_call(block: &mut Block, mut state: State) -> bool {
         }
     }
     block.restore(&state);
+    #[cfg(windows)]
     block.registers.ask_again(call);
+    #[cfg(target_os = "macos")]
+    {
+        block.registers.set_number(call);
+        block.go_back();
+    }
     block.registers.set_place(state.words[PC]);
     !kernel(|k| {
         me(k, |p| {
@@ -456,10 +465,11 @@ pub fn start_call(block: &mut Block, mut state: State) -> bool {
     })
 }
 
-/// Makes the thread stop again after an instruction, if that is how it goes on.
-pub fn arm(state: &mut State) {
+/// Makes the thread stop again after an instruction, if that is how it goes on. With `again`, that is
+/// a call that a signal interrupted. Returns whether it is already done.
+pub fn arm(state: &mut State, again: bool) -> bool {
     if !TRACED.get() {
-        return;
+        return false;
     }
     let steps = kernel(|k| {
         me(k, |p| {
@@ -467,7 +477,7 @@ pub fn arm(state: &mut State) {
             traced.is_some_and(|t| t.way == Way::Step)
         })
     });
-    frame::set_step(state, steps);
+    looked::step(state, steps, again)
 }
 
 /// Whether the thread goes on for only one instruction.

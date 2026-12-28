@@ -61,6 +61,9 @@ mod lent;
 mod limits;
 mod links;
 mod locks;
+#[cfg_attr(windows, path = "windows/looked.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/looked.rs")]
+mod looked;
 #[cfg(target_os = "macos")]
 #[path = "mac/low.rs"]
 mod low;

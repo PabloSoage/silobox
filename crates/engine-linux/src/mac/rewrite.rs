@@ -21,6 +21,12 @@ const CACHES: u64 = 0x8444_c004;
 
 const NOTHING: u32 = 0xd503_201f;
 
+/// `svc #0`
+pub const CALL: u32 = 0xd400_0001;
+/// What stops a program where somebody who looks at it has written an instruction that would have to
+/// be changed.
+pub const STOP: u32 = 0xd420_b620;
+
 /// What an instruction that has to be changed does.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Work {
@@ -41,7 +47,7 @@ enum Work {
 impl Work {
     fn of(word: u32) -> Option<Self> {
         match word {
-            0xd400_0001 => Some(Self::Call),
+            CALL => Some(Self::Call),
             // To the register that is always zero, it does nothing.
             0xd53b_d040..=0xd53b_d05e => Some(Self::Get(word & 31)),
             0xd51b_d040..=0xd51b_d05f => Some(Self::Set(word & 31)),
@@ -79,6 +85,38 @@ fn ends(word: u32, before: Option<u32>) -> bool {
 /// Whether an instruction has to be changed in every program.
 pub fn changes(word: u32) -> bool {
     Work::of(word).is_some()
+}
+
+/// Does the work of one of those with the registers of this thread, but for calls. Returns whether it
+/// was one.
+pub fn does(word: u32, registers: &mut [u64]) -> bool {
+    let mut set = |to: u32, value| registers[to as usize] = value;
+    match Work::of(word) {
+        Some(Work::Get(to)) => set(to, thread::own_pointer()),
+        Some(Work::Caches(to)) => set(to, CACHES),
+        Some(Work::Set(31)) => thread::set_own_pointer(0),
+        Some(Work::Set(from)) => thread::set_own_pointer(registers[from as usize]),
+        _ => return false,
+    }
+    true
+}
+
+/// Which instruction, at `site`, has a detour at `detour` with these words. Nothing if it is not one.
+pub fn original(words: &[u32], site: u64, detour: u64) -> Option<u32> {
+    let own = [CALL].into_iter().map(|w| (w, Work::Call));
+    let own = own.chain([(CALL, Work::End)]);
+    let others =
+        (0..32).flat_map(|register| [0xd53b_d040, 0xd51b_d040, 0xd53b_0020].map(|w| w | register));
+    let others = others.filter_map(|w| Some((w, Work::of(w)?)));
+    // `br`, `blr` and `ret`
+    let leaves = (0..32)
+        .flat_map(|register| [0xd61f_0000, 0xd63f_0000, 0xd65f_0000].map(|w| w | register << 5));
+    let leaves = leaves.map(|w| (w, Work::Leave(w)));
+    let mut all = own.chain(others).chain(leaves);
+    all.find_map(|(word, work)| {
+        let does = work.words(site, detour);
+        (!does.is_empty() && words.starts_with(&does)).then_some(word)
+    })
 }
 
 /// What does the work of an instruction that has to be changed, but for the jump back. It is after
@@ -189,5 +227,16 @@ mod tests {
         assert_eq!((word(0), word(4)), (words[0], words[4]));
         assert_eq!(target(0x10_0004, word(1)), 0x20_0000);
         assert_eq!(target(0x10_000c, word(3)), 0x20_0040);
+        for (i, detour) in detours.as_chunks::<DETOUR>().0.iter().enumerate() {
+            let detour: Vec<u32> = detour
+                .as_chunks()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect();
+            let (site, at) = (0x10_0004 + i as u64 * 4, 0x20_0000 + (i * DETOUR) as u64);
+            assert_eq!(original(&detour, site, at), Some(words[i + 1]));
+        }
+        assert_eq!(original(&words, 0x10_0000, 0x20_0000), None);
     }
 }

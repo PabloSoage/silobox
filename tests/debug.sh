@@ -7,8 +7,9 @@ cd /
 limit="timeout -s KILL 60"
 look() { $limit gdb -q -batch -ex "set debuginfod enabled off" -ex "handle SIGUSR1 nostop" "$@" 2>&1; }
 check() {
+    now=$(cut -d. -f1 /proc/uptime); took=$((now - ${last:-now})); last=$now
     # shellcheck disable=SC2254
-    case "$3" in $2) echo "ok   $1" ;; *) echo "FAIL $1: $3" ;; esac
+    case "$3" in $2) echo "ok   $1, $took s" ;; *) echo "FAIL $1, $took s: $3" ;; esac
 }
 one=$(look -ex "break add" -ex run -ex bt -ex delete -ex "watch total" -ex continue -ex delete \
     -ex "set var total=100" -ex finish -ex "stepi 5" -ex "print total" -ex continue /t)

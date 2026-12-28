@@ -94,6 +94,11 @@ impl Registers {
         self.x[NUMBER]
     }
 
+    /// Changes it.
+    pub fn set_number(&mut self, number: u64) {
+        self.x[NUMBER] = number;
+    }
+
     /// Leaves what a call answers.
     pub fn set_answer(&mut self, answer: u64) {
         let (number, given) = self.call();
@@ -237,8 +242,7 @@ impl Block {
 
     /// Sets the address of what belongs to the thread. It takes effect on going back.
     pub fn set_pointer(&mut self, address: u64) {
-        // SAFETY: the key is ours.
-        unsafe { libc::pthread_setspecific(keys().1, address as *const c_void) };
+        set_own_pointer(address);
     }
 
     /// The address that [`Block::set_pointer`] set, or the program itself.
@@ -323,6 +327,12 @@ pub fn set_other_pointer(_address: u64) {}
 pub fn own_pointer() -> u64 {
     // SAFETY: the key is ours.
     unsafe { libc::pthread_getspecific(keys().1) as u64 }
+}
+
+/// Changes it.
+pub fn set_own_pointer(address: u64) {
+    // SAFETY: the key is ours.
+    unsafe { libc::pthread_setspecific(keys().1, address as *const c_void) };
 }
 
 /// The same.
@@ -885,9 +895,11 @@ fn show_program(state: &mut State, info: Option<&mut Info>) {
         return;
     }
     let runs = info.as_ref().is_some_and(|i| i.error == 8);
+    // No detour has one of these.
+    let stops = info.as_ref().is_some_and(|i| i.signal == 5);
     let place = state.words[PC];
     let end = (place & !(memory::PAGE - 1)) + memory::PAGE;
-    if !runs && info.is_some() && is_in_long_detour(place) {
+    if !runs && !stops && info.is_some() && is_in_long_detour(place) {
         let count = REST.min(end - place) as usize / 4;
         // SAFETY: all of it is in the page where the thread was.
         let words = unsafe { std::slice::from_raw_parts(place as *const u32, count) };
@@ -1054,8 +1066,13 @@ unsafe extern "C" fn deal(block: *mut Block) {
     match then {
         Then::Go => block.restore(&state),
         Then::End => processes::after_end(block),
-        // Only when somebody looks at the program, which nobody can yet.
-        Then::Call(_) => std::process::abort(),
+        // It is where somebody who looks at the program has written it.
+        Then::Call(_) => {
+            block.restore(&state);
+            block.go_back();
+            // SAFETY: as when it calls.
+            unsafe { calls::serve(block) };
+        }
     }
 }
 

@@ -191,7 +191,6 @@ impl Mask {
     }
 
     /// Changes what is blocked.
-    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
     pub fn set(&mut self, blocked: u64) {
         self.blocked = blocked & !ALWAYS;
     }

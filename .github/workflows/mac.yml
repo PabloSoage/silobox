@@ -25,6 +25,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy
+          targets: aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Lints
         run: cargo clippy --locked -p silobox-engine-linux -p silobox-host -p silobox-common -p silobox-oci -p silobox-panel -p silobox -p silobox-gui -- -D warnings
@@ -40,6 +41,11 @@ jobs:
       - name: Tests
         run: cargo test --locked -p silobox-host -p silobox-common -p silobox-oci -p silobox -p silobox-panel
       - run: cargo build --release --locked -p silobox -p silobox-gui
+      - name: What debuggers talk with
+        working-directory: crates/debugger
+        run: |
+          cargo build --release --locked --target aarch64-unknown-linux-musl
+          cp target/aarch64-unknown-linux-musl/release/silobox-debug ../../target/release/
       - name: Containers
         run: tests/mac.sh target/release/silobox
       - name: Crashes

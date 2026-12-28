@@ -47,7 +47,12 @@ struct Thread {
     is_stopped: bool,
     /// What it stopped with, if nobody has been told.
     pending: Option<Why>,
+    /// Whether it does one instruction because it was asked for only one.
+    is_step: bool,
 }
+
+/// What is told of a thread that has done one instruction: `TRAP_TRACE`.
+const STEPPED: u8 = 2;
 
 /// A debug register in use.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -68,6 +73,9 @@ pub struct Target {
     /// What there was where each breakpoint is.
     breaks: BTreeMap<u64, Vec<u8>>,
     watches: [Option<Watch>; 4],
+    /// Those that the processor cannot look at, and what was there. The program goes instruction by
+    /// instruction while there is any.
+    slow: Vec<(Watch, Vec<u8>)>,
     /// Signals that go to the program without telling.
     pub passes: Vec<i32>,
     /// What to tell without anything else having to happen.
@@ -156,6 +164,7 @@ impl Target {
             memory: memory_of(process)?,
             breaks: BTreeMap::new(),
             watches: [None; 4],
+            slow: Vec::new(),
             passes: Vec::new(),
             ready: None,
         })
@@ -253,6 +262,7 @@ impl Target {
         let mut it = Self::new(child, true)?;
         let thread = Thread {
             is_stopped: true,
+            is_step: false,
             pending: None,
         };
         it.threads.insert(child, thread);
@@ -385,16 +395,21 @@ impl Target {
             return None;
         }
         let new = Watch { kind, at, size };
-        if self.watches.contains(&Some(new)) {
+        if self.watches.contains(&Some(new)) || self.slow.iter().any(|(w, _)| *w == new) {
             return Some(Ok(()));
         }
-        let Some(free) = self.watches.iter_mut().find(|w| w.is_none()) else {
-            return Some(Err(io::Error::other("the processor has no more of these")));
-        };
-        *free = Some(new);
-        let done = self.set_watches();
-        if done.is_err() {
-            self.remove_watch(kind, at, size).ok();
+        let mut done = Err(io::Error::other("the processor has no more of these"));
+        if let Some(free) = self.watches.iter_mut().find(|w| w.is_none()) {
+            *free = Some(new);
+            done = self.set_watches();
+            if done.is_err() {
+                self.remove_watch(kind, at, size).ok();
+            }
+        }
+        if done.is_err() && kind == '2' {
+            done = self
+                .read(at, size as usize)
+                .map(|now| self.slow.push((new, now)));
         }
         Some(done)
     }
@@ -405,6 +420,7 @@ impl Target {
         for watch in self.watches.iter_mut().filter(|w| **w == old) {
             *watch = None;
         }
+        self.slow.retain(|(w, _)| Some(*w) != old);
         self.set_watches()
     }
 
@@ -537,20 +553,47 @@ impl Target {
                 return Ok(());
             }
         }
+        // Whoever asks may have changed them.
+        self.changed_slow();
         let stopped = self.threads.iter().filter(|(_, t)| t.is_stopped);
         let all: Vec<_> = stopped.map(|(&n, _)| n).filter(goes).collect();
         for number in all {
-            let (what, signal) = match way(number) {
-                Way::Step(signal) => (libc::PTRACE_SINGLESTEP, signal),
-                Way::Go(signal) => (libc::PTRACE_CONT, signal),
+            let (is_step, signal) = match way(number) {
+                Way::Step(signal) => (true, signal),
+                Way::Go(signal) => (false, signal),
                 Way::Stay => continue,
             };
-            self.let_go(number, what as _, signal)?;
+            if let Some(thread) = self.threads.get_mut(&number) {
+                thread.is_step = is_step;
+            }
+            self.let_go(number, signal)?;
         }
         Ok(())
     }
 
-    fn let_go(&mut self, number: i32, what: libc::c_uint, signal: i32) -> io::Result<()> {
+    /// The first of the watched that nobody but us can see that has changed since the last time.
+    fn changed_slow(&mut self) -> Option<Watch> {
+        let mut found = None;
+        for i in 0..self.slow.len() {
+            let watch = self.slow[i].0;
+            if let Ok(now) = self.read(watch.at, watch.size as usize)
+                && now != self.slow[i].1
+            {
+                self.slow[i].1 = now;
+                found = found.or(Some(watch));
+            }
+        }
+        found
+    }
+
+    /// Lets a thread go on, with a signal if it is not 0.
+    fn let_go(&mut self, number: i32, signal: i32) -> io::Result<()> {
+        let is_step = self.threads.get(&number).is_some_and(|t| t.is_step);
+        let what = if is_step || !self.slow.is_empty() {
+            libc::PTRACE_SINGLESTEP
+        } else {
+            libc::PTRACE_CONT
+        } as libc::c_uint;
         match request(what, number, 0, signal as usize) {
             // Somebody has killed it, which will be known.
             Err(error) if error.raw_os_error() != Some(libc::ESRCH) => return Err(error),
@@ -610,25 +653,45 @@ impl Target {
             libc::PTRACE_EVENT_EXEC => {
                 self.breaks.clear();
                 self.watches = [None; 4];
+                self.slow.clear();
                 self.threads.retain(|&n, _| n == number);
                 if let Ok(memory) = memory_of(number) {
                     self.memory = memory;
                 }
                 Why::Exec
             }
-            0 if signal == libc::SIGTRAP => self.trapped(number),
+            0 if signal == libc::SIGTRAP => match self.trapped(number) {
+                why if !self.is_only_ours(number, why) => why,
+                _ => match self.changed_slow() {
+                    Some(watch) => Why::Watch(watch.kind, watch.at),
+                    None => {
+                        let _ = self.let_go(number, 0);
+                        return None;
+                    }
+                },
+            },
             0 if self.passes.contains(&signal) => {
-                let _ = self.let_go(number, libc::PTRACE_CONT as _, signal);
+                let _ = self.let_go(number, signal);
                 return None;
             }
             0 => Why::Signal(signal),
             // A thread that starts, or that has made another one.
             _ => {
-                let _ = self.let_go(number, libc::PTRACE_CONT as _, 0);
+                let _ = self.let_go(number, 0);
                 return None;
             }
         };
         Some(Event::Stopped(number, why))
+    }
+
+    /// Whether a thread has stopped after an instruction only for us to look.
+    fn is_only_ours(&self, number: i32, why: Why) -> bool {
+        why == Why::Signal(libc::SIGTRAP)
+            && !self.slow.is_empty()
+            && self.threads.get(&number).is_some_and(|t| !t.is_step)
+            && self
+                .info(number)
+                .is_ok_and(|i| i[8] == STEPPED || i[8] == 1 && cfg!(target_arch = "x86_64"))
     }
 
     fn trapped(&self, number: i32) -> Why {
@@ -642,7 +705,6 @@ impl Target {
         let start = place.wrapping_sub(after);
         // A step may end just after one that has not been reached.
         let sent = self.info(number).map_or(0, |i| i[8]);
-        const STEPPED: u8 = 2;
         if sent != STEPPED && self.breaks.contains_key(&start) {
             if after != 0 {
                 let _ = self.set_place(number, start);
@@ -684,6 +746,7 @@ impl Target {
             0 if signal == libc::SIGTRAP => match self.trapped(number) {
                 // It goes there again, if it is still there.
                 Why::Break => None,
+                why if self.is_only_ours(number, why) => None,
                 other => Some(other),
             },
             0 => Some(Why::Signal(signal)),
@@ -711,6 +774,7 @@ impl Target {
             let _ = self.remove_break(at);
         }
         self.watches = [None; 4];
+        self.slow.clear();
         let _ = self.set_watches();
         for (&number, thread) in &self.threads {
             let signal = match thread.pending {

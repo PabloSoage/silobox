@@ -34,6 +34,23 @@ unsafe extern "C" {
     fn mach_vm_read_overwrite(task: Right, at: u64, size: u64, to: u64, out: *mut u64) -> i32;
     fn mach_vm_write(task: Right, at: u64, from: usize, size: u32) -> i32;
     fn task_suspend(task: Right) -> i32;
+    fn mach_vm_protect(task: Right, at: u64, size: u64, most: i32, rights: i32) -> i32;
+    fn mach_vm_region(
+        task: Right,
+        at: *mut u64,
+        size: *mut u64,
+        kind: i32,
+        info: *mut i32,
+        count: *mut u32,
+        object: *mut Right,
+    ) -> i32;
+    fn vm_machine_attribute(
+        task: Right,
+        at: usize,
+        size: usize,
+        which: u32,
+        value: *mut i32,
+    ) -> i32;
 }
 
 impl Other {
@@ -82,6 +99,89 @@ impl Other {
             Ok(())
         } else {
             Err(Errno::FAULT)
+        }
+    }
+
+    /// This one.
+    pub fn own() -> Self {
+        Self(None)
+    }
+
+    fn right(&self) -> Right {
+        self.0.unwrap_or_else(ports::own)
+    }
+
+    /// Changes what may be done with the page of an address.
+    fn protect(&self, at: u64, rights: i32) -> Result<(), Errno> {
+        let page = memory::there(at) & !(memory::PAGE - 1);
+        // SAFETY: takes no pointers, and the page is of the program.
+        match unsafe { mach_vm_protect(self.right(), page, memory::PAGE, 0, rights) } {
+            0 => Ok(()),
+            _ => Err(Errno::IO),
+        }
+    }
+
+    /// Lets the program write in the page of an address, and not run it.
+    pub fn let_write(&self, at: u64) -> Result<(), Errno> {
+        self.protect(at, libc::PROT_READ | libc::PROT_WRITE)
+    }
+
+    /// Does not let it do anything there.
+    pub fn close(&self, at: u64) -> Result<(), Errno> {
+        self.protect(at, libc::PROT_NONE)
+    }
+
+    /// What may be done now with what is at an address.
+    fn rights(&self, at: u64) -> Result<i32, Errno> {
+        /// `VM_REGION_BASIC_INFO_64`
+        const BASIC: i32 = 9;
+        const COUNT: usize = 9;
+        let (mut at, mut size, mut object) = (memory::there(at), 0, 0);
+        let (mut info, mut count) = ([0; COUNT], COUNT as u32);
+        // SAFETY: there is room for all that it tells.
+        let result = unsafe {
+            mach_vm_region(
+                self.right(),
+                &mut at,
+                &mut size,
+                BASIC,
+                info.as_mut_ptr(),
+                &mut count,
+                &mut object,
+            )
+        };
+        if result == 0 {
+            Ok(info[0])
+        } else {
+            Err(Errno::IO)
+        }
+    }
+
+    /// Writes there even if its program could not. Nobody else sees it.
+    pub fn force(&self, at: u64, bytes: &[u8]) -> Result<(), Errno> {
+        /// `VM_PROT_COPY`
+        const COPY: i32 = 0x10;
+        /// `MATTR_CACHE`, and `MATTR_VAL_CACHE_FLUSH`
+        const CACHE: u32 = 1;
+        const FLUSH: i32 = 6;
+        // Each page may have other rights.
+        let here = bytes.len().min((memory::PAGE - at % memory::PAGE) as usize);
+        let (first, rest) = bytes.split_at(here);
+        let old = self.rights(at)?;
+        self.protect(at, libc::PROT_READ | libc::PROT_WRITE | COPY)?;
+        let place = memory::there(at);
+        // SAFETY: the program has it, and it can be written now. The value can be too.
+        let done = unsafe {
+            let done = mach_vm_write(self.right(), place, first.as_ptr() as usize, here as u32);
+            let mut value = FLUSH;
+            vm_machine_attribute(self.right(), place as usize, here, CACHE, &mut value);
+            done
+        };
+        self.protect(at, old)?;
+        match done {
+            0 if rest.is_empty() => Ok(()),
+            0 => self.force(at + here as u64, rest),
+            _ => Err(Errno::IO),
         }
     }
 

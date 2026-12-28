@@ -155,6 +155,9 @@ check power-cut "10000" '$s run -d --name nt4 -e POSTGRES_PASSWORD=x -v nt-data:
 check java "*21.*" '$s run eclipse-temurin:21-alpine java -version'
 check node "*42*" '$s run node:22-alpine node -e "console.log(6*7)"'
 check go "*done" '$s run -v "$here/ends.go:/ends.go:ro" golang:1-alpine sh -c "go build -o /ends /ends.go && /ends 2>&1"'
+LIMIT=900 check debug 12 'limit 800 $s run --name nt4 -v "$here:/tests:ro" alpine sh /tests/debug.sh > "$work/debug" 2>&1; limit 20 $s rm -f nt4 >/dev/null 2>&1
+    if [ "$(grep -c "^ok" "$work/debug")" = 12 ] && ! grep -q FAIL "$work/debug"; then echo 12; else cut -c 1-500 "$work/debug"; fi'
+LIMIT=400 check debugger "*debugger: 0 failed" 'bash "$here/debugger.sh" "$s"'
 check profile "[!F]*compared" 'bash "$here/profile.sh" "$s"'
 clean
 check left "" 'sleep 1; pgrep -fl "silobox (supervise|linux-worker)"'
