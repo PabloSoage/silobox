@@ -21,6 +21,11 @@ last version gets corrections.
   Desktop; in Docker for Linux they do not. So services of yours without a password are within their reach. `--no-host`,
   or `x-no-host: true` in a Compose file, closes that way, and `--network none` all of them. With `none` Windows and macOS themselves deny the network to all the
   processes of the container; `--no-host` is only what silobox does.
+- Linux containers of different networks cannot reach each other, and those that only have networks made with
+  `network create --internal` cannot get out: it is a vulnerability if they do. On Linux the kernel sees to it, with a bridge
+  for each network. On Windows and macOS silobox does, in the process that serves the calls of the container, so somebody who took over that
+  process could get around it; on macOS an internal one is also denied the internet by the system. It does not hold for the networks of
+  Windows images, without namespaces (an internal one does not start there), nor for ports that are published on purpose.
 - There is no service listening: silobox runs with the rights of who starts it, and only opens the ports asked for with `-p`.
 
 ## What is done about it

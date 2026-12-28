@@ -128,7 +128,8 @@ Images and volumes:
   rmi      Delete images; their files go with the next prune
   volume   ls, create [NAME], inspect NAME..., rm NAME..., or prune: those without
            a name that no container has; with -a, also those with one
-  network  ls, create NAME, inspect NAME..., or rm NAME...: those of --network NAME
+  network  ls, create [--internal] NAME, inspect NAME..., rm NAME..., prune, or
+           connect or disconnect NAME CONTAINER: those of --network NAME
   prune    Delete the files that no image or container uses, and the network if
            there are no containers. First, with --containers, those that have
            ended; with --volumes, the same as volume prune; with -a, the images
@@ -194,8 +195,11 @@ with the same exit code.
                        in Linux also host: with the network of this computer
   --no-host            Do not let it reach, as host.docker.internal, what only
                        listens inside this computer (Linux images)
-  --network NAME       The same as nat, and those with the same NAME find each
-                       other by theirs; --network-alias adds one more
+  --network NAME       The same as nat, but only with those of the same NAME, that
+                       find each other by theirs; --network-alias adds one more.
+                       It can be given several times. One made with `silobox
+                       network create --internal` has no way out at all
+  --ip ADDRESS         Always this one, from 172.30.0.3 to 172.30.0.254 (Linux)
   -l, --label NAME=VALUE
                        Something to find it by, with `ps --filter`
   --pull always        Look for a newer image first

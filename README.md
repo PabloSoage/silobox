@@ -46,7 +46,10 @@ them, nor images for x86-64.
   look inside and keep the result; with Windows images, the last two once it has ended. In Linux ones `attach` also
   writes, and there are `pause`, `export`, `import` and `--tmpfs`. `inspect` gives the JSON that Docker does, and `--format` takes the same templates.
 - **Network**: published ports, TCP and UDP, also ranges and any free one (`-P`, `port`), or no network at all.
-  Containers run with the same `--network NAME` find each other by theirs.
+  Linux containers with the same `--network NAME` find each other by theirs, and no others can reach them. One can be in
+  several, and enter or leave while it runs (`network connect`, `disconnect`). Those of `network create --internal` reach
+  nothing else: neither the internet nor this computer. In Compose files, `networks:` does the same
+  ([Linux and macOS](tests/networks.sh), [Windows](tests/networks.ps1)). With Windows images a network only gives names.
   In Linux containers `ping` works too.
 - **Packets**: `capture` saves the ones of a container, or the IPv4 ones of the computer, in a file for Wireshark,
   with no driver to install. In Linux containers `tcpdump` and `tshark` work too. As what their programs send goes
