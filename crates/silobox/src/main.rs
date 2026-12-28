@@ -197,7 +197,7 @@ with the same exit code.
   --gpus all           Share the graphics cards; or only some, as device=0
   --usb DEVICE         Give it a device of USB: all of them, a kind (0403:6001, and
                        :SERIAL for only one) or what is in a place (1-4), as
-                       `silobox usb` tells. It can be plugged in later (Linux)
+                       `silobox usb` tells. It can be plugged in later
   --restart POLICY     When its program ends: no (default), always, on-failure,
                        or on-failure:TIMES
   --stop-signal NAME   The signal that asks its program to end (Linux)

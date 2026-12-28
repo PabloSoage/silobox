@@ -69,6 +69,18 @@ them, nor images for x86-64.
   Some programs compile their CUDA code the first time, which can take a minute, and the driver keeps it in a folder
   that goes away with the container. A volume and `CUDA_CACHE_PATH` keep it, as in
   `-v nvcache:/nvcache -e CUDA_CACHE_PATH=/nvcache`: `llama.cpp` for Linux goes from 41 s to 1.4 s.
+- **USB**: `--usb all`, `--usb 0403:6001` (its kind, and `:SERIAL` for only one) or `--usb 1-4` (where it is plugged)
+  gives a device to a container, also if it is plugged in later. `silobox usb` lists them, with what a container would get of each.
+  In Linux containers, `libusb`, `hidraw`, `/dev/ttyUSB0` and `/dev/ttyACM0` work on every system, and
+  `--device COM3:/dev/ttyUSB0` gives a serial port by its name. Outside Linux the driver of the system goes on having what it
+  uses: keyboards and controls give their reports, serial adapters are serial ports, and what has no driver, or
+  WinUSB, is whole. `silobox usb take DEVICE` has the system leave one for the containers to have all of it, and `usb give` gives it
+  back; they need an administrator, and in macOS so does the container. Windows images get all the devices of the same class, as
+  Windows does it. In Android it is the user who lets silobox use each device, and there are no serial ports. Tried with
+  simulated devices ([Windows](tests/usb.ps1), [Linux](tests/usb.sh), [macOS](tests/usb-mac.sh)): cameras and sound have not been.
+- **`update`**: puts the newest version of silobox in the place of the one that you have, after checking its sum, and
+  leaves all as it was if the new one does not run. `--check` only tells what it brings. silobox itself never looks for
+  versions; `silobox-gui` does once a day, unless `SILOBOX_NO_UPDATE_CHECK` is set. In Android it only tells.
 - **`app`**: a program of another system, by itself: `silobox app setup.exe` on Linux and Android, with Wine, or
   `silobox app ./tool` for one of Linux on Windows. It sees its folder, the current one and those of the files that it is given, and keeps
   its settings in a volume. It has to be for the processor of the computer. Applications of

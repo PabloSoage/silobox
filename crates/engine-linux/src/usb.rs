@@ -280,7 +280,7 @@ struct Reports {
     listens: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Plugged {
     device: UsbDevice,
     /// Who has each interface, and the form that it has.
@@ -1811,5 +1811,97 @@ impl Tree {
         self.put_text("run/udev/data", &file, text + "V:1\n")?;
         names.paths.push(format!("run/udev/data/{file}"));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use silobox_common::UsbPart;
+
+    use super::*;
+
+    /// One with two interfaces: a keyboard, and another one with two forms.
+    fn device() -> Plugged {
+        let mut descriptors = vec![18, 1, 0, 2, 0, 0, 0, 64, 9, 0x12, 1, 0, 0, 1, 1, 2, 3, 1];
+        descriptors.extend([9, 2, 55, 0, 2, 1, 0, 0x80, 50]);
+        descriptors.extend([9, 4, 0, 0, 1, 3, 0, 0, 0, 7, 5, 0x81, 3, 8, 0, 4]);
+        descriptors.extend([9, 4, 1, 0, 0, 255, 0, 0, 0]);
+        descriptors.extend([9, 4, 1, 1, 2, 255, 0, 0, 0]);
+        descriptors.extend([7, 5, 0x82, 2, 0, 2, 0, 7, 5, 2, 2, 0, 2, 0]);
+        let reports = UsbReports {
+            path: String::new(),
+            sizes: [9, 3, 1],
+            numbers: Default::default(),
+            descriptor: vec![5, 1],
+            is_free: true,
+        };
+        let part = |first, driver: &str, way| UsbPart {
+            first,
+            count: 1,
+            driver: driver.into(),
+            way,
+        };
+        Plugged {
+            device: UsbDevice {
+                bus: 1,
+                address: 2,
+                ports: vec![4],
+                descriptors,
+                configuration: 1,
+                texts: [None, Some("ñ".into()), None],
+                parts: vec![
+                    part(0, "hidusb", UsbWay::Reports(vec![reports])),
+                    part(1, "WinUSB", UsbWay::Whole("x".into())),
+                ],
+                ..UsbDevice::default()
+            },
+            ..Plugged::default()
+        }
+    }
+
+    #[test]
+    fn an_end_is_of_the_form_that_the_interface_has() {
+        let mut plugged = device();
+        assert_eq!(plugged.end(0x81), Some((0, 3)));
+        assert_eq!(plugged.end(0x82), None);
+        plugged.forms.insert(1, 1);
+        assert_eq!(plugged.end(0x82), Some((1, 2)));
+        assert_eq!(plugged.end(0x83), None);
+    }
+
+    #[test]
+    fn what_is_known_is_told_without_the_device() {
+        let plugged = device();
+        let ask = |setup: [u8; 8]| match plugged.control(1, setup, &[]) {
+            Ok(Route::Now(done)) => done.bytes,
+            _ => panic!("the device was asked"),
+        };
+        assert_eq!(ask([0x80, 6, 0, 1, 0, 0, 8, 0]).len(), 8);
+        assert_eq!(ask([0x80, 6, 0, 2, 0, 0, 255, 0]).len(), 55);
+        assert_eq!(ask([0x80, 6, 2, 3, 9, 4, 255, 0]), [4, 3, 0xf1, 0]);
+    }
+
+    #[test]
+    fn reports_have_the_size_that_the_device_wants() {
+        let plugged = device();
+        assert_eq!(plugged.report(0, 1, &[0, 5]), Ok((0, vec![0, 5, 0])));
+        // It cannot be told one with that number, nor one of the third kind.
+        assert_eq!(plugged.report(0, 1, &[7, 5]), Err(Errno::PIPE));
+        assert_eq!(plugged.report(0, 2, &[0, 5]), Err(Errno::PIPE));
+        let Ok(Route::Next(0)) = plugged.pipe(0x81, false, vec![0; 8]) else {
+            panic!("reading is waiting for a report");
+        };
+    }
+
+    #[test]
+    fn what_it_asks_has_the_size_that_linux_says() {
+        for (is_narrow, whole) in [(false, 0x38), (true, 0x2c)] {
+            let form = form(is_narrow);
+            assert_eq!(form.whole, whole);
+            assert!(form.wrong < form.whole && form.moved > form.size as u64);
+        }
+        let bytes = [1, 0, 0, 0, 2, 0, 0, 0];
+        assert_eq!(address(&bytes, 0, true), 1);
+        assert_eq!(address(&bytes, 0, false), 0x2_0000_0001);
     }
 }

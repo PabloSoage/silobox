@@ -4,7 +4,7 @@ name: USB
 on:
   workflow_dispatch:
   push:
-    branches: [main, usb]
+    branches: [main]
     paths: ["crates/common/**", "crates/host/**", "crates/engine-linux/**", "crates/engine-native/**", "crates/silobox/**", "tests/usb*", "tests/usb/**", ".github/workflows/usb.yml"]
 
 permissions:
