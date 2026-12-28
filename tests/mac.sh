@@ -45,6 +45,7 @@ check processes '[23]' '$s run alpine sh -c "ls /proc | grep -c ^[0-9]"'
 mkdir "$work/d"; echo one > "$work/d/f"
 check folder one '$s run -v "$work/d:/d" alpine cat /d/f'
 check writes "two $(id -un)" '$s run -v "$work/d:/d" alpine sh -c "echo two > /d/g"; echo $(cat "$work/d/g") $(stat -f %Su "$work/d/g")'
+check keeps-modes "750 1000 2001-02-03" '$s run -v "$work/d:/d" alpine sh -c "echo x > /d/m; sync; chmod 750 /d/m; chown 1000 /d/m; touch -d 2001-02-03 /d/m"; echo $($s run -v "$work/d:/d" alpine sh -c "stat -c \"%a %u\" /d/m; date -r /d/m +%F")'
 check only-read "*ead-only*" '$s run -v "$work/d:/d:ro" alpine sh -c "echo x > /d/h"'
 check a-file one '$s run -v "$work/d/f:/etc/f" alpine cat /etc/f'
 mkdir "$work/other" "$work/d/sub"; echo x > "$work/other/secret"; ln -s "$work/other" "$work/d/out"

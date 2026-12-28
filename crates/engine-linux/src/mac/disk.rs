@@ -458,7 +458,28 @@ pub const DIRECTORY: u32 = 0o040_000;
 pub const FILE: u32 = 0o100_000;
 pub const SYMBOLIC_LINK: u32 = 0o120_000;
 
-/// Changes a directory or a link: whose it is, and its time. Returns its size and its time as they
+/// Changes a file that is open. Who has no rights can write in it, but macOS does not let it change
+/// whose it is nor its time, even so: that is asked for by its path.
+pub fn change_file(path: &str, file: &File, changes: &Changes) -> Result<(u64, i64), Errno> {
+    if !wire::asks() || changes.owner.is_none() && changes.written.is_none() {
+        return change(file, FILE, changes);
+    }
+    let contents = Changes {
+        size: changes.size,
+        parts: changes.parts.clone(),
+        ..Changes::default()
+    };
+    change(file, FILE, &contents)?;
+    change_other(path, FILE, changes.owner, changes.written)?;
+    let end = Changes {
+        lasts: changes.lasts,
+        not_last: changes.not_last,
+        ..Changes::default()
+    };
+    change(file, FILE, &end)
+}
+
+/// Changes something without its contents: whose it is, and its time. Returns its size and its time as they
 /// are left.
 pub fn change_other(
     path: &str,
@@ -469,11 +490,11 @@ pub fn change_other(
     if wire::asks() {
         return wire::ask(&Want::ChangeOther(path.into(), kind, owner, written));
     }
-    let how = match kind {
-        SYMBOLIC_LINK => libc::O_SYMLINK,
-        _ => libc::O_DIRECTORY,
+    let other = match kind {
+        SYMBOLIC_LINK => open_other(path, libc::O_RDONLY | libc::O_SYMLINK)?,
+        FILE => open_file(path, libc::O_RDONLY)?,
+        _ => open(path, libc::O_RDONLY | libc::O_DIRECTORY)?,
     };
-    let other = open_other(path, libc::O_RDONLY | how)?;
     let changes = Changes {
         owner,
         written,

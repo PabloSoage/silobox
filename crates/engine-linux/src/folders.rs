@@ -1557,7 +1557,7 @@ fn write_so(id: Id, number: u64, hurry: Hurry) -> Result<(), Errno> {
     } else if plan.kind != disk::FILE {
         disk::change_other(&plan.path, plan.kind, plan.owner, plan.written)
     } else {
-        open_to_change(&plan, lasts).and_then(|file| disk::change(&file, disk::FILE, &changes))
+        open_to_change(&plan, lasts).and_then(|file| disk::change_file(&plan.path, &file, &changes))
     };
     drop(changes);
     plan.using = None;
@@ -1985,7 +1985,7 @@ fn fill(id: Id, path: &str) -> Result<(), Errno> {
                     written: Some(written),
                     ..Changes::default()
                 };
-                disk::change(&disk::to_change(&path)?, disk::FILE, &changes)?;
+                disk::change_file(&path, &disk::to_change(&path)?, &changes)?;
             }
         }
     }

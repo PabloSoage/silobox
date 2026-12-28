@@ -963,6 +963,11 @@ pub const DIRECTORY: u32 = 0o040_000;
 pub const FILE: u32 = 0o100_000;
 pub const SYMBOLIC_LINK: u32 = 0o120_000;
 
+/// Changes a file that is open. In macOS its path is also needed.
+pub fn change_file(_: &str, file: &File, changes: &Changes) -> Result<(u64, i64), Errno> {
+    change(file, FILE, changes)
+}
+
 /// Changes a directory or a link: whose it is, and its time. Returns its size and its time as they
 /// are left.
 pub fn change_other(
