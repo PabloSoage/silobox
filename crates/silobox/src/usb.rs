@@ -90,9 +90,9 @@ pub fn classes(extra: &Extra) -> Result<Vec<String>, Failure> {
     Ok(classes)
 }
 
-/// Takes devices from the drivers of Windows for the containers to have all of them, or gives them
+/// Takes devices from the drivers of the computer for the containers to have all of them, or gives them
 /// back.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn change(arguments: &[String], take: bool) -> Result<(), Failure> {
     let options = Options::parse(arguments, &[], &[])?;
     let wanted = options.names(1..=usize::MAX)?.iter().map(|n| n.parse());
@@ -119,14 +119,14 @@ fn change(arguments: &[String], take: bool) -> Result<(), Failure> {
             })?;
             print_line(&name);
             if again {
-                eprintln!("silobox: Windows has to start again for {name} to change");
+                eprintln!("silobox: the computer has to start again for {name} to change");
             }
         }
     }
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn change(_: &[String], _: bool) -> Result<(), Failure> {
     let why = "here programs take the devices by themselves when they use them";
     Err(UsageError(why.into()).into())

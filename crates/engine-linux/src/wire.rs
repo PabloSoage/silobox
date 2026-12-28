@@ -61,8 +61,13 @@ pub enum Want {
     ChangeOther(String, u32, Option<Owner>, Option<i64>),
     /// To be told what changes under a directory. The line is only for that from then on.
     Watch(String),
+    /// To ask a device of USB for things, in a line only for that: where it is plugged, and its
+    /// number.
+    #[cfg(target_os = "macos")]
+    Device(String, u8),
     /// To open a device of USB: where it is plugged, its number, the interface, and which of its
     /// collections of reports.
+    #[cfg(windows)]
     Usb(String, u8, u8, usize),
     /// To open a serial port with this name.
     Port(String),

@@ -276,6 +276,9 @@ impl Guard {
                     answer!(change.and_then(|()| disk::change_other(&path, kind, owner, written)))
                 }
                 Want::Watch(path) => return self.watch(&path, &mut to),
+                #[cfg(target_os = "macos")]
+                Want::Device(place, address) => answer!(self.device(&place, address)),
+                #[cfg(windows)]
                 Want::Usb(place, address, interface, which) => {
                     answer!(self.usb(&place, address, interface, which))
                 }
@@ -368,7 +371,21 @@ impl Guard {
         self.give(&disk::open_port(name)?)
     }
 
+    /// Has a device of USB used for the container, if it is one of its own.
+    #[cfg(target_os = "macos")]
+    fn device(&self, place: &str, address: u8) -> Result<(usize, usize), Errno> {
+        let all = hold(&self.usb);
+        let is_it = |d: &&UsbDevice| d.address == address && d.place() == place;
+        let device = all.iter().find(is_it).ok_or(Errno::NODEV)?.clone();
+        let (from, their_to) = wire::pipe()?;
+        let (their_from, to) = wire::pipe()?;
+        let ends = (self.give(&their_from)?, self.give(&their_to)?);
+        std::thread::spawn(move || crate::devices::serve(device, from, to));
+        Ok(ends)
+    }
+
     /// Opens a device of USB, if it is one of the container.
+    #[cfg(windows)]
     fn usb(&self, place: &str, address: u8, interface: u8, which: usize) -> Result<usize, Errno> {
         let path = {
             let all = hold(&self.usb);

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use silobox_common::{UsbDevice, UsbReports, UsbWay};
 
 use crate::Answer;
@@ -76,7 +77,7 @@ pub struct Transfer {
 }
 
 /// What a transfer does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Do {
     /// Asks the whole device, or an interface: these bytes go before.
     Control([u8; 8]),

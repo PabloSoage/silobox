@@ -9,7 +9,7 @@ use std::time::Duration;
 mod system;
 
 pub use silobox_common::{UsbDevice, UsbPart, UsbReports, UsbWanted, UsbWay};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use system::change;
 pub use system::list;
 

@@ -54,3 +54,21 @@ jobs:
           # Ubuntu does not let everybody make namespaces.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: tests/usb.sh
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --release --locked -p silobox
+      - run: tests/usb-mac.sh
+      - name: Crashes
+        if: failure()
+        run: for f in $(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -4); do head -c 5000 "$f"; echo; done

@@ -9,6 +9,8 @@ mod file;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod folder;
 mod image;
+#[cfg(target_os = "macos")]
+pub mod iokit;
 mod item;
 mod program;
 mod text;

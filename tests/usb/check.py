@@ -131,6 +131,54 @@ def reports():
     check("a kept one through libusb", got == kept, got)
 
 
+def line():
+    """A port that gives back what it gets, and nothing more."""
+    import serial as pyserial
+
+    port = pyserial.Serial(sys.argv[2], 115200, timeout=5)
+    for size in (1, 100, 5000):
+        data = os.urandom(size)
+        port.write(data)
+        check(f"there and back, {size}", port.read(size) == data)
+    port.baudrate = 9600
+    port.write(b"again")
+    check("another speed", port.read(5) == b"again")
+
+
+def digitizer():
+    """The one that the virtual computers of macOS have."""
+    (name,) = [n for n in glob.glob("/sys/class/hidraw/*") if "Digitizer" in open(f"{n}/device/uevent").read()]
+    file = os.open(f"/dev/{os.path.basename(name)}", os.O_RDWR)
+    info = fcntl.ioctl(file, 0x80084803, bytes(8))
+    check("which device", struct.unpack("IHH", info) == (3, 0x05AC, 0x8106), info)
+    size = struct.unpack("I", fcntl.ioctl(file, 0x80044801, bytes(4)))[0]
+    got = fcntl.ioctl(file, 0x90044802, struct.pack("I", size) + bytes(4096))
+    check("what it says", got[4:6] == bytes([5, 1]) and got[3 + size] == 0xC0, got[:16])
+    try:
+        kept = fcntl.ioctl(file, 0xC0034807, bytes([2, 0, 0]))
+        check("a report that is kept", kept[0] == 2, kept)
+    except OSError as error:
+        check("a report that is kept", False, error)
+    os.set_blocking(file, False)
+    refuses("nothing to read", errno.EAGAIN, lambda: os.read(file, 64))
+
+
+def taken_keyboard():
+    """The same, for a keyboard that nobody else has."""
+    import usb.backend.libusb1
+    import usb.core
+
+    backend = usb.backend.libusb1.get_backend(find_library=lambda _: LIBRARY)
+    device = usb.core.find(idVendor=0x05AC, idProduct=0x8105, backend=backend)
+    check("no driver has it", not device.is_kernel_driver_active(0))
+    device.set_configuration()
+    text = bytes(device.ctrl_transfer(0x81, 6, 0x2200, 0, 256))
+    check("asked to it", text[:4] == bytes([5, 1, 9, 6]), text)
+    refuses("nothing to read", errno.ETIMEDOUT, lambda: device.read(0x81, 8, 300))
+    text = bytes(device.ctrl_transfer(0x81, 6, 0x2200, 0, 256))
+    check("asked again", text[:4] == bytes([5, 1, 9, 6]), text)
+
+
 def serial():
     import serial as pyserial
     from serial.tools import list_ports

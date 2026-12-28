@@ -70,7 +70,7 @@ try {
     New-Item -ItemType Directory -Force "$folder\tools" | Out-Null
     rustc -C target-feature=+crt-static -o "$folder\tools\open.exe" "$PSScriptRoot\usb\open.rs"
     function Test-Open([string] $name, [string] $path, [string[]] $usb, [bool] $can) {
-        $text = sb run --rm --network none @usb -v "$folder\tools:C:\tools" $image C:\tools\open.exe $path | Out-String
+        $text = sb run --rm -u ContainerAdministrator --network none @usb -v "$folder\tools:C:\tools" $image C:\tools\open.exe $path | Out-String
         Test "$name in Windows, $can" (($text -match 'good') -eq $can) $text
     }
     Test-Open 'a port' "\\.\$port" ('--usb', '1209:0003') $true

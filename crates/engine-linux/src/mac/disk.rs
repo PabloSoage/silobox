@@ -760,10 +760,3 @@ pub fn open_port(name: &str) -> Result<File, Errno> {
         _ => Errno::NODEV,
     })
 }
-
-/// Opens a device by the name that the system gives it.
-pub fn open_device(path: &str) -> Result<File, Errno> {
-    let mut how = std::fs::OpenOptions::new();
-    how.read(true).write(true);
-    how.open(path).map_err(|_| Errno::NODEV)
-}
