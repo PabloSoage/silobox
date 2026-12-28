@@ -341,7 +341,7 @@ print(seen > 25, good)
     $text = sb run --rm -v "$PSScriptRoot\overflow.c:/overflow.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O1 -pthread -o /overflow /overflow.c && /overflow'
     Test 'a stack that overflows' 'recovered 3 times the child, 3 the threads, 12 without a handler, signal 11$' ($text -join ' ')
     $text = sb run --rm -v "$PSScriptRoot\forks.c:/f.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -o /f /f.c && /f'
-    Test 'children wherever Windows has its own' ' forks, \d without memory code 0$' "$text code $LASTEXITCODE"
+    Test 'children wherever Windows has its own' ' 60 forks, 0 without memory code 0$' "$text code $LASTEXITCODE"
     $text = sb run --rm -v "$PSScriptRoot\vectors.c:/v.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -pthread -o /v /v.c && /v'
     Test 'vector registers' '^alone 0 0 signals 0 0 1 threads 0$' ($text -join ' ')
     # Programs of 32 bits: in an image of them, and alone in one of 64.

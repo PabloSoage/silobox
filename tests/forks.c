@@ -1,5 +1,4 @@
-/* Copies of a process with memory where Windows may have its own in another. The most that may fail
-   is for how full it is. */
+/* Copies of a process with memory where Windows may have its own in another. None may fail. */
 #include <stdio.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -19,5 +18,5 @@ int main() {
         forks += status == 0;
     }
     printf("%d maps, %d forks, %d without memory\n", maps, forks, bad);
-    return bad > 3;
+    return bad > 0;
 }

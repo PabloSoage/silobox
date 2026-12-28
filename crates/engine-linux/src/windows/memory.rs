@@ -120,6 +120,10 @@ const BETWEEN: Range<u64> = 0x8000_0000..0x0800_0000_0000;
 /// The same at the other end, where Windows has its libraries. Wine looks for room from the top
 /// down.
 const ABOVE: Range<u64> = 0x7000_0000_0000..0x7fff_ffff_0000;
+/// The part of it that nobody can have. Windows puts 4 GiB of its own there in each process, never
+/// in the same place, so what a program had there its children could seldom have. The libraries are
+/// after it, in the same place for all.
+const NEVER_SAME: Range<u64> = 0x7ff3_f000_0000..0x7ff6_0000_0000;
 /// Where the libraries of graphics cards want addresses that are the same for the card. Windows may
 /// have put something there, so only those containers have it.
 const CARDS: Range<u64> = 0x1_0000_0000..0x42_0000_0000;
@@ -364,6 +368,34 @@ fn take_free(process: HANDLE, range: &Range<u64>) -> Vec<Range<u64>> {
         at = end;
     }
     out
+}
+
+/// Says what a child cannot have, for who looks for mistakes.
+fn tell_lost(memory: &Memory, process: HANDLE, whole: &Range<u64>, lost: &Range<u64>) {
+    eprintln!("a child cannot have {lost:x?} of {whole:x?}");
+    for (at, region) in memory.overlapping(lost) {
+        eprintln!("  here {at:x}..{:x} {:?}", region.end, region.rights.0);
+    }
+    for side in [own_process(), process] {
+        let mut at = lost.start;
+        while at < lost.end {
+            let mut found = MEMORY_BASIC_INFORMATION::default();
+            let size = size_of_val(&found);
+            // SAFETY: the structure has the size it says.
+            if unsafe { VirtualQueryEx(side, at as *const c_void, &mut found, size) } == 0 {
+                break;
+            }
+            eprintln!(
+                "  {at:x}+{:x} state {:x} type {:x} rights {:x} of {:x}",
+                found.RegionSize,
+                found.State,
+                found.Type,
+                found.Protect,
+                found.AllocationBase as u64
+            );
+            at += found.RegionSize as u64;
+        }
+    }
 }
 
 fn take(process: HANDLE, range: &Range<u64>) -> bool {
@@ -963,7 +995,11 @@ impl Memory {
             at = piece.end;
         }
         gaps.push(at..range.end);
-        for gap in gaps {
+        let sides = gaps.iter().flat_map(|gap| {
+            let before = gap.start..gap.end.min(NEVER_SAME.start);
+            [before, gap.start.max(NEVER_SAME.end)..gap.end]
+        });
+        for gap in sides {
             if !gap.is_empty() && take(own_process(), &gap) {
                 self.pieces.insert(gap.start, (gap.end, Kind::Hole));
                 add_touching(&mut self.more, gap);
@@ -1134,7 +1170,12 @@ impl Memory {
             let taken = take_free(process, range);
             let mut at = range.start;
             for part in taken.iter().chain([&(range.end..range.end)]) {
-                new.lose(&(at..part.start))?;
+                let lost = at..part.start;
+                new.lose(&lost).inspect_err(|_| {
+                    if *crate::calls::MEMORY {
+                        tell_lost(self, process, range, &lost);
+                    }
+                })?;
                 at = part.end;
             }
             new.more.extend(taken);
