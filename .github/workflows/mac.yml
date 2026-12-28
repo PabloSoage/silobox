@@ -48,6 +48,9 @@ jobs:
           cp target/aarch64-unknown-linux-musl/release/silobox-debug ../../target/release/
       - name: Containers
         run: tests/mac.sh target/release/silobox
+      - name: How long things take
+        if: always()
+        run: sysctl kern.hv_support hw.model machdep.cpu.brand_string; perl -e "alarm 600; exec @ARGV" tests/speed.sh target/release/silobox
       - name: Crashes
         if: failure()
         run: for f in $(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -4); do head -c 5000 "$f"; echo; done
