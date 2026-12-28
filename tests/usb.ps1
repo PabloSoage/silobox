@@ -9,6 +9,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $program = (Resolve-Path $Silobox).Path
 $failed = 0
+$folder = "$env:TEMP\silobox-usb"
 function sb { & $program @args 2>&1 }
 function Test($name, $good, $answer) {
     if (!$good) { $script:failed++ }
