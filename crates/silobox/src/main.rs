@@ -16,6 +16,7 @@ mod container;
 mod context;
 mod control;
 mod copy;
+mod debug;
 mod describe;
 mod distro;
 mod dockerfile;
@@ -106,6 +107,8 @@ Containers:
            also those of this computer, with one of its addresses as NAME
   profile  Tell where the programs of a container spend their time (Linux):
            profile [-t SECONDS] [-o FILE] NAME. See help profile
+  debug    Let gdb or lldb look at a program of a container, instruction by
+           instruction (Linux): debug NAME [NUMBER]. See help debug
 
 Images and volumes:
   pull     Download an image; --platform, of this kind, as for run
@@ -256,6 +259,22 @@ the --profile FILE of run.
                    chrome  what each thread did at each moment, for Perfetto
   --read FILE      One that was written as json, to print it or write it again
   --compare        Tell what has changed between two of them";
+
+const DEBUG_USAGE: &str = "\
+Usage: silobox debug [OPTIONS] CONTAINER [NUMBER]
+       silobox debug [OPTIONS] CONTAINER -- PROGRAM [ARGUMENT...]
+
+Lets a debugger of this computer look at one of the programs of a container, or
+at a new one from its first instruction: stop it, see and change its registers
+and its memory, and go on one instruction at a time. Nothing has to be in the
+image. NUMBER is the one that it has inside; without it, the first program.
+
+It talks as gdbserver does, over its input and output. In gdb:
+
+  target remote | silobox debug CONTAINER
+
+  -p PORT  Wait in this port of this computer instead, for one debugger.
+           In lldb, then: gdb-remote PORT";
 
 const EXEC_USAGE: &str = "\
 Usage: silobox exec [OPTIONS] CONTAINER COMMAND [ARGUMENT...]
@@ -622,6 +641,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             pcap::capture(&names[0], options.value("-w").unwrap_or("-"))?;
         }
         "profile" => profile::profile(rest)?,
+        "debug" => return debug::debug(rest),
         "pull" => {
             let options = Options::parse(rest, &[], &["--platform"])?;
             let names = options.names(1..=1)?;
@@ -780,6 +800,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             Some("linux") => distro::USAGE,
             Some("exec") => EXEC_USAGE,
             Some("profile") => PROFILE_USAGE,
+            Some("debug") => DEBUG_USAGE,
             Some("build") => BUILD_USAGE,
             Some("compose") => COMPOSE_USAGE,
             _ => USAGE,

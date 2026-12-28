@@ -383,6 +383,11 @@ print(seen > 25, good)
         $text = sb run --rm --platform "linux/$system" -v "${PSScriptRoot}:/tests:ro" alpine sh /tests/debug.sh
         Test "debuggers: $system" '^12 0$' "$(@($text -match '^ok ').Count) $(@($text -notmatch '^ok ').Count)$($text -match '^FAIL')"
     }
+    # And what a gdb sees from another container.
+    foreach ($system in '386', 'amd64') {
+        $text = & "$PSScriptRoot\debugger.ps1" $program "linux/$system"
+        Test "debug: $system" 'debugger: 0 failed$' ($text -join "`n")
+    }
     # Which functions take the time.
     New-Item -ItemType Directory "$folder\p" | Out-Null
     Copy-Item "$PSScriptRoot\profile.c" "$folder\p\p.c"

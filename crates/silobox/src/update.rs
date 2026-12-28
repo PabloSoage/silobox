@@ -17,7 +17,13 @@ use crate::print_line;
 const REPOSITORY: &str = "PabloSoage/silobox";
 const OWN: &str = env!("CARGO_PKG_VERSION");
 /// What a version can have for this computer. The first one is always there.
-const PROGRAMS: [&str; 4] = ["silobox", "silobox-gui", "silobox-guest", "silobox-arm"];
+const PROGRAMS: [&str; 5] = [
+    "silobox",
+    "silobox-gui",
+    "silobox-guest",
+    "silobox-arm",
+    crate::debug::PROGRAM,
+];
 /// The most that a program can be.
 const MOST: u64 = 1 << 30;
 /// With this in the environment, `--daily` does not look.
@@ -244,6 +250,10 @@ fn fetch(releases: &Releases, asset: &Asset, to: &Path) -> Result<(), Failure> {
 }
 
 fn name_of(program: &str) -> String {
+    if program == crate::debug::PROGRAM {
+        // It runs in the containers.
+        return program.to_owned();
+    }
     format!("{program}{}", std::env::consts::EXE_SUFFIX)
 }
 

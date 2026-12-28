@@ -98,8 +98,9 @@ pub struct Echoed {
 /// What the guard tells the inner one to do.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Order {
-    /// To run a program, with these streams: input, output and errors. Zero for none.
-    Exec(Box<Program>, [usize; 3]),
+    /// To run a program, with these streams: input, output and errors. Zero for none. The last is the
+    /// program itself, if the image does not have it.
+    Exec(Box<Program>, [usize; 3], Option<Vec<u8>>),
     /// To ask the container to end with a signal.
     Stop(u32),
     /// To send a signal to a program.

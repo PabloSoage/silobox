@@ -64,6 +64,10 @@ them, nor images for x86-64.
   Callgrind), which is simulated and not what the processor counts ([test](tests/linux.ps1)). So do `gdb` and `strace`,
   also with programs of 32 bits and with those that already run: breakpoints, one instruction after another, what a
   program asks the system for, and a stop when a variable changes ([test](tests/debug.sh)).
+  `silobox debug NAME` lets a debugger of outside look at a program of any Linux container, on Linux and on Windows, with nothing in
+  the image and no port in it: `target remote | silobox debug NAME` in gdb. It works for programs of 32 bits too, and the
+  program goes on if the debugger is killed ([Linux](tests/debugger.sh), [Windows](tests/debugger.ps1)). Not for ARM of
+  32 bits, on macOS, nor without namespaces, as on Android.
 - **Files**: shared folders and volumes, also read-only. Programs in Linux containers are told at once of what
   changes in them, also from Windows (`inotify`), so servers that reload on save do it.
 - **Graphics cards**: `--gpus all`, with the driver of the computer; the image needs none. CUDA has been tried
@@ -147,6 +151,10 @@ without being root: with `--gpus all`, NCCL between the A100 of two nodes goes o
 the containers, 11.6 GB/s.
 
 For images of 32 bits on ARM, put `silobox-arm` there too: `cargo build --release` in `crates/arm`.
+
+`silobox debug` needs `silobox-debug` beside `silobox`, also on Windows, as it runs in the containers:
+`rustup target add x86_64-unknown-linux-musl` and `cargo build --release --target x86_64-unknown-linux-musl` in
+`crates/debugger`.
 
 ### On Android
 

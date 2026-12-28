@@ -474,7 +474,8 @@ fn serve_wide([request, number, address, data, ..]: [u64; 6]) -> Answer {
             }
             if !super::listens(k, number) {
                 let traced = find(k, number)?.1.traced.as_mut().ok_or(Errno::SRCH)?;
-                traced.is_asked = traced.stop.is_none();
+                // One that has just been let go may not have seen it.
+                traced.is_asked = traced.stop.is_none() || traced.goes_on.is_some();
                 hurry(k, process, number);
             }
             Ok(0)

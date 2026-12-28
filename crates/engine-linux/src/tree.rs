@@ -404,13 +404,47 @@ impl Tree {
 
     /// Puts a file in a directory of the root, which is made if needed.
     pub fn put_file(&mut self, directory: &str, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.put_with(directory, name, bytes, 0o644)
+    }
+
+    /// The same, for one that can be run.
+    pub fn put_program(&mut self, directory: &str, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.put_with(directory, name, bytes, 0o755)
+    }
+
+    fn put_with(
+        &mut self,
+        directory: &str,
+        name: &str,
+        bytes: &[u8],
+        mode: u32,
+    ) -> Result<(), String> {
+        self.with_all_rights(|tree| tree.put_as_root(directory, name, bytes, mode))
+    }
+
+    /// Does something that no program has asked for, and so with all the rights. The last one that
+    /// did a call may have fewer.
+    pub fn with_all_rights<T>(&mut self, what: impl FnOnce(&mut Self) -> T) -> T {
+        let (user, group) = (self.user.take(), self.group.take());
+        let done = what(self);
+        (self.user, self.group) = (user, group);
+        done
+    }
+
+    fn put_as_root(
+        &mut self,
+        directory: &str,
+        name: &str,
+        bytes: &[u8],
+        mode: u32,
+    ) -> Result<(), String> {
         let id = match self.child(ROOT, directory) {
             Ok(id) => Ok(id),
             Err(_) => self.add(ROOT, directory, Node::new(self.directory(ROOT), 0o755)),
         };
         id.and_then(|id| {
             let changed = self.node(id).changed;
-            let node = Node::new(Kind::File(bytes.to_vec().into()), 0o644);
+            let node = Node::new(Kind::File(bytes.to_vec().into()), mode);
             let done = self.add(id, name, node);
             // The program has not done it.
             self.node_mut(id).changed = changed;

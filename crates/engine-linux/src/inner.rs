@@ -189,9 +189,10 @@ fn obey(mut orders: File) {
             }
         };
         match order {
-            Order::Exec(program, ends) => {
+            Order::Exec(program, ends, tool) => {
                 if let Some(answers) = answers {
-                    std::thread::spawn(move || exec(&program, streams(ends), answers));
+                    let streams = streams(ends);
+                    std::thread::spawn(move || exec(*program, tool, streams, answers));
                 }
             }
             Order::Capture => {
@@ -249,9 +250,17 @@ fn obey(mut orders: File) {
     }
 }
 
-fn exec(program: &Program, streams: Streams, mut answers: File) {
+fn exec(mut program: Program, tool: Option<Vec<u8>>, streams: Streams, mut answers: File) {
+    /// Where what the image does not have is, in `dev`, that is never of an image.
+    const TOOL: &str = "silobox-tool";
     let low = LOW.get().copied().unwrap_or_default();
-    let last = match host::launch(program, streams, low) {
+    let put = tool.map_or(Ok(()), |tool| {
+        if let Some(name) = program.arguments.first_mut() {
+            *name = format!("/dev/{TOOL}");
+        }
+        kernel(|k| k.tree.put_program("dev", TOOL, &tool))
+    });
+    let last = match put.and_then(|()| host::launch(&program, streams, low)) {
         Ok(started) => {
             let _ = wire::send(&mut answers, &Reply::Started(started.number));
             Reply::Ended(started.wait())

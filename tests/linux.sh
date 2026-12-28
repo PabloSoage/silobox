@@ -180,6 +180,7 @@ mkdir "$work/e"; printf 'type %%1\r\ncd\r\nexit 5\r\n' > "$work/e/a.bat"; echo o
 check windows "*of-windows*files*5" "$(cd "$work/e"; $s app a.bat f.txt 2>&1 </dev/null; echo $?)"
 bash "$(dirname "$0")/profile.sh" "$s" || bad=$((bad+1))
 check debuggers "" "$($s run -v "$(cd "$(dirname "$0")" && pwd):/tests:ro" alpine sh /tests/debug.sh 2>&1 | grep -v "^ok ")"
+check debugger "" "$(bash "$(dirname "$0")/debugger.sh" "$s" 2>&1 | grep -vE "^ok |^debugger: 0 failed")"
 clean
 # Nothing is left.
 check left "" "$(pgrep -af 'pasta.*ns/net' | grep -v pgrep)"

@@ -160,13 +160,16 @@ type Parts = (u32, [u32; 3], Option<u32>);
 
 fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Parts, String> {
     let failed = |e: Errno| format!("cannot start: {e:?}");
-    let account = k.tree.account(&program.user)?;
     let is_first = k.last == 0;
-    let directory = match k.tree.find(ROOT, &program.directory, true) {
-        _ if program.directory.is_empty() => ROOT,
-        Err(Errno::NOENT) if is_first => k.tree.make_path(&program.directory).map_err(failed)?,
-        other => other.map_err(|e| format!("{}: {e:?}", program.directory))?,
-    };
+    let (account, directory) = k.tree.with_all_rights(|tree| -> Result<_, String> {
+        let account = tree.account(&program.user)?;
+        let directory = match tree.find(ROOT, &program.directory, true) {
+            _ if program.directory.is_empty() => ROOT,
+            Err(Errno::NOENT) if is_first => tree.make_path(&program.directory).map_err(failed)?,
+            other => other.map_err(|e| format!("{}: {e:?}", program.directory))?,
+        };
+        Ok((account, directory))
+    })?;
     let number = k.number();
     let mut files = Files::new();
     files.place = (number, number);

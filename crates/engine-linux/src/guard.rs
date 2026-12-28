@@ -542,8 +542,10 @@ impl Started {
 /// Starts another program in the container that this process runs.
 pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
     let bad = |e: std::io::Error| e.to_string();
+    let read = |path: &PathBuf| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
+    let tool = program.tool.as_ref().map(read).transpose()?;
     let (given, carriers) = carry(streams, &running()?.guard.inner).map_err(bad)?;
-    let mut answers = order(Order::Exec(Box::new(program.clone()), given))?;
+    let mut answers = order(Order::Exec(Box::new(program.clone()), given, tool))?;
     match receive(&mut answers) {
         Ok(Reply::Started(number)) => Ok(Started {
             number,

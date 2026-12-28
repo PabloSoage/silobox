@@ -220,6 +220,7 @@ impl From<String> for Problem {
 }
 
 /// What runs the programs of a container, if they are for ARM of 32 bits and the processor does not.
+/// Or what is not of the image, if it is to run that.
 fn translator(order: &Order) -> Result<Option<OwnedFd>, String> {
     let program = match order {
         Order::Start(start) if start.guest.is_none() => &start.program,
@@ -227,6 +228,10 @@ fn translator(order: &Order) -> Result<Option<OwnedFd>, String> {
         // There it is what loads them that knows.
         Order::Start(_) | Order::Enter(_) | Order::Plug(_) => return Ok(None),
     };
+    if let Some(tool) = &program.tool {
+        let bad = |e: io::Error| format!("{}: {e}", tool.display());
+        return sys::sealed(tool).map(Some).map_err(bad);
+    }
     // To try it, or to measure it, where there is no need of it.
     let is_asked = std::env::var_os("SILOBOX_TRANSLATE").is_some();
     let is_native = !cfg!(target_arch = "aarch64") || !is_asked && sys::runs_narrow();

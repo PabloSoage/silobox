@@ -82,6 +82,9 @@ pub struct Command {
     pub behind: bool,
     /// Columns and rows of its terminal.
     pub terminal: Option<(u16, u16)>,
+    /// A program of this computer that goes in, and that gets the arguments.
+    #[serde(default)]
+    pub tool: Option<PathBuf>,
     /// What the container has apart from the usual.
     #[serde(default)]
     pub extra: Extra,
@@ -96,6 +99,7 @@ impl Command {
             user: self.user.clone(),
             directory: self.directory.clone(),
             terminal: self.terminal,
+            tool: self.tool.clone(),
             extra: self.extra.clone(),
             ..Program::default()
         }

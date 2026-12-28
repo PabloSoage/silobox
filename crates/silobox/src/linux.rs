@@ -166,6 +166,7 @@ pub fn command(
         directory: record.process.working_directory.clone(),
         interactive,
         behind: false,
+        tool: None,
         extra: record.settings.extra.clone(),
         terminal: terminal.then(terminal_size),
     }
@@ -388,6 +389,7 @@ impl Session<'_> {
         let address = has_own.then(|| self.take_address()).transpose()?;
         let mut usb = Plugged::new(&settings.extra.usb)?;
         let program = Program {
+            tool: None,
             arguments: linux.arguments,
             environment: linux.environment,
             user: record.process.user.clone(),

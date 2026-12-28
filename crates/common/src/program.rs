@@ -52,6 +52,9 @@ pub struct Program {
     /// How many samples to take per second of what it does, since it starts. None if nothing is said.
     #[serde(default)]
     pub profile: Option<u32>,
+    /// A program of this computer to run in it, as the image does not have it. The arguments are for it.
+    #[serde(default)]
+    pub tool: Option<PathBuf>,
     /// Folders and files of this computer that it uses.
     pub folders: Vec<Folder>,
     /// What only Linux itself can do.

@@ -442,7 +442,40 @@ fn become_program(
     std::env::set_current_dir(directory).map_err(about(directory))?;
     // SAFETY: takes a number.
     unsafe { libc::umask(0o022) };
+    if let (Some(_), Some(tool)) = (&program.tool, translator) {
+        return execute_tool(&program.arguments, &environment, tool);
+    }
     execute(&program.arguments, &environment, program.narrow, translator)
+}
+
+/// Becomes a program that is not of the image.
+fn execute_tool(
+    arguments: &[String],
+    environment: &[String],
+    tool: &OwnedFd,
+) -> Result<(), Failure> {
+    let texts = |all: &[String]| all.iter().map(|a| text(a)).collect::<Result<Vec<_>, _>>();
+    let (arguments, environment) = (texts(arguments)?, texts(environment)?);
+    let pointers = |all: &[CString]| -> Vec<_> {
+        let all = all.iter().map(|a| a.as_ptr());
+        all.chain([std::ptr::null()]).collect()
+    };
+    let (arguments, environment) = (pointers(&arguments), pointers(&environment));
+    sys::reset_signals();
+    sys::close_at_exec(LINE);
+    // SAFETY: the texts end in NUL and the lists in null, and all outlive the call.
+    unsafe {
+        libc::syscall(
+            libc::SYS_execveat,
+            tool.as_raw_fd(),
+            c"".as_ptr(),
+            arguments.as_ptr(),
+            environment.as_ptr(),
+            libc::AT_EMPTY_PATH,
+        )
+    };
+    let error = io::Error::last_os_error();
+    Err((format!("it cannot be run: {error}"), Some(126)))
 }
 
 /// Becomes the program, or a translator that runs it.
