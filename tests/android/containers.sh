@@ -59,6 +59,8 @@ if [ -f hello.apk ]; then
     check apk "*: started*" "$(grep -a hello $work/apk)"; [ $bad = 0 ] || tail -20 $work/apk
     for c in $($s ps -q); do $s rm -f $c >/dev/null; done; wait
 fi
+# What some versions of Android do not have for applications: it is not there, and that is all.
+check close-range "*ok" "$(timeout 20 $s run --rm pt-build python3 -c 'import ctypes;ctypes.CDLL(None).syscall(436,50,60,4);ctypes.CDLL(None).syscall(436,50,60,0);print("ok")' 2>&1)"
 # What Android does not let applications see.
 check hidden "cpu *Linux version*" "$($s run --rm alpine sh -c 'cat /proc/stat /proc/loadavg /proc/version' 2>&1)"
 check tools "*load average*" "$($s run --rm alpine uptime 2>&1)"

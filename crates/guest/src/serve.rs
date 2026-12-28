@@ -329,7 +329,13 @@ extern "C" fn answer(info: *mut u8, context: *mut u8, stack: u64) {
     if code != FILTER {
         return;
     }
-    let a = core::array::from_fn(|i| context.registers[PLACES[i + 1]]);
+    let a: [u64; 6] = core::array::from_fn(|i| context.registers[PLACES[i + 1]]);
+    if a[5] == MARK {
+        // One of this code, that another filter has stopped, as that of Android. To do it again
+        // would bring it here for ever.
+        context.registers[PLACES[7]] = i64::from(-(ENOSYS as i32)) as u64;
+        return;
+    }
     let done = serve(
         number as u32,
         a,

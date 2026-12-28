@@ -26,6 +26,6 @@ code=$(as "cat files/done" | tr -d '\r')
 echo "it has ended with ${code:-nothing in fifteen minutes}"
 [ "$code" = 0 ] && exit
 # What Android says of the programs that it has ended.
-adb logcat -d -b crash,main | grep -E "seccomp|Cmdline|signal [0-9]+ \(|#0[0-5] pc" | grep -v Zygote | tail -40
+adb logcat -d -b crash,main | grep -E "seccomp|Cmdline|signal [0-9]+ \(|#0[0-5] pc" | grep -vE "Zygote|minijail" | tail -40
 adb logcat -d -b all | grep -iE "lowmemorykiller|lmkd|PhantomProcess|am_kill.*silobox" | tail -20
 exit 1
