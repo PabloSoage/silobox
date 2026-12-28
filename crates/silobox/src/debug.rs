@@ -46,9 +46,6 @@ pub fn debug(rest: &[String]) -> Result<ExitCode, Failure> {
     if !home.is_running(&record) {
         return Err(format!("{} is not running", record.title()).into());
     }
-    if cfg!(target_os = "macos") {
-        return Err("not on macOS yet".into());
-    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if silobox_engine_linux::is_plain() {
         let why = "without namespaces, silobox already holds each program as a debugger would";

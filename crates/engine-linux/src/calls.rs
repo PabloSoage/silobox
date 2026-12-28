@@ -160,6 +160,9 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
                 };
                 trace::requests::use_file(number, [a[0], a[1], a[2], place, 0, 0])
             }
+            other => other,
+        };
+        let answer = match answer {
             Err(Errno::ELSEWHERE) => trace::requests::use_file(number, a),
             other => other,
         };

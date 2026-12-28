@@ -2,7 +2,9 @@
 # Checks `silobox debug`: a gdb that is in one container looks at the programs of another, that has none.
 # Usage: tests/debugger.sh SILOBOX [PLATFORM]
 s=$1
-[ "$(uname -m)" = aarch64 ] && own=linux/arm64 || own=linux/amd64
+case $(uname -m) in aarch64 | arm64) own=linux/arm64 ;; *) own=linux/amd64 ;; esac
+# macOS has no `timeout`.
+command -v timeout >/dev/null || timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
 platform=${2:-$own}
 port=$((20000 + RANDOM % 10000)) failed=0
 folder=$(cd "$(dirname "$0")" && pwd)
@@ -16,7 +18,8 @@ look() {
     local orders=(); for one in "$@"; do orders+=(-ex "$one"); done
     seen=$(timeout 60 "$s" exec looker timeout -s KILL ${patience:-40} gdb -q -batch \
         -ex 'set debuginfod enabled off' -ex "target remote host.docker.internal:$port" "${orders[@]}" 2>&1)
-    timeout 5 tail --pid=$server -f /dev/null || { echo "FAIL debug goes on"; failed=1; kill $server; }
+    for _ in $(seq 50); do kill -0 $server 2>/dev/null || return; sleep 0.1; done
+    echo "FAIL debug goes on"; failed=1; kill $server
 }
 check() {
     if grep -qE -- "$2" <<<"$seen"; then echo "ok   $1"; else echo "FAIL $1: $seen"; failed=1; fi

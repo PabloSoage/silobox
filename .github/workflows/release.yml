@@ -65,14 +65,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
+          targets: aarch64-unknown-linux-musl
       - run: cargo build --release --locked -p silobox -p silobox-gui
+      - run: cargo build --release --locked --target aarch64-unknown-linux-musl
+        working-directory: crates/debugger
       - name: Package
         shell: pwsh
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           $name = "silobox-v$version-aarch64-macos"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target/release/silobox, target/release/silobox-gui, LICENSE, README.md, THIRD_PARTY.md, SECURITY.md $name
+          Copy-Item target/release/silobox, target/release/silobox-gui, crates/debugger/target/aarch64-unknown-linux-musl/release/silobox-debug, LICENSE, README.md, THIRD_PARTY.md, SECURITY.md $name
           .github/scripts/licenses.ps1 -Out "$name/THIRD-PARTY.txt"
           tar --uid 0 --gid 0 -czf "$name.tar.gz" $name
           $hash = (Get-FileHash "$name.tar.gz").Hash.ToLower()

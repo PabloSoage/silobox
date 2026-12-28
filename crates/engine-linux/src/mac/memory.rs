@@ -154,6 +154,51 @@ pub struct Move {
     pub leaves: bool,
 }
 
+/// How the code of a program is not as it was, for whoever [looks at it](crate::trace).
+#[derive(Clone, Default)]
+pub struct Changed {
+    /// Where whoever looks has written: what this engine had there, and what they want.
+    pub breaks: BTreeMap<u64, (u32, u32)>,
+    /// The pages where they have ever done it.
+    touched: BTreeSet<u64>,
+    /// The page where threads do only one instruction, if there is one.
+    page: u64,
+    /// The places in it that are being used, and where in the program each instruction is.
+    steps: BTreeMap<u64, u64>,
+}
+
+impl Changed {
+    /// Notes that somebody writes in the page of an address.
+    pub fn touch(&mut self, at: u64) {
+        self.touched.insert(at & !(PAGE - 1));
+    }
+
+    fn forget(&mut self, range: &Range<u64>) {
+        if !self.touched.is_empty() {
+            self.breaks.retain(|at, _| !range.contains(at));
+            self.touched.retain(|at| !range.contains(at));
+        }
+        if range.contains(&self.page) {
+            self.page = 0;
+        }
+    }
+}
+
+/// How the code that is at an address gets to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Code {
+    /// It already can.
+    Ready,
+    /// It is made ready each time that it runs after somebody writes. See [`Memory::turn`].
+    Either,
+    /// A [copy](crate::low) does.
+    Apart,
+}
+
+/// The bytes of each place for an instruction. It starts in the middle, for a thread not to be
+/// [stopped](crate::thread) there, or at the start if it needs more.
+const STEP: u64 = 64;
+
 /// What a child still has to put in its memory: nothing, as its parent does it all.
 pub struct Snapshot;
 
@@ -185,6 +230,7 @@ pub struct Memory {
     copies: BTreeMap<u64, Copied>,
     /// The pages with room for more detours, and how many instructions they have.
     rooms: BTreeMap<u64, usize>,
+    pub code: Changed,
 }
 
 /// Whether code changes in the same way at two addresses.
@@ -378,6 +424,7 @@ impl Memory {
             low: false,
             copies: BTreeMap::new(),
             rooms: BTreeMap::new(),
+            code: Changed::default(),
         }
     }
 
@@ -485,6 +532,7 @@ impl Memory {
         new.regions.retain(|_, r| r.kind != Contents::Copies);
         new.rooms.retain(|&page, _| low::to_program(page) == page);
         new.copies.clear();
+        new.code.steps.clear();
         Ok(new)
     }
 
@@ -833,6 +881,7 @@ impl Memory {
     /// Takes `range` out of the regions, cutting those that are only partly in it.
     fn cut(&mut self, range: &Range<u64>) {
         self.forget_copies(range, true);
+        self.code.forget(range);
         let files: Vec<_> = self.files_in(range).map(|(part, _)| part).collect();
         for part in files {
             let Some((&start, &(end, file))) = self.files.range(..=part.start).next_back() else {
@@ -874,8 +923,9 @@ impl Memory {
     fn cut_regions(&mut self, range: &Range<u64>) {
         let files = std::mem::take(&mut self.files);
         let copies = std::mem::take(&mut self.copies);
+        let code = std::mem::take(&mut self.code);
         self.cut(range);
-        (self.files, self.copies) = (files, copies);
+        (self.files, self.copies, self.code) = (files, copies, code);
     }
 
     /// Gives the program zeroed memory: at `at`, in the place of what was there, or where there
@@ -922,7 +972,104 @@ impl Memory {
         self.map(Some(at), size, Rights::WRITE)
     }
 
-    /// Where the program is, for who looks at it, which nobody can yet.
+    /// Whether what is at an address is code.
+    pub fn is_code(&self, address: u64) -> bool {
+        let place = address..address + 1;
+        let mut found = self.overlapping(&place);
+        found.any(|(_, r)| {
+            r.rights.executes() && !matches!(r.kind, Contents::Detours | Contents::Copies)
+        })
+    }
+
+    /// The same, and how it gets to run.
+    pub fn code_at(&self, address: u64) -> Code {
+        if self.low && (address < low::END || low::HIGH.contains(&address)) {
+            return Code::Apart;
+        }
+        let place = address..address + 1;
+        let mut found = self.overlapping(&place);
+        match found.any(|(_, r)| r.kind == Contents::Either) {
+            true => Code::Either,
+            false => Code::Ready,
+        }
+    }
+
+    /// To be told that somebody else has written: what it needs is already done.
+    pub fn has_changed(&mut self, _range: &Range<u64>) {}
+
+    /// Makes the page of an address be copied again before it runs, in the memory of a process where
+    /// `close` does not let a page be used.
+    pub fn outdate(
+        &mut self,
+        address: u64,
+        close: impl Fn(u64) -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        let page = address & !(PAGE - 1);
+        let Some(copied) = self.copies.get_mut(&page) else {
+            return Ok(());
+        };
+        close(page | low::CODE)?;
+        if copied.before.is_some() {
+            copied.is_old = true;
+        } else {
+            self.copies.remove(&page);
+        }
+        Ok(())
+    }
+
+    /// Somewhere for a thread to do only the instruction that is at `from`, and then stop.
+    pub fn put_step(&mut self, from: u64, word: u32) -> Result<u64, Errno> {
+        if self.code.page == 0 {
+            let at = self.find_in(&self.places()[1], PAGE)?;
+            self.map(Some(at), PAGE, Rights::WRITE)?;
+            self.set_region(at, PAGE, Rights::RUN, Contents::Detours)?;
+            self.code.page = at;
+            self.code.touch(at);
+        }
+        let page = self.code.page;
+        let mut all = (1..PAGE / STEP).map(|i| page + i * STEP);
+        let slot = all.find(|at| !self.code.steps.contains_key(at));
+        let slot = slot.ok_or(Errno::NOMEM)?;
+        let end = slot + STEP - 4;
+        let access = low::access(word).filter(|_| self.low);
+        let (at, code) = match access {
+            Some((words, kind)) => (slot, low::end_access(words, kind, slot, end - 4)),
+            None if self.low => (slot, low::end_detour(vec![word], slot, end)),
+            None => {
+                let at = slot + STEP / 2;
+                (at, low::end_detour(vec![word], at, end))
+            }
+        };
+        let mut code = code.ok_or(Errno::NOEXEC)?;
+        code.resize(((end - 4 - at) / 4) as usize, rewrite::STOP);
+        // Threads are not stopped where one of the first is.
+        code.extend([low::MARK, rewrite::STOP]);
+        let range = page..page + PAGE;
+        set_rights(&range, Rights::WRITE)?;
+        // SAFETY: the page is there and can be written, and no thread uses that part.
+        unsafe {
+            words(page, 1)[0] = low::MARK;
+            words(at, code.len()).copy_from_slice(&code);
+        }
+        set_rights(&range, Rights::RUN)?;
+        settle_code(&range);
+        self.code.steps.insert(slot, from);
+        Ok(at)
+    }
+
+    /// If a thread is in one of those places, gives it back and says where the instruction is in the
+    /// program, and whether it has been done.
+    pub fn take_step(&mut self, place: u64) -> Option<(u64, bool)> {
+        let page = self.code.page;
+        if page == 0 || place & !(PAGE - 1) != page {
+            return None;
+        }
+        let slot = place & !(STEP - 1);
+        let from = self.code.steps.remove(&slot)?;
+        Some((from, place == slot + STEP - 4))
+    }
+
+    /// Where the program is, for who looks at it: a thread is never told to be in a detour.
     #[expect(clippy::unused_self, reason = "as in Windows")]
     pub fn shown_place(&self, place: u64) -> u64 {
         place
@@ -1298,6 +1445,14 @@ impl Memory {
         }
         let page = address & !(PAGE - 1);
         let range = page..page + PAGE;
+        // Somebody was writing there, and it is already as it was.
+        if how == Access::Run
+            && self.code.touched.contains(&page)
+            && self.code_at(page) == Code::Ready
+            && self.overlapping(&range).any(|(_, r)| r.rights.executes())
+        {
+            return Ok(true);
+        }
         let is_either = !low::is_apart(page)
             && self
                 .overlapping(&range)
@@ -1559,7 +1714,9 @@ impl Memory {
             if low::is_apart(program) {
                 let copied = self.copies.get(&page(program));
                 if copied.is_none_or(|c| c.is_old) {
-                    let may_change = rights.0 & 2 != 0 || program >= low::END;
+                    let may_change = rights.0 & 2 != 0
+                        || program >= low::END
+                        || self.code.touched.contains(&page(program));
                     self.copy(page(program), may_change, known)?;
                     self.copy_after(page(program), known)?;
                 }

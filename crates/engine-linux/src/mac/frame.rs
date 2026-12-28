@@ -82,7 +82,8 @@ pub fn is_return(number: u64, _is_narrow: bool) -> bool {
     number == 15
 }
 
-/// Makes a thread stop after its next instruction, or not. Nobody can ask for it here yet.
+/// Makes a thread not stop after its next instruction. Here that is not in its registers: see
+/// [`step`](crate::looked::step).
 pub fn set_step(_state: &mut State, _does: bool) {}
 
 /// How filters call the processor.

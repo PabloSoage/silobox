@@ -10,14 +10,13 @@ use crate::errno::Errno;
 use crate::folders::{Asking, settle};
 use crate::frame::{ANSWER, PC, SP, State};
 use crate::kernel::{End, Handle, Job, Kernel, Key, News, Process, SUPERVISOR, Thread};
+use crate::looked::Wrong;
 use crate::memory::{Access, Memory, PAGE};
 use crate::pipe::common;
 use crate::shared::{self, SLOTS, kernel};
 use crate::signals::{self, CHILD, CONTINUE, Info, Next, Signals};
 use crate::thread::{Block, Registers};
 use crate::timers::Timers;
-#[cfg(windows)]
-use crate::trace::requests::Wrong;
 use crate::trace::{self, Moment, Seen};
 use crate::tree::{Kind, ROOT, Tree};
 use crate::usage::{Spent, Usage};
@@ -1865,11 +1864,13 @@ pub enum Then {
     /// The process has ended.
     End,
     /// It makes this call.
-    #[cfg_attr(
-        target_os = "macos",
-        expect(dead_code, reason = "nobody can look at it there yet")
-    )]
-    Call(u64),
+    Call(
+        #[cfg_attr(
+            target_os = "macos",
+            expect(dead_code, reason = "its registers also say which one")
+        )]
+        u64,
+    ),
 }
 
 /// Makes a thread go to the handler of a signal.
@@ -1973,7 +1974,11 @@ fn next_signal(state: &mut State, call: Option<u64>, is_end: bool) -> Outcome {
             }) {
                 continue;
             }
-            trace::arm(state);
+            handled |= matches!(outcome, Outcome::Changed);
+            if trace::arm(state, seen.call.is_some() && !handled) {
+                seen.is_changed = true;
+                continue;
+            }
         }
         return match (outcome, seen.call) {
             (Outcome::Nothing, Some(call)) if seen.is_changed && !handled => Outcome::Again(call),
@@ -2036,7 +2041,10 @@ pub fn deal_with_signals(block: &mut Block, mut state: State, call: Option<u64>)
             return true;
         }
         Outcome::Again(call) => {
+            crate::looked::ready_again(&mut state);
             block.restore(&state);
+            #[cfg(target_os = "macos")]
+            block.go_back();
             block.registers.ask_again(call);
             block.registers.set_place(state.words[PC]);
             return true;
@@ -2101,8 +2109,7 @@ pub fn fault(state: &mut State, mut info: Info) -> Then {
         info.error = 4 | i32::from(there) | (info.error & 1) << 1 | i32::from(runs) << 4;
         info.code += i32::from(there);
     }
-    #[cfg(windows)]
-    match trace::requests::explain(state, info) {
+    match crate::looked::explain(state, info) {
         Wrong::As(real) => info = real,
         Wrong::Nothing => return Then::Go,
         Wrong::Call(number) => return Then::Call(number),
@@ -2253,7 +2260,6 @@ pub fn serve(number: u64, mut a: [u64; 6]) -> Option<Answer> {
         }
         13 | 14 | 128 if a[3] != 8 => Err(Errno::INVAL),
         130 if a[1] != 8 => Err(Errno::INVAL),
-        #[cfg(windows)]
         101 => trace::requests::serve(a),
         203 => set_processors(a[0] as u32, a[1], a[2]),
         204 => processors_of(a[0] as u32, a[1], a[2]),
