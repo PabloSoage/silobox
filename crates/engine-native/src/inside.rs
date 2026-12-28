@@ -135,7 +135,7 @@ fn begin(line: &UnixStream, start: &Start, translator: Option<&OwnedFd>) -> Resu
     wait_for_the_word(line);
     // Now that it is in its group.
     files::see_groups(!extra.privileged);
-    become_program(program, terminal, true, translator)
+    become_program(line, program, terminal, true, translator)
 }
 
 /// Puts and takes away files of `/dev` in a container that runs, and tells its programs.
@@ -280,7 +280,7 @@ fn join(
     let master = terminal.as_ref().map(|t| &t.0);
     send(line, &Reply::Ready(Vec::new()), master).map_err(about("what looks after it"))?;
     wait_for_the_word(line);
-    become_program(program, terminal, false, translator)
+    become_program(line, program, terminal, false, translator)
 }
 
 /// Waits until all that others do for this process is done. If they have gone, it goes too.
@@ -332,8 +332,9 @@ fn read(path: &str) -> String {
     let file = file
         .ok()
         .filter(|f| f.metadata().is_ok_and(|m| m.is_file()));
-    let text = file.and_then(|mut f| {
+    let text = file.and_then(|f| {
         let mut bytes = Vec::new();
+        let mut f = io::Read::take(f, silobox_common::MOST);
         io::Read::read_to_end(&mut f, &mut bytes).ok()?;
         Some(String::from_utf8_lossy(&bytes).into_owned())
     });
@@ -363,6 +364,7 @@ fn take_terminal(terminal: Option<(OwnedFd, OwnedFd)>) -> Result<(), Failure> {
 }
 
 fn become_program(
+    line: &UnixStream,
     program: &Program,
     terminal: Option<(OwnedFd, OwnedFd)>,
     is_first: bool,
@@ -422,7 +424,10 @@ fn become_program(
     }
     if !extra.privileged && !extra.unfiltered {
         // It has to be now, while it still can. What is left to do is allowed.
-        seccomp::apply(rights).map_err(about("what it can ask for"))?;
+        let asks = seccomp::apply(rights).map_err(about("what it can ask for"))?;
+        if asks.is_some() {
+            send(line, &Reply::Sockets, asks.as_ref()).map_err(about("its sockets"))?;
+        }
     }
     sys::become_user(user.0, user.1).map_err(about(format!("user {}:{}", user.0, user.1)))?;
     if user.0 == 0 {
@@ -440,6 +445,10 @@ fn become_program(
 
     // As its user, for what only others can see not to be a way in.
     std::env::set_current_dir(directory).map_err(about(directory))?;
+    // What this process still has open could lead out through `/proc`.
+    if !std::env::current_dir().is_ok_and(|d| d.starts_with("/")) {
+        return Err((format!("{directory}: it is not in the container"), None));
+    }
     // SAFETY: takes a number.
     unsafe { libc::umask(0o022) };
     if let (Some(_), Some(tool)) = (&program.tool, translator) {

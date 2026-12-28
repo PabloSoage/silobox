@@ -30,6 +30,13 @@ last version gets corrections.
 
 ## What is done about it
 
+- What has let programs out of other containers is tried here at every change, by attacking in the same way
+  ([test](tests/attacks.sh)): links of the image that take a volume over what closes the rest (CVE-2025-31133,
+  CVE-2025-52565, CVE-2025-52881), directories that silobox has open (CVE-2024-21626), its own program (CVE-2019-5736), and
+  parts of the kernel that no container needs, as its ciphers (CVE-2026-31431) and the rules of packets (CVE-2026-23111).
+- Programs of 32 bits of Intel ask for sockets in a way that a filter cannot look at. So that they work without opening those
+  kinds, silobox makes the sockets for them, in their network and with their rights.
+
 - Everything that comes from a registry is checked against its SHA-256 digest. Connections use TLS 1.3 when the server
   has it, and agree on keys with X25519 and ML-KEM-768 together, so that what is recorded today cannot be read later with
   a quantum computer. Servers without ML-KEM are still accepted, with X25519 alone.

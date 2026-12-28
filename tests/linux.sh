@@ -181,6 +181,7 @@ check windows "*of-windows*files*5" "$(cd "$work/e"; $s app a.bat f.txt 2>&1 </d
 bash "$(dirname "$0")/profile.sh" "$s" || bad=$((bad+1))
 check debuggers "" "$($s run -v "$(cd "$(dirname "$0")" && pwd):/tests:ro" alpine sh /tests/debug.sh 2>&1 | grep -v "^ok ")"
 check networks "" "$(bash "$(dirname "$0")/networks.sh" "$s" 2>&1 | grep -v "^ok ")"
+check attacks "" "$(bash "$(dirname "$0")/attacks.sh" "$s" 2>&1 | grep -vE "^ok |good, 0 bad$")"
 check debugger "" "$(bash "$(dirname "$0")/debugger.sh" "$s" 2>&1 | grep -vE "^ok |^debugger: 0 failed")"
 clean
 # Nothing is left.

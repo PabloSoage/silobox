@@ -1,8 +1,8 @@
 //! What a container can ask Linux for, by number. Made from the profile of Docker, which is where
 //! the names come from: `seccomp/default.json` of https://github.com/moby/profiles, commit
 //! 9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae, Apache-2.0. Here each processor has its numbers, in
-//! pieces with the first and the last, and `socketcall` is not among them, as it would hide which
-//! socket is asked for.
+//! pieces with the first and the last, and `socketcall` is apart, as it would hide which socket is
+//! asked for.
 
 use super::Table;
 
@@ -81,6 +81,7 @@ pub const AMD64: Table = Table {
     clone3: 435,
     socket: 41,
     personality: 135,
+    all_sockets: None,
     private: None,
 };
 
@@ -186,6 +187,7 @@ pub const X86: Table = Table {
     clone3: 435,
     socket: 359,
     personality: 136,
+    all_sockets: Some(102),
     private: None,
 };
 
@@ -267,6 +269,7 @@ pub const ARM64: Table = Table {
     clone3: 435,
     socket: 198,
     personality: 92,
+    all_sockets: None,
     private: None,
 };
 
@@ -379,5 +382,6 @@ pub const ARM: Table = Table {
     clone3: 435,
     socket: 281,
     personality: 136,
+    all_sockets: None,
     private: Some((0xf_0001, 0xf_0006)),
 };

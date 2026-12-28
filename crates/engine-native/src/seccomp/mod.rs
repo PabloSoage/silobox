@@ -6,6 +6,7 @@
 mod table;
 
 use std::io;
+use std::os::fd::{FromRawFd, OwnedFd};
 
 use crate::sys;
 
@@ -22,6 +23,8 @@ struct Table {
     clone3: u32,
     socket: u32,
     personality: u32,
+    /// The one that does everything with sockets, and makes them with 1 and 8.
+    all_sockets: Option<u32>,
     /// Those that only this processor has: the first and the last.
     private: Option<(u32, u32)>,
 }
@@ -44,6 +47,29 @@ const REFUSED: u32 = 0x0005_0001;
 /// `ENOSYS`: programs then do it in the way of before.
 const UNKNOWN: u32 = 0x0005_0026;
 const KILLED: u32 = 0x8000_0000;
+
+/// Whoever has what [`apply`] returns says.
+const ASKED: u32 = 0x7fc0_0000;
+
+/// The kinds of sockets that containers can have. Those that are left out nobody needs in one, and some
+/// have a bad past: `AF_ALG`, `AF_VSOCK`, and others that Docker leaves out too.
+const SOCKETS: [(u32, u32); 9] = [
+    (0, 2),
+    (7, 10),
+    (13, 18),
+    (21, 22),
+    (24, 24),
+    (26, 33),
+    (35, 36),
+    (39, 39),
+    (41, 45),
+];
+
+/// Whether a container can have sockets of this kind.
+#[cfg(target_arch = "x86_64")]
+pub fn is_open(family: u32) -> bool {
+    SOCKETS.iter().any(|(a, b)| (*a..=*b).contains(&family))
+}
 
 /// Where what is being asked is: the number, the processor, and the low half of the first argument.
 const NUMBER: u32 = 0;
@@ -83,22 +109,19 @@ fn rules(table: &Table, rights: u64) -> Vec<libc::sock_filter> {
     }
     checks.push(step(ANSWER, REFUSED, 0, 0));
     answer(table.personality, &checks);
-    // Kinds of sockets that nobody needs in a container, some with a bad past: `AF_ALG`, `AF_VSOCK`,
-    // and others that Docker leaves out too.
-    const SOCKETS: [(u32, u32); 9] = [
-        (0, 2),
-        (7, 10),
-        (13, 18),
-        (21, 22),
-        (24, 24),
-        (26, 33),
-        (35, 36),
-        (39, 39),
-        (41, 45),
-    ];
     let mut checks = vec![step(LOAD, FIRST, 0, 0)];
     checks.extend(among(&SOCKETS, REFUSED));
     answer(table.socket, &checks);
+    if let Some(number) = table.all_sockets {
+        let checks = [
+            step(LOAD, FIRST, 0, 0),
+            step(EQUAL, 1, 1, 0),
+            step(EQUAL, 8, 0, 1),
+            step(ANSWER, ASKED, 0, 0),
+            step(ANSWER, ALLOWED, 0, 0),
+        ];
+        answer(number, &checks);
+    }
 
     if let Some((first, last)) = table.private {
         for number in first..=last {
@@ -156,17 +179,32 @@ fn program(rights: u64) -> Vec<libc::sock_filter> {
 }
 
 /// From now on, this process and those that it starts can only ask for that, whoever they are.
-pub fn apply(rights: u64) -> io::Result<()> {
+///
+/// Returns where what the filter cannot tell is asked, if there is something and Linux can. Without
+/// anybody there, it is as if Linux did not know it.
+pub fn apply(rights: u64) -> io::Result<Option<OwnedFd>> {
     const FILTER: libc::c_long = 1;
+    const ASKS: libc::c_long = 1 << 3;
+    /// Only the death of who asks takes back what it has asked, and not any signal.
+    const FIRMLY: libc::c_long = 1 << 5;
     let mut steps = program(rights);
     let program = libc::sock_fprog {
         len: steps.len() as u16,
         filter: steps.as_mut_ptr(),
     };
-    // SAFETY: the program has the length that it says, and lives until the call ends.
-    sys::check(unsafe { libc::syscall(libc::SYS_seccomp, FILTER, 0, &program) }).map(drop)
+    let set = |how: libc::c_long| {
+        // SAFETY: the program has the length that it says, and lives until the call ends.
+        sys::check(unsafe { libc::syscall(libc::SYS_seccomp, FILTER, how, &program) })
+    };
+    if cfg!(target_arch = "x86_64") {
+        // The first is not in Linux before 5.19. Only one filter over a process can ask.
+        if let Ok(line) = set(ASKS | FIRMLY).or_else(|_| set(ASKS)) {
+            // SAFETY: just made for this process.
+            return Ok(Some(unsafe { OwnedFd::from_raw_fd(line as i32) }));
+        }
+    }
+    set(0).map(|_| None)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +279,10 @@ mod tests {
         if cfg!(target_arch = "x86_64") {
             assert_eq!(run(0, 0x4000_0003, 4, 0), ALLOWED);
             assert_eq!(run(0, 0x4000_0003, 21, 0), REFUSED);
+            // `socketcall`, to make one, a pair, and to connect.
+            assert_eq!(run(0, 0x4000_0003, 102, 1), ASKED);
+            assert_eq!(run(0, 0x4000_0003, 102, 8), ASKED);
+            assert_eq!(run(0, 0x4000_0003, 102, 3), ALLOWED);
         }
     }
 }

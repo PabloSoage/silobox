@@ -205,6 +205,25 @@ pub fn keep_rights(rights: u64) -> Result {
     check(unsafe { libc::syscall(libc::SYS_capset, HEADER.as_ptr(), sets.as_ptr()) }).map(drop)
 }
 
+/// Does something with no more rights than these, in this thread.
+#[cfg(target_arch = "x86_64")]
+pub fn with_rights<T>(rights: u64, does: impl FnOnce() -> T) -> Result<T> {
+    const HEADER: [u32; 2] = [0x2008_0522, 0];
+    let mut old = [0_u32; 6];
+    // SAFETY: the two parts have the sizes of that version, here and below.
+    check(unsafe { libc::syscall(libc::SYS_capget, HEADER.as_ptr(), old.as_mut_ptr()) })?;
+    let mut new = old;
+    (new[0], new[3]) = (old[1] & rights as u32, old[4] & (rights >> 32) as u32);
+    let set = |sets: &[u32; 6]| {
+        // SAFETY: as above.
+        check(unsafe { libc::syscall(libc::SYS_capset, HEADER.as_ptr(), sets.as_ptr()) })
+    };
+    set(&new)?;
+    let done = does();
+    set(&old)?;
+    Ok(done)
+}
+
 /// A file for a process, that does not change if another one takes its number.
 pub fn open_process(number: i32) -> Result<OwnedFd> {
     // SAFETY: takes numbers.

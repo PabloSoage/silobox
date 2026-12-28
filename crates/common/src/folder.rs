@@ -331,6 +331,10 @@ impl Writer {
         if let Piece::Name(of) = &item.what {
             let (of_folder, of_name) = above(of);
             let (of_folder, of_name) = (of_folder.to_owned(), name(of_name));
+            if matches!(of.rsplit('/').next(), None | Some("" | "." | "..")) {
+                // That is a folder, and those have only one.
+                return Ok(item);
+            }
             let from = self.reach(&of_folder)?.try_clone()?;
             let to = self.reach(folder)?;
             clear(to, &file, false)?;

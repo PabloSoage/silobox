@@ -62,6 +62,8 @@ pub enum Reply {
     /// All is ready for it. If it has a terminal, it comes with this. These paths have been made
     /// only for other files to be there.
     Ready(Vec<String>),
+    /// Here comes where its programs ask for sockets.
+    Sockets,
     /// It cannot be, and why, and with which code it ends if it is a matter of the program.
     Failed(String, Option<i32>),
 }

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::account::account;
+use crate::account::{MOST, account};
 use crate::below::{Below, below, direct};
 use crate::item::{Item, Piece};
 use crate::store::{Pack, Part, Writer};
@@ -193,8 +193,8 @@ impl Image {
     pub fn owner(&self, who: &str) -> Result<(u32, u32), String> {
         let text = |path: &str| {
             let mut text = Vec::new();
-            if let Ok(mut file) = self.read(path) {
-                let _ = file.read_to_end(&mut text);
+            if let Ok(file) = self.read(path) {
+                let _ = file.take(MOST).read_to_end(&mut text);
             }
             String::from_utf8_lossy(&text).into_owned()
         };

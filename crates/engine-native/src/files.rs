@@ -20,6 +20,20 @@ const DIRECTORY: i32 = libc::O_PATH | libc::O_DIRECTORY;
 /// What nobody needs in what is mounted for the system.
 const CLOSED: libc::c_ulong = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
 
+/// What Linux itself says of the system, and may have to be in a container as it is somewhere else.
+const TOLD: [&str; 10] = [
+    "proc/cpuinfo",
+    "proc/diskstats",
+    "proc/loadavg",
+    "proc/meminfo",
+    "proc/slabinfo",
+    "proc/stat",
+    "proc/swaps",
+    "proc/sys/crypto/fips_enabled",
+    "proc/sys/kernel/ns_last_pid",
+    "proc/uptime",
+];
+
 /// The root of a container that is being made.
 pub struct Root {
     root: OwnedFd,
@@ -97,6 +111,33 @@ impl Root {
             sys::check(libc::umount2(name.as_ptr(), how))?;
             sys::check(libc::unlinkat(folder.as_raw_fd(), name.as_ptr(), 0)).map(drop)
         }
+    }
+
+    /// Finds where to put something that was asked for.
+    ///
+    /// What is not for the container is closed through `/proc`, `/sys` and `/dev`: nothing can be over
+    /// them, and even less because a link of the image leads there.
+    fn place_for(&mut self, path: &str, is_file: bool) -> io::Result<OwnedFd> {
+        let place = self.place(path, is_file)?;
+        let (root, there) = (
+            fs::read_link(self::path(&self.root))?,
+            fs::read_link(self::path(&place))?,
+        );
+        let there = there.strip_prefix(&root).map_err(io::Error::other)?;
+        let parts = path.split('/').filter(|p| !p.is_empty() && *p != ".");
+        let is_as_asked = there == parts.collect::<std::path::PathBuf>();
+        let is_good = if there.starts_with("proc") {
+            is_as_asked && TOLD.iter().any(|t| there == Path::new(t))
+        } else {
+            is_as_asked || !(there.starts_with("sys") || there == Path::new("dev"))
+        };
+        if is_good && !there.as_os_str().is_empty() {
+            return Ok(place);
+        }
+        let there = there.display();
+        Err(io::Error::other(format!(
+            "{path}: nothing can be over /{there}"
+        )))
     }
 
     /// Finds a place, and makes it if it is not there: a file or a directory.
@@ -245,7 +286,7 @@ impl Root {
             kind.is_char_device() || kind.is_block_device()
         };
         let is_folder = fs::metadata(path(from))?.is_dir();
-        let over = self.place(to, !is_folder)?;
+        let over = self.place_for(to, !is_folder)?;
         let tree = sys::copy_tree(from, c"", true)?;
         let mut flags = if is_device {
             0
@@ -278,7 +319,7 @@ impl Root {
 
     /// Puts a directory that is empty and only in memory.
     pub fn add_empty(&mut self, to: &str) -> io::Result<()> {
-        let place = self.place(to, false)?;
+        let place = self.place_for(to, false)?;
         let flags = libc::MS_NOSUID | libc::MS_NODEV;
         let kind = Some(c"tmpfs");
         sys::mount(kind, &sys::path_of(&place), kind, flags, Some(c"mode=1777"))
@@ -305,7 +346,8 @@ fn put_device(dev: &OwnedFd, name: &CStr, from: &CStr) -> io::Result<()> {
 
 /// Puts the terminal of the program where programs look for the one of the computer.
 pub fn put_console(terminal: &OwnedFd) -> io::Result<()> {
-    let over = sys::open_at(libc::AT_FDCWD, c"/dev/console", libc::O_PATH, 0)?;
+    let how = libc::O_PATH | libc::O_NOFOLLOW;
+    let over = sys::open_at(libc::AT_FDCWD, c"/dev/console", how, 0)?;
     // It cannot be done with the file, as it may have been opened elsewhere.
     let name = fs::read_link(path(terminal))?;
     let name = sys::text(name.as_os_str().as_bytes())?;
@@ -348,7 +390,12 @@ pub fn hide() -> io::Result<()> {
         c"/proc/sysrq-trigger",
     ];
     let open = |path: &CStr| sys::open_at(libc::AT_FDCWD, path, libc::O_PATH, 0).ok();
-    let null = sys::open_at(libc::AT_FDCWD, c"/dev/null", libc::O_PATH, 0)?;
+    let how = libc::O_PATH | libc::O_NOFOLLOW;
+    let null = sys::open_at(libc::AT_FDCWD, c"/dev/null", how, 0)?;
+    // `/dev` may be a folder of somebody else, and what this is goes over what has to be closed.
+    if status(null.as_raw_fd(), c"")?.st_rdev != libc::makedev(1, 3) {
+        return Err(io::Error::other("/dev/null is not what it says"));
+    }
     for name in HIDDEN {
         let Some(over) = open(name) else { continue };
         if fs::metadata(path(&over))?.is_dir() {

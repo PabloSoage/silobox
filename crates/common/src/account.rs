@@ -1,5 +1,9 @@
 //! Who somebody is in an image.
 
+/// How much of `/etc/passwd` or of `/etc/group` is looked at. The image could have any size there,
+/// and it would all be in memory.
+pub const MOST: u64 = 8 << 20;
+
 /// A user and a group.
 pub type Pair = (u32, u32);
 

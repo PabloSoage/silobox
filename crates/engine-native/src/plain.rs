@@ -408,7 +408,18 @@ impl View {
 
     /// A file of the container, for this process to know its users.
     fn read(&self, path: &str) -> String {
-        let read = |folder: &Path| fs::read_to_string(folder.join(path)).ok();
+        let read = |folder: &Path| {
+            // The image could have a link to one of the computer, or something that has no end.
+            let how = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK;
+            let folder = crate::files::open(folder).ok()?;
+            let file = silobox_common::open_in(&folder, Path::new(path), how).ok()?;
+            let file = Some(fs::File::from(file));
+            let file = file.filter(|f| f.metadata().is_ok_and(|m| m.is_file()))?;
+            let mut text = String::new();
+            let mut file = std::io::Read::take(file, silobox_common::MOST);
+            std::io::Read::read_to_string(&mut file, &mut text).ok()?;
+            Some(text)
+        };
         read(&self.upper)
             .or_else(|| read(&self.lower))
             .unwrap_or_default()

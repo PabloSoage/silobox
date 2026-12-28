@@ -108,7 +108,9 @@ impl Tree {
             let id = self.find(crate::tree::ROOT, path, true)?;
             self.ready_all(id)?;
             Ok(match &self.node(id).kind {
-                Kind::File(contents) => String::from_utf8_lossy(contents).into_owned(),
+                Kind::File(contents) if contents.len() as u64 <= silobox_common::MOST => {
+                    String::from_utf8_lossy(contents).into_owned()
+                }
                 _ => String::new(),
             })
         };

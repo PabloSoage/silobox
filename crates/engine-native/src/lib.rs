@@ -28,6 +28,8 @@ mod net;
 mod plain;
 mod sampler;
 mod seccomp;
+#[cfg(target_arch = "x86_64")]
+mod sockets;
 mod sys;
 mod usb;
 mod wire;

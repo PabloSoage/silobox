@@ -334,7 +334,13 @@ impl Coming {
         let bad = |e: io::Error| e.to_string();
         send(&self.line, &(), None).map_err(bad)?;
         // It closes the line when it is the program.
-        match receive::<Reply>(&self.line).map_err(bad)? {
+        let mut said = receive::<Reply>(&self.line).map_err(bad)?;
+        #[cfg(target_arch = "x86_64")]
+        if let Some((Reply::Sockets, Some(asks))) = said {
+            crate::sockets::serve(asks, self.number).map_err(bad)?;
+            said = receive::<Reply>(&self.line).map_err(bad)?;
+        }
+        match said {
             None => Ok(self.carriers.start(terminal).map_err(bad)?),
             Some((Reply::Failed(why, Some(code)), _)) => {
                 let text = format!("silobox: {why}\n");
