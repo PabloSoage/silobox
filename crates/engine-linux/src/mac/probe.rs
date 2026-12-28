@@ -104,14 +104,18 @@ impl Probe {
         if number != u64::from(known.process) {
             return None;
         }
-        // It is inside of what its handle is the start of.
-        const SIZE: u64 = 4096;
-        for thread in threads(process) {
-            let distance = own_place(thread).wrapping_sub(known.handle as u64);
-            if it.thread == 0 && distance < SIZE {
-                it.thread = thread;
+        // Its handle is only a name in its process. What it has of its own is known here too.
+        for right in threads(process) {
+            let mut block = [0; 8];
+            let place = own_place(right);
+            let is_there = it.thread == 0
+                && place != 0
+                && it.read(place + thread::BLOCK_PLACE, &mut block) == 8
+                && u64::from_le_bytes(block) == known.block;
+            if is_there {
+                it.thread = right;
             } else {
-                ports::drop_right(thread);
+                ports::drop_right(right);
             }
         }
         (it.thread != 0).then_some(it)

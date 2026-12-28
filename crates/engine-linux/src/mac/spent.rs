@@ -6,20 +6,18 @@ use super::Spent;
 
 /// What this thread has used.
 pub fn of_thread() -> Spent {
-    // SAFETY: always right.
-    of_this(unsafe { libc::pthread_self() } as usize)
+    of_this(crate::thread::port() as usize)
 }
 
-/// What another thread of this process of macOS has used, by its handle.
+/// What another thread of this process of macOS has used, by its handle: its port.
 pub fn of_this(thread: usize) -> Spent {
     // SAFETY: the thread is there while it is known, and the structure has the size it says.
     unsafe {
         let mut info: libc::thread_basic_info = std::mem::zeroed();
         let mut count = (size_of_val(&info) / 4) as u32;
-        let port = libc::pthread_mach_thread_np(thread as libc::pthread_t);
         let what = libc::THREAD_BASIC_INFO as u32;
         let out = (&raw mut info).cast();
-        if libc::thread_info(port, what, out, &mut count) != 0 {
+        if libc::thread_info(thread as u32, what, out, &mut count) != 0 {
             return Spent::default();
         }
         let time = |t: libc::time_value_t| {

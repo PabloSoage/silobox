@@ -261,6 +261,9 @@ fn keys() -> (libc::pthread_key_t, libc::pthread_key_t) {
 /// The first of the two.
 const WANTED: libc::pthread_key_t = 700;
 
+/// Where the address of the [`Block`] of a thread is, from the start of what is only of the thread.
+pub const BLOCK_PLACE: u64 = WANTED * 8;
+
 /// Takes the keys, if nobody has done it.
 pub fn take_slots() -> Result<(), String> {
     if KEYS.get().is_some() {
