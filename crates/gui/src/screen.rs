@@ -19,6 +19,7 @@ use eframe::egui::{
 
 use crate::client::{self, Owned};
 use crate::rfb::{self, News, Part};
+use crate::sound::Sound;
 
 /// Where the server of X listens for who looks, in its container.
 const SOCKET: &str = "local:/run/screen";
@@ -128,6 +129,8 @@ pub struct Screen {
     /// What the wheel has turned that has not been told: to the right, and up.
     turned: egui::Vec2,
     _process: Owned,
+    /// Without it the programs can still be seen.
+    _sound: Option<Sound>,
 }
 
 /// The keys that the container believes that are down.
@@ -371,6 +374,7 @@ impl Screen {
         let (Some(from), Some(to)) = (child.stdout.take(), child.stdin.take()) else {
             return Err(io::ErrorKind::BrokenPipe.into());
         };
+        let sound = Sound::new(&name).ok();
         let (say, said) = mpsc::channel();
         let picture = Arc::new(Mutex::new(Picture::default()));
         let (for_it, answer, context) = (picture.clone(), say.clone(), context.clone());
@@ -396,6 +400,7 @@ impl Screen {
             place: (0, 0),
             turned: egui::Vec2::ZERO,
             _process: Owned::new(child),
+            _sound: sound,
         })
     }
 

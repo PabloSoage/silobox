@@ -58,7 +58,7 @@ const NARROW_ANDROID: &str = "silobox-android-32";
 const WITH_ANDROID: &str = "FROM alpine:edge
 RUN apk add -q --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community \\
     -X https://dl-cdn.alpinelinux.org/alpine/edge/testing \\
-    android-translation-layer dbus font-dejavu mesa-dri-gallium mesa-egl mesa-gles
+    android-translation-layer dbus font-dejavu mesa-dri-gallium mesa-egl mesa-gles libpulse
 ";
 
 /// The image for the programs of macOS: Darling, with the libraries that it has written again. It is
@@ -328,6 +328,41 @@ fn known_screen() -> Vec<String> {
     out
 }
 
+/// The name of an image of here with a tag that tells how it is made, for another version of
+/// silobox not to use one that is not as it wants.
+pub fn tagged(name: &str, how: &str) -> String {
+    // FNV-1a, which is the same everywhere.
+    let mix = |hash: u32, byte: &u8| (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193);
+    format!(
+        "{name}:{:08x}",
+        how.as_bytes().iter().fold(0x811c_9dc5, mix)
+    )
+}
+
+/// Forgets the images with that name that were made in other ways.
+fn forget_others(image: &str) {
+    let Ok(own) = std::env::current_exe() else {
+        return;
+    };
+    let run = |words: &[&str]| {
+        let mut command = Command::new(&own);
+        command.args(words).stderr(Stdio::null()).output()
+    };
+    let format = "{{.Repository}}:{{.Tag}}";
+    let Ok(all) = run(&["images", "--format", format]) else {
+        return;
+    };
+    let name = image.split_once(':').map_or(image, |i| i.0);
+    for other in String::from_utf8_lossy(&all.stdout).lines() {
+        // Not one that somebody has with the same name in a registry.
+        let short = other.strip_prefix("docker.io/library/").unwrap_or(other);
+        if short != image && short.split_once(':').is_some_and(|o| o.0 == name) {
+            // One that is in use stays.
+            let _ = run(&["rmi", other]);
+        }
+    }
+}
+
 /// Makes one of the images of here, if it is not there.
 fn make(image: &str, how: &str, platform: &str) -> Result<(), Failure> {
     let own = std::env::current_exe()?;
@@ -348,6 +383,7 @@ fn make(image: &str, how: &str, platform: &str) -> Result<(), Failure> {
         .status();
     let _ = std::fs::remove_dir_all(&folder);
     if built?.success() {
+        forget_others(image);
         Ok(())
     } else {
         Err(format!("the image {image} could not be made").into())
@@ -466,12 +502,12 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     let platform = narrow(kind).unwrap_or("linux");
     run.extend(["--platform", platform, "-w"].map(String::from));
     run.push(here);
-    let (home, usual) = match kind {
-        Kind::Windows(_) => ("app-windows", WINE),
-        Kind::Android(_) if platform != "linux" => ("app-android-32", NARROW_ANDROID),
-        Kind::Android(_) => ("app-android", ANDROID),
-        Kind::Mac(_) => ("app-macos", MAC),
-        _ => ("app-linux", "debian:stable-slim"),
+    let (home, usual, how) = match kind {
+        Kind::Windows(_) => ("app-windows", WINE, WITH_WINE),
+        Kind::Android(_) if platform != "linux" => ("app-android-32", NARROW_ANDROID, WITH_ANDROID),
+        Kind::Android(_) => ("app-android", ANDROID, WITH_ANDROID),
+        Kind::Mac(_) => ("app-macos", MAC, WITH_MAC),
+        _ => ("app-linux", "debian:stable-slim", ""),
     };
     run.extend(["-v".into(), format!("{home}:/root")]);
     for (i, folder) in folders.0.iter().enumerate() {
@@ -508,7 +544,7 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
             return Err(why.into());
         }
         if !is_dry {
-            make(screen::IMAGE, screen::HOW, "linux")?;
+            make(&screen::image(), screen::HOW, "linux")?;
         }
         own = Some(path.file_stem().unwrap_or_default().to_string_lossy());
     } else {
@@ -520,18 +556,18 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         }
     }
     let image = options.value("--image");
-    run.push(image.unwrap_or(usual).into());
+    let usual = match how {
+        "" => usual.into(),
+        how => tagged(usual, how),
+    };
+    run.push(image.unwrap_or(&usual).into());
     run.extend(command);
     if is_dry {
         crate::print_line(&format!("silobox run {}", run.join(" ")));
         return Ok(None);
     }
-    match kind {
-        _ if image.is_some() => {}
-        Kind::Windows(_) => make(usual, WITH_WINE, platform)?,
-        Kind::Android(_) => make(usual, WITH_ANDROID, platform)?,
-        Kind::Mac(_) => make(usual, WITH_MAC, platform)?,
-        _ => {}
+    if image.is_none() && !how.is_empty() {
+        make(&usual, how, platform)?;
     }
     let mut own = match own {
         Some(title) => Some(Screen::start(&title)?),

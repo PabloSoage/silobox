@@ -6,6 +6,7 @@ mod client;
 mod new;
 mod rfb;
 mod screen;
+mod sound;
 #[cfg(unix)]
 mod terminal;
 
