@@ -296,6 +296,12 @@ impl State {
         self.words[ANSWER]
     }
 
+    /// What that call takes in the second place.
+    pub fn second(&self) -> u64 {
+        const RCX: usize = 14;
+        self.words[if self.is_narrow { RCX } else { RSI }]
+    }
+
     /// Makes the thread go to a handler: writes on the stack of the program, down from `top`,
     /// what there is now, and changes it for what the handler has to find.
     pub fn enter(

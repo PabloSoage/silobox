@@ -560,6 +560,84 @@ fn leave_one(address: u64, own: u32) {
     }
 }
 
+/// The operations for locks that Linux itself gives and takes: `FUTEX_LOCK_PI`, `UNLOCK`, `TRYLOCK` and
+/// `LOCK_PI2`. There who has the lock also gets the priority of those that wait. Here all threads
+/// have the same, so there is nothing to give.
+const LOCK: u64 = 6;
+const UNLOCK: u64 = 7;
+const TRY_LOCK: u64 = 8;
+const LOCK_TOO: u64 = 13;
+
+/// Whether a call takes one of those locks. Signals never end it.
+pub fn is_lock(operation: u64) -> bool {
+    matches!(operation & 0x7f, LOCK | LOCK_TOO)
+}
+
+/// Takes a lock that says which thread has it. `tries` is for not waiting.
+fn lock(address: u64, shared: Option<u64>, until: Option<Instant>, tries: bool) -> Answer {
+    const OWNER: u32 = !(DIED | WAITED);
+    let word = word(address)?;
+    let own = processes::own_number() as u32;
+    // Others may also be waiting once this one has done so.
+    let mut waited = 0;
+    loop {
+        let old = word.load(Ordering::SeqCst);
+        let owner = old & OWNER;
+        if owner == 0 {
+            let new = own | old & DIED | waited;
+            let order = Ordering::SeqCst;
+            if word.compare_exchange(old, new, order, order).is_ok() {
+                return Ok(0);
+            }
+            continue;
+        }
+        if owner == own {
+            return Err(Errno::DEADLK);
+        }
+        if tries {
+            return Err(Errno::AGAIN);
+        }
+        if !processes::has_thread(owner.into()) {
+            // It may have left it meanwhile.
+            if word.load(Ordering::SeqCst) == old {
+                return Err(Errno::SRCH);
+            }
+            continue;
+        }
+        let new = old | WAITED;
+        let order = Ordering::SeqCst;
+        if word.compare_exchange(old, new, order, order).is_err() {
+            continue;
+        }
+        waited = WAITED;
+        let answer = match shared {
+            Some(place) => wait_shared(word, place, new, u32::MAX, until),
+            None => wait(address, new, u32::MAX, until),
+        };
+        match answer {
+            Ok(_) | Err(Errno::AGAIN) => {}
+            other => return other,
+        }
+    }
+}
+
+/// Leaves it, and wakes one that waits.
+fn unlock(address: u64, shared: Option<u64>) -> Answer {
+    let word = word(address)?;
+    let own = processes::own_number() as u32;
+    let old = word.load(Ordering::SeqCst);
+    if old & !(DIED | WAITED) != own {
+        return Err(Errno::PERM);
+    }
+    if word.swap(0, Ordering::SeqCst) & WAITED != 0 {
+        match shared {
+            Some(place) => wake_shared(place, 1, u32::MAX, None),
+            None => wake(address, 1, u32::MAX),
+        };
+    }
+    Ok(0)
+}
+
 /// The system call. `time` tells the one at an address, and `now` the one of a clock.
 pub fn serve(
     a: [u64; 6],
@@ -619,6 +697,17 @@ pub fn serve(
         3 => move_on(a[0], a[4], count, value, None),
         4 => move_on(a[0], a[4], count, value, Some(a[5] as u32)),
         5 => wake_after_change(a),
+        LOCK | LOCK_TOO => {
+            // The first one always goes by the time of the day.
+            let clock = u64::from(operation == LOCK_TOO && a[1] & REAL_TIME == 0);
+            let until = match a[3] {
+                0 => None,
+                at => Some(Instant::now() + time(at)?.saturating_sub(now(clock)?)),
+            };
+            lock(a[0], shared, until, false)
+        }
+        TRY_LOCK => lock(a[0], shared, None, true),
+        UNLOCK => unlock(a[0], shared),
         _ => Err(Errno::NOSYS),
     }
 }

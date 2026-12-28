@@ -12,4 +12,8 @@ shared 1 0
 lock of one that ended: told
 lock of one that ended: told
 lock of one that ended: told
+given locks: No error information
+8000 turns, 1 at once
+0 1, again: Resource deadlock would occur, left: 0 0, not its own: Operation not permitted, of nobody: No such process
+only tried: Resource temporarily unavailable, for a while: Operation timed out, at last: 0 1 1, said 2, other 0
 pages 0 5

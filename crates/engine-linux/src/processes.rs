@@ -200,6 +200,11 @@ fn seen(number: u32) -> u64 {
     }
 }
 
+/// The number of this thread, as its process sees it.
+pub fn own_number() -> u64 {
+    seen(THREAD.get())
+}
+
 /// The spaces of names that a program can ask for if it may mount: `NEWNS`, `NEWCGROUP`, `NEWUTS` and
 /// `NEWIPC`. They are all the same one: nobody else is in the container.
 const SPACES: u64 = 0x0e02_0000;
@@ -2239,8 +2244,12 @@ pub fn serve(number: u64, mut a: [u64; 6]) -> Option<Answer> {
 }
 
 /// Whether there is a process or a thread with this number. 0 is this one.
-fn has_thread(number: u64) -> bool {
-    let number = number as u32;
+pub fn has_thread(number: u64) -> bool {
+    let first = FIRST.load(Ordering::Relaxed);
+    let number = match number as u32 {
+        1 if first != 0 => first,
+        number => number,
+    };
     let has = |p: &Process| p.threads.contains_key(&number);
     number == 0 || kernel(|k| k.processes.contains_key(&number) || k.processes.values().any(has))
 }

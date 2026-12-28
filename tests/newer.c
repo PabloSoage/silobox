@@ -36,6 +36,69 @@ static void *wake_own(void *which) {
     return 0;
 }
 
+// Locks that Linux itself gives, with the priority of who waits.
+static pthread_mutex_t given;
+static int in, most, turns, handled;
+static void count(int signal) { (void)signal, handled++; }
+static void *take_turns(void *none) {
+    for (int i = 0; i < 2000; i++) {
+        pthread_mutex_lock(&given);
+        if (++in > most) most = in;
+        if (i % 50 == 0) usleep(1);
+        turns++, in--;
+        pthread_mutex_unlock(&given);
+    }
+    return none;
+}
+static void given_locks(void) {
+    pthread_mutexattr_t how;
+    pthread_mutexattr_init(&how);
+    printf("given locks: %s\n", strerror(pthread_mutexattr_setprotocol(&how, PTHREAD_PRIO_INHERIT)));
+    pthread_mutex_init(&given, &how);
+    pthread_t all[4];
+    for (int i = 0; i < 4; i++) pthread_create(&all[i], 0, take_turns, 0);
+    for (int i = 0; i < 4; i++) pthread_join(all[i], 0);
+    printf("%d turns, %d at once\n", turns, most);
+    // The calls, one by one: 6 takes it, 7 leaves it and 8 only tries.
+    static uint32_t word;
+    uint32_t own = syscall(SYS_gettid);
+    long first = syscall(SYS_futex, &word, 6 | 128, 0, 0, 0, 0);
+    int good = word == own;
+    const char *again = error(syscall(SYS_futex, &word, 6 | 128, 0, 0, 0, 0));
+    printf("%ld %d, again: %s, ", first, good, again);
+    first = syscall(SYS_futex, &word, 7 | 128, 0, 0, 0, 0);
+    printf("left: %ld %u, ", first, word);
+    printf("not its own: %s, ", error(syscall(SYS_futex, &word, 7 | 128, 0, 0, 0, 0)));
+    word = 0x3ffffff;
+    printf("of nobody: %s\n", error(syscall(SYS_futex, &word, 6 | 128, 0, 0, 0, 0)));
+    // Shared with another process that has it for a while, and a signal that does not end the wait.
+    uint32_t *shared = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (fork() == 0) {
+        syscall(SYS_futex, shared, 6, 0, 0, 0, 0);
+        shared[1] = 1;
+        usleep(100000);
+        kill(getppid(), SIGUSR1);
+        usleep(100000);
+        shared[1] = 2;
+        _exit(syscall(SYS_futex, shared, 7, 0, 0, 0, 0) != 0);
+    }
+    struct sigaction action = {.sa_handler = count};
+    sigaction(SIGUSR1, &action, 0);
+    while (__atomic_load_n(&shared[1], __ATOMIC_SEQ_CST) == 0) usleep(1000);
+    printf("only tried: %s, ", error(syscall(SYS_futex, shared, 8, 0, 0, 0, 0)));
+    struct timespec soon;
+    clock_gettime(CLOCK_REALTIME, &soon);
+    soon.tv_nsec += 20000000;
+    soon.tv_sec += soon.tv_nsec / 1000000000, soon.tv_nsec %= 1000000000;
+    printf("for a while: %s, ", error(syscall(SYS_futex, shared, 6, 0, &soon, 0, 0)));
+    first = syscall(SYS_futex, shared, 6, 0, 0, 0, 0);
+    int status;
+    printf("at last: %ld %d %d, ", first, (shared[0] & 0x3fffffff) == own, handled);
+    printf("said %u, ", shared[1]);
+    wait(&status);
+    printf("other %d\n", status);
+}
+
 // Not `pthread_exit`, that leaves them itself in some libraries.
 static void *end_with(void *lock) {
     pthread_mutex_lock(lock);
@@ -120,6 +183,7 @@ int main(void) {
         pthread_mutex_unlock(lock);
         while (kind && wait(0) > 0) {}
     }
+    given_locks();
     // How much of a file is in memory.
     FILE *file = tmpfile();
     for (int i = 0; i < 5000; i++) fputs("text", file);

@@ -532,7 +532,8 @@ impl Signals {
             restorer: action.restorer,
             again: call.filter(|&c| {
                 let known = if self.is_narrow { frame::known(c) } else { c };
-                action.flags & RESTART != 0 && !only_waits(known)
+                let is_lock = known == 202 && crate::futex::is_lock(state.second());
+                is_lock || action.flags & RESTART != 0 && !only_waits(known)
             }),
             stack: [mask.stack.0, u64::from(is_on_stack), mask.stack.1],
             is_other_stack,

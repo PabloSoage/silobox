@@ -93,6 +93,11 @@ impl State {
         numbers::call(self.words[8], [0; 6]).0
     }
 
+    /// What that call takes in the second place.
+    pub fn second(&self) -> u64 {
+        self.words[1]
+    }
+
     /// Makes the thread go to a handler: writes on the stack of the program, down from `top`,
     /// what there is now, and changes it for what the handler has to find.
     pub fn enter(
