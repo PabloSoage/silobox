@@ -261,6 +261,16 @@ pub fn find_cards(_: &[u32]) -> Result<Cards, Error> {
     no()
 }
 
+/// Lets closed programs write in some folders.
+pub fn open_to_closed(_: &Path, _: &[&Path]) -> Result<(), Error> {
+    no()
+}
+
+/// Starts a program that cannot change its container.
+pub fn start_closed(_: &str) -> Result<u32, Error> {
+    no()
+}
+
 /// Starts a program with a library.
 pub fn start_with(_: Option<&Path>, _: &str) -> Result<u32, Error> {
     no()

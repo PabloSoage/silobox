@@ -219,7 +219,7 @@ pub fn create_volume_dir(path: &Path) -> Result<(), Error> {
     )
 }
 
-fn create_dir_with(path: &Path, permissions: &str) -> Result<(), Error> {
+pub(crate) fn create_dir_with(path: &Path, permissions: &str) -> Result<(), Error> {
     if path.is_dir() {
         return Ok(());
     }

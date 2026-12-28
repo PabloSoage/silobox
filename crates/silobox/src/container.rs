@@ -21,6 +21,7 @@ use silobox_oci::{Healthcheck, Image, Reference, RunConfig};
 use crate::Failure;
 use crate::attach::{Output, attend};
 use crate::cards::{self, Handed};
+use crate::closed;
 use crate::home::{Home, Os, is_name, lock_container, number};
 use crate::linux;
 use crate::log::Log;
@@ -368,6 +369,17 @@ impl Home {
         }
         ports::choose(&mut record.settings.ports)?;
         if self.os == Os::Windows {
+            if record.settings.extra.sandbox {
+                // They have a folder of their own for that.
+                record.settings.empty.retain(|path| path != "/tmp");
+                let mut folders = record.settings.resources.folders.iter();
+                if let Some(f) =
+                    folders.find(|f| !f.read_only && Path::new(&f.host_path).is_absolute())
+                {
+                    let path = &f.host_path;
+                    return Err(format!("{path}: with --sandbox, Windows images only get folders with :ro, and volumes").into());
+                }
+            }
             if !record.settings.empty.is_empty() {
                 return Err("--tmpfs is only for Linux images".into());
             }
@@ -375,14 +387,14 @@ impl Home {
                 return Err("--profile is only for Linux images".into());
             }
             let extra = &record.settings.extra;
+            let alone = !extra.sandbox;
             for (is_wanted, name) in [
-                (extra.sandbox, "sandbox"),
                 (extra.no_host, "no-host"),
                 (extra.read_only, "read-only"),
                 (extra.settled, "security-opt"),
                 (extra.processes.is_some(), "pids-limit"),
             ] {
-                if is_wanted {
+                if is_wanted && alone {
                     return Err(format!("--{name} is only for Linux images").into());
                 }
             }
@@ -531,11 +543,18 @@ impl<'a> Session<'a> {
             None
         };
         let mut resources = settings.resources.clone();
-        let handed = if resources.gpus {
+        let _handed = if resources.gpus {
             let handed = Handed::new(self.home, &resources.only_gpus)?;
             resources.folders.push(handed.folder()?);
             resources.registry = handed.registry();
             Some(handed)
+        } else {
+            None
+        };
+        let _inside = if settings.extra.sandbox {
+            let inside = closed::Inside::new(self.home)?;
+            resources.folders.push(inside.folder()?);
+            Some(inside)
         } else {
             None
         };
@@ -568,8 +587,9 @@ impl<'a> Session<'a> {
         }
 
         let mut spec = record.process.clone();
-        if handed.is_some() {
-            spec.command_line = cards::through(&spec.command_line);
+        spec.command_line = through(settings, &spec.command_line);
+        if settings.extra.sandbox {
+            open_to_closed(&system, settings)?;
         }
         if self.terminal.is_some() {
             spec.console_size = Terminal::size();
@@ -673,12 +693,10 @@ impl<'a> Session<'a> {
     }
 
     fn check_windows(&self, system: &System, check: &Healthcheck, over: &AtomicBool) {
-        let Some(mut command_line) = health_line(check) else {
+        let Some(command_line) = health_line(check) else {
             return;
         };
-        if self.record().settings.resources.gpus {
-            command_line = cards::through(&command_line);
-        }
+        let command_line = through(&self.record().settings, &command_line);
         let spec = ProcessSpec {
             command_line,
             create_std_in_pipe: false,
@@ -763,6 +781,32 @@ fn run_in(
     }
     process.terminate()?;
     Ok(None)
+}
+
+/// The command line that a program of a Windows image needs for what its container has.
+pub fn through(settings: &Settings, command_line: &str) -> String {
+    if settings.extra.sandbox {
+        closed::through(settings, command_line)
+    } else if settings.resources.gpus {
+        cards::through(command_line)
+    } else {
+        command_line.into()
+    }
+}
+
+/// Lets the programs of a closed container write in its volumes and in a folder of their own.
+fn open_to_closed(system: &System, settings: &Settings) -> Result<(), Failure> {
+    let spec = ProcessSpec {
+        command_line: closed::opening(settings),
+        user: ADMINISTRATOR.into(),
+        ..ProcessSpec::default()
+    };
+    // A volume may have many files.
+    let limit = Duration::from_secs(600);
+    match run_in(system, &spec, limit, &AtomicBool::new(false))? {
+        Some(0) => Ok(()),
+        _ => Err("the container cannot be closed: its volumes could not be prepared".into()),
+    }
 }
 
 /// Replaces the file of names of the container. Done from inside, because a path in it seen

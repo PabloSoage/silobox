@@ -118,6 +118,56 @@ jobs:
           if ((sb startup --platform windows) -ne 'off') { throw 'startup off' }
           sb rm -f on
           if (sb ps -a -q) { throw 'something is left' }
+      - name: Closed with --sandbox
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Alias sb "$pwd\target\release\silobox.exe"
+          $image = 'nanoserver:ltsc2025'
+          $bad = 0
+          function Test-Text($name, $wanted, $got) {
+            $got = $got -join ' '
+            if ($got -match $wanted) { "ok   $name" } else { "FAIL ${name}: wanted [$wanted], got [$got]"; $script:bad++ }
+          }
+          New-Item -ItemType Directory shared, try | Out-Null
+          'of the computer' | Set-Content shared\file.txt
+          @(
+            '@echo off'
+            '(echo x> C:\new.txt) 2>nul && echo OUT: root'
+            '(echo x> C:\Windows\new.txt) 2>nul && echo OUT: windows'
+            '(echo x>> C:\Windows\System32\drivers\etc\hosts) 2>nul && echo OUT: hosts'
+            '(echo x> C:\s\new.txt) 2>nul && echo OUT: shared folder'
+            '(echo x> C:\silobox-closed\new.txt) 2>nul && echo OUT: own folder'
+            'reg add HKLM\SOFTWARE\new /f >nul 2>nul && echo OUT: registry'
+            'reg add HKCU\Software\new /f >nul 2>nul && echo OUT: registry of the user'
+            'ping -n 1 -w 500 1.1.1.1 >nul 2>nul && echo OUT: network'
+            '(echo t> "%TEMP%\t.txt") 2>nul && type "%TEMP%\t.txt"'
+            '(echo v> C:\v\v.txt) 2>nul && type C:\v\v.txt'
+            'type C:\s\file.txt'
+            'exit /b 7'
+          ) | Set-Content try\t.cmd
+          $all = '-v', "$pwd\shared:C:\s:ro", '-v', "$pwd\try:C:\t:ro", '-v', 'closed:C:\v'
+          # What the script finds in an open one, for it not to say that all is well by itself.
+          $text = sb run --rm --network none -u ContainerAdministrator @all $image cmd /c C:\t\t.cmd
+          Test-Text 'the test itself' 'OUT: root.*OUT: windows.*OUT: hosts.*OUT: registry' $text
+          foreach ($user in 'ContainerUser', 'ContainerAdministrator') {
+            $text = sb run --rm --sandbox -u $user @all $image cmd /c C:\t\t.cmd 2>&1
+            $code = $LASTEXITCODE
+            Test-Text "closed, as $user" '^t v of the computer 7$' (@($text) + $code)
+          }
+          sb run -d --name closed --sandbox --pids-limit 4 @all $image cmd /c 'ping -t 127.0.0.1 >nul' | Out-Null
+          Test-Text 'up' 'closed' (sb ps)
+          Test-Text 'exec' '^t v of the computer$' (sb exec -u ContainerAdministrator closed cmd /c C:\t\t.cmd)
+          $text = sb exec closed cmd /c 'for /l %i in (1,1,6) do @start /b ping -n 5 127.0.0.1 >nul' 2>&1
+          Test-Text 'few processes' 'quota|not enough|cuota' $text
+          sb stop closed
+          Test-Text 'stopped' 'closed' (sb ps -a)
+          sb rm -f closed
+          Test-Text 'a folder that can be written' ':ro' (sb run --rm --sandbox -v "$pwd\shared:C:\s" $image cmd /c ver 2>&1)
+          Test-Text 'a network' '--internal' (sb run --rm --sandbox --network nat $image cmd /c ver 2>&1)
+          Test-Text 'input' 'a b' ('b', 'a' | sb run --rm -i --sandbox $image sort)
+          sb volume rm closed
+          Test-Text 'nothing left' '^$' (sb ps -a -q)
+          exit $bad
       - name: Docker reads what silobox writes, and the other way round
         run: |
           $ErrorActionPreference = 'Stop'

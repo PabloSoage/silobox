@@ -12,8 +12,7 @@ use silobox_oci::Reference;
 
 use crate::Failure;
 use crate::attach::{Output, attend, raw};
-use crate::cards;
-use crate::container::exit_code;
+use crate::container::{exit_code, through};
 use crate::control;
 use crate::describe;
 use crate::home::{Home, Os, is_attended, is_name, lock_container, registry};
@@ -265,10 +264,7 @@ impl Home {
             return Err("in Windows images, exec has no -d".into());
         }
         let mut spec = record.process;
-        spec.command_line = quote::join(&exec.command);
-        if record.settings.resources.gpus {
-            spec.command_line = cards::through(&spec.command_line);
-        }
+        spec.command_line = through(&record.settings, &quote::join(&exec.command));
         if let Some(user) = &exec.user {
             spec.user.clone_from(user);
         }

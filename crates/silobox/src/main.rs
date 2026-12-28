@@ -11,6 +11,7 @@ mod attach;
 mod build_linux;
 mod builder;
 mod cards;
+mod closed;
 mod compose;
 mod container;
 mod context;
@@ -819,6 +820,9 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         }),
         // Not for people: it starts the programs of containers that see only some cards.
         cards::COMMAND => return Ok(ExitCode::from(cards::run()? as u8)),
+        // Nor these: they are for the containers of Windows images with `--sandbox`.
+        closed::COMMAND => return Ok(ExitCode::from(closed::run()? as u8)),
+        closed::OPEN => closed::open(rest)?,
         // Not for people: it runs inside the containers of `build`.
         "place" => {
             let [plan] = rest else {

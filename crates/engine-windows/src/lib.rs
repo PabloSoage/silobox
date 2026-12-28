@@ -11,6 +11,8 @@ mod backup;
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
+mod closed;
+#[cfg(windows)]
 mod compute;
 #[cfg(not(windows))]
 mod elsewhere;
@@ -40,12 +42,15 @@ mod win;
 #[cfg(windows)]
 pub use capture::Capture;
 #[cfg(windows)]
+pub use closed::{open_to_closed, start_closed};
+#[cfg(windows)]
 pub use compute::{Killer, Process, System};
 #[cfg(not(windows))]
 pub use elsewhere::{
     Capture, Connection, Killer, Process, Scratch, Staged, System, create_private_dir,
     create_volume_dir, delete_network, destroy_layer, discard_abandoned, discard_connection,
-    enable_layer_privileges, find_cards, import, start_with, unmount_abandoned,
+    enable_layer_privileges, find_cards, import, open_to_closed, start_closed, start_with,
+    unmount_abandoned,
 };
 #[cfg(windows)]
 pub use graphics::find_cards;
