@@ -1,6 +1,7 @@
 //! What Linux is asked for and the standard library does not have.
 
 use std::ffi::{CStr, CString, OsStr, c_int, c_long, c_ulong};
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -138,8 +139,8 @@ pub fn open_at(at: RawFd, path: &CStr, flags: c_int, mode: u32) -> Result<OwnedF
 
 /// Opens what a path of the container is, seen from its root, whatever its links say.
 pub fn open_in(root: &OwnedFd, path: &CStr, flags: c_int) -> Result<OwnedFd> {
-    if cfg!(target_os = "android") {
-        // It ends whoever asks for what is under here.
+    if crate::is_plain() {
+        // Android ends whoever asks for what is under here, and an old kernel does not have it.
         let flags = rustix::fs::OFlags::from_bits_retain((flags | libc::O_CLOEXEC) as u32);
         let path = Path::new(OsStr::from_bytes(path.to_bytes()));
         return Ok(silobox_common::open_in(root, path, flags)?);
@@ -207,17 +208,59 @@ pub fn keep_rights(rights: u64) -> Result {
 /// A file for a process, that does not change if another one takes its number.
 pub fn open_process(number: i32) -> Result<OwnedFd> {
     // SAFETY: takes numbers.
-    owned(unsafe { libc::syscall(libc::SYS_pidfd_open, number, 0) })
+    match owned(unsafe { libc::syscall(libc::SYS_pidfd_open, number, 0) }) {
+        // Before Linux 5.3: its folder, which stays empty once it has ended.
+        Err(e) if is_missing(&e) => Ok(File::open(format!("/proc/{number}"))?.into()),
+        process => process,
+    }
+}
+
+/// Closes what is open from this number on when this process becomes a program.
+pub fn close_at_exec(first: RawFd) {
+    let how = crate::bionic::CLOSE_RANGE_CLOEXEC;
+    // SAFETY: takes numbers.
+    if check(unsafe { libc::syscall(libc::SYS_close_range, first, u32::MAX, how) }).is_ok() {
+        return;
+    }
+    // Before Linux 5.11, and in Android 12.
+    let all = std::fs::read_dir("/proc/self/fd").into_iter().flatten();
+    for number in all.filter_map(|f| f.ok()?.file_name().to_str()?.parse::<RawFd>().ok()) {
+        if number >= first {
+            // SAFETY: takes numbers.
+            unsafe { libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+    }
+}
+
+fn is_missing(why: &io::Error) -> bool {
+    why.raw_os_error() == Some(libc::ENOSYS)
 }
 
 pub fn send_signal(process: &OwnedFd, signal: u32) -> Result {
     let none = null::<libc::siginfo_t>();
     // SAFETY: takes numbers, and the null is for the usual information.
-    check(unsafe {
+    let done = check(unsafe {
         let process = process.as_raw_fd();
         libc::syscall(libc::SYS_pidfd_send_signal, process, signal, none, 0)
-    })
-    .map(drop)
+    });
+    match done {
+        Err(e) if is_missing(&e) => {
+            // Only what `open_process` gives in these kernels, and only while it is the same one.
+            let path = std::fs::read_link(format!("/proc/self/fd/{}", process.as_raw_fd()))?;
+            rustix::fs::openat(
+                process,
+                c"stat",
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )?;
+            let number = path.file_name().and_then(OsStr::to_str);
+            let number = number.and_then(|n| n.parse().ok()).filter(|n| *n > 0);
+            let number: i32 = number.ok_or(io::ErrorKind::NotFound)?;
+            // SAFETY: takes numbers.
+            check(unsafe { libc::kill(number, signal as c_int) }).map(drop)
+        }
+        done => done.map(drop),
+    }
 }
 
 /// Waits for a child to end, and returns how it did, as a shell says it.

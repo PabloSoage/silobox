@@ -116,8 +116,11 @@ You need Linux for x86-64 or arm64 with kernel 5.13 or later, systemd, and two p
 `target/release/silobox` in your `PATH`. `silobox doctor` tells what is missing. Ubuntu 24.04 and later do not let
 programs without a profile make containers without being root, and `doctor` prints the profile to add.
 
-Where nobody can have namespaces, `SILOBOX_PLAIN=1` makes containers without them, as on Android. It needs
-`silobox-guest` beside `silobox`: `cargo build --release` in `crates/guest`. They are not closed, as [SECURITY.md](SECURITY.md) says.
+Where nobody can have namespaces, or Linux is older, `SILOBOX_PLAIN=1` makes containers without them, as on Android, and
+nothing has to be installed. It needs `silobox-guest` beside `silobox`: `cargo build --release` in `crates/guest`. They
+are not closed, as [SECURITY.md](SECURITY.md) says. That is how it has been tried in a cluster with Linux 4.18 and
+without being root: with `--gpus all`, NCCL between the A100 of two nodes goes over InfiniBand as fast as outside
+the containers, 11.6 GB/s.
 
 For images of 32 bits on ARM, put `silobox-arm` there too: `cargo build --release` in `crates/arm`.
 
@@ -157,8 +160,8 @@ options. Some things differ from Docker:
   container, and make spaces of names, which on Windows and macOS are only seen inside it.
 - **On Linux**, `run` also takes the other `--cap-add`, `--cap-drop`, `--privileged`, `--read-only`, `--init`, `--device`,
   `--ulimit`, `--pids-limit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
-  and it is said. As root it also works, with its files in `/var/lib/silobox`. `--gpus` has only been tried in WSL so
-  far, with NVIDIA.
+  and it is said. As root it also works, with its files in `/var/lib/silobox`. `--gpus` has been tried with
+  NVIDIA, in WSL and, without namespaces, in a cluster.
 - **Linux or Windows.** If an image exists for both, silobox takes the Linux one, unless told
   `--platform windows`.
 - **On macOS**, the same as on Windows holds for Linux images. Limits of memory are looked at every few

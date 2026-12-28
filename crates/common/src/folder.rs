@@ -102,14 +102,17 @@ impl Pack {
 #[cfg(not(target_os = "android"))]
 pub fn open_in(root: &OwnedFd, path: &Path, how: OFlags) -> rustix::io::Result<OwnedFd> {
     let inside = rustix::fs::ResolveFlags::IN_ROOT | rustix::fs::ResolveFlags::NO_MAGICLINKS;
-    rustix::fs::openat2(root, path, how, Mode::empty(), inside)
+    match rustix::fs::openat2(root, path, how, Mode::empty(), inside) {
+        // Before Linux 5.6, as in computers for calculus.
+        Err(Errno::NOSYS) => open_by_hand(root, path, how),
+        file => file,
+    }
 }
 #[cfg(target_os = "android")]
 pub use open_by_hand as open_in;
 
 /// The same where the kernel does not do it: Android ends whoever asks for it. Nobody else can be
 /// changing the folder meanwhile.
-#[cfg(any(target_os = "android", test))]
 pub fn open_by_hand(root: &OwnedFd, path: &Path, how: OFlags) -> rustix::io::Result<OwnedFd> {
     let mut left: Vec<Vec<u8>> = Vec::new();
     let add = |left: &mut Vec<Vec<u8>>, path: &[u8]| {

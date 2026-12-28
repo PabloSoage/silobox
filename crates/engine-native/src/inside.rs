@@ -387,15 +387,7 @@ fn execute(
     }
     sys::reset_signals();
     // What this process still has open goes away with it.
-    // SAFETY: takes numbers.
-    unsafe {
-        libc::syscall(
-            libc::SYS_close_range,
-            LINE,
-            u32::MAX,
-            crate::bionic::CLOSE_RANGE_CLOEXEC,
-        )
-    };
+    sys::close_at_exec(LINE);
     let mut error = io::Error::from_raw_os_error(libc::ENOENT);
     for path in paths {
         let path = text(&path)?;

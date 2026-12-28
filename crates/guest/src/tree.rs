@@ -30,7 +30,7 @@ const LINK: u32 = 0o120_000;
 const REGULAR: u32 = 0o100_000;
 
 /// Who the kernel says that owns what is of this container.
-pub static SELF: AtomicU32 = AtomicU32::new(0);
+pub static SELF: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 /// Where something was found.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,7 +100,7 @@ fn is_gone(real: &Path, found: &stat) -> bool {
 
 /// The place of outside where a path is, and what is left of it.
 fn place_of(inside: &[u8]) -> Option<(&'static Place, &[u8])> {
-    let all = state().places.iter().flatten();
+    let all = crate::state::places();
     let found = all.filter_map(|p| Some((p, under(inside, p.inside)?)));
     found.max_by_key(|(p, _)| p.inside.len())
 }
@@ -150,7 +150,7 @@ pub fn inside_of(file: i32) -> Result<Path> {
 pub fn from_real(real: &[u8]) -> Option<Path> {
     let state = state();
     let mut best: Option<(usize, &[u8], &[u8])> = None;
-    for place in state.places.iter().flatten() {
+    for place in crate::state::places() {
         if let Some(rest) = under(real, place.outside)
             && best.is_none_or(|b| b.0 < place.outside.len())
         {
@@ -389,8 +389,8 @@ pub fn dress(
     device: Option<&mut u64>,
     tag: Option<Tag>,
 ) {
-    let own = SELF.load(Ordering::Relaxed);
-    for who in [&mut *user, &mut *group] {
+    for (who, own) in [&mut *user, &mut *group].into_iter().zip(&SELF) {
+        let own = own.load(Ordering::Relaxed);
         *who = if *who == own || *who == 0 { 0 } else { 65534 };
     }
     if let Some([u, g, m, d]) = tag {
@@ -521,16 +521,28 @@ impl Found {
         allows(&real, found.st_mode, 3, user(1), user(4))
     }
 
-    /// Leaves something new to its user.
-    pub fn give(&self) -> Result<()> {
-        if user(1) == 0 || place_of(self.inside.text()).is_some() {
-            return Ok(());
-        }
+    /// Leaves something new to its user, with the permissions that were asked for. This process can
+    /// always use it, whatever they say and `umask` takes away.
+    pub fn give(&self, asked: u32) -> Result<()> {
         let found = look(&self.real)?;
-        if is(found.st_mode, LINK) {
+        let least = match found.st_mode & S_IFMT {
+            FOLDER => 0o700,
+            S_IFREG => 0o600,
+            _ => return Ok(()),
+        };
+        // It was made with `least` too, and what is missing is because of `umask`.
+        let mode = found.st_mode & (asked | !least);
+        if found.st_mode & least != least {
+            let whole = (found.st_mode & 0o7777 | least).into();
+            // SAFETY: the path ends in a zero.
+            unsafe { own(__NR_fchmodat, [AT, self.real.at(), whole, 0, 0])? };
+        }
+        let is_own = user(1) == 0 || place_of(self.inside.text()).is_some();
+        if is_own && mode & least == least {
             return Ok(());
         }
-        set_tag(&self.real, &[user(1), user(4), found.st_mode, 0])
+        let (user, group) = if is_own { (0, 0) } else { (user(1), user(4)) };
+        set_tag(&self.real, &[user, group, mode, 0])
     }
 
     /// Gets its name free for something new.

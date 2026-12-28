@@ -178,10 +178,10 @@ pub fn checks(host: &Host) -> Vec<Check> {
         }
     }
     if host.plain {
-        if host.version() >= (4, 19) {
+        if host.version() >= (4, 18) {
             add("linux", Verdict::Ok, host.kernel.clone());
         } else {
-            let why = format!("{}: not tried before 4.19", host.kernel);
+            let why = format!("{}: not tried before 4.18", host.kernel);
             add("linux", Verdict::Warn, why);
         }
         if is_beside(["silobox-guest", "libsilobox-guest.so"]) {

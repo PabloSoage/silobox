@@ -15,7 +15,8 @@ use linux_raw_sys::errno::EINVAL;
 
 /// How the variable starts.
 pub const NAME: &[u8] = b"SILOBOX_GUEST=";
-const PLACES: usize = 24;
+/// Those of the driver of a graphics card are many. The engine says it if there are more.
+const PLACES: usize = 128;
 
 /// A folder or a file of outside that the container sees.
 #[derive(Clone, Copy)]
@@ -89,7 +90,7 @@ pub struct State {
     /// Its name.
     pub name: &'static [u8],
     /// What is of outside.
-    pub places: [Option<Place>; PLACES],
+    places: [Option<Place>; PLACES],
     /// Its network.
     pub network: Network,
     /// What runs programs for ARM of 32 bits, outside, or nothing.
@@ -133,6 +134,11 @@ pub fn groups() -> impl Iterator<Item = u32> {
 /// One of them.
 pub fn user(which: usize) -> u32 {
     USERS[which].load(Ordering::Relaxed)
+}
+
+/// What of outside the container sees.
+pub fn places() -> impl Iterator<Item = &'static Place> {
+    state().places.iter().map_while(Option::as_ref)
 }
 
 /// What there is.

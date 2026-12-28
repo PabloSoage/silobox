@@ -472,7 +472,7 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
             found.make_room()?;
             own(number, [AT, found.real.at(), a[2] | 0o700, 0, 0])?;
             found.cover()?;
-            found.give().map(|()| 0)
+            found.give(a[2] as u32).map(|()| 0)
         }
         __NR_mknodat => {
             let mut found = find(a[0], a[1], nofollow)?;
@@ -483,7 +483,7 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
                 return Err(EPERM as i32);
             }
             own(number, [AT, found.real.at(), a[2] | 0o600, a[3], 0])?;
-            found.give().map(|()| 0)
+            found.give(a[2] as u32).map(|()| 0)
         }
         __NR_symlinkat => {
             let mut found = find(a[1], a[2], nofollow)?;
@@ -964,7 +964,7 @@ fn open(a: [u64; 6], frame: &Frame) -> Result {
                     [AT, found.real.at(), how.into(), a[3] | 0o600, 0],
                 )?
             };
-            found.give()?;
+            found.give(a[3] as u32)?;
             Ok(file)
         }
         _ if is_alone => Err(EEXIST as i32),
@@ -1100,7 +1100,7 @@ fn read_link(a: [u64; 6]) -> Result {
     };
     let mut to = Path::new();
     if matches!(found.from, From::Outside(_)) {
-        let all = state().places.iter().flatten();
+        let all = crate::state::places();
         let mut places =
             all.filter_map(|p| Some((p, crate::path::under(found.inside.text(), p.inside)?)));
         if places.any(|(place, rest)| tree::is_program(place, rest)) {
@@ -1734,7 +1734,7 @@ fn run(mut found: Found, name: u64, arguments: u64, environment: u64) -> Result 
         add(unsafe { (arguments as *const u64).add(i).read() });
     }
     add(0);
-    let mut text = [0_u8; 16 << 10];
+    let mut text = [0_u8; 32 << 10];
     let mut program = Path::of(found.inside.text())?;
     if tree::is_open(&found.real) || found.mode & S_IFMT == S_IFREG && is_number(&found) {
         // It may be the only thing that keeps it, and be closed when the new program starts.

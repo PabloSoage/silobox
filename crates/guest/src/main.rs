@@ -204,7 +204,10 @@ unsafe fn text(at: u64) -> Option<&'static [u8]> {
 fn prepare(is_first: bool) {
     // SAFETY: takes nothing.
     let user = unsafe { own(__NR_getuid, [0; 5]) };
-    tree::SELF.store(user.unwrap_or(0) as u32, Ordering::Relaxed);
+    tree::SELF[0].store(user.unwrap_or(0) as u32, Ordering::Relaxed);
+    // SAFETY: the same.
+    let group = unsafe { own(__NR_getgid, [0; 5]) };
+    tree::SELF[1].store(group.unwrap_or(0) as u32, Ordering::Relaxed);
     if serve::listen().is_err() {
         fail("the signals of the kernel cannot be used", b"");
     }

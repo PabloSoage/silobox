@@ -72,7 +72,7 @@ jobs:
       - name: What silobox needs of Ubuntu
         run: |
           sudo apt-get update -q
-          sudo apt-get install -qy uidmap passt iperf3 xvfb xdotool imagemagick xclip x11-xserver-utils libxkbcommon-x11-0 libgl1-mesa-dri libegl1
+          sudo apt-get install -qy uidmap passt musl-tools iperf3 xvfb xdotool imagemagick xclip x11-xserver-utils libxkbcommon-x11-0 libgl1-mesa-dri libegl1
           # Ubuntu does not let programs without a profile have namespaces of their own.
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
           sudo loginctl enable-linger "$USER"
@@ -85,7 +85,13 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: unshare --map-root-user --map-auto
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: unshare --map-root-user --map-auto
-      - run: cargo build --release --locked -p silobox -p silobox-gui
+      - run: cargo build --release --locked -p silobox-gui
+      - name: silobox, as it is published
+        run: |
+          target=$(uname -m)-unknown-linux-musl
+          rustup target add "$target"
+          cargo build --release --locked -p silobox --target "$target"
+          cp "target/$target/release/silobox" target/release/
       - name: Containers
         run: tests/linux.sh target/release/silobox
       - name: Speed

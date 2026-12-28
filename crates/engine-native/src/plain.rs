@@ -282,6 +282,9 @@ pub struct View {
     pub made: Vec<String>,
 }
 
+/// How many of outside `silobox-guest` takes.
+const PLACES: usize = 128;
+
 impl View {
     /// The one of a container that starts.
     pub fn new(start: &Start) -> io::Result<Self> {
@@ -318,6 +321,11 @@ impl View {
         for (from, to) in &start.own {
             out.add('w', to, from, false)?;
         }
+        // The devices are already there.
+        let files = start.graphics.iter();
+        for (from, to) in files.filter(|(_, to)| !to.starts_with("/dev/")) {
+            out.add('r', to, from, from.is_dir())?;
+        }
         copy_proc(&own.join("proc"))?;
         for folder in &program.folders {
             let how = if folder.read_only { 'r' } else { 'w' };
@@ -332,6 +340,11 @@ impl View {
                 }
             }
             out.add(how, &folder.target, &folder.path, is_folder)?;
+        }
+        if out.places.len() > PLACES {
+            return Err(io::Error::other(format!(
+                "without namespaces there can only be {PLACES} files and folders of outside"
+            )));
         }
         Ok(out)
     }
