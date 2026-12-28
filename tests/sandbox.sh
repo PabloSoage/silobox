@@ -10,6 +10,7 @@ clean() {
     "$s" volume rm box box-bin >/dev/null 2>&1
 }
 trap clean EXIT; clean
+for image in alpine python:3.13-alpine; do "$s" run --rm $image true >/dev/null 2>&1; done
 check() { # name, wanted, got
     # shellcheck disable=SC2053
     if [[ $3 == $2 ]]; then echo "ok   $1"; else echo "FAIL $1: wanted [$2], got [$3]"; failed=1; fi

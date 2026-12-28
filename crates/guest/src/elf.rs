@@ -183,8 +183,9 @@ fn load_file(file: &File, page: u64) -> Result<Loaded> {
         }
         let whole = if in_file > 0 { up(last) } else { down(from) };
         if size > in_file && how & PROT_WRITE != 0 && in_file > 0 {
-            // The rest of the page of the file.
-            for byte in last..whole.min(base + at + size) {
+            // The rest of the page of the file, up to its end, as Linux does: the first memory that the
+            // loader of glibc 2.28 gives itself is what is left in there, and it counts on it.
+            for byte in last..whole {
                 // SAFETY: it has just been mapped to be written.
                 unsafe { (byte as *mut u8).write_volatile(0) };
             }

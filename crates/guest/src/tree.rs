@@ -8,7 +8,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use linux_raw_sys::errno::{
-    EACCES, EEXIST, ELOOP, ENODATA, ENOENT, ENOTDIR, ENOTEMPTY, EROFS, EXDEV,
+    EACCES, EEXIST, ELOOP, ENODATA, ENOENT, ENOTDIR, ENOTEMPTY, EOPNOTSUPP, EROFS, EXDEV,
 };
 use linux_raw_sys::general::*;
 
@@ -346,10 +346,11 @@ pub fn tag(real: &Path) -> Option<Tag> {
     (size == Ok(16)).then_some(out)
 }
 
-/// Gives it one.
+/// Gives it one. The disks of some clusters, as Lustre, have no place for it: there everything is of
+/// root, as it is without this, and only a device cannot be made.
 pub fn set_tag(real: &Path, tag: &Tag) -> Result<()> {
     // SAFETY: the texts end in a zero, and it is that long.
-    unsafe {
+    let done = unsafe {
         let [name, from] = [TAG.as_ptr() as u64, tag.as_ptr() as u64];
         let number = if is_open(real) {
             __NR_setxattr
@@ -357,6 +358,10 @@ pub fn set_tag(real: &Path, tag: &Tag) -> Result<()> {
             __NR_lsetxattr
         };
         own(number, [real.at(), name, from, 16, 0]).map(drop)
+    };
+    match done {
+        Err(e) if e == EOPNOTSUPP as i32 && tag[3] == 0 => Ok(()),
+        done => done,
     }
 }
 
