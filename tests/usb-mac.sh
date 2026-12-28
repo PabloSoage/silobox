@@ -18,13 +18,12 @@ $s usb
 check --usb 05ac:8106 digitizer
 $s run --rm --usb all test-usb sh -c 'ls -l /dev/bus/usb/* /dev/hidraw*; cat /sys/bus/usb/devices/*/product'
 sudo python3 usb/port.py & sleep 2
-check --device /dev/cu.test:/dev/ttyUSB0 line /dev/ttyUSB0
+check --device /dev/cu.test:/dev/ttyUSB0 'line /dev/ttyUSB0'
 sudo "$s" usb take 05ac:8105 || failed=$((failed + 1))
-sleep 2
 $s usb
+ioreg -c IOUSBHostDevice -r -w0 -l | grep -E "\+-o|Capture|Owner" | cut -c1-200
 check --usb 05ac:8105 taken_keyboard
 sudo "$s" usb give 05ac:8105 || failed=$((failed + 1))
-sleep 2
 $s usb
 sudo pkill -f usb/port.py
 echo "$failed failed"

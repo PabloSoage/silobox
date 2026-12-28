@@ -2,7 +2,7 @@
 
 use std::io::{Error, ErrorKind, Result};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use silobox_common::iokit::{Entry, Unit, may_listen};
 use silobox_common::{UsbDevice, UsbPart, UsbReports, UsbWay, unit_call};
@@ -11,6 +11,8 @@ const DEVICES: &std::ffi::CStr = c"IOUSBHostDevice";
 const HUB: u8 = 9;
 /// How often to look whether something has changed.
 const OFTEN: Duration = Duration::from_millis(500);
+/// How long a device can take to come back with another driver.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// All that are plugged in, but for the hubs.
 pub fn list() -> Vec<UsbDevice> {
@@ -215,6 +217,21 @@ pub fn change(which: &UsbDevice, take: bool) -> Result<bool> {
             unit_call!(unit, 5);
         }
         told(done)?;
+    }
+    drop(unit);
+    // It goes away, and comes back with the others.
+    let is_back = || {
+        let all = list();
+        let found = all.iter().find(|d| d.place() == which.place());
+        let is_free = |p: &UsbPart| matches!(p.way, UsbWay::Whole(_));
+        found.is_some_and(|d| d.parts.iter().all(is_free) == take)
+    };
+    let start = Instant::now();
+    while !is_back() {
+        if start.elapsed() > PATIENCE {
+            return Err(Error::other("macOS has not changed who has it"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
     Ok(false)
 }
