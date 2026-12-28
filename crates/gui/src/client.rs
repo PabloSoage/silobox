@@ -47,7 +47,12 @@ pub struct Place {
     pub environment: Vec<(&'static str, PathBuf)>,
     /// Asks for a file of the system, that comes with [`offer`].
     pub choose: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Gives some text to the other programs of the system, where the window cannot.
+    pub copy: Option<Copier>,
 }
+
+/// What takes some text.
+pub type Copier = Box<dyn Fn(&str) + Send + Sync>;
 
 static PLACE: OnceLock<Place> = OnceLock::new();
 
@@ -56,9 +61,28 @@ pub fn set_place(place: Place) {
     let _ = PLACE.set(place);
 }
 
+/// How large the programs of a screen have been told that it is.
+pub fn scale() -> f32 {
+    let name = silobox_host::SCALE;
+    let place = PLACE.get().and_then(|p| {
+        let one = p.environment.iter().find(|v| v.0 == name)?;
+        one.1.to_str()?.parse().ok()
+    });
+    let said = place.or_else(|| std::env::var(name).ok()?.parse().ok());
+    said.unwrap_or(1.0)
+}
+
 /// How to ask for a file, where there is a way.
 pub fn chooser() -> Option<&'static (dyn Fn() + Send + Sync)> {
     PLACE.get()?.choose.as_deref()
+}
+
+/// Gives some text to the other programs of the computer.
+pub fn copy(context: &eframe::egui::Context, text: String) {
+    match PLACE.get().and_then(|p| p.copy.as_deref()) {
+        Some(copy) => copy(&text),
+        None => context.copy_text(text),
+    }
 }
 
 static OFFERED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());

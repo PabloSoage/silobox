@@ -50,6 +50,21 @@ ENV WINEDEBUG=-all WINEPREFIX=/root/.wine
 RUN WINEDLLOVERRIDES='mscoree,mshtml=' wineboot -i >/dev/null 2>&1 && wineserver -w
 ";
 
+/// Tells Wine how many points there are in an inch, or nothing for what it had. It has no other
+/// place for it, and what somebody has chosen stays.
+const TELL_WINE: &str = r#"r=$WINEPREFIX/user.reg m=$WINEPREFIX/silobox-dots
+s='/^\[Control Panel\\\\Desktop\]/,/^$/'
+if [ -e "$m" ] || ! sed -n "$s p" "$r" | grep -q '^"LogPixels"='; then
+    sed -i "$s"'{/^"LogPixels"=/d;}' "$r"
+    rm -f "$m"
+    if [ -n "$1" ]; then
+        sed -i "$s"'{s/^#time=.*/&\n"LogPixels"=dword:'"$(printf %08x "$1")/;}" "$r"
+        touch "$m"
+    fi
+fi
+shift
+exec "$@""#;
+
 /// The image for the applications of Android, with its virtual machine for Java and what it has in
 /// place of its libraries.
 const ANDROID: &str = "silobox-android";
@@ -555,7 +570,21 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
             run.extend([option.to_string(), value.clone()]);
         }
     }
+    let scale = own.as_ref().map(|_| silobox_host::scale());
     let image = options.value("--image");
+    if is_wine && image.is_none() {
+        // If it is shown as usual, it says nothing.
+        let dots = scale.filter(|s| *s > 1.0).map(screen::dots);
+        let dots = dots.map(|d| d.to_string()).unwrap_or_default();
+        let words = ["sh", "-c", TELL_WINE, "sh"].map(String::from);
+        command.splice(0..0, words.into_iter().chain([dots]));
+    }
+    // Applications of Android are drawn by GTK, which makes all larger by whole numbers, or only its
+    // letters by any. They are made for fingers, so more is better than less.
+    let whole = scale.filter(|s| is_android && *s >= 1.5).map(f32::round);
+    if let Some(whole) = whole {
+        run.extend(["-e".into(), format!("GDK_SCALE={whole}")]);
+    }
     let usual = match how {
         "" => usual.into(),
         how => tagged(usual, how),
@@ -570,7 +599,15 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         make(&usual, how, platform)?;
     }
     let mut own = match own {
-        Some(title) => Some(Screen::start(&title)?),
+        Some(title) => {
+            let scale = scale.unwrap_or(1.0);
+            let dots = if whole.is_some() {
+                96
+            } else {
+                screen::dots(scale)
+            };
+            Some(Screen::start(&title, scale, dots)?)
+        }
         None => None,
     };
     if let Some(own) = &mut own {

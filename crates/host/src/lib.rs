@@ -21,6 +21,7 @@ mod pipe;
 mod pipe;
 #[cfg(windows)]
 mod probe;
+mod scale;
 #[cfg(windows)]
 mod windows;
 
@@ -32,6 +33,7 @@ pub use lock::{hold, is_held};
 #[cfg(target_os = "macos")]
 pub use mac::{Host, checks, is_root, memory, runtime};
 pub use pipe::{Mailbox, forget, hand_down, write_to};
+pub use scale::{SCALE, scale};
 #[cfg(windows)]
 pub use windows::{Feature, HcsError, Host, Service, checks, memory};
 

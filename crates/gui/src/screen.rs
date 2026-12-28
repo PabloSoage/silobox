@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use eframe::egui::emath::GuiRounding as _;
 use eframe::egui::{
     self, Color32, ColorImage, Context, CornerRadius, Event, EventFilter, Key, Modifiers,
     MouseWheelUnit, PointerButton, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui,
@@ -21,8 +22,8 @@ use crate::client::{self, Owned};
 use crate::rfb::{self, News, Part};
 use crate::sound::Sound;
 
-/// Where the server of X listens for who looks, in its container.
-const SOCKET: &str = "local:/run/screen";
+/// Goes to where the server of X listens for who looks, in its container, once it does.
+const LOOK: &str = "until [ -S /run/screen ]; do sleep 0.05; done; exec nc local:/run/screen";
 /// How long a size has to last for it to be asked for, so as not to do it all the time while
 /// somebody drags a side of the window.
 const CALM: Duration = Duration::from_millis(150);
@@ -126,6 +127,8 @@ pub struct Screen {
     pub name: String,
     /// Whether to ask the system for its keyboard, or for its way to write with others.
     pub has_keyboard: bool,
+    /// How large its programs believe that it is.
+    scale: f32,
     picture: Arc<Mutex<Picture>>,
     say: Sender<Vec<u8>>,
     texture: Option<TextureHandle>,
@@ -411,7 +414,7 @@ fn follow(
 impl Screen {
     /// The one of the container `name`.
     pub fn new(name: String, context: &Context) -> io::Result<Self> {
-        let words = ["exec", "-i", &name, "nc", SOCKET].map(String::from);
+        let words = ["exec", "-i", &name, "sh", "-c", LOOK].map(String::from);
         let mut child = client::silobox(&words)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -435,17 +438,22 @@ impl Screen {
                 &answer,
                 &context,
             );
-            let why = result.err().filter(|e| {
+            let is_start = lock(&for_it).size == [0, 0];
+            let why = result.err().and_then(|e| match e.kind() {
                 // The end of the container is not a mistake.
-                let is_start = lock(&for_it).size == [0, 0];
-                is_start || e.kind() != io::ErrorKind::UnexpectedEof
+                io::ErrorKind::UnexpectedEof if is_start => {
+                    Some("the program has ended before it had a screen".to_owned())
+                }
+                io::ErrorKind::UnexpectedEof => None,
+                _ => Some(e.to_string()),
             });
-            lock(&for_it).ended = Some(why.map(|e| e.to_string()));
+            lock(&for_it).ended = Some(why);
             context.request_repaint();
         });
         Ok(Self {
             name,
             has_keyboard: cfg!(not(target_os = "android")),
+            scale: client::scale(),
             picture,
             say,
             texture: None,
@@ -478,7 +486,7 @@ impl Screen {
     fn draw(&mut self, context: &Context) {
         let mut picture = lock(&self.picture);
         if let Some(text) = picture.copied.take() {
-            context.copy_text(text);
+            client::copy(context, text);
         }
         let Some(part) = picture.changed.take() else {
             return;
@@ -494,13 +502,22 @@ impl Screen {
         }
     }
 
+    /// How many of its points there are for one of the window. As many as the computer has, for
+    /// letters to be sharp, but no more than what programs know: they would be too small.
+    fn fine(&self, context: &Context) -> f32 {
+        context.pixels_per_point().min(self.scale)
+    }
+
     /// Asks for the size that there is room for, once it stays.
     fn fit(&mut self, room: egui::Vec2, context: &Context) {
         // Programs with windows do not count on less than this. Where there is less room, as in a
         // telephone, it is seen smaller.
         const LEAST: f32 = 720.0;
-        let room = room * (LEAST / room.x.max(1.0)).max(1.0);
-        let size = (room.x.max(64.0) as u16, room.y.max(64.0) as u16);
+        let room = room * self.fine(context);
+        let room = room * (LEAST * self.scale / room.x.max(1.0)).max(1.0);
+        // A point that is only there in part is not one.
+        let size = (room.x.max(64.0) + 0.01, room.y.max(64.0) + 0.01);
+        let size = (size.0 as u16, size.1 as u16);
         if size != self.wanted.0 {
             self.wanted = (size, Instant::now(), false);
         }
@@ -534,8 +551,11 @@ impl Screen {
         };
         // As large as it is, or less if it has not the size of the window yet.
         let size = texture.resolution_vec2();
-        let scale = (room.x / size.x).min(room.y / size.y).min(1.0);
-        let shown = Rect::from_min_size(rect.min, size * scale);
+        let most = 1.0 / self.fine(ui.ctx());
+        let scale = (room.x / size.x).min(room.y / size.y).min(most);
+        // Each of its points over one of the computer.
+        let start = rect.min.round_to_pixels(ui.ctx().pixels_per_point());
+        let shown = Rect::from_min_size(start, size * scale);
         let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         ui.painter()
             .image(texture.id(), shown, whole, Color32::WHITE);

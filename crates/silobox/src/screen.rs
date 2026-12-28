@@ -19,13 +19,13 @@ pub fn image() -> String {
 /// also what happens when `silobox app` is killed.
 pub const HOW: &str = r#"FROM alpine:edge
 RUN apk add -q --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community \
-    tigervnc openbox setxkbmap xsetroot font-dejavu pulseaudio pulseaudio-utils
+    tigervnc openbox setxkbmap xrdb xsetroot font-dejavu pulseaudio pulseaudio-utils
 COPY <<'END' /bin/screen
 #!/bin/sh
 umask 077
 { printf '\377\377\000\000\000\000\000\022MIT-MAGIC-COOKIE-1\000\020'; head -c 16 /dev/urandom; } > /run/key
 export DISPLAY=:0 XAUTHORITY=/run/key
-Xvnc :0 -auth /run/key -listen tcp -extension MIT-SHM -geometry 1000x700 -depth 24 \
+Xvnc :0 -auth /run/key -listen tcp -extension MIT-SHM -geometry 1000x700 -depth 24 -dpi "${2:-96}" \
     -SecurityTypes None -rfbport -1 -rfbunixpath /run/screen >/dev/null 2>&1 &
 server=$!
 head -c 256 /dev/urandom > /run/sound-key
@@ -38,6 +38,7 @@ until [ -S /tmp/.X11-unix/X0 ] && [ -S /run/screen ]; do
     sleep 0.05
 done
 setxkbmap "${1:-us}" 2>/dev/null
+echo "Xft.dpi: ${2:-96}" | xrdb -merge
 xsetroot -solid '#2e3440'
 openbox --config-file /etc/screen.xml >/dev/null 2>&1 &
 key() { od -An -v -tx1 "$1" | tr -d ' \n'; }
@@ -96,8 +97,9 @@ pub struct Screen {
 }
 
 impl Screen {
-    /// Starts one, and its window with that title.
-    pub fn start(title: &str) -> Result<Self, Failure> {
+    /// Starts one, and its window with that title. The window is told how large its programs show
+    /// things, and they, how many points there are in an inch.
+    pub fn start(title: &str, scale: f32, dots: u32) -> Result<Self, Failure> {
         let own = std::env::current_exe()?;
         let number = std::process::id();
         // The window of Android knows them by their name.
@@ -105,6 +107,7 @@ impl Screen {
         let mut server = Command::new(&own)
             .args(["run", "--rm", "-i", "--platform", "linux", "--name", &name])
             .args([&image(), "screen", &keyboard()])
+            .arg(dots.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -147,6 +150,7 @@ impl Screen {
             let program = own.with_file_name(program);
             let window = Command::new(&program)
                 .args(["--screen", &name, title])
+                .env(silobox_host::SCALE, scale.to_string())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -166,6 +170,11 @@ impl Drop for Screen {
             let _ = std::fs::remove_file(key);
         }
     }
+}
+
+/// How many points there are in an inch, as programs count them.
+pub fn dots(scale: f32) -> u32 {
+    (scale * 96.0) as u32
 }
 
 /// A new file that others cannot read.

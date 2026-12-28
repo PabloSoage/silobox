@@ -2,6 +2,8 @@ package dev.silobox;
 
 import android.Manifest;
 import android.app.NativeActivity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Insets;
@@ -37,6 +39,18 @@ public class Main extends NativeActivity {
         runOnUiThread(() -> {
             Intent ask = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE);
             startActivityForResult(ask.setType("*/*"), CHOOSE);
+        });
+    }
+
+    /** Gives the other applications what a program has copied. */
+    void copy(String text) {
+        runOnUiThread(() -> {
+            try {
+                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("silobox", text));
+            } catch (RuntimeException error) {
+                // Android only takes about a megabyte.
+                Log.w("silobox", "the text cannot be copied", error);
+            }
         });
     }
 

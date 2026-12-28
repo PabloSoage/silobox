@@ -3348,6 +3348,7 @@ dependencies = [
  "flate2",
  "rustix 1.1.7",
  "serde_json",
+ "silobox-host",
  "silobox-panel",
  "vt100",
  "windows-sys 0.101.0",

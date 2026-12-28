@@ -91,9 +91,9 @@ if gcc -O2 -static -pthread "$here/stopped.c" -o "$work/d/stopped" 2>/dev/null; 
 fi
 cp "$here/ends.go" "$here/newer.c" "$work/d/"
 check go "*done*" "$(timeout 300 $s run --rm -v "$work/d:/d" -w /d golang:1.25-alpine sh -c 'go build -o /tmp/e ends.go && /tmp/e' 2>&1 | tail -3)"
+check glibc "Debian*" "$($s run --rm debian:stable-slim sh -c '. /etc/os-release; echo $NAME' 2>/dev/null)"
 # With `umask` everything can be taken away, also from who makes it.
 check umask "0 0 100 40 640 640" "$($s run --rm debian:stable-slim sh -c 'cd /tmp; umask 777; >a; mkdir b; umask 200; mkdir -m 100 c; umask 0; mkdir -m 40 d; groupadd -g 101 some && echo $(stat -c %a a b c d /etc/gshadow /etc/gshadow-)' 2>&1)"
-check glibc "Debian*" "$($s run --rm debian:stable-slim sh -c '. /etc/os-release; echo $NAME' 2>/dev/null)"
 check apt "0" "$($s run --rm debian:stable-slim sh -c 'apt-get update && apt-get install -y --no-install-recommends file && file /bin/sh' >"$work/log" 2>&1; echo $?)"
 [[ -s "$work/log" ]] && grep -E "^(E|W|dpkg)" "$work/log" | head -5
 # Programs of Windows.

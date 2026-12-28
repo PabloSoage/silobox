@@ -15,8 +15,8 @@ use eframe::egui::{Context, RawInput, SafeAreaInsets, Ui, UiBuilder};
 use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::jobject;
-use jni::{EnvUnowned, JavaVM, jni_sig, jni_str};
-use silobox_gui::{App, Place, set_place};
+use jni::{Env, EnvUnowned, JavaVM, jni_sig, jni_str};
+use silobox_gui::{App, Place, SCALE, set_place};
 use winit::platform::android::activity::AndroidApp;
 
 /// What Android calls.
@@ -25,7 +25,8 @@ fn android_main(android: AndroidApp) {
     let files = android.internal_data_path().unwrap_or_default();
     let cache = files.with_file_name("cache");
     let _ = fs::create_dir_all(&cache);
-    let own = android.clone();
+    let (own, other) = (android.clone(), android.clone());
+    let scale = scale(&android).to_string();
     set_place(Place {
         program: libraries().join("libsilobox.so"),
         environment: vec![
@@ -33,8 +34,22 @@ fn android_main(android: AndroidApp) {
             ("XDG_DATA_HOME", files.join("data")),
             ("XDG_RUNTIME_DIR", cache.clone()),
             ("TMPDIR", cache),
+            (SCALE, scale.into()),
         ],
-        choose: Some(Box::new(move || choose(&own))),
+        choose: Some(Box::new(move || {
+            ask(&own, |env, window| {
+                env.call_method(window, jni_str!("choose"), jni_sig!(() -> void), &[])
+                    .map(drop)
+            });
+        })),
+        copy: Some(Box::new(move |text| {
+            ask(&other, |env, window| {
+                let text = env.new_string(text)?;
+                let how = jni_sig!((java.lang.String) -> void);
+                env.call_method(window, jni_str!("copy"), how, &[(&text).into()])
+                    .map(drop)
+            });
+        })),
     });
     let options = eframe::NativeOptions {
         android_app: Some(android),
@@ -56,8 +71,25 @@ fn android_main(android: AndroidApp) {
     );
 }
 
-/// Has `Main.java` ask for a file.
-fn choose(android: &AndroidApp) {
+/// How large programs have to show things. Those with windows need some room, so it is less than in
+/// other applications.
+fn scale(android: &AndroidApp) -> f32 {
+    /// What the window of silobox has at least for them, across, in points of a usual screen.
+    const LEAST: f32 = 720.0;
+    let how = android.config();
+    let density = how.density().unwrap_or(160) as f32 / 160.0;
+    let sides = [how.screen_width_dp(), how.screen_height_dp()];
+    let narrow = sides.into_iter().flatten().min().unwrap_or(0) as f32;
+    // In quarters, but never so much that there is no room. The sides are told without decimals.
+    let most = (narrow * density / LEAST * 4.0 + 0.05).floor() / 4.0;
+    density.min(most).max(1.0)
+}
+
+/// Asks `Main.java` for something.
+fn ask(
+    android: &AndroidApp,
+    what: impl FnOnce(&mut Env<'_>, &JObject<'_>) -> jni::errors::Result<()>,
+) {
     // SAFETY: the pointer is the one that Android has given, which lasts as long as the process.
     let machine = unsafe { JavaVM::from_raw(android.vm_as_ptr().cast()) };
     let window = android.activity_as_ptr() as jobject;
@@ -65,8 +97,7 @@ fn choose(android: &AndroidApp) {
     let _ = machine.attach_current_thread(|env| -> jni::errors::Result<()> {
         // SAFETY: the window lasts while `android` does, and this does not free it.
         let window = unsafe { env.as_cast_raw::<JObject>(&window)? };
-        env.call_method(&*window, jni_str!("choose"), jni_sig!(() -> void), &[])?;
-        Ok(())
+        what(env, &window)
     });
 }
 
