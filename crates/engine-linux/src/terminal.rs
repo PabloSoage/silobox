@@ -15,6 +15,7 @@ use crate::kernel::Key;
 use crate::pipe::{Common, common, key};
 use crate::poll::{CLOSED, IN, OUT, Ready};
 use crate::processes;
+use crate::serial::Way;
 use crate::signals::{
     HANG_UP, INTERRUPT, QUIT, RESIZED, Signals, TERMINAL_IN, TERMINAL_OUT, TERMINAL_STOP,
 };
@@ -96,6 +97,22 @@ impl Default for Settings {
     }
 }
 
+/// The speed that `c_cflag` says. Nothing if it is written apart.
+fn speed_of(control: u32) -> Option<u32> {
+    const SLOW: [u32; 16] = [
+        0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19_200, 38_400,
+    ];
+    const FAST: [u32; 15] = [
+        57_600, 115_200, 230_400, 460_800, 500_000, 576_000, 921_600, 1_000_000, 1_152_000,
+        1_500_000, 2_000_000, 2_500_000, 3_000_000, 3_500_000, 4_000_000,
+    ];
+    let number = control as usize & 0xf;
+    match control & 0x1000 != 0 {
+        false => Some(SLOW[number]),
+        true => number.checked_sub(1).map(|n| FAST[n]),
+    }
+}
+
 /// A terminal.
 #[derive(Debug, Default)]
 pub struct Terminal {
@@ -130,9 +147,79 @@ pub struct Terminal {
     /// When whoever reads began to wait.
     since: Option<Instant>,
     changes: u64,
+    /// The serial port that is at the other end, if any.
+    pub port: Option<Device>,
 }
 
 impl Terminal {
+    /// One with a serial port at the other end.
+    pub fn of_port(device: Device, node: Id) -> Self {
+        let settings = Settings {
+            // 9600, with 8 bits.
+            control: 0xcbd,
+            speeds: [9600; 2],
+            ..Settings::default()
+        };
+        Self {
+            node,
+            settings,
+            masters: 1,
+            port: Some(device),
+            ..Self::default()
+        }
+    }
+
+    /// The port at the other end is not there any more.
+    pub fn hang_up(&mut self) {
+        self.masters = 0;
+        self.changes += 1;
+    }
+
+    /// Whether all that programs have written has gone.
+    pub fn has_sent(&self) -> bool {
+        self.output.is_empty() || self.masters == 0
+    }
+
+    /// How much more fits of what comes.
+    pub fn room(&self) -> usize {
+        if self.has(LINES) {
+            return if self.can_press() { MOST_INPUT } else { 0 };
+        }
+        MOST_INPUT.saturating_sub(self.input.len())
+    }
+
+    /// Takes what there is to be sent. Returns how much.
+    pub fn watch_port(&mut self, buffer: &mut [u8]) -> usize {
+        if self.output.is_empty() || self.stopped {
+            return 0;
+        }
+        self.watch(buffer).unwrap_or(0) as usize
+    }
+
+    /// How the bytes of a port go, from `c_cflag`.
+    pub fn way(&self) -> Way {
+        let control = self.settings.control;
+        // CMSPAR changes what the other two mean.
+        let parity = match (
+            control & 0x100 != 0,
+            control & 0x4000_0000 != 0,
+            control & 0x200 != 0,
+        ) {
+            (false, ..) => 0,
+            (true, false, true) => 1,
+            (true, false, false) => 2,
+            (true, true, true) => 3,
+            (true, true, false) => 4,
+        };
+        Way {
+            speed: self.settings.speeds[1],
+            bits: 5 + (control >> 4 & 3) as u8,
+            parity,
+            two_stops: control & 0x40 != 0,
+            by_wires: control >> 31 != 0,
+        }
+    }
+
     fn has(&self, flag: u32) -> bool {
         self.settings.local & flag != 0
     }
@@ -667,6 +754,12 @@ impl Call<'_> {
         let (What::Terminal(terminal) | What::Master(terminal)) = what else {
             return Err(Errno::NOTTY);
         };
+        let port = terminal.borrow().port;
+        if let Some(port) = port
+            && let Some(answer) = self.control_port(terminal, port, request, to)
+        {
+            return answer;
+        }
         let is_master = matches!(what, What::Master(_));
         let (group, session) = self.files.place;
         match request {
@@ -709,10 +802,10 @@ impl Call<'_> {
                     local: word(12),
                     line: bytes[16],
                     keys,
-                    speeds: if second {
-                        [word(36), word(40)]
-                    } else {
-                        t.settings.speeds
+                    speeds: match speed_of(word(8)) {
+                        Some(speed) if port.is_some() => [speed; 2],
+                        _ if second => [word(36), word(40)],
+                        _ => t.settings.speeds,
                     },
                 };
                 match (by_lines, t.has(LINES)) {
@@ -729,7 +822,12 @@ impl Call<'_> {
                     _ => {}
                 }
                 t.changes += 1;
+                let way = t.way();
+                drop(t);
                 self.files.wakes.push(key(terminal));
+                if let Some(port) = port {
+                    self.set_way(port, way);
+                }
                 Ok(0)
             }
             // TCSBRK, TCSBRKP, TIOCEXCL, TIOCNXCL

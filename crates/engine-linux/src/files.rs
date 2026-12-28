@@ -385,6 +385,9 @@ impl Files {
             (_, &Kind::Device(device @ (Device::Usb(..) | Device::Reports(_)))) => {
                 return self.open_usb(tree, found, device, flags);
             }
+            (_, &Kind::Device(device @ (Device::Serial(..) | Device::Port(_)))) => {
+                return self.open_port(tree, device, flags);
+            }
             (_, Kind::Fifo(pipe)) => {
                 let pipe = pipe.clone();
                 pipe.borrow_mut().node = Some(found);
@@ -662,8 +665,10 @@ impl Files {
                     self.wakes.push(key(&pipe));
                 }
                 What::Terminal(terminal) => {
-                    let mut t = terminal.borrow_mut();
-                    t.close();
+                    terminal.borrow_mut().close();
+                    let port = terminal.borrow().port;
+                    self.wakes
+                        .extend(port.and_then(|p| tree.ports.closed(p, &terminal)));
                     self.wakes.push(key(&terminal));
                 }
                 What::Master(terminal) => {

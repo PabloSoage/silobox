@@ -18,8 +18,8 @@ use crate::shared::{self, EVENTS, SLOTS, kernel};
 use crate::tree::{Kind, Node, Tree};
 use crate::wire::{self, Command, Order, Reply, Start, Want};
 use crate::{
-    Program, bridge, changes, folders, gpu, memory, net, pack, plug, processes, thread, timers,
-    vulkan,
+    Program, bridge, changes, folders, gpu, memory, net, pack, plug, ports, processes, serial,
+    thread, timers, vulkan,
 };
 
 #[path = "workers.rs"]
@@ -89,6 +89,10 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
             made.map_err(|e| format!("{path} cannot be made: {e:?}"))?;
         }
         plug::set(k, program.usb.clone());
+        for (number, (from, to)) in (0..).zip(serial::ports_of(program)) {
+            let made = k.tree.add_port(number, &from, &to);
+            made.map_err(|e| format!("{to} cannot be made: {e:?}"))?;
+        }
         add_limits(&mut k.tree, program).map_err(|e| format!("/sys cannot be made: {e:?}"))
     })?;
     // Before there are more threads.
@@ -111,6 +115,7 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
     folders::mount(&program.folders)?;
     std::thread::spawn(bridge::run);
     std::thread::spawn(plug::run);
+    std::thread::spawn(ports::run);
     workers.look_after()?;
     while kernel(|k| k.idle.is_empty()) {
         processes::sleep_until(SUPERVISOR, Some(Instant::now() + Duration::from_millis(10)));

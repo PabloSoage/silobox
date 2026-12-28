@@ -27,7 +27,7 @@ server=$!
 trap 'kill $server; sudo rm /etc/udev/rules.d/99-silobox-tests.rules' EXIT
 sleep 1
 folder=$(mktemp -d)
-printf 'FROM python:3-alpine\nRUN apk add --no-cache libusb && pip install --no-cache-dir pyusb\n' >"$folder/Dockerfile"
+printf 'FROM python:3-alpine\nRUN apk add --no-cache libusb && pip install --no-cache-dir pyusb pyserial\n' >"$folder/Dockerfile"
 "$silobox" build -t test-usb "$folder" || exit
 for place in 1-1 1-2 1-3 1-4; do attach $place; done
 sleep 3
@@ -35,6 +35,7 @@ sleep 3
 check 1209:0001 loop
 check 1209:0002 reports
 check 1209:0001 speed
+check 1209:0003 serial
 echo "--- away"
 "$silobox" run -d --name test-away --usb 1209:0001 -v "$PWD/usb:/tests:ro" test-usb python /tests/check.py away
 for _ in $(seq 60); do

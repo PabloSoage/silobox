@@ -57,6 +57,8 @@ pub enum Key {
     Messages(u32),
     /// Something to ask to the devices of USB.
     Usb,
+    /// The same to the serial ports.
+    Ports,
     /// What this thread has asked to one.
     Transfer(u32),
 }

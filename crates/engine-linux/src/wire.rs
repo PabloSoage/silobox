@@ -64,6 +64,8 @@ pub enum Want {
     /// To open a device of USB: where it is plugged, its number, the interface, and which of its
     /// collections of reports.
     Usb(String, u8, u8, usize),
+    /// To open a serial port with this name.
+    Port(String),
     /// An echo of the network: to whom, for how many hops, and what to say.
     Echo(Ipv4Addr, u8, Vec<u8>),
     /// To leave for others the code of a layer, by its number, that is in these places. Whether they

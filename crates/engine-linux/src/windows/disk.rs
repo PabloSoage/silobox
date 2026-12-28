@@ -222,6 +222,15 @@ fn below<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
     (rest.is_empty() || rest.starts_with('\\')).then_some(rest)
 }
 
+/// Opens a serial port, as `COM3`.
+pub fn open_port(name: &str) -> Result<File, Errno> {
+    let is_one = name.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("COM"));
+    if !is_one || !name[3..].bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Errno::NODEV);
+    }
+    open_device(&format!(r"\\.\{name}"))
+}
+
 /// Opens a device by the name that Windows gives it.
 pub fn open_device(path: &str) -> Result<File, Errno> {
     use std::os::windows::fs::OpenOptionsExt;

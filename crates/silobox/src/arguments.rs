@@ -394,8 +394,12 @@ pub fn is_for_all(device: &str) -> bool {
 
 /// Whether this is how Windows calls a serial port.
 fn is_port(name: &str) -> bool {
-    let number = name.strip_prefix("COM").map(str::parse::<u8>);
-    number.is_some_and(|n| n.is_ok_and(|n| n > 0))
+    port_number(name).is_some()
+}
+
+fn port_number(name: &str) -> Option<u8> {
+    let number = name.strip_prefix("COM")?.parse().ok();
+    number.filter(|n| *n > 0)
 }
 
 /// Notes one of the options that only Linux can do, called without its dashes.
@@ -454,8 +458,12 @@ pub fn add_extra(extra: &mut Extra, name: &str, value: &str) -> Result<(), Usage
             let mut parts = value.split(':');
             let from = parts.next().unwrap_or_default();
             let to = match parts.next() {
-                Some(to) if to.starts_with('/') => to,
-                _ => from,
+                Some(to) if to.starts_with('/') => to.to_owned(),
+                // The first one of Linux is 0.
+                _ => match port_number(from) {
+                    Some(number) => format!("/dev/ttyS{}", number - 1),
+                    None => from.to_owned(),
+                },
             };
             let is_there = Path::new(from).exists() || cfg!(windows) && is_port(from);
             if !is_there || !to.starts_with('/') {
@@ -463,7 +471,7 @@ pub fn add_extra(extra: &mut Extra, name: &str, value: &str) -> Result<(), Usage
                     "--device {value}: there is no such device"
                 )));
             }
-            extra.devices.push((from.into(), to.into()));
+            extra.devices.push((from.into(), to));
         }
         "dns" => {
             let address: std::net::IpAddr = value.parse().map_err(|_| wrong())?;

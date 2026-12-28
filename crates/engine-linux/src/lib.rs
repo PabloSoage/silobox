@@ -88,6 +88,7 @@ mod pe;
 mod pipe;
 mod plug;
 mod poll;
+mod ports;
 #[cfg(target_os = "macos")]
 #[path = "mac/ports.rs"]
 mod ports;
@@ -100,6 +101,7 @@ mod rewrite;
 #[cfg_attr(windows, path = "windows/screen.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/screen.rs")]
 mod screen;
+mod serial;
 mod shared;
 mod signals;
 mod terminal;

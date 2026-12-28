@@ -30,6 +30,7 @@ use crate::jail::{Cell, Jail, Prisoner};
 use crate::net::to_windows;
 use crate::outside::{Held, echo, hold_place, name_servers};
 use crate::pack::{self, codes_of};
+use crate::serial;
 use crate::shared::{self, SLOTS};
 use crate::wire::{self, Command, Echoed, HANDLE, Order, Raw, Reply, Section, Start, Step, Want};
 use crate::{
@@ -185,6 +186,8 @@ struct Guard {
     place: Option<(Ipv4Addr, Option<Held>)>,
     /// The devices of USB that it may use.
     usb: Mutex<Vec<UsbDevice>>,
+    /// The serial ports, by their name in this computer.
+    ports: Vec<String>,
     /// Whether the container has no network.
     alone: bool,
     /// No program has run yet. Until then the folders that are only to be read can be filled.
@@ -276,6 +279,7 @@ impl Guard {
                 Want::Usb(place, address, interface, which) => {
                     answer!(self.usb(&place, address, interface, which))
                 }
+                Want::Port(name) => answer!(self.port(&name)),
                 Want::Echo(whom, hops, what) => answer!(self.echo(whom, hops, &what)),
                 Want::Codes(layer, places, all) => answer!(self.codes(layer, places, all)),
                 Want::Known(layer) => answer!(self.known(layer)),
@@ -350,6 +354,18 @@ impl Guard {
                 let _ = wire::send(to, &paths);
             }
         });
+    }
+
+    /// Opens a serial port, if it is one of the container.
+    fn port(&self, name: &str) -> Result<usize, Errno> {
+        let is_usb = |d: &UsbDevice| {
+            let mut ways = d.parts.iter().map(|p| &p.way);
+            ways.any(|w| matches!(w, UsbWay::Serial(n) if n == name))
+        };
+        if !self.ports.iter().any(|p| p == name) && !hold(&self.usb).iter().any(is_usb) {
+            return Err(Errno::ACCES);
+        }
+        self.give(&disk::open_port(name)?)
     }
 
     /// Opens a device of USB, if it is one of the container.
@@ -720,6 +736,7 @@ pub fn run(
         done: Mutex::default(),
         place,
         usb: Mutex::new(program.usb.clone()),
+        ports: serial::ports_of(&program).map(|(from, _)| from).collect(),
         alone: program.alone,
         fills: AtomicBool::new(true),
     });

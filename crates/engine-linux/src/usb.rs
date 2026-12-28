@@ -241,6 +241,8 @@ struct Plugged {
     reports: BTreeMap<u8, Reports>,
     /// Which of `/dev/hidraw` is each interface.
     numbers: BTreeMap<u8, u32>,
+    /// Its serial ports.
+    serials: Vec<Device>,
     /// What has been put in the files.
     names: Names,
     /// How many have it open, and the ones that ask it for transfers.
@@ -1411,6 +1413,10 @@ impl Tree {
         let Some(plugged) = self.usb.plugged.remove(&number) else {
             return;
         };
+        for port in &plugged.serials {
+            wakes.extend(self.ports.remove(*port));
+            wakes.push(Key::Ports);
+        }
         for path in plugged.names.paths.iter().rev() {
             self.prune(path);
         }
@@ -1464,8 +1470,28 @@ impl Tree {
                 numbers.insert(interface[2], free);
             }
         }
+        let mut ports = BTreeMap::new();
+        for part in &device.parts {
+            if let UsbWay::Serial(name) = &part.way {
+                let class = device
+                    .interfaces()
+                    .iter()
+                    .find(|i| i[2] == part.first)
+                    .map(|i| i[5]);
+                let is_modem = class == Some(2);
+                let is_free = |n: &u32| {
+                    let one = Device::Serial(is_modem, *n);
+                    !self.ports.all.contains_key(&one) && !ports.values().any(|(d, _)| *d == one)
+                };
+                let number = (0..).find(is_free).unwrap_or(0);
+                ports.insert(part.first, (Device::Serial(is_modem, number), name.clone()));
+            }
+        }
         let path = format!("{HOME}/usb{bus}/{}", device.place());
         self.name_usb(&device, &path, &mut names, &numbers)?;
+        for (interface, (port, name)) in &ports {
+            self.name_serial(&device, *interface, *port, name, &path, &mut names)?;
+        }
         self.usb.last_device += 1;
         let number = self.usb.last_device;
         let told = names.told.clone();
@@ -1475,6 +1501,7 @@ impl Tree {
             forms: BTreeMap::new(),
             reports: BTreeMap::new(),
             numbers,
+            serials: ports.values().map(|(device, _)| *device).collect(),
             names,
             opened: 0,
             openers: Vec::new(),
@@ -1733,6 +1760,44 @@ impl Tree {
         let place = format!("{there}/hidraw/hidraw{raw}");
         self.name_for_udev(device, Device::Reports(raw), names)?;
         self.put_class(names, "hidraw", &place, Device::Reports(raw))
+    }
+
+    /// The same for a serial port.
+    fn name_serial(
+        &mut self,
+        device: &UsbDevice,
+        interface: u8,
+        port: Device,
+        name: &str,
+        path: &str,
+        names: &mut Names,
+    ) -> Result<(), Errno> {
+        let Device::Serial(is_modem, number) = port else {
+            return Err(Errno::INVAL);
+        };
+        let own = path.rsplit('/').next().unwrap_or_default();
+        let there = format!("{path}/{own}:{}.{interface}", device.configuration);
+        let place = if is_modem {
+            format!("{there}/tty/ttyACM{number}")
+        } else {
+            // There the port is another device, between the interface and the terminal.
+            format!("{there}/ttyUSB{number}/tty/ttyUSB{number}")
+        };
+        self.name_for_udev(device, port, names)?;
+        self.put_class(names, "tty", &place, port)?;
+        let node = place.rsplit('/').next().unwrap_or_default();
+        let node = self.find(ROOT, &format!("dev/{node}"), true)?;
+        self.ports.add(port, name, node);
+        Ok(())
+    }
+
+    /// Puts a serial port of the computer at a path.
+    pub fn add_port(&mut self, number: u32, name: &str, to: &str) -> Result<(), Errno> {
+        let device = Device::Port(number);
+        self.put_device(to.trim_start_matches('/'), device)?;
+        let node = self.find(ROOT, to, true)?;
+        self.ports.add(device, name, node);
+        Ok(())
     }
 
     /// What udev would have noted of a device: programs ask it, or read it from there.

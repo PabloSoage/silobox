@@ -1,6 +1,6 @@
 """Uses the devices of `devices.py` from a container, as programs of Linux do.
 
-    python check.py loop|reports|serial|speed|away|taken [PORT]
+    python check.py loop|reports|speed|away|taken|serial [PORT]
 """
 
 import errno
@@ -119,6 +119,46 @@ def reports():
     check("through libusb", bytes(device.read(0x81, 32, 2000)) == data)
     got = bytes(device.ctrl_transfer(0xA1, 1, 0x302, 0, 8))
     check("a kept one through libusb", got == kept, got)
+
+
+def serial():
+    import serial as pyserial
+    from serial.tools import list_ports
+
+    name = sys.argv[2] if len(sys.argv) > 2 else None
+    if name is None:
+        (found,) = [p for p in list_ports.comports() if (p.vid, p.pid) == (0x1209, 3)]
+        check("its serial number", found.serial_number == "S0003", found.serial_number)
+        name = found.device
+    port = pyserial.Serial(name, 115200, timeout=5)
+    for size in (1, 100, 5000):
+        data = os.urandom(size)
+        port.write(data)
+        check(f"there and back, {size}", port.read(size) == data)
+
+    def way():
+        port.reset_input_buffer()
+        port.write(b"speed?\n")
+        return port.readline()
+
+    check("its speed", way().startswith(b"115200 8 0 0"), way())
+    port.baudrate, port.parity, port.stopbits, port.bytesize = 57600, "E", 2, 7
+    check("another way", way().startswith(b"57600 7 2 2"), way())
+    port.baudrate = 250000
+    check("a strange speed", way().startswith(b"250000 "), way())
+    port.dtr, port.rts = False, True
+    time.sleep(0.2)
+    check("the wires", way().endswith(b" 2\n"), way())
+    port.dtr, port.rts = True, False
+    time.sleep(0.2)
+    check("the other one", way().endswith(b" 1\n"), way())
+    port.timeout = 0.3
+    start = time.monotonic()
+    check("nothing to read", port.read(1) == b"" and 0.25 < time.monotonic() - start < 1)
+    port.close()
+    port = pyserial.Serial(name, 9600, timeout=5)
+    port.write(b"again")
+    check("open again", port.read(5) == b"again")
 
 
 def taken():

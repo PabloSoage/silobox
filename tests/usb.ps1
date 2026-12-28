@@ -25,7 +25,7 @@ function Attach($place) { & $Usbip attach -r 127.0.0.1 -b $place }
 $server = Start-Process python -ArgumentList "$PSScriptRoot\usb\devices.py" -PassThru -NoNewWindow
 try {
     Start-Sleep 2
-    "FROM python:3-alpine`nRUN apk add --no-cache libusb && pip install --no-cache-dir pyusb" |
+    "FROM python:3-alpine`nRUN apk add --no-cache libusb && pip install --no-cache-dir pyusb pyserial" |
         Set-Content "$env:TEMP\usb.dockerfile"
     sb build -t test-usb -f "$env:TEMP\usb.dockerfile" $PSScriptRoot\usb
     '1-1', '1-2', '1-3', '1-4' | ForEach-Object { Attach $_ }
@@ -38,6 +38,11 @@ try {
     Check '1209:0002' reports
     Check '1209:0004' taken
     Check '1209:0001' speed
+    Check '1209:0003' serial
+    $port = [regex]::Match(((sb usb) -join ' '), 'COM\d+').Value
+    "--- $port by its name"
+    sb run --rm --device "${port}:/dev/ttyUSB9" -v "$PSScriptRoot\usb:/tests:ro" test-usb python /tests/check.py serial /dev/ttyUSB9
+    Test 'by its name' ($LASTEXITCODE -eq 0) $LASTEXITCODE
     # One that goes away and comes back.
     "--- away"
     sb run -d --name test-away --usb 1209:0001 -v "$PSScriptRoot\usb:/tests:ro" test-usb python /tests/check.py away

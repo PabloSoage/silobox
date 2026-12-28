@@ -63,7 +63,9 @@ impl Changes<'_> {
                 || path.starts_with("run/udev/")
                 || matches!(
                     node.kind,
-                    Kind::Device(Device::Usb(..) | Device::Reports(_))
+                    Kind::Device(
+                        Device::Usb(..) | Device::Reports(_) | Device::Serial(..) | Device::Port(_)
+                    )
                 )
             {
                 // They are of the computer, and may not be there the next time.

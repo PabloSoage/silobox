@@ -12,6 +12,7 @@ use crate::mounts::Mounted;
 use crate::notify::{self, Watches};
 use crate::pipe::{Common, Pipe, common};
 use crate::proc::Live;
+use crate::serial::Ports;
 use crate::terminal::Terminal;
 use crate::usb::Usb;
 use crate::users::{RUN, User, WRITE};
@@ -164,6 +165,8 @@ pub struct Tree {
     pub answers: Answers,
     /// The devices of USB.
     pub usb: Usb,
+    /// The serial ports.
+    pub ports: Ports,
     /// Who watches what.
     pub watches: Watches,
     /// What programs have mounted, and whether root may do it.
@@ -195,6 +198,7 @@ impl Default for Tree {
             asked: RefCell::new(None),
             answers: Answers::default(),
             usb: Usb::default(),
+            ports: Ports::default(),
             watches: Watches::default(),
             terminals: Vec::new(),
             pts: None,
