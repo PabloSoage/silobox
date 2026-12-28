@@ -811,6 +811,9 @@ pub fn run(
         mounts.push((own.join(name), format!("etc/{name}")));
     }
     let is_plain = plain::is_on();
+    if !is_plain && sys::is_old() {
+        return Err("this Linux is too old for containers; see silobox doctor".into());
+    }
     let layers = if is_plain {
         // Those that lose the one that started them come here.
         sys::process_control(libc::PR_SET_CHILD_SUBREAPER, 1).map_err(|e| e.to_string())?;

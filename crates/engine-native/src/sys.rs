@@ -232,6 +232,16 @@ pub fn close_at_exec(first: RawFd) {
     }
 }
 
+/// Whether Linux does not have what the files of a container need: it is before 5.12.
+pub fn is_old() -> bool {
+    // SAFETY: there is nothing to change at no path, and it says so where it knows this call.
+    let done = check(unsafe {
+        let none = null::<libc::c_char>();
+        libc::syscall(libc::SYS_mount_setattr, -1, none, 0, null::<u8>(), 0)
+    });
+    done.is_err_and(|e| is_missing(&e))
+}
+
 fn is_missing(why: &io::Error) -> bool {
     why.raw_os_error() == Some(libc::ENOSYS)
 }

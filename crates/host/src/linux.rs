@@ -200,7 +200,10 @@ pub fn checks(host: &Host) -> Vec<Check> {
     if host.version() >= (5, 13) {
         add("linux", Verdict::Ok, host.kernel.clone());
     } else {
-        let why = format!("{}: 5.13 or newer is required", host.kernel);
+        let why = format!(
+            "{}: 5.13 or newer is required, or SILOBOX_PLAIN=1 for containers that are not closed",
+            host.kernel
+        );
         add("linux", Verdict::Fail, why);
     }
     if host.root {
