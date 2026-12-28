@@ -17,6 +17,11 @@ last version gets corrections.
 - On Android, and on Linux with `SILOBOX_PLAIN`, containers are **not closed at all**: what they see is made up inside
   their own processes, and a program that wants to can get around it and do what silobox can do. In Android that is what
   the application can: its own files and the network, but nothing of the other applications.
+  With `--sandbox` they are closed: Linux stops each of their calls that names a file, another process or a connection, and silobox, in
+  a process of its own, does only those that the container may do. It needs Linux 5.9 or later, which is Android 12 in new phones. The numbers of
+  other processes of the same user can still be seen.
+- With `--sandbox`, a way for a Linux container to change its image, to use any network that is not internal, or to get
+  rights is a vulnerability too, in all the systems.
 - Linux containers find the computer at `host.docker.internal`, and with it what only listens in `127.0.0.1`, as in Docker
   Desktop; in Docker for Linux they do not. So services of yours without a password are within their reach. `--no-host`,
   or `x-no-host: true` in a Compose file, closes that way, and `--network none` all of them. With `none` Windows and macOS themselves deny the network to all the

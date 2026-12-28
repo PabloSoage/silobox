@@ -195,6 +195,14 @@ with the same exit code.
                        in Linux also host: with the network of this computer
   --no-host            Do not let it reach, as host.docker.internal, what only
                        listens inside this computer (Linux images)
+  --sandbox            For what you do not trust (Linux images): a root without
+                       rights, files that cannot change but in /tmp and volumes,
+                       no network but internal ones, 512 processes and, in Linux,
+                       fewer calls to its kernel. Say how much memory with -m
+  --read-only          Nobody can change its files, but for volumes and --tmpfs
+  --pids-limit N       The most processes it may have, counting their threads
+  --security-opt no-new-privileges
+                       No program has more rights than who starts it
   --network NAME       The same as nat, but only with those of the same NAME, that
                        find each other by theirs; --network-alias adds one more.
                        It can be given several times. One made with `silobox
@@ -227,13 +235,12 @@ Only when silobox runs in Linux:
                        it away; ALL, every one
   --privileged         All the rights, and nothing hidden. Even so, its root is
                        not the one of this computer, if you are not
-  --security-opt no-new-privileges|seccomp=unconfined
-  --read-only          Nobody can change its files, but for volumes and --tmpfs
+  --security-opt seccomp=unconfined
+                       Let it ask its kernel for anything
   --init               Put a small program first, that ends well and takes care
                        of what others leave
   --device PATH[:PATH] Give it a device of this computer
   --shm-size SIZE      The most that /dev/shm holds (64m)
-  --pids-limit N       The most processes it may have
   --memory-swap SIZE   The most memory together with that in the disk
   --cpuset-cpus LIST   The processors it uses, such as 0-3,8
   --ulimit NAME=N[:N]  A limit for each process, such as nofile=1024:4096

@@ -13,6 +13,7 @@
 
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
+mod asks;
 #[cfg(target_os = "android")]
 mod bionic;
 mod bus;
@@ -32,6 +33,7 @@ mod seccomp;
 mod sockets;
 mod sys;
 mod usb;
+mod warden;
 mod wire;
 
 pub use guard::{

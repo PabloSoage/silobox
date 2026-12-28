@@ -62,8 +62,11 @@ pub enum Reply {
     /// All is ready for it. If it has a terminal, it comes with this. These paths have been made
     /// only for other files to be there.
     Ready(Vec<String>),
-    /// Here comes where its programs ask for sockets.
-    Sockets,
+    /// Here comes where its programs ask for sockets, and whether only for a few kinds.
+    Sockets(bool),
+    /// Here comes where a container without namespaces asks for all that has a path, what it can see,
+    /// and the most threads that it can have.
+    Warden(Vec<crate::warden::Root>, Option<u64>),
     /// It cannot be, and why, and with which code it ends if it is a matter of the program.
     Failed(String, Option<i32>),
 }

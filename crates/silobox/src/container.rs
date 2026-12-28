@@ -360,6 +360,8 @@ impl Home {
             if !std::mem::take(&mut record.settings.ports).is_empty() {
                 eprintln!("silobox: its networks are internal, so its ports are not published");
             }
+        } else if record.settings.extra.sandbox && record.settings.network {
+            return Err("--sandbox only goes with networks made with --internal".into());
         }
         if self.os == Os::Windows && record.settings.address.is_some() {
             return Err("--ip is only for Linux images".into());
@@ -372,8 +374,17 @@ impl Home {
             if record.settings.extra.profile.is_some() {
                 return Err("--profile is only for Linux images".into());
             }
-            if record.settings.extra.no_host {
-                return Err("--no-host is only for Linux images".into());
+            let extra = &record.settings.extra;
+            for (is_wanted, name) in [
+                (extra.sandbox, "sandbox"),
+                (extra.no_host, "no-host"),
+                (extra.read_only, "read-only"),
+                (extra.settled, "security-opt"),
+                (extra.processes.is_some(), "pids-limit"),
+            ] {
+                if is_wanted {
+                    return Err(format!("--{name} is only for Linux images").into());
+                }
             }
             if record.settings.ports.iter().any(|p| p.address.is_some()) {
                 return Err(

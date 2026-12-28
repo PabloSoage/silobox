@@ -511,6 +511,7 @@ impl Tree {
     /// Fails if it is in a folder that is only to be read.
     pub fn may_change(&self, id: Id) -> Result<(), Errno> {
         match &self.node(id).host {
+            _ if self.is_closed(id) => Err(Errno::ROFS),
             Some(h) if self.folders.mounts[h.mount as usize].read_only => Err(Errno::ROFS),
             _ => Ok(()),
         }

@@ -115,6 +115,12 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
     jail::lock()?;
 
     folders::mount(&program.folders)?;
+    kernel(|k| {
+        k.most = program.extra.processes;
+        if program.extra.read_only {
+            k.tree.close(&program.empty);
+        }
+    });
     std::thread::spawn(bridge::run);
     std::thread::spawn(plug::run);
     std::thread::spawn(wires::run);

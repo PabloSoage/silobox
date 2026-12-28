@@ -14,53 +14,15 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::thread;
 
+use crate::asks::{Asked, next};
 use crate::{seccomp, sys};
 
 const MAKE: u64 = 1;
 const PAIR: u64 = 8;
 
-/// `seccomp_notif`.
-#[repr(C)]
-#[derive(Default)]
-struct Asked {
-    id: u64,
-    process: u32,
-    flags: u32,
-    number: i32,
-    processor: u32,
-    place: u64,
-    arguments: [u64; 6],
-}
-
-/// `seccomp_notif_resp`.
-#[repr(C)]
-struct Answer {
-    id: u64,
-    value: i64,
-    error: i32,
-    flags: u32,
-}
-
-/// `seccomp_notif_addfd`.
-#[repr(C)]
-struct Gift {
-    id: u64,
-    flags: u32,
-    own: u32,
-    theirs: u32,
-    how: u32,
-}
-
-const RECEIVE: u32 = 0xc050_2100;
-const SEND: u32 = 0xc018_2101;
-const IS_THERE: u32 = 0x4008_2102;
-const GIVE: u32 = 0x4018_2103;
-/// For `GIVE` to be also the answer.
-const AND_ANSWER: u32 = 2;
-
 /// Serves what is asked through `line`, until there are no programs that can ask. `first` is a process
-/// of the container.
-pub fn serve(line: OwnedFd, first: i32) -> io::Result<()> {
+/// of the container, and `tight` tells whether only a few kinds are open.
+pub fn serve(line: OwnedFd, first: i32, tight: bool) -> io::Result<()> {
     let name = "sockets".to_owned();
     thread::Builder::new().name(name).spawn(move || {
         let mut is_there = false;
@@ -71,54 +33,11 @@ pub fn serve(line: OwnedFd, first: i32) -> io::Result<()> {
                 false => enter(first),
             };
             is_there = ready.is_ok();
-            let done = ready.and_then(|()| answer(&line, &asked));
-            let error = match done {
-                Ok(true) => continue,
-                Ok(false) => 0,
-                Err(e) => -e.raw_os_error().unwrap_or(libc::EPERM),
-            };
-            let answer = Answer {
-                id: asked.id,
-                value: 0,
-                error,
-                flags: 0,
-            };
-            // It may have gone.
-            let _ = ask(&line, SEND, &answer);
+            let done = ready.and_then(|()| answer(&line, &asked, tight));
+            asked.answer(&line, done);
         }
     })?;
     Ok(())
-}
-
-fn ask<T>(line: &OwnedFd, what: u32, with: *const T) -> io::Result<i64> {
-    // SAFETY: each of these has its structure, which is the one that is given, and lives until the
-    // call ends.
-    sys::check(unsafe { libc::ioctl(line.as_raw_fd(), what as _, with) })
-}
-
-fn next(line: &OwnedFd) -> Option<Asked> {
-    loop {
-        let mut wait = libc::pollfd {
-            fd: line.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: there is one.
-        unsafe { libc::poll(&mut wait, 1, -1) };
-        if wait.revents & libc::POLLIN == 0 {
-            if wait.revents != 0 {
-                return None;
-            }
-            continue;
-        }
-        let mut asked = Asked::default();
-        // SAFETY: as in `ask`, and Linux writes in it.
-        let read = unsafe { libc::ioctl(line.as_raw_fd(), RECEIVE as _, &raw mut asked) };
-        // Otherwise who asked has gone meanwhile.
-        if read == 0 {
-            return Some(asked);
-        }
-    }
 }
 
 /// Takes this thread, and no other, to the network of the container.
@@ -136,23 +55,23 @@ fn enter(first: i32) -> io::Result<()> {
     sys::check(unsafe { libc::setns(theirs.as_raw_fd(), libc::CLONE_NEWNET) }).map(drop)
 }
 
-/// Whether it has also been answered.
-fn answer(line: &OwnedFd, asked: &Asked) -> io::Result<bool> {
+fn answer(line: &OwnedFd, asked: &Asked, tight: bool) -> io::Result<i64> {
     let [what, place, ..] = asked.arguments;
     let count = match what {
         MAKE => 3,
         PAIR => 4,
         _ => return Err(io::Error::from_raw_os_error(libc::EPERM)),
     };
-    let mut words = [0_u32; 4];
-    copy(asked.process, place as u32, &mut words[..count], false)?;
+    let mut bytes = [0; 16];
+    asked.read(place & 0xffff_ffff, &mut bytes[..count * 4])?;
+    let words: [u32; 4] =
+        std::array::from_fn(|i| u32::from_ne_bytes(std::array::from_fn(|j| bytes[i * 4 + j])));
     let [family, kind, protocol, pair] = words;
-    if !seccomp::is_open(family) {
+    if !seccomp::is_open(family, tight) {
         return Err(io::Error::from_raw_os_error(libc::EPERM));
     }
     let rights = rights_of(asked.process)?;
-    // What has been read may be of another process, with the number of the one that asked.
-    ask(line, IS_THERE, &asked.id)?;
+    asked.is_there(line)?;
 
     let mut made = [-1; 2];
     sys::with_rights(rights, || {
@@ -176,54 +95,16 @@ fn answer(line: &OwnedFd, asked: &Asked) -> io::Result<bool> {
         .map(|n| unsafe { OwnedFd::from_raw_fd(n) });
     let made: Vec<_> = made.collect();
 
-    let give = |file: &OwnedFd, flags: u32| {
-        let gift = Gift {
-            id: asked.id,
-            flags,
-            own: file.as_raw_fd() as u32,
-            theirs: 0,
-            how: kind & libc::SOCK_CLOEXEC as u32,
-        };
-        ask(line, GIVE, &gift)
+    let closes = kind & libc::SOCK_CLOEXEC as u32 != 0;
+    let first = asked.give(line, &made[0], closes)?;
+    let Some(second) = made.get(1) else {
+        return Ok(first);
     };
-    if what == MAKE {
-        return give(&made[0], AND_ANSWER).map(|_| true);
-    }
-    let mut theirs = [0_u32; 2];
-    for (theirs, file) in theirs.iter_mut().zip(&made) {
-        *theirs = give(file, 0)? as u32;
-    }
-    copy(asked.process, pair, &mut theirs, true)?;
-    Ok(false)
+    let second = asked.give(line, second, closes)?;
+    let numbers = [first as u32, second as u32].map(u32::to_ne_bytes);
+    asked.write(pair.into(), numbers.as_flattened())?;
+    Ok(0)
 }
-
-/// Brings words from the memory of a process, or takes them there.
-fn copy(process: u32, place: u32, words: &mut [u32], there: bool) -> io::Result<()> {
-    let size = size_of_val(words);
-    let own = libc::iovec {
-        iov_base: words.as_mut_ptr().cast(),
-        iov_len: size,
-    };
-    let theirs = libc::iovec {
-        iov_base: place as usize as *mut _,
-        iov_len: size,
-    };
-    // SAFETY: the words are where it says. The other place is of another process, and Linux looks at
-    // whether it is good.
-    let done = unsafe {
-        let call = if there {
-            libc::SYS_process_vm_writev
-        } else {
-            libc::SYS_process_vm_readv
-        };
-        libc::syscall(call, process, &own, 1_usize, &theirs, 1_usize, 0_usize)
-    };
-    match sys::check(done)? == size as i64 {
-        true => Ok(()),
-        false => Err(io::Error::from_raw_os_error(libc::EFAULT)),
-    }
-}
-
 /// What a thread may do now.
 fn rights_of(thread: u32) -> io::Result<u64> {
     let text = std::fs::read_to_string(format!("/proc/{thread}/status"))?;

@@ -233,6 +233,7 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
             number,
             Thread {
                 event: slot,
+                rules: crate::filters::Rules::new(program.extra.settled),
                 ..Thread::default()
             },
         )]),

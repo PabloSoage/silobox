@@ -12,6 +12,7 @@ adb uninstall dev.silobox >/dev/null 2>&1 || true
 adb install "$1" | tail -1
 as() { MSYS_NO_PATHCONV=1 adb shell "run-as dev.silobox $1"; }
 MSYS_NO_PATHCONV=1 adb shell "run-as dev.silobox sh -c 'mkdir -p files; cat > files/script'" < "$script"
+MSYS_NO_PATHCONV=1 adb shell "run-as dev.silobox sh -c 'cat > files/escape.c'" < "$here/../escape.c"
 hello=$(dirname "$1")/hello.apk
 # As text: adb for Windows ends what it reads at the first byte 26.
 [ ! -f "$hello" ] || base64 "$hello" |

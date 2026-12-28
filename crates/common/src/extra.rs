@@ -134,6 +134,8 @@ pub struct Extra {
     pub names: Vec<String>,
     /// Whether it has the network of the computer, and not one of its own.
     pub same_network: bool,
+    /// Whether it is closed as much as it can be.
+    pub sandbox: bool,
     /// Whether it cannot come to what only listens inside the computer.
     pub no_host: bool,
     /// Where to tell, when it ends, what its programs did with their time.
@@ -143,6 +145,9 @@ pub struct Extra {
 impl Extra {
     /// The rights that its root has.
     pub fn rights(&self) -> u64 {
+        if self.sandbox {
+            return 0;
+        }
         if self.privileged {
             return ALL;
         }

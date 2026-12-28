@@ -54,6 +54,14 @@ pub struct Rules {
 }
 
 impl Rules {
+    /// For the first program of all.
+    pub fn new(no_more_rights: bool) -> Self {
+        Self {
+            no_more_rights,
+            ..Self::default()
+        }
+    }
+
     /// What `/proc` says: the way, and how many filters.
     pub fn kind(&self) -> (u32, usize) {
         let way = match (self.strict, self.filters.is_empty()) {

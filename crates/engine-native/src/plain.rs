@@ -11,6 +11,7 @@ use std::fs;
 use std::io;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::thread;
@@ -298,7 +299,11 @@ impl View {
             name: start.name.clone(),
             places: Vec::new(),
             network: network(program),
-            guest: start.guest.clone().ok_or(io::ErrorKind::NotFound)?,
+            guest: start
+                .guest
+                .as_ref()
+                .ok_or(io::ErrorKind::NotFound)?
+                .canonicalize()?,
             made: Vec::new(),
         };
         let own = changes.join("own");
@@ -425,8 +430,37 @@ impl View {
             .unwrap_or_default()
     }
 
+    /// What a sandbox can open, by its path here, and whether it can change it.
+    fn roots(&self) -> Vec<crate::warden::Root> {
+        let bytes = |path: &Path| path.as_os_str().as_bytes().to_vec();
+        let mut out = vec![
+            (bytes(&self.lower), false),
+            (bytes(&self.upper), false),
+            (bytes(&self.guest), false),
+        ];
+        if let Some(copies) = self.upper.parent().map(|p| p.join("own/proc"))
+            && copies.is_dir()
+        {
+            out.push((bytes(&copies), false));
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Ok(translator) =
+            translator().and_then(|t| t.canonicalize().map_err(|e| e.to_string()))
+        {
+            out.push((bytes(&translator), false));
+        }
+        for place in &self.places {
+            // How it is, and where: those of the system are looked at one by one.
+            let real = place.iter().position(|b| *b == b'=');
+            if let (b'r' | b'w', Some(at)) = (place[0], real) {
+                out.push((place[at + 1..].to_vec(), place[0] == b'w'));
+            }
+        }
+        out
+    }
+
     /// Becomes a program of it. Only comes back if it could not.
-    pub fn enter(&self, program: &Program) -> Result<(), String> {
+    pub fn enter(&self, line: &UnixStream, program: &Program) -> Result<(), String> {
         let who = account(
             &self.read("etc/passwd"),
             &self.read("etc/group"),
@@ -482,6 +516,12 @@ impl View {
         let guest = &self.guest;
         let path = CString::new(guest.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
         sys::reset_signals();
+        if program.extra.sandbox {
+            let roots = self.roots();
+            let bad = |e: io::Error| format!("it cannot be closed: {e}");
+            let asks = crate::warden::close().map_err(bad)?;
+            crate::warden::tell(line, &asks, roots, program.extra.processes).map_err(bad)?;
+        }
         // SAFETY: the texts end in NUL and the lists in a null, and they live until the end.
         unsafe {
             libc::umask(0o022);

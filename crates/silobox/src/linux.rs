@@ -387,6 +387,10 @@ impl Session<'_> {
             alone: alone && self.home.is_volume(Path::new(&folder.host_path)),
         });
         let folders = folders.collect();
+        if settings.extra.sandbox && settings.network && !inside {
+            // It may have been opened since.
+            return Err("--sandbox only goes with networks made with --internal".into());
+        }
         let has_own = settings.network && !settings.extra.same_network;
         let address = has_own.then(|| self.take_address()).transpose()?;
         let (hosts, near) = self.around()?;

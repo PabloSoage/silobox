@@ -125,6 +125,7 @@ impl Tree {
     pub fn allow(&self, id: Id, rights: u32) -> Result<(), Errno> {
         match &self.user {
             Some(user) if !user.may(self.node(id), rights) => Err(Errno::ACCES),
+            _ if rights & WRITE != 0 && self.is_closed(id) => Err(Errno::ROFS),
             _ => Ok(()),
         }
     }

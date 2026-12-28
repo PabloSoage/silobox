@@ -314,6 +314,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 reader.leave_out();
             }
             "--no-host" => settings.extra.no_host = true,
+            "--sandbox" => settings.extra.sandbox = true,
             "--profile" => {
                 let file = reader.value()?;
                 crate::profile::format_of(file)?;
@@ -322,7 +323,8 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 settings.extra.profile = Some(path);
             }
             "--usb" => add_extra(&mut settings.extra, "usb", reader.value()?)?,
-            name @ ("--init" | "--privileged" | "--read-only") => {
+            "--read-only" => settings.extra.read_only = true,
+            name @ ("--init" | "--privileged") => {
                 if cfg!(any(target_os = "linux", target_os = "android")) {
                     add_extra(&mut settings.extra, &name[2..], "true")?;
                 } else {
@@ -333,11 +335,8 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
             | "--device" | "--dns" | "--memory-swap" | "--pids-limit" | "--cpuset-cpus"
             | "--sysctl" | "--group-add") => {
                 let (name, value) = (name[2..].to_owned(), reader.value()?.to_owned());
-                // To mount is the only right that the other engines tell apart.
-                let is_known =
-                    name.starts_with("cap-") && rights(&value).is_some_and(|r| r & MOUNTS != 0);
-                let is_known = is_known || name == "device" && is_for_all(&value);
-                if cfg!(any(target_os = "linux", target_os = "android")) || is_known {
+                if cfg!(any(target_os = "linux", target_os = "android")) || is_known(&name, &value)
+                {
                     add_extra(&mut settings.extra, &name, &value)?;
                 } else {
                     reader.leave_out();
@@ -413,8 +412,20 @@ pub fn parse_own_address(text: &str) -> Result<Ipv4Addr, UsageError> {
     }
 }
 
+/// Whether every engine does something with this option, called without its dashes.
+pub fn is_known(name: &str, value: &str) -> bool {
+    match name {
+        // To mount is the only right that the other engines tell apart.
+        "cap-add" | "cap-drop" => rights(value).is_some_and(|r| r & MOUNTS != 0),
+        "device" => is_for_all(value),
+        "read-only" | "pids-limit" => true,
+        "security-opt" => value.starts_with("no-new-privileges"),
+        _ => false,
+    }
+}
+
 /// Whether every engine can give this device: those of USB, and serial ports.
-pub fn is_for_all(device: &str) -> bool {
+fn is_for_all(device: &str) -> bool {
     let from = device.split(':').next().unwrap_or_default();
     let starts: &[&str] = &["/dev/cu.", "/dev/tty."];
     from == "/dev/bus/usb" || is_port(from) || starts.iter().any(|s| from.starts_with(s))
@@ -553,6 +564,30 @@ pub fn settle_extra(settings: &mut Settings) -> Result<(), UsageError> {
     if extra.no_host && (extra.same_network || cfg!(target_os = "android")) {
         let why = "--no-host cannot be with the network of the computer, nor in Android";
         return Err(UsageError(why.into()));
+    }
+    if extra.sandbox {
+        let opens = extra.privileged
+            || extra.unfiltered
+            || extra.same_network
+            || !extra.add.is_empty()
+            || !extra.devices.is_empty()
+            || !extra.usb.is_empty()
+            || settings.resources.gpus;
+        if opens {
+            let why = "--sandbox does not go with what opens it: more rights, devices, graphics cards, \
+                       or the network of the computer";
+            return Err(UsageError(why.into()));
+        }
+        (extra.read_only, extra.settled, extra.no_host) = (true, true, true);
+        extra.processes = extra.processes.or(Some(512));
+        settings.network &= !settings.networks.is_empty();
+        if !settings.network && !settings.ports.is_empty() {
+            return Err(UsageError("--sandbox has no ports".into()));
+        }
+        // Most programs need some place to write.
+        if !settings.empty.iter().any(|path| path == "/tmp") {
+            settings.empty.push("/tmp".into());
+        }
     }
     if extra.same_network {
         if !settings.networks.is_empty() || !settings.ports.is_empty() {

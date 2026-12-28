@@ -336,8 +336,15 @@ impl Coming {
         // It closes the line when it is the program.
         let mut said = receive::<Reply>(&self.line).map_err(bad)?;
         #[cfg(target_arch = "x86_64")]
-        if let Some((Reply::Sockets, Some(asks))) = said {
-            crate::sockets::serve(asks, self.number).map_err(bad)?;
+        if let Some((Reply::Sockets(tight), Some(asks))) = said {
+            crate::sockets::serve(asks, self.number, tight).map_err(bad)?;
+            said = receive::<Reply>(&self.line).map_err(bad)?;
+        }
+        if let Some((Reply::Warden(roots, most), Some(asks))) = said {
+            if let Some(end) = terminal {
+                crate::warden::has_terminal(end);
+            }
+            crate::warden::serve(asks, roots, most).map_err(bad)?;
             said = receive::<Reply>(&self.line).map_err(bad)?;
         }
         match said {
@@ -658,7 +665,7 @@ fn members(running: &Running) -> Result<Vec<(i32, String)>, String> {
 
 /// All that comes from this process, with what Linux says of each. Those that lose the one that
 /// started them come to this one.
-fn below() -> Vec<(i32, String)> {
+pub fn below() -> Vec<(i32, String)> {
     let all = fs::read_dir("/proc").into_iter().flatten().flatten();
     let all: HashMap<i32, (i32, String)> = all
         .filter_map(|entry| {
@@ -910,6 +917,10 @@ pub fn run(
     let is_plain = plain::is_on();
     if is_plain && program.inside {
         let why = "without namespaces nothing closes an internal network; see silobox doctor";
+        return Err(why.to_owned());
+    }
+    if is_plain && program.extra.read_only && !program.extra.sandbox {
+        let why = "without namespaces only --sandbox closes the files; see silobox doctor";
         return Err(why.to_owned());
     }
     if !is_plain && sys::is_old() {

@@ -25,6 +25,10 @@ struct Table {
     personality: u32,
     /// The one that does everything with sockets, and makes them with 1 and 8.
     all_sockets: Option<u32>,
+    /// Those that nearly no program needs, and have let some go too far: to look at others and at their
+    /// memory, to join files and pipes without copying, to read without waiting, memory and messages by
+    /// number, and keys.
+    risky: Ranges,
     /// Those that only this processor has: the first and the last.
     private: Option<(u32, u32)>,
 }
@@ -33,23 +37,23 @@ struct Table {
 const ADMIN: u32 = 21;
 
 // The instructions: to load a word, to compare it in several ways, and to answer.
-const LOAD: u16 = 0x20;
-const EQUAL: u16 = 0x15;
+pub const LOAD: u16 = 0x20;
+pub const EQUAL: u16 = 0x15;
 const GREATER: u16 = 0x25;
 const AT_LEAST: u16 = 0x35;
 const ANY_BIT: u16 = 0x45;
 const JUMP: u16 = 0x05;
-const ANSWER: u16 = 0x06;
+pub const ANSWER: u16 = 0x06;
 
-const ALLOWED: u32 = 0x7fff_0000;
+pub const ALLOWED: u32 = 0x7fff_0000;
 /// `EPERM`.
-const REFUSED: u32 = 0x0005_0001;
+pub const REFUSED: u32 = 0x0005_0001;
 /// `ENOSYS`: programs then do it in the way of before.
-const UNKNOWN: u32 = 0x0005_0026;
-const KILLED: u32 = 0x8000_0000;
+pub const UNKNOWN: u32 = 0x0005_0026;
+pub const KILLED: u32 = 0x8000_0000;
 
 /// Whoever has what [`apply`] returns says.
-const ASKED: u32 = 0x7fc0_0000;
+pub const ASKED: u32 = 0x7fc0_0000;
 
 /// The kinds of sockets that containers can have. Those that are left out nobody needs in one, and some
 /// have a bad past: `AF_ALG`, `AF_VSOCK`, and others that Docker leaves out too.
@@ -65,23 +69,32 @@ const SOCKETS: [(u32, u32); 9] = [
     (41, 45),
 ];
 
+/// For the ones that are closed as much as they can be: of files, and of the internet.
+const FEW_SOCKETS: [(u32, u32); 2] = [(1, 2), (10, 10)];
+
+fn sockets(tight: bool) -> Ranges {
+    if tight { &FEW_SOCKETS } else { &SOCKETS }
+}
+
 /// Whether a container can have sockets of this kind.
 #[cfg(target_arch = "x86_64")]
-pub fn is_open(family: u32) -> bool {
-    SOCKETS.iter().any(|(a, b)| (*a..=*b).contains(&family))
+pub fn is_open(family: u32, tight: bool) -> bool {
+    sockets(tight)
+        .iter()
+        .any(|(a, b)| (*a..=*b).contains(&family))
 }
 
 /// Where what is being asked is: the number, the processor, and the low half of the first argument.
-const NUMBER: u32 = 0;
-const PROCESSOR: u32 = 4;
-const FIRST: u32 = 16;
+pub const NUMBER: u32 = 0;
+pub const PROCESSOR: u32 = 4;
+pub const FIRST: u32 = 16;
 
-fn step(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+pub fn step(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
     libc::sock_filter { code, jt, jf, k }
 }
 
 /// The program for one processor.
-fn rules(table: &Table, rights: u64) -> Vec<libc::sock_filter> {
+fn rules(table: &Table, rights: u64, tight: bool) -> Vec<libc::sock_filter> {
     let has = |right: u32| rights >> right & 1 == 1;
     let mut out = vec![step(LOAD, NUMBER, 0, 0)];
     let mut answer = |number: u32, checks: &[libc::sock_filter]| {
@@ -110,7 +123,7 @@ fn rules(table: &Table, rights: u64) -> Vec<libc::sock_filter> {
     checks.push(step(ANSWER, REFUSED, 0, 0));
     answer(table.personality, &checks);
     let mut checks = vec![step(LOAD, FIRST, 0, 0)];
-    checks.extend(among(&SOCKETS, REFUSED));
+    checks.extend(among(sockets(tight), REFUSED));
     answer(table.socket, &checks);
     if let Some(number) = table.all_sockets {
         let checks = [
@@ -132,11 +145,30 @@ fn rules(table: &Table, rights: u64) -> Vec<libc::sock_filter> {
     for (_, more) in table.with_right.iter().filter(|(right, _)| has(*right)) {
         numbers.extend(*more);
     }
+    if tight {
+        numbers = without(&numbers, table.risky);
+    }
     numbers.sort_unstable();
     // What did not exist yet, as if it still did not.
     out.extend([step(GREATER, table.last, 0, 1), step(ANSWER, UNKNOWN, 0, 0)]);
     out.extend(among(&numbers, REFUSED));
     out
+}
+
+/// What is in the first ranges and not in the others.
+fn without(all: &[(u32, u32)], others: Ranges) -> Vec<(u32, u32)> {
+    let mut left = all.to_vec();
+    for &(first, last) in others {
+        left = left
+            .into_iter()
+            .flat_map(|(a, b)| {
+                let before = (a < first).then(|| (a, b.min(first.saturating_sub(1))));
+                let after = (b > last).then(|| (a.max(last + 1), b));
+                before.into_iter().chain(after)
+            })
+            .collect();
+    }
+    left
 }
 
 /// Allows what is in one of these ranges, that come in order.
@@ -155,7 +187,7 @@ fn among(ranges: &[(u32, u32)], or: u32) -> Vec<libc::sock_filter> {
 }
 
 /// All of it: first, which processor it is for.
-fn program(rights: u64) -> Vec<libc::sock_filter> {
+fn program(rights: u64, tight: bool) -> Vec<libc::sock_filter> {
     const AMD64: u32 = 0xc000_003e;
     const X86: u32 = 0x4000_0003;
     const ARM64: u32 = 0xc000_00b7;
@@ -167,7 +199,7 @@ fn program(rights: u64) -> Vec<libc::sock_filter> {
     };
     let mut out = vec![step(LOAD, PROCESSOR, 0, 0)];
     for (processor, table) in all {
-        let rules = rules(table, rights);
+        let rules = rules(table, rights, tight);
         out.extend([
             step(EQUAL, *processor, 1, 0),
             step(JUMP, rules.len() as u32, 0, 0),
@@ -182,28 +214,40 @@ fn program(rights: u64) -> Vec<libc::sock_filter> {
 ///
 /// Returns where what the filter cannot tell is asked, if there is something and Linux can. Without
 /// anybody there, it is as if Linux did not know it.
-pub fn apply(rights: u64) -> io::Result<Option<OwnedFd>> {
-    const FILTER: libc::c_long = 1;
+pub fn apply(rights: u64, tight: bool) -> io::Result<Option<OwnedFd>> {
+    let mut steps = program(rights, tight);
+    if cfg!(target_arch = "x86_64")
+        && let Ok(line) = put_asking(&mut steps)
+    {
+        return Ok(Some(line));
+    }
+    put(&mut steps, 0).map(|_| None)
+}
+
+/// The same, with nobody to ask.
+pub fn apply_alone(rights: u64, tight: bool) -> io::Result<()> {
+    put(&mut program(rights, tight), 0).map(drop)
+}
+
+/// Adds a filter that asks, and returns where. Only one over a process can.
+pub fn put_asking(steps: &mut [libc::sock_filter]) -> io::Result<OwnedFd> {
     const ASKS: libc::c_long = 1 << 3;
-    /// Only the death of who asks takes back what it has asked, and not any signal.
+    /// Only the death of who asks takes back what it has asked, and not any signal. Not in Linux before
+    /// 5.19.
     const FIRMLY: libc::c_long = 1 << 5;
-    let mut steps = program(rights);
+    let line = put(steps, ASKS | FIRMLY).or_else(|_| put(steps, ASKS))?;
+    // SAFETY: just made for this process.
+    Ok(unsafe { OwnedFd::from_raw_fd(line as i32) })
+}
+
+fn put(steps: &mut [libc::sock_filter], how: libc::c_long) -> io::Result<i64> {
+    const FILTER: libc::c_long = 1;
     let program = libc::sock_fprog {
         len: steps.len() as u16,
         filter: steps.as_mut_ptr(),
     };
-    let set = |how: libc::c_long| {
-        // SAFETY: the program has the length that it says, and lives until the call ends.
-        sys::check(unsafe { libc::syscall(libc::SYS_seccomp, FILTER, how, &program) })
-    };
-    if cfg!(target_arch = "x86_64") {
-        // The first is not in Linux before 5.19. Only one filter over a process can ask.
-        if let Ok(line) = set(ASKS | FIRMLY).or_else(|_| set(ASKS)) {
-            // SAFETY: just made for this process.
-            return Ok(Some(unsafe { OwnedFd::from_raw_fd(line as i32) }));
-        }
-    }
-    set(0).map(|_| None)
+    // SAFETY: the program has the length that it says, and lives until the call ends.
+    sys::check(unsafe { libc::syscall(libc::SYS_seccomp, FILTER, how, &program) })
 }
 #[cfg(test)]
 mod tests {
@@ -211,7 +255,10 @@ mod tests {
 
     /// What the program answers.
     fn run(rights: u64, processor: u32, number: u32, first: u32) -> u32 {
-        let program = program(rights);
+        run_in(&program(rights, false), processor, number, first)
+    }
+
+    fn run_in(program: &[libc::sock_filter], processor: u32, number: u32, first: u32) -> u32 {
         assert!(program.len() < 4096);
         let (mut at, mut word) = (0, 0);
         loop {
@@ -284,5 +331,42 @@ mod tests {
             assert_eq!(run(0, 0x4000_0003, 102, 8), ASKED);
             assert_eq!(run(0, 0x4000_0003, 102, 3), ALLOWED);
         }
+    }
+
+    #[test]
+    fn the_tight_one_has_less() {
+        const THIS: u32 = if cfg!(target_arch = "aarch64") {
+            0xc000_00b7
+        } else {
+            0xc000_003e
+        };
+        let tight = program(0, true);
+        for (number, first, answer) in [
+            (libc::SYS_read, 0, ALLOWED),
+            (libc::SYS_openat, 0, ALLOWED),
+            (libc::SYS_futex, 0, ALLOWED),
+            (libc::SYS_ptrace, 0, REFUSED),
+            (libc::SYS_splice, 0, REFUSED),
+            (libc::SYS_process_vm_writev, 0, REFUSED),
+            (libc::SYS_io_setup, 0, REFUSED),
+            (libc::SYS_msgget, 0, REFUSED),
+            (libc::SYS_socket, libc::AF_INET as u32, ALLOWED),
+            (libc::SYS_socket, libc::AF_NETLINK as u32, REFUSED),
+            (libc::SYS_socket, libc::AF_PACKET as u32, REFUSED),
+        ] {
+            assert_eq!(
+                run_in(&tight, THIS, number as u32, first),
+                answer,
+                "{number}"
+            );
+        }
+    }
+
+    #[test]
+    fn ranges_lose_a_part() {
+        assert_eq!(
+            without(&[(0, 9), (20, 20)], &[(3, 4), (9, 12), (20, 20)]),
+            [(0, 2), (5, 8)]
+        );
     }
 }

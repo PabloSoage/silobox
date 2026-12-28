@@ -247,7 +247,7 @@ fn enter(
         sys::limit(what, soft, hard).map_err(about("a limit larger than the one of silobox"))?;
     }
     sys::process_control(libc::PR_SET_PDEATHSIG, libc::SIGKILL as _).map_err(about("its end"))?;
-    view.enter(program).map_err(|why| (why, None))
+    view.enter(line, program).map_err(|why| (why, None))
 }
 
 fn join(
@@ -424,9 +424,10 @@ fn become_program(
     }
     if !extra.privileged && !extra.unfiltered {
         // It has to be now, while it still can. What is left to do is allowed.
-        let asks = seccomp::apply(rights).map_err(about("what it can ask for"))?;
+        let asks = seccomp::apply(rights, extra.sandbox).map_err(about("what it can ask for"))?;
         if asks.is_some() {
-            send(line, &Reply::Sockets, asks.as_ref()).map_err(about("its sockets"))?;
+            send(line, &Reply::Sockets(extra.sandbox), asks.as_ref())
+                .map_err(about("its sockets"))?;
         }
     }
     sys::become_user(user.0, user.1).map_err(about(format!("user {}:{}", user.0, user.1)))?;

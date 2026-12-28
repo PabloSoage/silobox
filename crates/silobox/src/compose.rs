@@ -19,7 +19,7 @@ use silobox_oci::{Digest, Healthcheck, Reference};
 
 use crate::Failure;
 use crate::arguments::{
-    Options, UsageError, add_extra, add_variable, add_variables, is_for_all, parse_cards,
+    Options, UsageError, add_extra, add_variable, add_variables, is_known, parse_cards,
     parse_empty, parse_folder, parse_host, parse_memory, parse_own_address, parse_platform,
     parse_processors, parse_restart, parse_seconds, parse_time, settle_extra,
 };
@@ -1081,7 +1081,10 @@ fn read_service(
         Some(other) => return Err(format!("network_mode {other}: not supported").into()),
     }
     let nothing = Value::Null;
+    settings.extra.sandbox = fields.take("x-sandbox") == Some(&Value::Bool(true));
     let wanted: Vec<(String, &Value)> = match fields.take("networks") {
+        // Its own is open, so this one has none if it does not say which.
+        None if settings.extra.sandbox => Vec::new(),
         Some(Value::Object(all)) => all.iter().map(|(name, v)| (name.clone(), v)).collect(),
         None => vec![("default".into(), &nothing)],
         some => list(some)
@@ -1107,16 +1110,7 @@ fn read_service(
         }
     }
     settings.extra.no_host = fields.take("x-no-host") == Some(&Value::Bool(true));
-    if cfg!(any(target_os = "linux", target_os = "android")) {
-        read_extra(&mut fields, &mut settings.extra)?;
-    } else {
-        for value in list(fields.take("devices")) {
-            let device = scalar("devices", value)?;
-            if is_for_all(&device) {
-                add_extra(&mut settings.extra, "device", &device)?;
-            }
-        }
-    }
+    read_extra(&mut fields, &mut settings.extra)?;
     for value in list(fields.take("x-usb")) {
         add_extra(&mut settings.extra, "usb", &scalar("x-usb", value)?)?;
     }
@@ -1172,11 +1166,35 @@ fn read_service(
     })
 }
 
-/// Reads what only Linux can do.
+/// Reads what only Linux can do, and what of it the other systems also can. The rest stays there, to be
+/// told.
 fn read_extra(fields: &mut Fields, extra: &mut Extra) -> Result<(), Failure> {
-    for name in ["init", "privileged", "read_only"] {
+    let is_linux = cfg!(any(target_os = "linux", target_os = "android"));
+    if fields.take("read_only") == Some(&Value::Bool(true)) {
+        add_extra(extra, "read-only", "true")?;
+    }
+    if !is_linux {
+        for (name, option) in [
+            ("cap_add", "cap-add"),
+            ("cap_drop", "cap-drop"),
+            ("security_opt", "security-opt"),
+            ("devices", "device"),
+            ("pids_limit", "pids-limit"),
+        ] {
+            for value in list(fields.take(name)) {
+                let value = scalar(name, value)?;
+                if is_known(option, &value) {
+                    add_extra(extra, option, &value)?;
+                } else {
+                    eprintln!("silobox: {name}: {value} is not supported and is ignored");
+                }
+            }
+        }
+        return Ok(());
+    }
+    for name in ["init", "privileged"] {
         if fields.take(name) == Some(&Value::Bool(true)) {
-            add_extra(extra, &name.replace('_', "-"), "true")?;
+            add_extra(extra, name, "true")?;
         }
     }
     for (name, option) in [
@@ -1390,7 +1408,9 @@ networks:
             "ports: [none]",
             r"volumes: ['data:C:\data']",
             "deploy: {replicas: 2}",
-            "network_mode: host",
+            "network_mode: other",
+            "x-sandbox: true, x-usb: [all]",
+            "x-sandbox: true, ports: ['80:80']",
             "healthcheck: {interval: 5s}",
             "restart: sometimes",
         ] {

@@ -193,8 +193,13 @@ options. Some things differ from Docker:
   what you install with `apt` is there the next time. It sees your disks, with your rights.
 - `--cap-add SYS_ADMIN` lets the programs of a Linux image mount `tmpfs`, `proc`, `overlay` and other folders of the
   container, and make spaces of names, which on Windows and macOS are only seen inside it.
-- **On Linux**, `run` also takes the other `--cap-add`, `--cap-drop`, `--privileged`, `--read-only`, `--init`, `--device`,
-  `--ulimit`, `--pids-limit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
+- **`--sandbox`** closes a Linux container as much as silobox can, for what you do not trust: its files cannot be changed,
+  but for `/tmp` and its volumes; it has no network, or only internal ones; no capabilities, devices nor way to get more
+  rights; and 512 processes at most. `x-sandbox: true` in a Compose file. It is not a virtual machine: the kernel is still
+  shared ([test](tests/sandbox.sh), [ways out that are tried](tests/escape.c)). Parts of it go alone too: `--read-only`, `--pids-limit` and
+  `--security-opt no-new-privileges`.
+- **On Linux**, `run` also takes the other `--cap-add`, `--cap-drop`, `--privileged`, `--init`, `--device`,
+  `--ulimit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
   and it is said. As root it also works, with its files in `/var/lib/silobox`. `--gpus` has been tried with
   NVIDIA, in WSL and, without namespaces, in a cluster.
 - **Linux or Windows.** If an image exists for both, silobox takes the Linux one, unless told

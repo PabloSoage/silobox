@@ -1,7 +1,7 @@
 //! The files of a container, in memory.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -172,6 +172,9 @@ pub struct Tree {
     /// What programs have mounted, and whether root may do it.
     pub mounted: Vec<Mounted>,
     pub may_mount: bool,
+    /// If programs cannot change the files that were there, the last number of those, and the ones that
+    /// they can.
+    closed: Option<(u64, BTreeSet<Id>)>,
     /// The directories whose entries also have to be in another, once somebody looks at it.
     pub below: BTreeMap<Id, Vec<Id>>,
     /// What the names in `/proc/PID/ns` lead to, which is the same for all of them.
@@ -204,6 +207,7 @@ impl Default for Tree {
             pts: None,
             mounted: Vec::new(),
             may_mount: false,
+            closed: None,
             below: BTreeMap::new(),
             spaces: Vec::new(),
         }
@@ -400,6 +404,40 @@ impl Tree {
         self.empty(id);
         self.node_mut(id).mode = 0o1777;
         Ok(())
+    }
+
+    /// Programs cannot change what there is now, but for what the system has and what is in these
+    /// directories. All that they make later is there.
+    pub fn close(&mut self, open: &[String]) {
+        let paths = ["/dev", "/proc", "/sys"].into_iter();
+        let paths = paths.chain(open.iter().map(String::as_str));
+        let mut left: Vec<_> = paths
+            .filter_map(|p| self.find(ROOT, p, true).ok())
+            .collect();
+        let mut all = BTreeSet::new();
+        while let Some(id) = left.pop() {
+            if all.insert(id) {
+                left.extend(
+                    self.entries_as_they_are(id)
+                        .into_iter()
+                        .flat_map(|e| e.values()),
+                );
+            }
+        }
+        self.closed = Some((self.last, all));
+    }
+
+    /// Whether the program that makes the current call cannot change this, whoever it is.
+    pub fn is_closed(&self, id: Id) -> bool {
+        let Some((last, open)) = &self.closed else {
+            return false;
+        };
+        let node = &self.nodes[id];
+        self.group.is_some()
+            && node.number <= *last
+            && node.host.is_none()
+            && matches!(node.kind, Kind::File(_) | Kind::Directory(..))
+            && !open.contains(&id)
     }
 
     /// Puts a file in a directory of the root, which is made if needed.

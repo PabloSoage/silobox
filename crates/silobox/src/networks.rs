@@ -230,6 +230,10 @@ impl Home {
                 settings.aliases.push(name);
             }
         }
+        if settings.extra.sandbox && !self.is_inside(&settings)? {
+            let why = "--sandbox only goes with networks made with --internal";
+            return Err(format!("{}: {why}", record.title()).into());
+        }
         let path = self.container(&record.id);
         let request = path.with_extension("networks");
         let wanted = Wanted {

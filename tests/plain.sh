@@ -119,6 +119,7 @@ then
     $s rm -f pt2 pt3 >/dev/null; $s network rm pt-net >/dev/null 2>&1
 fi
 bash "$here/profile.sh" "$s" || bad=$((bad+1))
+bash "$here/sandbox.sh" "$s" || bad=$((bad+1))
 clean
 echo "$good good, $bad bad"
 [ $bad -eq 0 ]

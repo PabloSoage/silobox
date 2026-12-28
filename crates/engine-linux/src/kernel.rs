@@ -237,6 +237,8 @@ pub struct Slot {
 pub struct Kernel {
     /// The threads that have ended, for those who looked at them.
     pub gone: Vec<Gone>,
+    /// The most threads that there can be.
+    pub most: Option<u64>,
     /// The files.
     pub tree: Tree,
     /// The network.

@@ -59,6 +59,12 @@ if [ -f hello.apk ]; then
     check apk "*: started*" "$(grep -a hello $work/apk)"; [ $bad = 0 ] || tail -20 $work/apk
     for c in $($s ps -q); do $s rm -f $c >/dev/null; done; wait
 fi
+# Closed by what sees each call before Linux does.
+check sandbox "kept" "$($s run --rm --sandbox -v pt-volume:/v alpine sh -c "echo kept > /v/a; echo x 2>/dev/null > /etc/passwd && echo written; cat /v/a" 2>&1 | grep -v "nothing limits")"
+if [ -f escape.c ]; then
+    $s run --rm -v $PWD/escape.c:/e.c:ro -v pt-volume:/v pt-build gcc -O1 -static -DMARK_VALUE=0x5e1f0b0c5110b0c5 -o /v/escape /e.c >$work/log 2>&1 || cat $work/log
+    check ways-out "done" "$($s run --rm --sandbox -v pt-volume:/v:ro alpine /v/escape 2>&1 | grep -v "nothing limits")"
+fi
 # What some versions of Android do not have for applications: it is not there, and that is all.
 check close-range "*ok" "$(timeout 20 $s run --rm pt-build python3 -c 'import ctypes;ctypes.CDLL(None).syscall(436,50,60,4);ctypes.CDLL(None).syscall(436,50,60,0);print("ok")' 2>&1)"
 # What Android does not let applications see.

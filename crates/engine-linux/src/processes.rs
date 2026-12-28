@@ -511,6 +511,7 @@ pub fn fork(block: &mut Block, number: u64, mut a: [u64; 6]) -> Answer {
     {
         return Err(Errno::PERM);
     }
+    kernel(|k| has_room(k))?;
     if flags & SHARE_THREAD != 0 {
         return add_thread(block, flags, a);
     }
@@ -862,6 +863,20 @@ fn go_back(block: &mut Block) {
     if trace::begins() {
         // Only now is its call over.
         deal_with_signals(block, lent.state, None);
+    }
+}
+
+/// Fails if the container cannot have more threads. Those of what nobody has waited for also count.
+fn has_room(k: &Kernel) -> Result<(), Errno> {
+    let count = || {
+        k.processes
+            .values()
+            .map(|p| p.threads.len().max(1) as u64)
+            .sum::<u64>()
+    };
+    match k.most {
+        Some(most) if count() >= most => Err(Errno::AGAIN),
+        _ => Ok(()),
     }
 }
 

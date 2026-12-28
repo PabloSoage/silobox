@@ -59,6 +59,7 @@ pub fn debug(rest: &[String]) -> Result<ExitCode, Failure> {
     if is_old {
         // Whoever can look at the programs of all. The container does not get this right.
         command.user = "0".into();
+        command.extra.sandbox = false;
         command.extra.add.push("SYS_PTRACE".into());
     }
     Ok(ExitCode::from(control::exec(&record.id, command)? as u8))
