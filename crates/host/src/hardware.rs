@@ -199,7 +199,9 @@ fn list_in(root: &Path) -> Vec<Thing> {
             let is_one = kind.files.iter().any(|start| {
                 let rest = name.strip_prefix(start);
                 let is_number = |c: char| c.is_ascii_digit() || matches!(c, '.' | '-');
-                rest.is_some_and(|r| r.chars().all(is_number) || kind.name == "vfio")
+                // Without a number they are of Linux, and not of the hardware, as `/dev/udmabuf`.
+                let is_whole = kind.name == "vfio" || name == "gpiomem";
+                rest.is_some_and(|r| is_whole || !r.is_empty() && r.chars().all(is_number))
             });
             if is_one && (kind.name != "serial" || is_real_port(root, name)) {
                 add(name, Some(Path::new("/dev").join(name)), None);
@@ -388,6 +390,7 @@ mod tests {
             "gpiochip2",
             "uio0",
             "uiox",
+            "udmabuf",
             "ttyS0",
             "ttyS1",
             "null",

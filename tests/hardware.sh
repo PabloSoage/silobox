@@ -10,6 +10,7 @@ check() { # name, wanted, got
 run() { "$s" run --rm -v "$here/hardware:/t:ro" "$@" 2>&1 | grep -v "nothing limits"; }
 all=(--hardware uio --hardware jtag --hardware gpio --hardware i2c --hardware spi --hardware pwm)
 "$s" hardware
+"$s" run --rm alpine true >/dev/null 2>&1
 check "the list" "*uio*axi_sim*" "$("$s" hardware)"
 check "outside" "axi jtag gpio i2c spi pwm " "$("$here/hardware/use")"
 check "all" "axi jtag gpio i2c spi pwm " "$(run "${all[@]}" alpine /t/use)"
@@ -19,10 +20,10 @@ if [ -z "$SILOBOX_PLAIN" ]; then
     check "only what is asked for" "axi (jtag: *) (gpio: *) (i2c: *) (spi: *) (pwm: *) " "$(run --hardware uio alpine /t/use)"
     file=$("$s" hardware -q | grep '^i2c=' | tail -n 1)
     check "only one" "/dev/${file#*=}" "$(run --hardware "$file" alpine sh -c 'ls /dev/i2c-*')"
-    check "a file" "*(jtag*" "$(run --device /dev/uio0 alpine /t/use)"
+    check "a file" "axi (jtag: *" "$(run --device /dev/uio0 alpine /t/use)"
     check "the rest of /sys is closed" "*ead-only*" "$(run "${all[@]}" alpine sh -c 'echo 1 > /sys/kernel/profiling')"
     # Who is not in the group of the files.
-    check "somebody else" "*your user cannot use*(axi: *" "$(sudo setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups env HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" PATH="$PATH" "$s" run --rm -v "$here/hardware:/t:ro" --hardware uio alpine /t/use 2>&1)"
+    check "somebody else" "*your user cannot use*axi: Permission*" "$(sudo setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups env HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" PATH="$PATH" "$s" run --rm -v "$here/hardware:/t:ro" --hardware uio alpine /t/use 2>&1)"
 fi
 check "one that is not there" "*no gpio gpiochip77*" "$(run --hardware gpio=gpiochip77 alpine true)"
 check "no such kind" "*not a kind of hardware*" "$(run --hardware disk alpine true)"

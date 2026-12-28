@@ -9,9 +9,11 @@ use silobox_common::Program;
 
 const XRT: &str = "/opt/xilinx/xrt";
 /// What goes with it: the base that is loaded in each card, and who to ask for OpenCL.
-const OTHERS: [&str; 3] = [
+const OTHERS: [&str; 4] = [
     "/opt/xilinx/platforms",
     "/opt/xilinx/firmware",
+    // Where the links of the one above go.
+    "/lib/firmware/xilinx",
     "/etc/OpenCL/vendors/xilinx.icd",
 ];
 
