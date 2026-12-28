@@ -32,6 +32,9 @@ sleep 1
 look 1 : bt 'watch count' continue delete 'stepi 3' detach
 check "one that runs, by another user" 'New value = '
 check "and it goes on" 'detached'
+# More than the processor has: the others are looked at one instruction after another.
+look 1 : 'watch -l *(int *)((long)main & -16)' 'watch -l *((int *)((long)main & -16) + 1)' 'watch -l *((int *)((long)main & -16) + 2)' 'watch -l *((int *)((long)main & -16) + 3)' 'watch count' continue delete detach
+check "a fifth variable" 'New value = '
 look -- /shared/t : 'break add' continue 'info registers' delete 'handle SIGUSR1 nostop' continue
 check "a new one stops" 'Breakpoint 1, add \(a=1, b=0\)'
 check "and ends" 'exited with code 07'

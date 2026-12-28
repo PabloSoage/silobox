@@ -28,6 +28,9 @@ Start-Sleep 1
 Look '1' 'bt', 'watch count', 'continue', 'delete', 'stepi 3', 'detach'
 Check 'one that runs, by another user' 'New value = '
 Check 'and it goes on' 'detached'
+# More than the processor has: the others are looked at one instruction after another.
+Look '1' 'watch -l *(int *)((long)main & -16)', 'watch -l *((int *)((long)main & -16) + 1)', 'watch -l *((int *)((long)main & -16) + 2)', 'watch -l *((int *)((long)main & -16) + 3)', 'watch count', 'continue', 'info breakpoints', 'delete', 'detach'
+Check 'a fifth variable' 'Hardware watchpoint 5: count[\s\S]*New value = '
 Look '--', '/shared/t' 'break add', 'continue', 'info registers', 'delete', 'handle SIGUSR1 nostop', 'continue'
 Check 'a new one stops' 'Breakpoint 1, add \(a=1, b=0\)'
 Check 'and ends' 'exited with code 07'

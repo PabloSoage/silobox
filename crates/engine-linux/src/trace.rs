@@ -285,6 +285,8 @@ pub struct Seen {
     pub is_changed: bool,
     /// The call that was interrupted, if it still has to be made again.
     pub call: Option<u64>,
+    /// Whether it has stopped. What it was let go for since then is not done yet.
+    has_stopped: bool,
 }
 
 impl Seen {
@@ -292,6 +294,7 @@ impl Seen {
         Self {
             is_changed: false,
             call,
+            has_stopped: false,
         }
     }
 
@@ -312,6 +315,7 @@ impl Seen {
             looked::show_again(state, moment);
         }
         let goes = stop(state, status, info, moment, number);
+        self.has_stopped = true;
         self.is_changed |= goes.is_changed;
         let is_again = looked::hide_again(state, answer, place, self.is_changed);
         if goes.is_changed {
@@ -331,7 +335,8 @@ impl Seen {
     /// Stops for all that there is to tell besides signals. `is_end` tells whether a call is over.
     pub fn stop_for_events(&mut self, state: &mut State, is_end: bool) {
         while TRACED.get() {
-            let found = kernel(|k| me(k, |p| next(split(p).0, is_end)));
+            let is_done = is_end && self.call.is_none() && !self.has_stopped;
+            let found = kernel(|k| me(k, |p| next(split(p).0, is_end, is_done)));
             let Some((status, moment, call)) = found else {
                 return;
             };
@@ -355,8 +360,9 @@ impl Seen {
     }
 }
 
-/// The next thing to stop for.
-fn next(thread: &mut Thread, is_end: bool) -> Option<(u32, Moment, u64)> {
+/// The next thing to stop for. `is_end` tells whether a call is over, and `is_done`, whether that was
+/// the instruction that it had to do.
+fn next(thread: &mut Thread, is_end: bool, is_done: bool) -> Option<(u32, Moment, u64)> {
     let Some(traced) = &mut thread.traced else {
         TRACED.set(false);
         return None;
@@ -373,7 +379,7 @@ fn next(thread: &mut Thread, is_end: bool) -> Option<(u32, Moment, u64)> {
         {
             return Some((call_status(traced), Moment::CallEnds, call));
         }
-        if traced.way == Way::Step {
+        if is_done && traced.way == Way::Step {
             // The one that it had to do was the call.
             traced.way = Way::Free;
             return Some((TRAP, Moment::Other, inside.unwrap_or(NO_CALL)));
