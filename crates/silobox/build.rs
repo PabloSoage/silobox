@@ -11,6 +11,11 @@ fn main() {
             "vmcompute.dll",
             "computecore.dll",
             "computenetwork.dll",
+            // These bring the libraries for windows, that a program without a screen, as one started over
+            // SSH, cannot even load in its jail.
+            "api-ms-win-shcore-scaling-l1-1-1.dll",
+            "combase.dll",
+            "shell32.dll",
             "user32.dll",
             "cfgmgr32.dll",
             "hid.dll",
