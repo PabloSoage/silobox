@@ -409,6 +409,9 @@ pub struct Changes<'a> {
     pub written: Option<i64>,
     /// Whether to wait until the disk has it.
     pub lasts: bool,
+    /// With `lasts`: whether it may still be in the memory of the disk, as another file that lasts
+    /// comes after it, and then the disk writes all.
+    pub not_last: bool,
 }
 
 /// Takes away a file, or a directory with nothing in it.
@@ -514,7 +517,12 @@ pub fn change(file: &File, kind: u32, changes: &Changes) -> Result<(u64, i64), E
         unsafe { libc::futimens(file.as_raw_fd(), [time; 2].as_ptr()) };
     }
     if changes.lasts && kind == FILE {
-        file.sync_all().map_err(bad)?;
+        if changes.not_last {
+            // SAFETY: takes no pointers.
+            unsafe { libc::fsync(file.as_raw_fd()) };
+        } else {
+            file.sync_all().map_err(bad)?;
+        }
     }
     let facts = file.metadata().map_err(bad)?;
     let written = ticks((facts.mtime(), facts.mtime_nsec() as u32));

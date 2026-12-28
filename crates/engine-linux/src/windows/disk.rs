@@ -44,6 +44,8 @@ use crate::wire::{self, Want};
 
 /// `FLUSH_FLAGS_FILE_DATA_SYNC_ONLY`, which windows-sys does not have.
 const FLUSH_FLAGS_FILE_DATA_SYNC_ONLY: u32 = 4;
+/// All of the file, without telling the disk to write what it has in its own memory.
+const FLUSH_FLAGS_NO_SYNC: u32 = 2;
 const SET_REPARSE_POINT: u32 = 0x9_00a4;
 const GET_REPARSE_POINT: u32 = 0x9_00a8;
 /// The tag of the links that WSL makes.
@@ -780,6 +782,9 @@ pub struct Changes<'a> {
     pub written: Option<i64>,
     /// Whether to wait until the disk has it.
     pub lasts: bool,
+    /// With `lasts`: whether it may still be in the memory of the disk, as another file that lasts
+    /// comes after it, and then the disk writes all.
+    pub not_last: bool,
 }
 
 /// The directory where something is, and its name there.
@@ -1009,12 +1014,15 @@ pub fn change(file: &File, kind: u32, changes: &Changes) -> Result<(u64, i64), E
     if changes.lasts && kind == FILE {
         let mut status = IO_STATUS_BLOCK::default();
         // Only the contents, and what is needed to find them.
-        let how = FLUSH_FLAGS_FILE_DATA_SYNC_ONLY;
+        let how = match changes.not_last {
+            true => FLUSH_FLAGS_NO_SYNC,
+            false => FLUSH_FLAGS_FILE_DATA_SYNC_ONLY,
+        };
         // SAFETY: there are no parameters, and the status is for it.
         let done =
             unsafe { NtFlushBuffersFileEx(file.as_raw_handle(), how, null(), 0, &mut status) };
         // Not all disks know how.
-        if done < 0 || changes.owner.is_some() {
+        if done < 0 || changes.owner.is_some() && !changes.not_last {
             file.sync_all().map_err(bad)?;
         }
     }
@@ -1204,6 +1212,7 @@ mod tests {
             owner: Some(Owner { user: 9, ..owner }),
             written: Some(ticks((1000, 500))),
             lasts: true,
+            not_last: false,
         };
         let file = to_change(&at("a:1")).unwrap();
         let left = change(&file, FILE, &changes).unwrap();

@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,8 @@ use there::{bring, can_be_there, give, let_files_go, put_there};
 const THREADS: usize = 8;
 /// How long changes wait to be written, for more to come.
 const PATIENCE: Duration = Duration::from_millis(10);
+/// How long something may wait while what is newer is written.
+const LATE: Duration = Duration::from_secs(1);
 /// The least that is read of a large file, and what is read when it goes on.
 const PIECE: u64 = 256 << 10;
 const AHEAD: u64 = 2 << 20;
@@ -127,6 +130,8 @@ pub struct Host {
     writing: bool,
     /// Whether the disk has another time, as setting it is slow.
     untimed: bool,
+    /// Whether it has been written without waiting until the disk has it.
+    loose: bool,
     /// Whether programs may change it in their memory.
     mapped: bool,
     /// For files: whether their contents have to be in the memory of the container, as a program
@@ -211,8 +216,6 @@ struct Asked {
 #[derive(Debug, Clone)]
 enum Work {
     Ask(u64),
-    /// To write a file: its place and its number.
-    Write(Id, u64),
     /// To see how something is, in the folder with this number and at this path of the disk.
     See(String),
 }
@@ -224,6 +227,8 @@ pub struct Folders {
     asks: BTreeMap<u64, Asked>,
     last: u64,
     work: VecDeque<Work>,
+    /// What has to be written, by its place and its number. Nobody waits for it.
+    writes: VecDeque<(Id, u64, Instant)>,
     /// The events of the threads with nothing to do.
     idle: Vec<usize>,
     /// What has changed, by its place and its number.
@@ -260,6 +265,13 @@ fn number_of(ask: &Ask) -> u64 {
 impl Folders {
     fn push(&mut self, work: Work) {
         self.work.push_back(work);
+        if let Some(event) = self.idle.pop() {
+            shared::wake(event);
+        }
+    }
+
+    fn push_write(&mut self, id: Id, number: u64) {
+        self.writes.push_back((id, number, Instant::now()));
         if let Some(event) = self.idle.pop() {
             shared::wake(event);
         }
@@ -1211,17 +1223,49 @@ fn look(ask: Ask, process: Option<u32>) -> Result<u64, Errno> {
                 let tree = &k.tree;
                 let left = |id: &Id| {
                     let host = tree.node(*id).host.as_ref();
-                    host.is_some_and(|h| h.queued || h.writing || h.mapped || h.missing)
+                    host.is_some_and(|h| h.queued || h.writing || h.mapped || h.missing || h.loose)
                 };
                 let all = (0..tree.count()).filter(left);
                 shared::privately(|| all.map(|id| (id, tree.node(id).number)).collect::<Vec<_>>())
             });
-            for (id, number) in all {
-                write(id, number, true)?;
-            }
-            Ok(0)
+            write_all(&all)?;
+            // The disk writes all that it has in its memory with the last of each folder.
+            let last = kernel(|k| {
+                let mut last = BTreeMap::new();
+                for &(id, number) in &all {
+                    let node = k.tree.node(id);
+                    if let (Some(host), Kind::File(_)) = (&node.host, &node.kind)
+                        && node.number == number
+                    {
+                        shared::privately(|| last.insert(host.mount, (id, number)));
+                    }
+                }
+                last
+            });
+            last.values()
+                .try_for_each(|&(id, number)| write(id, number, true))
+                .map(|()| 0)
         }
     }
+}
+
+/// Writes several files, for another to last after them.
+fn write_all(all: &[(Id, u64)]) -> Result<(), Errno> {
+    let next = AtomicUsize::new(0);
+    let one = || {
+        while let Some(&(id, number)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+            write_so(id, number, Hurry::Before)?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..THREADS.min(all.len()))
+            .map(|_| scope.spawn(one))
+            .collect();
+        // The others are waited for by the scope.
+        let mut done = threads.into_iter().map(|t| t.join());
+        done.try_for_each(|one| one.unwrap_or(Err(Errno::IO)))
+    })
 }
 
 /// Looks at a file that does not have in the disk the size that it has here, as directories do not
@@ -1335,6 +1379,8 @@ enum Hurry {
     None,
     /// It is in the disk when this ends.
     Waits,
+    /// The same, before others that have to last.
+    Before,
     /// And it is there even if the computer is turned off.
     Lasts,
 }
@@ -1442,10 +1488,11 @@ fn plan(tree: &mut Tree, id: Id, number: u64, hurry: Hurry) -> Next {
     }
     let nothing = plan.size.is_none() && plan.parts.is_empty() && plan.owner.is_none();
     let nothing = nothing && plan.new.is_none();
-    if nothing && !lasts {
+    if nothing && !lasts && !(hurry == Hurry::Before && host.loose) {
         return Next::Nothing;
     }
     host.writing = true;
+    host.loose = !matches!(hurry, Hurry::Before | Hurry::Lasts);
     plan.using = Some(Use::new(&plan.path));
     Next::Write(plan)
 }
@@ -1496,7 +1543,8 @@ fn write_so(id: Id, number: u64, hurry: Hurry) -> Result<(), Errno> {
         parts: plan.parts.iter().filter_map(part).collect(),
         owner: plan.owner,
         written: plan.written,
-        lasts,
+        lasts: lasts || hurry == Hurry::Before,
+        not_last: hurry == Hurry::Before,
     };
     if plan.size.is_some() {
         // Windows does not make a file smaller while it is in memory.
@@ -1567,29 +1615,40 @@ fn pause(event: usize, time: u32) {
     processes::sleep_until(event, until);
 }
 
-/// Looks at the disk for others.
-fn work() {
+/// Looks at the disk for others, and writes what has changed when nobody waits for an answer. It
+/// begins by the last: programs take away what they have just made, mostly in the same order, and
+/// what is not in the disk yet never has to be. With `oldest`, it writes before all what has waited
+/// too much.
+fn work(oldest: bool) {
     let Some(event) = kernel(|k| k.events.pop()) else {
         return;
     };
     loop {
         let next = kernel(|k| {
             let folders = &mut k.tree.folders;
+            let is_late = folders.writes.front().is_some_and(|w| w.2.elapsed() > LATE);
+            if oldest
+                && is_late
+                && let Some(first) = folders.writes.pop_front()
+            {
+                return (None, Some(first));
+            }
             let next = folders.work.pop_front();
-            if next.is_none() && !folders.idle.contains(&event) {
+            let write = next.is_none().then(|| folders.writes.pop_back()).flatten();
+            if next.is_none() && write.is_none() && !folders.idle.contains(&event) {
                 folders.idle.push(event);
             }
-            next
+            (next, write)
         });
         match next {
-            Some(Work::Ask(ticket)) => serve(ticket),
-            Some(Work::Write(id, number)) => drop(write(id, number, false)),
-            Some(Work::See(path)) => {
+            (Some(Work::Ask(ticket)), _) => serve(ticket),
+            (Some(Work::See(path)), _) => {
                 see(&path);
                 // It is of the memory of all.
                 kernel(|_| drop(path));
             }
-            None => pause(event, u32::MAX),
+            (None, Some((id, number, _))) => drop(write(id, number, false)),
+            (None, None) => pause(event, u32::MAX),
         }
     }
 }
@@ -1623,7 +1682,7 @@ fn send_to_write() {
         }
         kernel(|k| {
             for (id, number) in std::mem::take(&mut k.tree.folders.dirty) {
-                k.tree.folders.push(Work::Write(id, number));
+                k.tree.folders.push_write(id, number);
             }
             if every_second {
                 look_at_mapped(&mut k.tree);
@@ -1652,7 +1711,7 @@ fn look_at_mapped(tree: &mut Tree) {
             return false;
         }
         if size <= OFTEN {
-            tree.folders.push(Work::Write(id, number));
+            tree.folders.push_write(id, number);
         }
         true
     });
@@ -1677,10 +1736,8 @@ pub fn finish() {
             let folders = &mut k.tree.folders;
             let mut all = std::mem::take(&mut folders.dirty);
             all.append(&mut folders.mapped);
-            all.extend(folders.work.drain(..).filter_map(|w| match w {
-                Work::Write(id, number) => Some((id, number)),
-                Work::Ask(_) | Work::See(_) => None,
-            }));
+            folders.work.clear();
+            all.extend(folders.writes.drain(..).map(|w| (w.0, w.1)));
             // Also what a thread has taken from the list and has not begun to write.
             let left = |id: Id| {
                 let host = k.tree.node(id).host.as_ref();
@@ -2033,8 +2090,8 @@ pub fn mount(folders: &[Folder]) -> Result<(), String> {
     }
     let (memory, _) = crate::facts::physical_memory();
     kernel(|k| k.tree.folders.most = (memory / 8).max(256 << 20));
-    for _ in 0..THREADS {
-        std::thread::spawn(work);
+    for i in 0..THREADS {
+        std::thread::spawn(move || work(i == 0));
     }
     std::thread::spawn(send_to_write);
     Ok(())
