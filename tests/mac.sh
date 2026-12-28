@@ -88,7 +88,7 @@ check port-taken "*125" '$s run -p 18080:80 alpine true; echo $?'
 check to-the-computer one '(cd "$work/d" && exec python3 -m http.server 18081 --bind 127.0.0.1 >/dev/null 2>&1) & sleep 1; $s run alpine wget -T 5 -qO- http://host.docker.internal:18081/f; kill %1'
 check between one 'ip=$($s inspect nt2 | grep -m1 -oE "172\.30\.0\.[0-9]+"); $s run alpine wget -T 5 -qO- http://$ip/f'
 check ping "*0% packet loss*" 'ip=$($s inspect nt2 | grep -m1 -oE "172\.30\.0\.[0-9]+"); $s run alpine ping -c1 -W 2 $ip'
-check capture yes 'limit 5 $s capture -w "$work/p" nt2 >/dev/null 2>&1 & sleep 1; curl -s localhost:18080/f >/dev/null; wait $!; [ $(stat -f %z "$work/p") -gt 200 ] && echo yes'
+check capture yes 'limit 5 $s capture -w "$work/p" nt2 >/dev/null 2>"$work/said" & for i in $(seq 40); do grep -q capturing "$work/said" && break; sleep 0.1; done; curl -s localhost:18080/f >/dev/null; wait $!; [ $(stat -f %z "$work/p") -gt 200 ] && echo yes'
 check port-ends "" '$s rm -f nt2 >/dev/null; curl -s localhost:18080/f'
 # What macOS itself would give to a program that asks it, instead of silobox.
 mkdir "$work/private"; echo secret > "$work/private/f"

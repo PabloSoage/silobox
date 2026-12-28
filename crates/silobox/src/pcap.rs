@@ -69,6 +69,8 @@ fn follow(
 /// The same for a container of Linux, whose silobox has its packets.
 fn follow_linux(id: &str, address: Ipv4Addr, file: &str) -> Result<(), Failure> {
     let packets = control::capture(id)?;
+    // The first one is empty, and says that no other will be missed.
+    let _ = packets.recv();
     let mut out = Pcap::start(file, address)?;
     let mut checked = Instant::now();
     while !interrupted() {

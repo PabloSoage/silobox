@@ -465,20 +465,23 @@ pub fn capture(mut to: impl FnMut(&[u8]) -> bool) {
         shared::taps().add(&tap);
         k.ends.add(Far::Tap(tap))
     });
-    loop {
-        let size = watch.until(|k| {
-            let Some(Far::Tap(tap)) = k.ends.all.get(&end) else {
-                return Ok(0);
-            };
-            let output = tap.borrow().output();
-            let taken = output.borrow_mut().take(&mut buffer, false);
-            match taken {
-                Ok(taken) => Ok(taken.size),
-                Err(_) => Err(vec![key(&output)]),
+    // One with nothing but its time says that it has begun.
+    if to(&[0; 8]) {
+        loop {
+            let size = watch.until(|k| {
+                let Some(Far::Tap(tap)) = k.ends.all.get(&end) else {
+                    return Ok(0);
+                };
+                let output = tap.borrow().output();
+                let taken = output.borrow_mut().take(&mut buffer, false);
+                match taken {
+                    Ok(taken) => Ok(taken.size),
+                    Err(_) => Err(vec![key(&output)]),
+                }
+            });
+            if size < 8 || !to(&buffer[..size]) {
+                break;
             }
-        });
-        if size < 8 || !to(&buffer[..size]) {
-            break;
         }
     }
     kernel(|k| drop(k.ends.all.remove(&end)));

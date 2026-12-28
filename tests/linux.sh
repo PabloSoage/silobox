@@ -140,7 +140,7 @@ kill $py
 ip=$($s inspect nt1 | grep -m1 -oE '172\.30\.0\.[0-9]+')
 check between "one" "$($s run alpine wget -qO- http://$ip/f)"
 check ping "*0% packet loss*" "$($s run alpine ping -c1 $ip)"
-timeout 5 $s capture -w "$work/p" nt1 & sleep 0.5; curl -s localhost:18080/f >/dev/null; wait $!
+timeout 5 $s capture -w "$work/p" nt1 2>"$work/said" & for i in $(seq 40); do grep -q capturing "$work/said" && break; sleep 0.1; done; curl -s localhost:18080/f >/dev/null; wait $!
 check capture yes "$([ $(stat -c %s "$work/p") -gt 200 ] && echo yes)"
 $s rm -f nt1; check port-free "one" "$($s run -d --name nt2 -p 18080:80 -v "$work/d:/www" alpine sh -c 'apk add busybox-extras >/dev/null 2>&1; httpd -f -h /www' >/dev/null; for i in $(seq 100); do curl -s localhost:18080/f && break; sleep 0.1; done)"
 $s rm -f nt2
