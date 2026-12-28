@@ -1,7 +1,7 @@
 //! Compiles the library that hides graphics cards, to carry it inside, and says how to link:
 //! the Host Compute Service is loaded on first use, so that `silobox doctor` still starts,
 //! and can say what is missing, on a Windows without it. So is what only the terminal interface
-//! uses: `silobox build` runs silobox inside Nano Server, which does not have it.
+//! and USB devices use: `silobox build` runs silobox inside Nano Server, which does not have them.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -12,6 +12,11 @@ fn main() {
             "computecore.dll",
             "computenetwork.dll",
             "user32.dll",
+            "cfgmgr32.dll",
+            "hid.dll",
+            "newdev.dll",
+            "setupapi.dll",
+            "winusb.dll",
         ] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}");
         }

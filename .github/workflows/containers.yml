@@ -5,7 +5,9 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["crates/**", "Cargo.*", ".cargo/**", ".github/workflows/containers.yml"]
+    paths: &paths ["crates/**", "Cargo.*", ".cargo/**", ".github/workflows/containers.yml"]
+  pull_request:
+    paths: *paths
 
 permissions:
   contents: read
