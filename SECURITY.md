@@ -20,6 +20,8 @@ last version gets corrections.
   With `--sandbox` they are closed: Linux stops each of their calls that names a file, another process or a connection, and silobox, in
   a process of its own, does only those that the container may do. It needs Linux 5.9 or later, which is Android 12 in new phones. The numbers of
   other processes of the same user can still be seen.
+- `--hardware` and `--device` give real hardware, and with it what that hardware can do: a card that reads the memory of the computer by itself can
+  read all of it, unless the computer has an IOMMU that stops it. They do not go with `--sandbox`.
 - With `--sandbox`, a way for a Linux container to change its image, to use any network that is not internal, or to get
   rights is a vulnerability too, in all the systems.
 - Linux containers find the computer at `host.docker.internal`, and with it what only listens in `127.0.0.1`, as in Docker

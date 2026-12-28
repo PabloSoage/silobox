@@ -96,6 +96,11 @@ them, nor images for x86-64.
   back; they need an administrator, and in macOS so does the container. Windows images get all the devices of the same class, as
   Windows does it. In Android it is the user who lets silobox use each device, and there are no serial ports. Tried with
   simulated devices ([Windows](tests/usb.ps1), [Linux](tests/usb.sh), [macOS](tests/usb-mac.sh)): cameras and sound have not been.
+- **`--hardware`** (Linux) gives a container the hardware that is not USB, by its kind: `fpga` (Alveo cards, with the XRT of the
+  computer if the image has none), `uio` (AXI of Zynq and Versal), `jtag`, `gpio`, `i2c`, `spi`, `serial`, `pwm`, `iio` and `vfio`, or only one of
+  them with `gpio=gpiochip0`. `silobox hardware` lists what there is, and `x-hardware: [uio, gpio]` is the same in a Compose file. No root is
+  needed if your user can open the files. An Alveo U250 and a U55C pass all of `xbutil validate` inside a container; the other buses have been tried
+  with [simulated ones](tests/hardware/sim.c) ([test](tests/hardware.sh)), but for `serial`, `iio` and `vfio`, that have not.
 - **`update`**: puts the newest version of silobox in the place of the one that you have, after checking its sum, and
   leaves all as it was if the new one does not run. `--check` only tells what it brings. silobox itself never looks for
   versions; `silobox-gui` does once a day, unless `SILOBOX_NO_UPDATE_CHECK` is set. In Android it only tells.
