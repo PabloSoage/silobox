@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tries `silobox app` with programs that have windows, in an X server that nobody sees.
 # Usage: tests/apps.sh path/to/silobox
-# Needs xvfb, xdotool and imagemagick, silobox-gui beside silobox, and for the application of Android,
+# Needs xvfb, xdotool, imagemagick and xclip, silobox-gui beside silobox, and for the application of Android,
 # ANDROID_HOME or aapt, dalvik-exchange and libandroid-23-java.
 set -euo pipefail
 if [ -z "${2:-}" ]; then
@@ -38,7 +38,16 @@ for _ in $(seq 120); do
     [ "$(import -window "$id" -crop 600x400+0+0 -unique-colors txt:- 2>/dev/null | wc -l)" -gt 3 ] && break
 done
 sleep 2; xdotool mousemove 200 200 click 1; sleep 1
-LC_ALL=C.UTF-8 xdotool type --delay 150 'aB1 @ñ€'; xdotool key Left x ctrl+s; sleep 2; xdotool key alt+F4; sleep 1
+LC_ALL=C.UTF-8 xdotool type --delay 150 'aB1 @ñ€'; xdotool key Left x ctrl+s; sleep 2
+# What is copied goes in and comes out with all its letters.
+if command -v xclip >/dev/null; then
+    paste() { printf '%s' "$1" | xclip -selection clipboard; }
+    paste 'łódź 漢字 €'; xdotool key ctrl+a ctrl+v; sleep 2; paste other
+    xdotool key ctrl+a ctrl+c; sleep 2; got=$(timeout 5 xclip -selection clipboard -o) || true
+    if [ "$got" = 'łódź 漢字 €' ]; then echo "ok    copied"; else echo "FAIL  copied: $got"; bad=1; fi
+    xdotool key ctrl+z ctrl+s; sleep 1
+fi
+xdotool key alt+F4; sleep 1
 for _ in $(seq 40); do kill -0 %% 2>/dev/null || break; sleep 0.5; done
 # As the letters of Windows are written there.
 if [ "$(od -An -c t.txt | tr -d ' \n')" = 'aB1@361x200' ]; then echo "ok    written"; else echo "FAIL  written: $(od -c t.txt | head)"; tail -5 log; bad=1; fi

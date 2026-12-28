@@ -91,7 +91,7 @@ impl Picture {
             }
             News::TakesSizes(number) => self.number = Some(number),
             News::Text(text) => self.copied = Some(text),
-            News::Whole => {}
+            News::Whole | News::TakesAllLetters | News::OffersText | News::AsksForText => {}
         }
     }
 
@@ -109,6 +109,15 @@ impl Picture {
         });
         ColorImage::new([part.width, part.height], rows.copied().collect())
     }
+}
+
+/// The text that the programs may paste. They only get what somebody has pasted there, not all that is
+/// copied in the computer.
+#[derive(Default)]
+struct Pasted {
+    /// Whether the server asks for it, and takes all letters.
+    is_asked: bool,
+    text: String,
 }
 
 /// The screen of a container.
@@ -140,12 +149,19 @@ struct Keys {
     held: HashMap<Key, u32>,
     /// The one that is with [`THIRD`] down.
     third: Option<Key>,
+    pasted: Arc<Mutex<Pasted>>,
+    /// Since when some text has been offered that is to be pasted, and what has happened later.
+    offered: Option<Instant>,
+    later: Vec<Event>,
     /// Since when it is down for a letter that came without a key, as those of a telephone.
     alone: Option<Instant>,
 }
 
 /// How long [`THIRD`] is down for one of those.
 const MOMENT: Duration = Duration::from_millis(60);
+/// How long programs have to know that there is text before they are told to paste it. Those of Wine
+/// know it by another one.
+const NOTICE: Duration = Duration::from_millis(200);
 
 impl Keys {
     /// Has only these ones of Ctrl, Shift and Alt down.
@@ -220,6 +236,15 @@ impl Keys {
 
     /// What all that has happened with the keys is for X.
     fn hear(&mut self, events: &[Event], out: &mut Vec<u8>) {
+        self.later.extend_from_slice(events);
+        if let Some(since) = self.offered {
+            if since.elapsed() < NOTICE {
+                return;
+            }
+            self.offered = None;
+            self.with_control('v', out);
+        }
+        let events = std::mem::take(&mut self.later);
         let mut events = events.iter().peekable();
         while let Some(event) = events.next() {
             match event {
@@ -260,6 +285,15 @@ impl Keys {
                 Event::Cut => self.with_control('x', out),
                 Event::Paste(text) => {
                     // The programs know of what the computer has copied only now.
+                    let mut pasted = lock(&self.pasted);
+                    if pasted.is_asked {
+                        pasted.text.clone_from(text);
+                        out.extend(rfb::offer_text());
+                        self.offered = Some(Instant::now());
+                        self.later = events.cloned().collect();
+                        return;
+                    }
+                    drop(pasted);
                     out.extend(rfb::text(text));
                     self.with_control('v', out);
                 }
@@ -277,6 +311,8 @@ impl Keys {
 
     /// None is down any more.
     fn let_go(&mut self, out: &mut Vec<u8>) {
+        self.offered = None;
+        self.later.clear();
         self.settle(Duration::ZERO, out);
         for (_, number) in self.held.drain() {
             out.extend(rfb::key(number, false));
@@ -322,15 +358,15 @@ fn number(key: Key) -> Option<u32> {
     })
 }
 
-fn lock(picture: &Mutex<Picture>) -> MutexGuard<'_, Picture> {
-    picture.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Brings what the container shows, until it ends.
 fn follow(
     from: impl io::Read,
     mut to: impl Write + Send + 'static,
-    picture: &Mutex<Picture>,
+    (picture, pasted): (&Mutex<Picture>, &Mutex<Pasted>),
     said: Receiver<Vec<u8>>,
     say: &Sender<Vec<u8>>,
     context: &Context,
@@ -352,6 +388,16 @@ fn follow(
             News::Whole => {
                 context.request_repaint();
                 let _ = say.send(rfb::ask_for(reader.size(), true));
+            }
+            News::TakesAllLetters => {
+                lock(pasted).is_asked = true;
+                let _ = say.send(rfb::take_all_letters());
+            }
+            News::OffersText => {
+                let _ = say.send(rfb::ask_for_text());
+            }
+            News::AsksForText => {
+                let _ = say.send(rfb::give_text(&lock(pasted).text));
             }
             News::Text(_) => {
                 lock(picture).hear(news);
@@ -377,9 +423,18 @@ impl Screen {
         let sound = Sound::new(&name).ok();
         let (say, said) = mpsc::channel();
         let picture = Arc::new(Mutex::new(Picture::default()));
+        let keys = Keys::default();
+        let pasted = keys.pasted.clone();
         let (for_it, answer, context) = (picture.clone(), say.clone(), context.clone());
         thread::spawn(move || {
-            let result = follow(from, BufWriter::new(to), &for_it, said, &answer, &context);
+            let result = follow(
+                from,
+                BufWriter::new(to),
+                (&for_it, &pasted),
+                said,
+                &answer,
+                &context,
+            );
             let why = result.err().filter(|e| {
                 // The end of the container is not a mistake.
                 let is_start = lock(&for_it).size == [0, 0];
@@ -395,7 +450,7 @@ impl Screen {
             say,
             texture: None,
             wanted: ((0, 0), Instant::now(), true),
-            keys: Keys::default(),
+            keys,
             buttons: 0,
             place: (0, 0),
             turned: egui::Vec2::ZERO,
@@ -508,6 +563,9 @@ impl Screen {
             self.keys.hear(&events, &mut out);
             if self.keys.settle(MOMENT, &mut out) {
                 ui.request_repaint_after(MOMENT);
+            }
+            if self.keys.offered.is_some() {
+                ui.request_repaint_after(NOTICE);
             }
             if self.has_keyboard {
                 // So the one of a telephone comes out.

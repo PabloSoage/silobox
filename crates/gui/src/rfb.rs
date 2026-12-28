@@ -3,6 +3,9 @@
 
 use std::io::{self, Error, ErrorKind, Read, Write};
 
+use flate2::Compression;
+use flate2::read::{ZlibDecoder, ZlibEncoder};
+
 /// The largest side of a screen.
 const LARGEST: u16 = 8192;
 /// The longest text that is taken.
@@ -14,6 +17,17 @@ const COPY: i32 = 1;
 const SIZE: i32 = -223;
 /// The same, and it takes sizes.
 const SIZES: i32 = -308;
+/// Text with any letter, and only when somebody wants it.
+const ALL_LETTERS: i32 = 0xc0a1_e5ce_u32.cast_signed();
+
+/// What messages of that text are for: the kinds of what is copied, of which this only knows text, and
+/// what they do.
+const TEXT: u32 = 1;
+const TAKES: u32 = 1 << 24;
+const ASKS: u32 = 1 << 25;
+const LOOKS: u32 = 1 << 26;
+const OFFERS: u32 = 1 << 27;
+const GIVES: u32 = 1 << 28;
 
 /// A part of the screen: its left, its top, its width and its height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +68,12 @@ pub enum News {
     Whole,
     /// Text that a program has copied.
     Text(String),
+    /// Text can have all letters, if it is offered first.
+    TakesAllLetters,
+    /// A program has copied text, that has to be asked for.
+    OffersText,
+    /// A program wants the text that was offered.
+    AsksForText,
 }
 
 fn wrong(what: &str) -> Error {
@@ -107,8 +127,9 @@ pub fn greet<R: Read>(mut from: R, to: &mut impl Write) -> io::Result<(Reader<R>
     // 32 bits for each point, 24 of them used, the first byte the lowest, and by its colors: red
     // first.
     ask.extend([32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0]);
-    ask.extend([2, 0, 0, 4]);
-    for encoding in [COPY, RAW, SIZES, SIZE] {
+    let encodings = [COPY, RAW, SIZES, SIZE, ALL_LETTERS];
+    ask.extend([2, 0, 0, encodings.len() as u8]);
+    for encoding in encodings {
         ask.extend(encoding.to_be_bytes());
     }
     to.write_all(&ask)?;
@@ -185,6 +206,16 @@ impl<R: Read> Reader<R> {
                 3 => {
                     self.skip(3)?;
                     let length = self.long()?;
+                    if length.cast_signed() < 0 {
+                        let length = length.wrapping_neg();
+                        if !(4..=LONGEST).contains(&length) {
+                            return Err(wrong("a text that cannot be"));
+                        }
+                        if let Some(news) = self.any_text(length)? {
+                            return Ok(news);
+                        }
+                        continue;
+                    }
                     if length > LONGEST {
                         return Err(wrong("too much text"));
                     }
@@ -196,6 +227,39 @@ impl<R: Read> Reader<R> {
                 _ => return Err(wrong("something that is not known")),
             }
         }
+    }
+
+    /// A message of text with all letters.
+    fn any_text(&mut self, length: u32) -> io::Result<Option<News>> {
+        let does = self.long()?;
+        let mut rest = vec![0; length as usize - 4];
+        self.from.read_exact(&mut rest)?;
+        if does & TAKES != 0 {
+            return Ok((does & OFFERS != 0).then_some(News::TakesAllLetters));
+        }
+        if does & TEXT == 0 {
+            return Ok(None);
+        }
+        Ok(match does & (ASKS | LOOKS | OFFERS | GIVES) {
+            ASKS => Some(News::AsksForText),
+            OFFERS => Some(News::OffersText),
+            GIVES => {
+                let mut from = ZlibDecoder::new(&*rest);
+                let mut size = [0; 4];
+                from.read_exact(&mut size)?;
+                let size = u32::from_be_bytes(size);
+                if size > LONGEST {
+                    return Err(wrong("too much text"));
+                }
+                let mut text = Vec::new();
+                from.take(size.into()).read_to_end(&mut text)?;
+                let end = text.iter().position(|b| *b == 0);
+                text.truncate(end.unwrap_or(text.len()));
+                let text = String::from_utf8_lossy(&text).replace("\r\n", "\n");
+                Some(News::Text(text))
+            }
+            _ => None,
+        })
     }
 
     /// A part of an update.
@@ -293,7 +357,45 @@ pub fn mouse(place: (u16, u16), buttons: u8) -> Vec<u8> {
     out
 }
 
-/// Gives text to be pasted. What is not in the first 256 letters is lost.
+fn about_text(does: u32, rest: &[u8]) -> Vec<u8> {
+    let mut out = vec![6, 0, 0, 0];
+    let length = 4 + rest.len() as i32;
+    out.extend((-length).to_be_bytes());
+    out.extend(does.to_be_bytes());
+    out.extend(rest);
+    out
+}
+
+/// Says what this does with text of all letters.
+pub fn take_all_letters() -> Vec<u8> {
+    let does = TAKES | ASKS | OFFERS | GIVES | TEXT;
+    // None is taken without asking for it.
+    about_text(does, &[0; 4])
+}
+
+/// Says that there is text to be pasted.
+pub fn offer_text() -> Vec<u8> {
+    about_text(OFFERS | TEXT, &[])
+}
+
+/// Asks for the one that a program has copied.
+pub fn ask_for_text() -> Vec<u8> {
+    about_text(ASKS | TEXT, &[])
+}
+
+/// Gives the one that was offered, with the ends of line and the end that it has to have.
+pub fn give_text(text: &str) -> Vec<u8> {
+    let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    let mut all = (text.len() as u32 + 1).to_be_bytes().to_vec();
+    all.extend(text.as_bytes());
+    all.push(0);
+    let mut small = Vec::new();
+    // Nothing fails when it is all in memory.
+    let _ = ZlibEncoder::new(&*all, Compression::fast()).read_to_end(&mut small);
+    about_text(GIVES | TEXT, &small)
+}
+
+/// Gives text to be pasted to a server that only knows this way. What is not in the first 256 letters is lost.
 pub fn text(text: &str) -> Vec<u8> {
     let text: Vec<u8> = text
         .chars()
@@ -389,11 +491,53 @@ mod tests {
             assert_eq!(reader.next().unwrap_err().kind(), ErrorKind::InvalidData);
         }
         let mut said = hello(4, 3);
-        said.extend([3, 0, 0, 0, 0xff, 0, 0, 0]);
+        said.extend([3, 0, 0, 0, 0x7f, 0, 0, 0]);
         let (mut reader, _) = greet(&*said, &mut Vec::new()).unwrap();
         assert_eq!(reader.next().unwrap_err().kind(), ErrorKind::InvalidData);
         assert!(greet(&b"RFB 003.003\n"[..], &mut Vec::new()).is_err());
         assert!(greet(&b"RFB 003.008\n\x01\x02"[..], &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn text_can_have_all_letters() {
+        let mut said = hello(4, 3);
+        // As the server says it, which starts with another number.
+        let mut server = |mut message: Vec<u8>| {
+            message[0] = 3;
+            said.extend(message);
+        };
+        server(take_all_letters());
+        server(offer_text());
+        server(ask_for_text());
+        server(about_text(LOOKS | TEXT, &[]));
+        server(about_text(OFFERS, &[]));
+        server(give_text("łódź\n漢字 😀\r\n"));
+        server(give_text(""));
+        let (mut reader, _) = greet(&*said, &mut Vec::new()).unwrap();
+        for one in [
+            News::TakesAllLetters,
+            News::OffersText,
+            News::AsksForText,
+            News::Text("łódź\n漢字 😀\n".into()),
+            News::Text(String::new()),
+        ] {
+            assert_eq!(reader.next().unwrap(), one);
+        }
+        assert_eq!(reader.next().unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        // Sizes that cannot be, and what is not as it says.
+        for bad in [
+            [3, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0],
+            [3, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            let said = [hello(4, 3), bad.to_vec()].concat();
+            let (mut reader, _) = greet(&*said, &mut Vec::new()).unwrap();
+            assert_eq!(reader.next().unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+        let mut message = about_text(GIVES | TEXT, b"no");
+        message[0] = 3;
+        let said = [hello(4, 3), message].concat();
+        let (mut reader, _) = greet(&*said, &mut Vec::new()).unwrap();
+        assert!(reader.next().is_err());
     }
 
     #[test]

@@ -72,7 +72,7 @@ jobs:
       - name: What silobox needs of Ubuntu
         run: |
           sudo apt-get update -q
-          sudo apt-get install -qy uidmap passt iperf3 xvfb xdotool imagemagick x11-xserver-utils libxkbcommon-x11-0 libgl1-mesa-dri libegl1
+          sudo apt-get install -qy uidmap passt iperf3 xvfb xdotool imagemagick xclip x11-xserver-utils libxkbcommon-x11-0 libgl1-mesa-dri libegl1
           # Ubuntu does not let programs without a profile have namespaces of their own.
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
           sudo loginctl enable-linger "$USER"
