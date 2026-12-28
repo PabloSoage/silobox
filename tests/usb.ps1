@@ -66,20 +66,20 @@ try {
     # A container of Windows gets all that there is of the class.
     '--- Windows'
     $image = 'nanoserver:ltsc2025'
-    $text = sb run --rm --network none --usb 1209:0003 $image cmd /c "echo x> \\.\$port && echo good" | Out-String
-    Test 'a port in Windows' ($text -match 'good') $text
-    $text = sb run --rm --network none $image cmd /c "echo x> \\.\$port && echo good" | Out-String
-    Test 'and not without asking' ($text -notmatch 'good') $text
+    New-Item -ItemType Directory -Force "$folder\tools" | Out-Null
+    rustc -C target-feature=+crt-static -o "$folder\tools\open.exe" "$PSScriptRoot\usb\open.rs"
+    function Test-Open([string] $name, [string] $path, [string[]] $usb, [bool] $can) {
+        $text = sb run --rm --network none @usb -v "$folder\tools:C:\tools" $image C:\tools\open.exe $path | Out-String
+        Test "$name in Windows, $can" (($text -match 'good') -eq $can) $text
+    }
+    Test-Open 'a port' "\\.\$port" ('--usb', '1209:0003') $true
+    Test-Open 'a port' "\\.\$port" @() $false
     foreach ($kind in '1209:0001', '1209:0002') {
         $found = (sb usb --format json | ConvertFrom-Json) | Where-Object { $_.texts[2] -eq "S$($kind.Substring(5))" }
         $way = $found.parts[0].way
         $path = $way.Whole ? $way.Whole : $way.Reports[0].path
-        foreach ($asks in $true, $false) {
-            $usb = $asks ? ('--usb', $kind) : @()
-            # What it says tells whether it is there: it is not to be read so.
-            $text = sb run --rm --network none @usb $image cmd /c "type `"$path`"" | Out-String
-            Test "$kind in Windows, asked for: $asks" (($text -match 'cannot find|not find|path is invalid') -ne $asks) $text
-        }
+        Test-Open $kind $path ('--usb', $kind) $true
+        Test-Open $kind $path @() $false
     }
     # One that goes away and comes back.
     "--- away"
