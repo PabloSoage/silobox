@@ -169,7 +169,7 @@ For images of 32 bits on ARM, put `silobox-arm` there too: `cargo build --releas
 
 `silobox debug` needs `silobox-debug` beside `silobox`, also on Windows, as it runs in the containers:
 `rustup target add x86_64-unknown-linux-musl` and `cargo build --release --target x86_64-unknown-linux-musl` in
-`crates/debugger`.
+`crates/debugger`. On ARM, also on a Mac, it is `aarch64` in both.
 
 ### On Android
 
