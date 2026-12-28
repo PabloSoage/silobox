@@ -34,12 +34,12 @@ mod wire;
 
 pub use guard::{
     Setup, Started, capture, copy_changes, end_profile, exec, pause, processes, profile, resize,
-    run, set_hosts, set_usb, share_volumes, signal, stop, usage,
+    run, set_hosts, set_networks, set_usb, share_volumes, signal, stop, usage,
 };
 pub use plain::{build_in, built, is_on as is_plain, make_whole, shares_files, whole};
 pub use silobox_common::{
-    Change, Extra, Folder, Image, ImageKind, Layer, MOUNTS, ProcessInfo, Program, Streams, Tag,
-    Usage, UsbDevice, close, copy, discard, is_settled, limit, pack, private_folder, rights,
+    Change, Extra, Folder, Image, ImageKind, Layer, MOUNTS, Near, ProcessInfo, Program, Streams,
+    Tag, Usage, UsbDevice, close, copy, discard, is_settled, limit, pack, private_folder, rights,
     settle, unpack,
 };
 

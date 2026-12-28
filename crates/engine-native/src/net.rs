@@ -5,6 +5,7 @@
 //! what comes to its published ports to the container. Nobody has to be root for any of it, and
 //! nothing changes in the network of the computer.
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io;
@@ -14,7 +15,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use silobox_common::{Extra, Program};
+use silobox_common::{Near, Program};
 
 use crate::sys;
 
@@ -25,11 +26,15 @@ const NAMES: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 2);
 /// The address of those that others do not have to find.
 pub const NOBODY: Ipv4Addr = Ipv4Addr::new(172, 30, 1, 2);
 const BRIDGE: &str = "silobox0";
+/// The network that all have if nothing is said.
+const DEFAULT: &str = "nat";
 
 // Kinds of messages for Linux, and what they have.
 const NEW_LINK: u16 = 16;
+const DELETE_LINK: u16 = 17;
 const NEW_ADDRESS: u16 = 20;
 const NEW_ROUTE: u16 = 24;
+const DELETE_ROUTE: u16 = 25;
 const REQUEST: u16 = 1;
 const ACKNOWLEDGE: u16 = 4;
 const CREATE: u16 = 0x400 | 0x200;
@@ -49,12 +54,16 @@ impl Message {
 
     /// About an interface: its number, and whether to turn it on.
     fn link(flags: u16, number: u32, on: bool) -> Self {
+        Self::about(NEW_LINK, flags, number, on)
+    }
+
+    fn about(what: u16, flags: u16, number: u32, on: bool) -> Self {
         let up = u32::from(on);
         let mut body = vec![0; 4];
         body.extend(number.to_ne_bytes());
         body.extend(up.to_ne_bytes());
         body.extend(up.to_ne_bytes());
-        Self::new(NEW_LINK, flags, &body)
+        Self::new(what, flags, &body)
     }
 
     fn put(mut self, kind: u16, value: &[u8]) -> Self {
@@ -129,13 +138,39 @@ const DATA: u16 = 2;
 const PEER: u16 = 1;
 const NETWORK: u16 = 28;
 
+/// The name of the bridge of a network. Linux only takes 15 letters.
+fn bridge_of(network: &str) -> String {
+    // The one that all have is there from the start.
+    if network == DEFAULT {
+        return BRIDGE.into();
+    }
+    let mix = |sum: u64, byte| (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+    let sum = network.bytes().fold(0xcbf2_9ce4_8422_2325, mix);
+    format!("n{:014x}", (sum ^ sum >> 56) & 0xff_ffff_ffff_ffff)
+}
+
+/// Makes a bridge, in the network where this process is, and returns its number. Nothing goes from one to
+/// another: this one does not pass packets on, and has no address in any.
+fn bridge(network: &str) -> io::Result<u32> {
+    let name = bridge_of(network);
+    if let Ok(number) = number_of(&name) {
+        return Ok(number);
+    }
+    let made = Message::link(CREATE, 0, true)
+        .put(NAME, format!("{name}\0").as_bytes())
+        .nest(ABOUT, |m| m.put(KIND, b"bridge"))
+        .send();
+    match made {
+        // Another container of the network was faster.
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+        _ => number_of(&name),
+    }
+}
+
 /// Makes the bridge of the containers, in the network where this process is.
 pub fn make_bridge() -> io::Result<()> {
     Message::link(0, 1, true).send()?;
-    Message::link(CREATE, 0, true)
-        .put(NAME, format!("{BRIDGE}\0").as_bytes())
-        .nest(ABOUT, |m| m.put(KIND, b"bridge"))
-        .send()?;
+    bridge(DEFAULT)?;
     // What the computer sends to the hub, which is nothing, is not to go to the containers.
     let path = "/proc/sys/net/ipv4/ip_forward";
     let _ = fs::write(path, "0");
@@ -167,6 +202,15 @@ fn add_address(interface: u32, address: Ipv4Addr, bits: u8) -> io::Result<()> {
 
 /// Says that an address, or all if none, is reached through an interface.
 fn add_route(interface: u32, to: Option<Ipv4Addr>, through: Option<Ipv4Addr>) -> io::Result<()> {
+    route(NEW_ROUTE, interface, to, through)
+}
+
+fn route(
+    what: u16,
+    interface: u32,
+    to: Option<Ipv4Addr>,
+    through: Option<Ipv4Addr>,
+) -> io::Result<()> {
     /// The main table, set by the user, and for only one address.
     const HOW: [u8; 3] = [254, 4, 1];
     let bits = if to.is_some() { 32 } else { 0 };
@@ -175,7 +219,8 @@ fn add_route(interface: u32, to: Option<Ipv4Addr>, through: Option<Ipv4Addr>) ->
     let mut body = vec![libc::AF_INET as u8, bits, 0, 0];
     body.extend([HOW[0], HOW[1], scope, HOW[2]]);
     body.extend([0; 4]);
-    let mut message = Message::new(NEW_ROUTE, CREATE, &body);
+    let flags = if what == NEW_ROUTE { CREATE } else { 0 };
+    let mut message = Message::new(what, flags, &body);
     if let Some(to) = to {
         message = message.put(1, &to.octets());
     }
@@ -221,57 +266,149 @@ impl Connection {
     }
 }
 
+/// The cables of a container to the bridges of its networks, all with its address. What is in the
+/// first network is looked for there; those of the others, one by one.
+#[derive(Default)]
+pub struct Cables {
+    /// The network where each goes: the first is `eth1`.
+    networks: Vec<Option<String>>,
+    /// Those that are not in the first one, and which cable leads to each.
+    routes: BTreeMap<Ipv4Addr, usize>,
+}
+
+/// The name of a cable inside of the container.
+fn interface(cable: usize) -> String {
+    format!("eth{}", cable + 1)
+}
+
+impl Cables {
+    /// Leaves the ones of these networks, and the ways to those that are near.
+    pub fn set(
+        &mut self,
+        process: i32,
+        address: Ipv4Addr,
+        networks: &[String],
+        near: &[Near],
+    ) -> io::Result<()> {
+        let network = File::open(format!("/proc/{process}/ns/net"))?;
+        let default = [DEFAULT.to_owned()];
+        let networks = if networks.is_empty() {
+            &default
+        } else {
+            networks
+        };
+        for i in 0..self.networks.len() {
+            let is_over = |has: &String| !networks.contains(has);
+            if self.networks[i].as_ref().is_some_and(is_over) {
+                within(&network, || {
+                    let number = number_of(&interface(i))?;
+                    Message::about(DELETE_LINK, 0, number, false).send()
+                })?;
+                self.networks[i] = None;
+                self.routes.retain(|_, &mut cable| cable != i);
+            }
+        }
+        for name in networks {
+            if self.networks.iter().flatten().any(|has| has == name) {
+                continue;
+            }
+            let free = self.networks.iter().position(Option::is_none);
+            let cable = free.unwrap_or(self.networks.len());
+            plug(process, &network, name, cable)?;
+            within(&network, || {
+                let number = number_of(&interface(cable))?;
+                Message::link(0, number, true).send()?;
+                add_address(number, address, if cable == 0 { 24 } else { 32 })
+            })?;
+            if cable == self.networks.len() {
+                self.networks.push(None);
+            }
+            self.networks[cable] = Some(name.clone());
+        }
+        let cable = |name: &String| self.networks.iter().position(|n| n.as_ref() == Some(name));
+        let ways = near
+            .iter()
+            .filter_map(|(ip, name)| Some((*ip, cable(name)?)));
+        let ways: BTreeMap<_, _> = ways.filter(|&(_, cable)| cable != 0).collect();
+        if ways == self.routes {
+            return Ok(());
+        }
+        within(&network, || {
+            for (&ip, &cable) in self
+                .routes
+                .iter()
+                .filter(|&(ip, c)| ways.get(ip) != Some(c))
+            {
+                route(DELETE_ROUTE, number_of(&interface(cable))?, Some(ip), None)?;
+            }
+            for (&ip, &cable) in ways
+                .iter()
+                .filter(|&(ip, c)| self.routes.get(ip) != Some(c))
+            {
+                add_route(number_of(&interface(cable))?, Some(ip), None)?;
+            }
+            Ok(())
+        })?;
+        self.routes = ways;
+        Ok(())
+    }
+}
+
+/// Puts a cable from a container to the bridge of a network.
+fn plug(process: i32, network: &File, name: &str, cable: usize) -> io::Result<()> {
+    let hub = crate::hub::network()?;
+    let near = format!("v{process}x{cable}\0");
+    let far = interface(cable) + "\0";
+    within(&hub, || {
+        let bridge = bridge(name)?;
+        Message::link(CREATE, 0, true)
+            .put(NAME, near.as_bytes())
+            .put(MASTER, &bridge.to_ne_bytes())
+            .nest(ABOUT, |m| {
+                m.put(KIND, b"veth").nest(DATA, |m| {
+                    m.nest(PEER, |mut m| {
+                        m.0.extend([0; 16]);
+                        m.put(NAME, far.as_bytes())
+                            .put(NETWORK, &network.as_raw_fd().to_ne_bytes())
+                    })
+                })
+            })
+            .send()
+    })
+}
+
 /// Connects the container whose first process is this one. `folder` is for a file of `pasta`.
-pub fn connect(process: i32, program: &Program, folder: &Path) -> Result<Connection, String> {
+pub fn connect(
+    process: i32,
+    program: &Program,
+    folder: &Path,
+) -> Result<(Connection, Cables), String> {
     let bad = |what: &str| {
         let what = what.to_owned();
         move |e: io::Error| format!("the network of the container: {what}: {e}")
     };
+    let mut cables = Cables::default();
     if program.extra.same_network {
-        return Ok(Connection {
-            pasta: None,
-            has_ports: false,
-        });
+        return Ok((Connection::none(), cables));
     }
     let path = format!("/proc/{process}/ns/net");
     let network = File::open(&path).map_err(bad("not there"))?;
     let own = || Message::link(0, 1, true).send();
-    if program.alone {
+    let near = program.near.as_deref().unwrap_or_default();
+    if program.alone || program.inside {
         within(&network, own).map_err(bad("lo"))?;
-        return Ok(Connection {
-            pasta: None,
-            has_ports: false,
-        });
+        // No `pasta`: there is no way out that could be left open.
+        if let (false, Some(address)) = (program.alone, program.address) {
+            let done = cables.set(process, address, &program.networks, near);
+            done.map_err(bad("the cable"))?;
+        }
+        return Ok((Connection::none(), cables));
     }
     let address = program.address.unwrap_or(NOBODY);
     let pasta = std::thread::scope(|scope| {
-        let cable = scope.spawn(|| {
-            let Some(address) = program.address else {
-                return Ok(());
-            };
-            let hub = crate::hub::network()?;
-            let name = format!("v{process}\0");
-            within(&hub, || {
-                let bridge = number_of(BRIDGE)?;
-                Message::link(CREATE, 0, true)
-                    .put(NAME, name.as_bytes())
-                    .put(MASTER, &bridge.to_ne_bytes())
-                    .nest(ABOUT, |m| {
-                        m.put(KIND, b"veth").nest(DATA, |m| {
-                            m.nest(PEER, |mut m| {
-                                m.0.extend([0; 16]);
-                                m.put(NAME, b"eth1\0")
-                                    .put(NETWORK, &network.as_raw_fd().to_ne_bytes())
-                            })
-                        })
-                    })
-                    .send()
-            })?;
-            within(&network, || {
-                let interface = number_of("eth1")?;
-                Message::link(0, interface, true).send()?;
-                add_address(interface, address, 24)
-            })
+        let cable = scope.spawn(|| match program.address {
+            Some(address) => cables.set(process, address, &program.networks, near),
+            None => Ok(()),
         });
         let pasta = start_pasta(&path, address, program, folder);
         let cable = cable.join().map_err(|_| "a thread has ended".to_owned());
@@ -292,10 +429,11 @@ pub fn connect(process: i32, program: &Program, folder: &Path) -> Result<Connect
         add_route(interface, None, Some(HOST))
     })
     .map_err(bad("eth0"))?;
-    Ok(Connection {
+    let connection = Connection {
         pasta: Some(pasta),
         has_ports: !program.ports.is_empty() || !program.packets.is_empty(),
-    })
+    };
+    Ok((connection, cables))
 }
 
 /// The addresses of this computer that lead to a container, as `pasta` wants them.
@@ -438,7 +576,12 @@ fn lend_network(pasta: &mut Command, network: &str, folder: &Path) -> Result<(),
 }
 
 /// The text of `/etc/resolv.conf`: who knows the names, and how this computer looks for them.
-pub fn names(extra: &Extra) -> String {
+pub fn names(program: &Program) -> String {
+    let extra = &program.extra;
+    if program.inside {
+        // Nobody could answer, and it is better to know it at once.
+        return String::new();
+    }
     let own = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     if (extra.same_network || crate::plain::is_on()) && extra.names.is_empty() {
         // Android does not say it, and these are the ones that it uses itself when it knows none.
@@ -543,6 +686,13 @@ mod tests {
         assert_eq!(m.0.len(), 48);
         assert_eq!(m.0[32..34], 16_u16.to_ne_bytes());
         assert_eq!(m.0[36..38], 9_u16.to_ne_bytes());
+    }
+
+    #[test]
+    fn each_network_has_its_bridge() {
+        assert_eq!(bridge_of("nat"), BRIDGE);
+        let (a, b) = (bridge_of("network/a"), bridge_of("network/b"));
+        assert!(a != b && a != BRIDGE && a.len() == 15 && a.is_ascii());
     }
 
     #[test]

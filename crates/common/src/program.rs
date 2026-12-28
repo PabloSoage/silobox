@@ -28,6 +28,16 @@ pub struct Program {
     pub alone: bool,
     /// Its address, 172.30.0.N, if other containers can come to it.
     pub address: Option<Ipv4Addr>,
+    /// The networks where it is, each closed to the others. Nothing for the one that all have by default.
+    #[serde(default)]
+    pub networks: Vec<String>,
+    /// Whether those networks have no way out: neither to the internet nor to this computer.
+    #[serde(default)]
+    pub inside: bool,
+    /// The other containers of its networks. None if it is only in the default one, where nobody has to be
+    /// told apart.
+    #[serde(default)]
+    pub near: Option<Vec<Near>>,
     /// The most memory that its programs may have, in bytes.
     pub memory: Option<u64>,
     /// The most processor time that they may use, in hundredths of a percent of the whole computer.
@@ -61,6 +71,9 @@ pub struct Program {
     #[serde(default)]
     pub extra: Extra,
 }
+
+/// The address of another container, and the network where it is found.
+pub type Near = (Ipv4Addr, String);
 
 /// What a container has used.
 #[derive(Debug, Clone, Copy, Default)]

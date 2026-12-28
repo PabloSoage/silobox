@@ -5,10 +5,10 @@ use serde_json::{Value, json};
 use silobox_engine_windows::Protocol;
 
 use crate::Failure;
-use crate::container::NETWORK;
 use crate::home::{Home, Os, is_attended};
 use crate::log::utc;
 use crate::manage::{size, span, status};
+use crate::networks::{DEFAULT, shown};
 use crate::record::{Record, Restart, Status, now};
 use silobox_oci::Stored;
 
@@ -63,10 +63,11 @@ pub fn container(home: &Home, record: &Record) -> Value {
     }
     let address = state.address.clone().unwrap_or_default();
     let (network, networks) = if settings.network {
-        let name = settings.group.as_deref().unwrap_or("silobox");
-        let name = name.strip_prefix(NETWORK).unwrap_or(name);
-        let one = json!({"IPAddress": address, "Aliases": settings.aliases});
-        ("nat", json!({name: one}))
+        let mut all = json!({});
+        for key in settings.networks() {
+            all[shown(key)] = json!({"IPAddress": address, "Aliases": settings.aliases});
+        }
+        ("nat", all)
     } else {
         ("none", json!({}))
     };
@@ -223,16 +224,19 @@ pub fn volume(home: &Home, name: &str) -> Result<Value, Failure> {
 /// Everything about a network, which is there while some container has it.
 pub fn network(homes: &[Home], name: &str) -> Result<Value, Failure> {
     let mut containers = json!({});
-    let mut is_there = matches!(name, "nat" | "none");
+    let mut is_there = matches!(name, DEFAULT | "none");
+    let mut is_internal = false;
     for home in homes {
+        if let Some(definition) = home.network(name)? {
+            is_there = true;
+            is_internal |= definition.internal;
+        }
         for record in home.records()? {
-            let group = record.settings.group.as_deref().unwrap_or_default();
-            let of = match group.strip_prefix(NETWORK) {
-                Some(of) => of,
-                None if record.settings.network => "nat",
-                None => "none",
+            let is_in = match name {
+                "none" => !record.settings.network,
+                name => record.settings.networks().iter().any(|n| shown(n) == name),
             };
-            if of != name {
+            if !is_in {
                 continue;
             }
             is_there = true;
@@ -251,6 +255,7 @@ pub fn network(homes: &[Home], name: &str) -> Result<Value, Failure> {
         "Name": name,
         "Driver": if name == "none" { "null" } else { "nat" },
         "Scope": "local",
+        "Internal": is_internal,
         "Containers": containers,
     }))
 }

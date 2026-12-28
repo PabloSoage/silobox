@@ -150,6 +150,8 @@ pub enum Work {
     Echo(echo::Question),
     /// Let other containers come to a port, as long as somebody listens there.
     Listen(u16),
+    /// End a connection, as who is at the other end is not for the container any more.
+    Cut,
 }
 
 /// A connection with the outside, as the container sees it.
@@ -231,6 +233,11 @@ pub struct Net {
     pub alone: bool,
     /// Whether this computer is not to be found at [`HOST`].
     pub no_host: bool,
+    /// Whether there are only other containers.
+    pub inside: bool,
+    /// The ends of the addresses of the containers of its networks, and no others are for it. None if it is
+    /// in the one that all have.
+    pub near: Option<Vec<u8>>,
     /// The address where other containers find this one, if they do.
     pub address: Option<Ipv4Addr>,
     /// Ports where they can come to, now.
@@ -276,12 +283,45 @@ impl Net {
 
     /// Whether nothing can be sent there, which is not inside.
     pub fn is_closed(&self, ip: IpAddr) -> bool {
-        self.alone || self.no_host && ip.to_canonical() == IpAddr::V4(HOST)
+        self.alone || self.refuses(ip) || self.no_host && ip.to_canonical() == IpAddr::V4(HOST)
+    }
+
+    /// Whether who has this address is in no network of this container. It is looked at both ways: a
+    /// container of the network that all have does not know who is in others.
+    pub fn refuses(&self, ip: IpAddr) -> bool {
+        match ip.to_canonical() {
+            IpAddr::V4(ip) if ip != HOST && to_windows(ip) != ip => {
+                let last = ip.octets()[3];
+                self.near.as_ref().is_some_and(|near| !near.contains(&last))
+            }
+            _ => self.inside,
+        }
     }
 
     /// Whether somebody listens at a port for others to come.
     pub fn listens(&self, port: u16) -> bool {
         self.find(true, (self.own(), port).into(), None).is_some()
+    }
+
+    /// Changes who is near, and cuts the connections with those that are not any more. Returns whom to wake.
+    pub fn set_near(&mut self, near: Option<Vec<u8>>) -> Option<Key> {
+        self.near = near;
+        let is_lost = |outside: &Outside| {
+            let socket = outside.socket.upgrade()?;
+            let socket = socket.borrow();
+            match &socket.remote {
+                Address::Net(remote) if socket.is_stream() => Some(self.refuses(remote.ip())),
+                _ => None,
+            }
+        };
+        let all = self.outside.iter();
+        let lost: Vec<u32> = all
+            .filter(|(_, o)| is_lost(o) == Some(true))
+            .map(|(&id, _)| id)
+            .collect();
+        let any = !lost.is_empty();
+        self.work.extend(lost.into_iter().map(|id| (id, Work::Cut)));
+        any.then_some(Key::Bridge(0))
     }
 
     /// Asks the bridge to look again at the ports where nobody listens any more.
@@ -362,6 +402,9 @@ impl Net {
     /// Where a packet that has come from outside through a connection has to be left. `None` if
     /// nobody wants it.
     pub fn target(&self, outside: &Outside, from: SocketAddr) -> Option<Common<Socket>> {
+        if self.refuses(from.ip()) {
+            return None;
+        }
         let first = outside.socket.upgrade()?;
         let (local, wants) = {
             let s = first.borrow();
@@ -730,6 +773,9 @@ impl Net {
     /// A connection has come from the outside to a port. `handle` is the socket of Windows.
     /// Returns whom to wake.
     pub fn accept(&mut self, port: u16, from: SocketAddr, handle: usize) -> Option<Vec<Key>> {
+        if self.refuses(from.ip()) {
+            return None;
+        }
         let to = SocketAddr::new(self.own().into(), port);
         let listener = self.find(true, to, Some(from))?;
         let mut l = listener.borrow_mut();
@@ -2782,6 +2828,24 @@ mod tests {
         ] {
             assert_eq!(parse(&unparse(&address, family)).unwrap(), address);
         }
+    }
+
+    #[test]
+    fn only_those_of_its_networks_are_for_it() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let mut net = Net {
+            address: Some([172, 30, 0, 9].into()),
+            ..Net::default()
+        };
+        assert!(!net.refuses(ip("172.30.0.7")));
+        net.near = Some(vec![8]);
+        assert!(!net.refuses(ip("172.30.0.8")) && !net.is_closed(ip("172.30.0.8")));
+        assert!(net.refuses(ip("172.30.0.7")) && net.is_closed(ip("::ffff:172.30.0.7")));
+        assert!(!net.refuses(HOST.into()) && !net.is_closed(ip("1.1.1.1")));
+        net.inside = true;
+        assert!(net.refuses(HOST.into()) && net.is_closed(ip("1.1.1.1")));
+        assert!(net.is_closed(ip("2606:4700:4700::1111")));
+        assert!(!net.is_closed(ip("172.30.0.8")));
     }
 
     #[test]

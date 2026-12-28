@@ -5,9 +5,10 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::arguments::{Options, UsageError};
-use crate::container::{NETWORK, new_id};
-use crate::home::{self, Home};
+use crate::container::new_id;
+use crate::home::Home;
 use crate::manage::print_line;
+use crate::networks::{Definition, shown};
 use crate::template::Template;
 use crate::{Failure, describe, each};
 
@@ -71,32 +72,94 @@ pub fn network(rest: &[String]) -> Result<(), Failure> {
     {
         return inspect(names, |name| describe::network(&homes, name));
     }
-    let flags = ["-q", "--quiet", "-f", "--force"];
-    let options = Options::parse(rest, &flags, &["-d", "--driver"])?;
-    let mut used = BTreeSet::new();
+    let flags = ["-q", "--quiet", "-f", "--force", "--internal"];
+    let values = ["-d", "--driver", "--alias", "--network-alias"];
+    let options = Options::parse(rest, &flags, &values)?;
+    let driver = options.value("-d").or(options.value("--driver"));
+    if let Some(driver) = driver.filter(|d| !matches!(*d, "nat" | "bridge")) {
+        let why = format!("--driver {driver}: silobox has only its own network, which is `bridge`");
+        return Err(UsageError(why).into());
+    }
+    let force = options.has("-f") || options.has("--force");
+    let mut all = BTreeSet::new();
     for home in &homes {
+        all.extend(home.networks()?);
         for record in home.records()? {
-            let group = record.settings.group.unwrap_or_default();
-            used.extend(group.strip_prefix(NETWORK).map(String::from));
+            all.extend(
+                record
+                    .settings
+                    .networks()
+                    .into_iter()
+                    .map(|n| shown(n).to_owned()),
+            );
         }
     }
+    let container = |name: &str| {
+        let mut why = None;
+        for home in &homes {
+            match home.find(name) {
+                Ok(record) => return Ok((home, record)),
+                Err(e) => why = Some(e),
+            }
+        }
+        Err(why.unwrap_or_else(|| "there are no containers".into()))
+    };
     match options.names(1..=usize::MAX)? {
         [list] if list == "ls" || list == "list" => {
-            for name in ["nat", "none"].map(String::from).iter().chain(&used) {
+            all.remove("nat");
+            for name in ["nat", "none"].map(String::from).iter().chain(&all) {
                 print_line(name);
             }
         }
-        // There is nothing to make: it is there while a container has its name.
-        [create, name] if create == "create" && home::is_name(name) => print_line(name),
-        [prune] if prune == "prune" => {}
+        [create, name] if create == "create" => {
+            if all.contains(name) {
+                return Err(format!("there is already a network called {name}").into());
+            }
+            let internal = options.has("--internal");
+            for home in &homes {
+                home.define_network(name, Definition { internal })?;
+            }
+            print_line(name);
+        }
+        [connect, network, name] if connect == "connect" => {
+            let (home, record) = container(name)?;
+            let alias = options
+                .value("--alias")
+                .or(options.value("--network-alias"));
+            let alias = alias.map(crate::arguments::parse_host).transpose()?;
+            home.connect(&record, network, alias.as_slice())?;
+        }
+        [disconnect, network, name] if disconnect == "disconnect" => {
+            let (home, record) = container(name)?;
+            home.disconnect(&record, network)?;
+        }
+        [prune] if prune == "prune" => {
+            let mut gone = BTreeSet::new();
+            for home in &homes {
+                for name in home.networks()? {
+                    // It fails for those that are used.
+                    if home.remove_network(&name).is_ok() {
+                        gone.insert(name);
+                    }
+                }
+            }
+            gone.iter().for_each(|name| print_line(name));
+        }
         [remove, names @ ..] if (remove == "rm" || remove == "remove") && !names.is_empty() => {
-            each(names, |name| match used.contains(name) {
-                true => Err(format!("{name} is of some container").into()),
-                false => Ok(()),
+            each(names, |name| {
+                let mut was_there = false;
+                for home in &homes {
+                    was_there |= home.remove_network(name)?;
+                }
+                match was_there || force {
+                    true => Ok(()),
+                    false => Err(format!("no such network: {name}").into()),
+                }
             })?;
         }
         _ => {
-            let why = "network needs ls, prune, or create, rm or inspect and names";
+            let why = "network needs ls, prune, create, rm or inspect and names, \
+                       or connect or disconnect with a network and a container";
             return Err(UsageError(why.into()).into());
         }
     }

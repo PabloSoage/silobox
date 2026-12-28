@@ -1,8 +1,7 @@
 //! `silobox compose`: several containers described in one file.
 //!
-//! The containers of a project are the group of its name, so they find each other by the name
-//! of their service. All containers are in the same network; what a file says about networks
-//! only matters for the names it gives.
+//! The containers of a project are the group of its name, and those that share a network find each
+//! other by the name of their service. Each has the network `PROJECT_default` if it says no other.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -21,8 +20,8 @@ use silobox_oci::{Digest, Healthcheck, Reference};
 use crate::Failure;
 use crate::arguments::{
     Options, UsageError, add_extra, add_variable, add_variables, is_for_all, parse_cards,
-    parse_empty, parse_folder, parse_memory, parse_platform, parse_processors, parse_restart,
-    parse_seconds, parse_time, settle_extra,
+    parse_empty, parse_folder, parse_host, parse_memory, parse_own_address, parse_platform,
+    parse_processors, parse_restart, parse_seconds, parse_time, settle_extra,
 };
 use crate::attach::raw;
 use crate::builder::Build;
@@ -31,6 +30,7 @@ use crate::dockerfile::expand;
 use crate::home::{Home, Os, Wanted, is_attended, is_name};
 use crate::log;
 use crate::manage::{Exec, print_line};
+use crate::networks::{self, Definition};
 use crate::ports::parse_ports;
 use crate::record::{Health, Record, Status};
 
@@ -58,6 +58,9 @@ struct Project {
     services: BTreeMap<String, Service>,
     /// Full names of the volumes it owns.
     volumes: Vec<String>,
+    /// The networks that it says something of: what people call them, and what they are. Nothing for
+    /// those that it does not own.
+    networks: BTreeMap<String, Option<Definition>>,
 }
 
 /// Does what follows `compose`.
@@ -128,6 +131,13 @@ pub fn compose(arguments: &[String]) -> Result<ExitCode, Failure> {
                 eprintln!("{} deleted", record.title());
                 if with_volumes {
                     home.discard_volumes(&record)?;
+                }
+            }
+            for (network, _) in project.networks.iter().filter(|(_, own)| own.is_some()) {
+                match home.remove_network(network) {
+                    Ok(true) => eprintln!("network {network} deleted"),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("silobox: network {network}: {e}"),
                 }
             }
             if with_volumes {
@@ -235,6 +245,34 @@ impl Project {
             settings.finish(&["driver", "labels"]);
             volumes.insert(volume.clone(), (full, external));
         }
+        let mut networks = Networks::new();
+        let default = (format!("{name}_default"), Some(Definition::default()));
+        networks.insert("default".into(), default);
+        for (network, settings) in entries("networks", top.take("networks"))? {
+            let nothing = Value::Object(Map::new());
+            let settings = if settings.is_null() {
+                &nothing
+            } else {
+                settings
+            };
+            let mut settings = Fields::new(network, settings)?;
+            let mut is_so = |what: &str| settings.take(what) == Some(&Value::Bool(true));
+            let (external, internal) = (is_so("external"), is_so("internal"));
+            let full = match settings.take("name") {
+                Some(name) => scalar("name", name)?,
+                None if external => network.clone(),
+                None => format!("{name}_{network}"),
+            };
+            if !is_name(&full) {
+                return Err(format!("not a name for a network: {full}").into());
+            }
+            if let Some(driver) = settings.text("driver")?.filter(|d| d != "bridge") {
+                return Err(format!("network {network}: driver {driver}: not supported").into());
+            }
+            settings.finish(&["labels", "attachable"]);
+            let definition = (!external).then_some(Definition { internal });
+            networks.insert(network.clone(), (full, definition));
+        }
         let mut files = Files::new();
         for kind in ["secrets", "configs"] {
             for (name, settings) in entries(kind, top.take(kind))? {
@@ -254,7 +292,7 @@ impl Project {
                 service,
                 settings,
                 folder,
-                (&volumes, &files),
+                (&volumes, &files, &networks),
                 variable,
             )
             .map_err(|e| format!("{service}: {e}"))?;
@@ -268,8 +306,17 @@ impl Project {
                 return Err(format!("{name}: depends on {missing}, which is not there").into());
             }
         }
-        top.finish(&["version", "networks"]);
+        top.finish(&["version"]);
+        let used = |name: &String| {
+            let key = networks::key(name);
+            let mut all = services.values();
+            all.any(|s: &Service| s.request.settings.networks.contains(&key))
+        };
         let project = Self {
+            networks: networks
+                .into_values()
+                .filter(|(name, _)| used(name))
+                .collect(),
             name,
             services,
             volumes: volumes
@@ -390,6 +437,16 @@ impl Project {
 
     /// Brings services up, waiting for what each one needs.
     fn up(&self, home: &Home, chosen: &BTreeSet<String>) -> Result<(), Failure> {
+        for (name, definition) in &self.networks {
+            match definition {
+                Some(definition) => home.define_network(name, *definition)?,
+                None if home.network(name)?.is_none() && home.uses_network(name)?.is_none() => {
+                    let why = format!("there is no network {name}; see silobox network create");
+                    return Err(why.into());
+                }
+                None => {}
+            }
+        }
         for wave in self.waves(chosen)? {
             thread::scope(|scope| {
                 let started: Vec<_> = wave
@@ -751,6 +808,8 @@ fn replace_variables(
 }
 
 type Volumes = BTreeMap<String, (String, bool)>;
+/// The networks of a file, by the name that they have in it, with what people call them.
+type Networks = BTreeMap<String, (String, Option<Definition>)>;
 
 /// The secrets and the configurations, by kind and name, with their files.
 type Files = BTreeMap<(&'static str, String), Option<PathBuf>>;
@@ -789,7 +848,7 @@ fn read_service(
     service: &str,
     settings: &Value,
     folder: &Path,
-    (volumes, files): (&Volumes, &Files),
+    (volumes, files, networks): (&Volumes, &Files, &Networks),
     variable: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Service, Failure> {
     let mut fields = Fields::new(service, settings)?;
@@ -1021,15 +1080,30 @@ fn read_service(
         }
         Some(other) => return Err(format!("network_mode {other}: not supported").into()),
     }
-    if let Some(Value::Object(networks)) = fields.take("networks") {
-        for network in networks.values() {
-            for alias in list(network.get("aliases")) {
-                let alias = scalar("aliases", alias)?;
-                if !is_name(&alias) {
-                    return Err(format!("not a name for a computer: {alias}").into());
-                }
-                settings.aliases.push(alias);
-            }
+    let nothing = Value::Null;
+    let wanted: Vec<(String, &Value)> = match fields.take("networks") {
+        Some(Value::Object(all)) => all.iter().map(|(name, v)| (name.clone(), v)).collect(),
+        None => vec![("default".into(), &nothing)],
+        some => list(some)
+            .iter()
+            .map(|name| Ok((scalar("networks", name)?, &nothing)))
+            .collect::<Result<_, Failure>>()?,
+    };
+    for (name, about) in wanted {
+        let Some((full, _)) = networks.get(&name) else {
+            return Err(format!("network {name}: the file does not say what it is").into());
+        };
+        if settings.network && !settings.extra.same_network {
+            settings.networks.push(networks::key(full));
+        }
+        for alias in list(about.get("aliases")) {
+            settings
+                .aliases
+                .push(parse_host(&scalar("aliases", alias)?)?);
+        }
+        if let Some(address) = about.get("ipv4_address") {
+            let address = scalar("ipv4_address", address)?;
+            settings.address = Some(parse_own_address(&address)?);
         }
     }
     settings.extra.no_host = fields.take("x-no-host") == Some(&Value::Bool(true));
@@ -1249,6 +1323,10 @@ networks:
         let project = sample().unwrap();
         assert_eq!(project.name, "shop");
         assert_eq!(project.volumes, ["shop_data"]);
+        assert_eq!(
+            project.networks.keys().collect::<Vec<_>>(),
+            ["shop_default", "shop_front"]
+        );
         let db = &project.services["db"].request;
         assert_eq!(db.name.as_deref(), Some("shop-db-1"));
         assert_eq!(db.environment["A"], "1");
@@ -1264,7 +1342,10 @@ networks:
         let health = db.settings.health.as_ref().unwrap();
         assert_eq!(health.test, ["CMD-SHELL", "exit 0"]);
 
+        assert_eq!(db.settings.networks, ["network/shop_default"]);
+
         let web = &project.services["web"];
+        assert_eq!(web.request.settings.networks, ["network/shop_front"]);
         assert_eq!(web.request.image, "shop-web");
         assert_eq!(web.request.arguments, ["serve", "--name", "a b"]);
         assert_eq!(web.request.environment["COST"], "5$");

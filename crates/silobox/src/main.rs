@@ -27,6 +27,7 @@ mod linux;
 mod log;
 mod manage;
 mod more;
+mod networks;
 mod pcap;
 mod ports;
 mod profile;

@@ -220,6 +220,13 @@ pub fn run() {
                     open(&mut listeners, port);
                     continue;
                 }
+                if let Work::Cut = work {
+                    if let Some(c) = all.get_mut(&id) {
+                        broken(c, id);
+                    }
+                    advance(&mut all, id);
+                    continue;
+                }
                 start(&mut all, id, &work, port);
             }
             for &id in &kicks {
@@ -265,7 +272,7 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
         Work::Packets(six, _) => (true, *six),
         // They only have the fourth.
         Work::Near(_) => (true, false),
-        Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) => (false, false),
+        Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) | Work::Cut => (false, false),
     };
     // SAFETY: takes no pointers but an empty one.
     let socket = unsafe {
@@ -323,7 +330,7 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
                 let failed = bind(socket, (&raw const address).cast(), size) != 0;
                 failed.then(|| WSAGetLastError() as u32)
             }
-            Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) => None,
+            Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) | Work::Cut => None,
         }
     };
     if let Some(number) = failure {

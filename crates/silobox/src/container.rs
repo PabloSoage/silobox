@@ -353,6 +353,17 @@ impl Home {
                 record.settings.ports.extend(parse_ports(port)?);
             }
         }
+        if self.is_inside(&record.settings)? {
+            if self.os == Os::Windows {
+                return Err("internal networks are only for Linux images".into());
+            }
+            if !std::mem::take(&mut record.settings.ports).is_empty() {
+                eprintln!("silobox: its networks are internal, so its ports are not published");
+            }
+        }
+        if self.os == Os::Windows && record.settings.address.is_some() {
+            return Err("--ip is only for Linux images".into());
+        }
         ports::choose(&mut record.settings.ports)?;
         if self.os == Os::Windows {
             if !record.settings.empty.is_empty() {
@@ -407,29 +418,6 @@ impl Home {
         self.tell_of(record, "create", None);
         Ok(())
     }
-
-    /// Addresses of the containers of `group` that are running, with each of their names.
-    fn group(&self, group: &str) -> Result<Vec<(String, String)>, Failure> {
-        let mut hosts = Vec::new();
-        for record in self.records()? {
-            if record.settings.group.as_deref() == Some(group)
-                && let Some(address) = record.state.address
-            {
-                for name in record.settings.aliases {
-                    hosts.push((name, address.clone()));
-                }
-            }
-        }
-        Ok(hosts)
-    }
-}
-
-/// How the groups that are networks with a name start, unlike those of compose.
-pub const NETWORK: &str = "network/";
-
-/// Whether a group is one of them.
-pub fn is_network(group: &str) -> bool {
-    group.starts_with(NETWORK)
 }
 
 /// Time before a program that ended is started again. It doubles each time.
@@ -592,7 +580,7 @@ impl<'a> Session<'a> {
             if let Some(health) = health {
                 scope.spawn(|| self.check_windows(&system, health, &over));
             }
-            if settings.group.is_some() {
+            if !settings.named_networks().is_empty() {
                 scope.spawn(|| self.follow_group(&system, hosts, &over));
             }
             let result = attend(
@@ -651,33 +639,7 @@ impl<'a> Session<'a> {
 
     /// The names the container has to know, with their addresses.
     pub fn hosts(&self) -> Result<Vec<(String, String)>, Failure> {
-        let (mut hosts, group, own) = {
-            let record = self.record();
-            let settings = &record.settings;
-            let own = settings
-                .aliases
-                .iter()
-                .cloned()
-                .zip(std::iter::repeat_with(|| {
-                    record.state.address.clone().unwrap_or_default()
-                }));
-            (
-                settings.hosts.clone(),
-                settings.group.clone(),
-                own.collect::<Vec<_>>(),
-            )
-        };
-        if let Some(group) = group {
-            hosts.extend(self.home.group(&group)?);
-            // Not written down yet the first time.
-            for host in own {
-                if !host.1.is_empty() && !hosts.contains(&host) {
-                    hosts.push(host);
-                }
-            }
-        }
-        hosts.sort();
-        Ok(hosts)
+        Ok(self.around()?.0)
     }
 
     /// Keeps the addresses of the group up to date in the container.
@@ -881,7 +843,7 @@ fn record(request: &Request, image: &Image) -> Result<Record, Failure> {
         let label = settings.labels.entry(name.clone());
         label.or_insert_with(|| value.clone());
     }
-    if settings.group.as_deref().is_some_and(is_network) {
+    if settings.group.is_none() && !settings.named_networks().is_empty() {
         // As Docker does in the networks that people make.
         let names = [request.name.as_deref(), Some(&id[..12])];
         let names = names.into_iter().flatten().map(String::from);

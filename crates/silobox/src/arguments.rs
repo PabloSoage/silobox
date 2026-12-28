@@ -1,6 +1,7 @@
 //! Reads the command line.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Duration;
@@ -13,10 +14,11 @@ use crate::ports::parse_ports;
 use silobox_oci::Healthcheck;
 
 use crate::builder::Build;
-use crate::container::{NETWORK, Request};
+use crate::container::Request;
 use crate::home::{Os, Wanted, is_name};
 use crate::log::milliseconds;
 use crate::manage::Exec;
+use crate::networks;
 use crate::record::{Restart, Settings};
 
 /// The command line cannot be understood.
@@ -281,7 +283,6 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
             },
             "--tmpfs" => settings.empty.push(parse_empty(reader.value()?)?),
             "--network" | "--net" => match reader.value()? {
-                "nat" | "bridge" | "default" => settings.network = true,
                 "none" => settings.network = false,
                 "host" if cfg!(any(target_os = "linux", target_os = "android")) => {
                     settings.extra.same_network = true
@@ -290,9 +291,15 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                     let why = "--network host: not supported; publish its ports with -p";
                     return Err(UsageError(why.into()));
                 }
-                name if is_name(name) => settings.group = Some(format!("{NETWORK}{name}")),
+                name if is_name(name) => {
+                    let key = networks::key(name);
+                    if !settings.networks.contains(&key) {
+                        settings.networks.push(key);
+                    }
+                }
                 other => return Err(UsageError(format!("unknown network: {other}"))),
             },
+            "--ip" => settings.address = Some(parse_own_address(reader.value()?)?),
             "--network-alias" => settings.aliases.push(parse_host(reader.value()?)?),
             "--pull" => {
                 request.pull = match reader.value()? {
@@ -375,10 +382,13 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
         return Err(UsageError("ports need a network".into()));
     }
     settle_extra(&mut request.settings)?;
-    if !request.settings.network && request.settings.group.is_some() {
+    if !request.settings.network && !request.settings.networks.is_empty() {
         return Err(UsageError("one network, or none".into()));
     }
-    if request.settings.group.is_none() && !request.settings.aliases.is_empty() {
+    if request.settings.address.is_some() && request.settings.networks().is_empty() {
+        return Err(UsageError("--ip needs a network".into()));
+    }
+    if request.settings.named_networks().is_empty() && !request.settings.aliases.is_empty() {
         return Err(UsageError("--network-alias needs --network NAME".into()));
     }
     if behind && delete && request.settings.restart != Restart::No {
@@ -390,6 +400,17 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
         platform,
         request,
     })
+}
+
+/// An address for a container: one of those that they have.
+pub fn parse_own_address(text: &str) -> Result<Ipv4Addr, UsageError> {
+    match text.parse::<Ipv4Addr>().map(|ip| (ip, ip.octets())) {
+        // This computer, and who knows the names, have the first ones.
+        Ok((ip, [172, 30, 0, 3..=254])) => Ok(ip),
+        _ => Err(UsageError(format!(
+            "{text}: containers have the addresses from 172.30.0.3 to 172.30.0.254"
+        ))),
+    }
 }
 
 /// Whether every engine can give this device: those of USB, and serial ports.
@@ -534,7 +555,7 @@ pub fn settle_extra(settings: &mut Settings) -> Result<(), UsageError> {
         return Err(UsageError(why.into()));
     }
     if extra.same_network {
-        if settings.group.is_some() || !settings.ports.is_empty() {
+        if !settings.networks.is_empty() || !settings.ports.is_empty() {
             let why = "--network host has all the ports, and no names of others";
             return Err(UsageError(why.into()));
         }
@@ -653,7 +674,7 @@ pub fn add_variables(to: &mut BTreeMap<String, String>, text: &str) -> Result<()
         .try_for_each(|line| add_variable(to, line))
 }
 
-fn parse_host(text: &str) -> Result<String, UsageError> {
+pub fn parse_host(text: &str) -> Result<String, UsageError> {
     if is_name(text) {
         Ok(text.into())
     } else {
@@ -998,7 +1019,7 @@ mod tests {
         assert_eq!(settings.labels["a"], "b");
         assert_eq!(settings.labels["c"], "");
         assert_eq!(settings.host_name, "host");
-        assert_eq!(settings.group.as_deref(), Some("network/lan"));
+        assert_eq!(settings.networks, ["network/lan"]);
         assert_eq!(settings.aliases, ["other"]);
         assert_eq!(settings.empty, ["/run", "/tmp"]);
         let folder = &settings.resources.folders[0];

@@ -2,12 +2,13 @@
 //!
 //! A container called `ID` is the directory `containers/ID`, its writable layer, and beside it:
 //! `ID.json`, this record; `ID.lock`, there while a silobox looks after it; `ID.log`, its
-//! output if it runs in the background; `ID.stop`, a request to stop it; and `ID.name`,
-//! another one to call it something else.
+//! output if it runs in the background; `ID.stop`, a request to stop it; `ID.name`,
+//! another one to call it something else; and `ID.networks`, one to put it in others.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -48,8 +49,14 @@ pub struct Settings {
     pub restart: Restart,
     /// How to know whether its program is well.
     pub health: Option<Healthcheck>,
-    /// Containers of the same group find each other by name.
+    /// The project of compose that it is of.
     pub group: Option<String>,
+    /// The networks where it is. Nothing for the one that all have by default.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<String>,
+    /// The address that it has to have.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<Ipv4Addr>,
     /// Names the group knows it by.
     pub aliases: Vec<String>,
     /// Free text for people and tools: that of the image, and its own.

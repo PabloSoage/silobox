@@ -247,6 +247,12 @@ fn look(
         match work {
             Work::Echo(question) => echo::send(question),
             Work::Listen(port) => open(listeners, port),
+            Work::Cut => {
+                if let Some(c) = all.get_mut(&id) {
+                    broken(c, id);
+                }
+                advance(all, id);
+            }
             work => start(all, id, &work, queue),
         }
     }
@@ -289,7 +295,7 @@ fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: RawFd)
         Work::Packets(six, _) => (true, *six),
         // They only have the fourth.
         Work::Near(_) => (true, false),
-        Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) => (false, false),
+        Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) | Work::Cut => (false, false),
     };
     let near = match work {
         Work::Connect(to) => near::of(to.ip()).is_some(),
@@ -349,7 +355,7 @@ fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: RawFd)
                 done.map_err(|e| e.raw_os_error().unwrap_or(0))
             })
             .map(|_| false),
-        Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) => Ok(false),
+        Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) | Work::Cut => Ok(false),
     };
     let connecting = match result {
         Ok(connecting) => connecting,

@@ -8,11 +8,11 @@ use silobox_engine_windows::System;
 use silobox_panel::{Container, Image, Network, Snapshot, Usage, Volume};
 
 use crate::Failure;
-use crate::container::NETWORK;
 use crate::describe::state_name;
 use crate::home::{Home, Os, is_attended};
 use crate::log::milliseconds;
 use crate::manage::status;
+use crate::networks::{NETWORK, shown};
 use crate::record::{Record, now};
 use crate::{control, interrupted};
 
@@ -52,6 +52,11 @@ impl Watcher {
         let mut used = Vec::new();
         let mut networks = vec![("nat".to_owned(), Vec::new())];
         for home in &homes {
+            for name in home.networks()? {
+                if !networks.iter().any(|(n, _)| *n == name) {
+                    networks.push((name, Vec::new()));
+                }
+            }
             for record in home.records()? {
                 let attended = is_attended(&home.container(&record.id));
                 // As in `ps`: one that is being deleted is as good as gone.
@@ -59,11 +64,7 @@ impl Watcher {
                     continue;
                 }
                 let container = describe(home, &record, attended);
-                if record.settings.network {
-                    let name = match &record.settings.group {
-                        Some(group) => group.strip_prefix(NETWORK).unwrap_or(group),
-                        None => "nat",
-                    };
+                for name in record.settings.networks().into_iter().map(shown) {
                     let member = (container.name.clone(), container.address.clone());
                     match networks.iter_mut().find(|(n, _)| n == name) {
                         Some((_, members)) => members.push(member),
@@ -171,10 +172,10 @@ fn describe(home: &Home, record: &Record, attended: bool) -> Container {
             )
         }),
         ports: settings.ports.iter().map(ToString::to_string).collect(),
-        network: match &settings.group {
+        network: match settings.networks() {
             _ if !settings.network => "none".into(),
-            Some(group) => group.strip_prefix(NETWORK).unwrap_or(group).to_owned(),
-            None => "nat".into(),
+            all if all.is_empty() => "host".into(),
+            all => all.into_iter().map(shown).collect::<Vec<_>>().join(", "),
         },
         address: record.state.address.clone().filter(|_| attended),
         folders: folders.collect(),

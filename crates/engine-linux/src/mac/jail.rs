@@ -360,9 +360,14 @@ pub fn lock() -> Result<(), String> {
         crate::near::clean(address);
     }
     let near = address.map(crate::near::rules).unwrap_or_default();
-    enter(&format!(
-        "{COMMON}(allow network*)(allow system-socket){near}"
-    ))
+    // The other containers are found in the system of files.
+    let network = if crate::shared::kernel(|k| k.net.inside) {
+        "(allow network-outbound (remote unix-socket))\
+         (allow network-bind network-inbound (local unix-socket))"
+    } else {
+        "(allow network*)"
+    };
+    enter(&format!("{COMMON}{network}(allow system-socket){near}"))
 }
 
 /// Ends all the group when the [guard](crate::guard) does, however it was.

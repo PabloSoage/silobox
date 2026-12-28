@@ -35,8 +35,8 @@ use crate::serial;
 use crate::shared::{self, SLOTS};
 use crate::wire::{self, Command, Echoed, HANDLE, Order, Raw, Reply, Section, Start, Step, Want};
 use crate::{
-    Folder, ProcessInfo, Program, Streams, Usage, UsbDevice, WORKER, again, gpu, limits, memory,
-    thread,
+    Folder, Near, ProcessInfo, Program, Streams, Usage, UsbDevice, WORKER, again, gpu, limits,
+    memory, thread,
 };
 
 fn hold<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -575,6 +575,15 @@ pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
     match receive(&mut answers) {
         Ok(Reply::Done) => Ok(()),
         Ok(Reply::Failed(error)) => Err(error),
+        _ => Err("the container has ended".into()),
+    }
+}
+
+/// The networks where the container is from now on, and the others that are in them.
+pub fn set_networks(_: &[String], near: Option<&[Near]>) -> Result<(), String> {
+    let mut answers = order(Order::Near(near.map(<[Near]>::to_vec)))?;
+    match receive(&mut answers) {
+        Ok(Reply::Done) => Ok(()),
         _ => Err("the container has ended".into()),
     }
 }

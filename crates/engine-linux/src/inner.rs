@@ -18,8 +18,8 @@ use crate::shared::{self, EVENTS, SLOTS, kernel};
 use crate::tree::{Kind, Node, Tree};
 use crate::wire::{self, Command, Order, Reply, Start, Want};
 use crate::{
-    Program, bridge, changes, folders, gpu, memory, net, pack, plug, processes, sampler, serial,
-    thread, timers, vulkan, wires,
+    Near, Program, bridge, changes, folders, gpu, memory, net, pack, plug, processes, sampler,
+    serial, thread, timers, vulkan, wires,
 };
 
 #[path = "workers.rs"]
@@ -67,6 +67,8 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         k.events = (SLOTS..EVENTS).collect();
         k.net.alone = program.alone;
         k.net.no_host = program.extra.no_host;
+        k.net.inside = program.inside;
+        k.net.near = program.near.as_deref().map(ends);
         k.net.address = program.address;
         k.tree.may_mount = program.extra.rights() & silobox_common::MOUNTS != 0;
         shared::taps().own = Some(k.net.own());
@@ -239,6 +241,13 @@ fn obey(mut orders: File) {
                     });
                 }
             }
+            Order::Near(near) => {
+                kernel(|k| {
+                    let wake = k.net.set_near(near.as_deref().map(ends));
+                    k.wake(wake.as_slice());
+                });
+                reply(&Reply::Done);
+            }
             Order::Hosts(name, more) => {
                 let done = kernel(|k| {
                     let text = hosts(k.net.own(), &name, &more);
@@ -273,6 +282,11 @@ fn exec(mut program: Program, tool: Option<Vec<u8>>, streams: Streams, mut answe
 fn capture(answers: File) {
     let mut answers = answers;
     host::capture(|bytes| wire::send_bytes(&mut answers, bytes).is_ok());
+}
+
+/// The ends of the addresses of other containers, which is where they differ.
+fn ends(near: &[Near]) -> Vec<u8> {
+    near.iter().map(|(ip, _)| ip.octets()[3]).collect()
 }
 
 /// Puts the files that say how to use the network and who the container is.

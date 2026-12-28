@@ -172,7 +172,14 @@ impl Home {
     /// silobox in `Library/Application Support`.
     pub fn linux() -> Result<Self, Failure> {
         let root = own_folder()?;
-        for name in ["layers", "containers", "volumes", "cache", "build"] {
+        for name in [
+            "layers",
+            "containers",
+            "volumes",
+            "networks",
+            "cache",
+            "build",
+        ] {
             fs::create_dir_all(root.join(name))?;
         }
         Ok(Self {
@@ -192,7 +199,14 @@ impl Home {
         // Also the check for administrator rights, before anything is downloaded.
         enable_layer_privileges()?;
         create_private_dir(&root)?;
-        for name in ["layers", "containers", "volumes", "cache", "build"] {
+        for name in [
+            "layers",
+            "containers",
+            "volumes",
+            "networks",
+            "cache",
+            "build",
+        ] {
             fs::create_dir_all(root.join(name))?;
         }
         Ok(Self {
@@ -358,6 +372,11 @@ impl Home {
     /// A directory for something being built.
     pub fn build(&self, name: &str) -> PathBuf {
         self.root.join("build").join(name)
+    }
+
+    /// Where all of it is.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// What its images are for.

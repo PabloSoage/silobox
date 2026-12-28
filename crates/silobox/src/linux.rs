@@ -21,6 +21,7 @@ use crate::container::{Request, Session};
 use crate::control::{self, Command};
 use crate::home::{Home, Os, is_attended, narrow};
 use crate::manage::GRACE;
+use crate::networks::DEFAULT;
 use crate::quote;
 use crate::record::{Health, Record, Status, now};
 
@@ -354,9 +355,10 @@ impl Session<'_> {
         if is_saved {
             fs::create_dir_all(&self.path)?;
         }
+        let inside = self.home.is_inside(settings)?;
         let mut ports = Vec::new();
         let mut packets = Vec::new();
-        for port in &settings.ports {
+        for port in settings.ports.iter().filter(|_| !inside) {
             if port.protocol == Protocol::Udp {
                 let address = port.address.unwrap_or(Ipv6Addr::UNSPECIFIED.into());
                 packets.push((SocketAddr::from((address, port.host)), port.container));
@@ -387,6 +389,7 @@ impl Session<'_> {
         let folders = folders.collect();
         let has_own = settings.network && !settings.extra.same_network;
         let address = has_own.then(|| self.take_address()).transpose()?;
+        let (hosts, near) = self.around()?;
         let mut usb = Plugged::new(&settings.extra.usb)?;
         let program = Program {
             tool: None,
@@ -398,6 +401,9 @@ impl Session<'_> {
             packets,
             alone: !settings.network,
             address,
+            networks: settings.networks().into_iter().map(String::from).collect(),
+            inside,
+            near,
             memory: settings.resources.memory_mb.map(|mb| mb << 20),
             processor: settings.resources.processor,
             terminal: terminal.then(terminal_size),
@@ -415,7 +421,6 @@ impl Session<'_> {
                 .as_ref()
                 .map(|_| silobox_profile::RATE),
         };
-        let hosts = self.hosts()?;
         // The others know this one before anybody is told that it runs.
         let telling = self.tell_group();
         let fill = |setup: &mut Setup| {
@@ -441,8 +446,8 @@ impl Session<'_> {
             if !settings.extra.usb.is_empty() {
                 scope.spawn(|| usb.follow(over));
             }
-            if settings.group.is_some() {
-                scope.spawn(|| self.follow_names(&settings.host_name, over));
+            if has_own {
+                scope.spawn(|| self.follow_names(&program, &settings.host_name, over));
             }
             let health = settings.health.as_ref();
             let checker = health.map(|health| {
@@ -559,52 +564,68 @@ impl Session<'_> {
             .bytes()
             .fold(0_u32, |n, b| n.wrapping_mul(31) + u32::from(b));
         let start = (start % u32::from(COUNT)) as u8;
+        let wanted = self.record().settings.address;
+        if let Some(address) = wanted.filter(|a| taken.contains(&a.to_string())) {
+            return Err(format!("another container has the address {address}").into());
+        }
         let free = (0..COUNT)
             .map(|n| (u16::from(start) + u16::from(n)) % u16::from(COUNT))
             .map(|n| Ipv4Addr::new(172, 30, 0, FIRST + n as u8))
-            .find(|a| !taken.contains(&a.to_string()))
-            .ok_or("there are too many containers")?;
+            .find(|a| !taken.contains(&a.to_string()));
+        let free = wanted.or(free).ok_or("there are too many containers")?;
         self.change(|state| state.address = Some(free.to_string()))?;
         Ok(free)
     }
 
     /// Tells the other containers of its group that there is a new one, each in its own thread.
     fn tell_group(&self) -> Vec<thread::JoinHandle<()>> {
-        let (id, group) = {
+        let (id, settings) = {
             let record = self.record();
-            (record.id.clone(), record.settings.group.clone())
+            (record.id.clone(), record.settings.clone())
         };
-        let Some(group) = group else {
+        let networks = settings.networks();
+        // In the one that all have, nobody has to know.
+        if networks.is_empty() || networks == [DEFAULT] {
             return Vec::new();
-        };
-        let mut others = self.home.records().unwrap_or_default();
-        others.retain(|r| {
-            let is_running = r.state.status == Status::Running && !r.state.paused;
-            r.id != id
-                && is_running
-                && r.settings.group.as_ref() == Some(&group)
-                && is_attended(&self.home.container(&r.id))
-        });
+        }
+        let mut others = self.home.others(&id, &networks).unwrap_or_default();
+        others.retain(|r| r.state.status == Status::Running && !r.state.paused);
         let ids = others.into_iter().map(|r| r.id);
         ids.map(|id| thread::spawn(move || control::tell_names(&id)))
             .collect()
     }
 
-    /// Keeps the names of its group up to date in the container.
-    fn follow_names(&self, name: &str, over: &AtomicBool) {
+    /// Keeps the names and the addresses of its networks up to date in the container, and the networks
+    /// too. `started` is what it has.
+    fn follow_names(&self, started: &Program, name: &str, over: &AtomicBool) {
         // The records are files of this folder, and each change is another file.
         let changed = || fs::metadata(self.path.parent()?).ok()?.modified().ok();
         let mut last = None;
         let mut known = Vec::new();
+        let mut known_networks = (started.networks.clone(), started.near.clone());
         while !over.load(Ordering::Relaxed) {
             let asked = control::wait_for_names(Duration::from_millis(100));
             let now = changed();
+            let is_new = now != last && self.take_networks();
             if (now != last || asked.is_some())
-                && let Ok(hosts) = self.hosts()
+                && let Ok((hosts, near)) = self.around()
             {
                 last = now;
+                let settings = self.record().settings.clone();
+                let networks = settings.networks().into_iter().map(String::from);
+                let networks = (networks.collect(), near);
+                if networks != known_networks {
+                    match silobox_engine_linux::set_networks(&networks.0, networks.1.as_deref()) {
+                        Ok(()) => known_networks = networks,
+                        // Tried again in a moment.
+                        Err(_) => last = None,
+                    }
+                }
                 if hosts != known && silobox_engine_linux::set_hosts(name, &hosts).is_ok() {
                     known = hosts;
+                }
+                if is_new && last.is_some() {
+                    self.networks_are_done();
                 }
             }
             if let Some(asked) = asked {

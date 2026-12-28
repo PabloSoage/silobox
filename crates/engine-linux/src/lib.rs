@@ -129,11 +129,12 @@ mod worker;
 
 pub use guard::{
     Setup, Started, capture, copy_changes, end_profile, exec, pause, processes, profile, resize,
-    run, set_hosts, set_usb, share_volumes, signal, stop, usage,
+    run, set_hosts, set_networks, set_usb, share_volumes, signal, stop, usage,
 };
 pub use silobox_common::{
-    Change, Extra, Folder, Image, ImageKind, Layer, MOUNTS, ProcessInfo, Program, Streams, Tag,
-    Usage, UsbDevice, discard, is_settled, limit, pack, private_folder, rights, settle, unpack,
+    Change, Extra, Folder, Image, ImageKind, Layer, MOUNTS, Near, ProcessInfo, Program, Streams,
+    Tag, Usage, UsbDevice, discard, is_settled, limit, pack, private_folder, rights, settle,
+    unpack,
 };
 
 pub use worker::worker;

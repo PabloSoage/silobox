@@ -17,7 +17,7 @@ use crate::codes::Spot;
 use crate::disk::{Owner, What};
 use crate::errno::Errno;
 use crate::shared;
-use crate::{Program, UsbDevice};
+use crate::{Near, Program, UsbDevice};
 
 #[cfg_attr(windows, path = "windows/ends.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/ends.rs")]
@@ -109,6 +109,8 @@ pub enum Order {
     Resize(u32, (u16, u16)),
     /// To write `/etc/hosts` again.
     Hosts(String, Vec<(String, String)>),
+    /// That these are the other containers of its networks from now on.
+    Near(Option<Vec<Near>>),
     /// That these are the devices of USB from now on.
     Usb(Vec<UsbDevice>),
     /// To tell how much memory its files take.
