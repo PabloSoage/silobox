@@ -53,6 +53,15 @@ pub const SP: usize = 15;
 /// The instruction.
 pub const PC: usize = 16;
 
+/// The flag that makes the processor stop after an instruction.
+pub const STEP: u64 = 0x100;
+
+/// Makes a thread stop after its next instruction, or not.
+pub fn set_step(state: &mut State, does: bool) {
+    let flags = &mut state.words[17];
+    *flags = if does { *flags | STEP } else { *flags & !STEP };
+}
+
 /// Whether a thread runs a program of 32 bits.
 pub fn is_narrow(block: &Block) -> bool {
     block.registers.is_narrow

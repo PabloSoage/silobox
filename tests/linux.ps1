@@ -378,6 +378,11 @@ print(seen > 25, good)
         'valgrind --tool=cachegrind --cache-sim=yes --cachegrind-out-file=/c /m 2>&1 | grep "D1  misses"'
     $text = (sb run --rm -v "$PSScriptRoot\memory.c:/m.c:ro" alpine sh -c $look) -join ' '
     Test 'valgrind' 'uninitialised value.*m\.c:16.*Invalid read of size 4.*m\.c:18.*4 bytes in 1 blocks are definitely lost.*3 errors.*code 9 Possible data race.*D1  misses: +[1-9]' $text
+    # What gdb and strace see: the same as in Linux.
+    foreach ($system in '386', 'amd64') {
+        $text = sb run --rm --platform "linux/$system" -v "${PSScriptRoot}:/tests:ro" alpine sh /tests/debug.sh
+        Test "debuggers: $system" '^12 0$' "$(@($text -match '^ok ').Count) $(@($text -notmatch '^ok ').Count)$($text -match '^FAIL')"
+    }
     # Which functions take the time.
     New-Item -ItemType Directory "$folder\p" | Out-Null
     Copy-Item "$PSScriptRoot\profile.c" "$folder\p\p.c"

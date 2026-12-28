@@ -64,6 +64,8 @@ pub struct Plan {
     canaries: Vec<u64>,
     /// Calls and jumps to what is in a place of `gs`.
     leaps: Vec<Leap>,
+    /// Whether calls are to be exceptions, so that nothing else has to move.
+    is_plain: bool,
 }
 
 /// A call, or a jump, to where a place of `gs` says.
@@ -187,6 +189,7 @@ pub fn plan(
         pointers,
         canaries,
         leaps,
+        is_plain: false,
     })
 }
 
@@ -1095,9 +1098,30 @@ fn moved(list: &[Instruction], address: u64, is_narrow: bool) -> Option<Vec<u8>>
 }
 
 impl Plan {
+    /// The least that has to change for the program to run, though slower, and with nothing out of its
+    /// place: for who looks at it.
+    pub fn plain(mut self) -> Self {
+        self.is_plain = true;
+        self.pointers.clear();
+        self.canaries.clear();
+        self.leaps.clear();
+        self.sites.retain_mut(|site| {
+            site.before.clear();
+            site.after.clear();
+            let is_call = site.call.code() == Code::Syscall;
+            match site.is_narrow {
+                // What is of Windows would be found there. The calls are exceptions already.
+                true => !is_narrow_call(&site.call),
+                false => is_call || moves_pointer(&site.call),
+            }
+        });
+        self
+    }
+
     /// Room to give to the detours, if there are any.
     pub fn room(&self) -> usize {
-        let is_far = |s: &&Site| direct(&s.call).is_none();
+        let is_call = |s: &Site| self.is_plain && s.call.code() == Code::Syscall;
+        let is_far = |s: &&Site| direct(&s.call).is_none() && !is_call(s);
         let places: BTreeSet<_> = self.leaps.iter().map(|l| l.place).collect();
         self.sites.iter().filter(is_far).count() * DETOUR + places.len() * LEAP
     }
@@ -1114,6 +1138,13 @@ impl Plan {
             }
             let start = detours + out.len() as u64;
             let is_call = site.call.code() == Code::Syscall;
+            if is_call && self.is_plain {
+                let offset = (site.start() - self.base) as usize;
+                code[offset..offset + 2].copy_from_slice(&[0xcc, 0x90]);
+                let mut traps = TRAPS.lock().unwrap_or_else(PoisonError::into_inner);
+                traps.get_or_insert_default().insert(site.start(), CALL);
+                continue;
+            }
             // It would find what is of Windows.
             let is_needed = site.is_narrow && !is_narrow_call(&site.call);
             let mut site = site;
@@ -1184,6 +1215,25 @@ impl Plan {
         }
         Some(out)
     }
+}
+
+/// In place of where an exception leads: that it is a call, and nothing else.
+pub const CALL: u64 = 0;
+
+/// Where the code of a detour goes back to, and the size of what is left of it before that. `at` is
+/// where it is, and `is_ours` tells whether an address is in one.
+pub fn way_out(code: &[u8], at: u64, is_ours: impl Fn(u64) -> bool) -> Option<(u64, u64)> {
+    let mut all = Decoder::with_ip(64, code, at, DecoderOptions::NONE).into_iter();
+    all.by_ref()
+        .take_while(|i| !i.is_invalid())
+        .find(|i| i.code() == Code::Jmp_rel32_64 && !is_ours(i.near_branch_target()))
+        .map(|i| (i.near_branch_target(), i.ip() - at))
+}
+
+/// Where there is a call in `code`, that is at `at` and starts with an instruction.
+pub fn call_in(code: &[u8], at: u64) -> Option<u64> {
+    let mut all = Decoder::with_ip(64, code, at, DecoderOptions::NONE).into_iter();
+    all.find(|i| i.code() == Code::Syscall).map(|i| i.ip())
 }
 
 impl Site {

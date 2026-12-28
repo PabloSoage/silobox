@@ -20,9 +20,9 @@ global_asm!(
     ".byte 0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0",
     ".short 3, 62",
     ".long 1",
-    ".quad 0, 64, 0",
+    ".quad 0, 64, 43f - silobox_vdso",
     ".long 0",
-    ".short 64, 56, 2, 0, 0, 0",
+    ".short 64, 56, 2, 64, 5, 4",
     // All of it, to read and run.
     ".long 1, 5",
     ".quad 0, 0, 0",
@@ -93,6 +93,37 @@ global_asm!(
     ".balign 16",
     "32:",
     "jmp {seconds}",
+    // Its sections, only for debuggers: the code, the list of names, the names, and those of these.
+    ".balign 8",
+    "43:",
+    ".zero 64",
+    ".long 45f - 44f, 1",
+    ".quad 6, 30b - silobox_vdso, 30b - silobox_vdso, 43b - 30b",
+    ".long 0, 0",
+    ".quad 16, 0",
+    ".long 46f - 44f, 11",
+    ".quad 2, 8b - silobox_vdso, 8b - silobox_vdso, 40b - 8b",
+    ".long 3, 1",
+    ".quad 8, 24",
+    ".long 47f - 44f, 3",
+    ".quad 2, 7b - silobox_vdso, 7b - silobox_vdso, 3b - 7b",
+    ".long 0, 0",
+    ".quad 1, 0",
+    ".long 48f - 44f, 3",
+    ".quad 0, 0, 44f - silobox_vdso, 49f - 44f",
+    ".long 0, 0",
+    ".quad 1, 0",
+    "44:",
+    ".byte 0",
+    "45:",
+    ".asciz \".text\"",
+    "46:",
+    ".asciz \".dynsym\"",
+    "47:",
+    ".asciz \".dynstr\"",
+    "48:",
+    ".asciz \".shstrtab\"",
+    "49:",
     "silobox_vdso_end:",
     ".balign 16",
     clock = sym clock,
@@ -102,6 +133,19 @@ global_asm!(
 
 unsafe extern "C" {
     fn silobox_vdso();
+    static silobox_vdso_end: u8;
+}
+
+/// The one of 64 bits, for whoever looks at a program: it is not in its memory.
+pub fn wide() -> &'static [u8] {
+    let start = silobox_vdso as *const u8;
+    // SAFETY: it is all that there is between both, which does not change.
+    unsafe {
+        std::slice::from_raw_parts(
+            start,
+            (&raw const silobox_vdso_end).offset_from_unsigned(start),
+        )
+    }
 }
 
 // The same for programs of 32 bits, which is copied to where they get to it, always the same place.
@@ -112,8 +156,8 @@ global_asm!(
     "silobox_narrow_vdso:",
     ".byte 0x7f, 0x45, 0x4c, 0x46, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0",
     ".short 3, 3",
-    ".long 1, 0, 52, 0, 0",
-    ".short 52, 32, 2, 0, 0, 0",
+    ".long 1, 0, 52, 43f - silobox_narrow_vdso, 0",
+    ".short 52, 32, 2, 40, 5, 4",
     ".long 1, 0, 0, 0",
     ".long silobox_narrow_vdso_end - silobox_narrow_vdso",
     ".long silobox_narrow_vdso_end - silobox_narrow_vdso, 5, 4096",
@@ -279,6 +323,28 @@ global_asm!(
     ".balign 8",
     "53:",
     ".quad {clock}",
+    // Its sections, as above.
+    "43:",
+    ".zero 40",
+    ".long 45f - 44f, 1, 6, 30b - silobox_narrow_vdso, 30b - silobox_narrow_vdso, 43b - 30b",
+    ".long 0, 0, 16, 0",
+    ".long 46f - 44f, 11, 2, 8b - silobox_narrow_vdso, 8b - silobox_narrow_vdso, 40b - 8b",
+    ".long 3, 1, 4, 16",
+    ".long 47f - 44f, 3, 2, 7b - silobox_narrow_vdso, 7b - silobox_narrow_vdso, 3b - 7b",
+    ".long 0, 0, 1, 0",
+    ".long 48f - 44f, 3, 0, 0, 44f - silobox_narrow_vdso, 49f - 44f",
+    ".long 0, 0, 1, 0",
+    "44:",
+    ".byte 0",
+    "45:",
+    ".asciz \".text\"",
+    "46:",
+    ".asciz \".dynsym\"",
+    "47:",
+    ".asciz \".dynstr\"",
+    "48:",
+    ".asciz \".shstrtab\"",
+    "49:",
     "silobox_narrow_vdso_end:",
     ".balign 16",
     door = const memory::DOOR + thread::DOOR_PLACE as u64,

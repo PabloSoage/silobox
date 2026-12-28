@@ -11,7 +11,7 @@ use crate::errno::Errno;
 use crate::frame::PC;
 use crate::kernel::{End, Process};
 use crate::memory::Memory;
-use crate::processes::{self, me, split, thread};
+use crate::processes::{self, Then, me, split, thread};
 use crate::shared::kernel;
 use crate::signals::Info;
 use crate::thread::Block;
@@ -247,10 +247,9 @@ fn judge(block: &mut Block, a: [u64; 6]) -> Verdict {
             };
             let mut state = block.state();
             debug_assert_eq!(state.words[PC], place);
-            if processes::fault(&mut state, info) {
-                block.restore(&state);
-            } else {
-                processes::after_end(block);
+            match processes::fault(&mut state, info) {
+                Then::End => processes::after_end(block),
+                _ => block.restore(&state),
             }
         }
         KILL_THREAD if !is_alone => processes::end_thread(block, 0),

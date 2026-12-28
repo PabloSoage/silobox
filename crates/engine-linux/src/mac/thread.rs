@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::frame::{FLAGS, OWN_FLAGS, PC, SP, State};
+use crate::processes::Then;
 use crate::rewrite::{self, DETOUR};
 use crate::shared::EVENTS;
 use crate::signals::Info;
@@ -317,6 +318,12 @@ pub fn slot_numbers() -> [u64; 7] {
 
 /// There is only one of those.
 pub fn set_other_pointer(_address: u64) {}
+
+/// The address of what belongs to this thread, as the program set it.
+pub fn own_pointer() -> u64 {
+    // SAFETY: the key is ours.
+    unsafe { libc::pthread_getspecific(keys().1) as u64 }
+}
 
 /// The same.
 pub fn other_pointer() -> u64 {
@@ -1040,14 +1047,15 @@ unsafe extern "C" fn deal(block: *mut Block) {
         unsafe { calls::serve(block) };
         return;
     }
-    let goes_on = match info {
+    let then = match info {
         Some(info) => processes::fault(&mut state, info),
         None => processes::see_signals(&mut state),
     };
-    if goes_on {
-        block.restore(&state);
-    } else {
-        processes::after_end(block);
+    match then {
+        Then::Go => block.restore(&state),
+        Then::End => processes::after_end(block),
+        // Only when somebody looks at the program, which nobody can yet.
+        Then::Call(_) => std::process::abort(),
     }
 }
 

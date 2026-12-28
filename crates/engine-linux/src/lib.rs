@@ -112,6 +112,7 @@ mod terminal;
 #[cfg_attr(target_os = "macos", path = "mac/thread.rs")]
 mod thread;
 mod timers;
+mod trace;
 mod tree;
 mod usage;
 mod usb;

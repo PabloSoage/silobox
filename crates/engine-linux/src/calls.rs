@@ -29,7 +29,7 @@ use crate::thread::Block;
 use crate::tree::{Device, Id, Kind, Limits, Node, ROOT, Tree, now};
 use crate::usage::Usage;
 use crate::users::{RUN, User, WRITE};
-use crate::{Answer, frame, gpu, notify, signals, vulkan};
+use crate::{Answer, frame, gpu, notify, signals, trace, vulkan};
 
 /// The last thing that Linux may let a program do without being root.
 const LAST_CAPABILITY: u64 = 40;
@@ -64,6 +64,16 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
         {
             block.called = number;
         }
+        if trace::tells_start(number) {
+            if block.look_later(Some(trace::BEFORE)) {
+                return;
+            }
+            let state = block.state();
+            if processes::deal_with_signals(block, state, Some(trace::BEFORE)) {
+                continue;
+            }
+            return;
+        }
         match filters::look(block, a) {
             Verdict::Go => {}
             Verdict::Done => return,
@@ -71,6 +81,10 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
                 block
                     .registers
                     .set_answer(i64::from(-error.0).cast_unsigned());
+                if trace::is_traced() && !block.look_later(None) {
+                    let state = block.state();
+                    processes::deal_with_signals(block, state, None);
+                }
                 return;
             }
         }
@@ -105,7 +119,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
                     let call = again.then(|| state.call());
                     let next = state.words[frame::PC];
                     // Others may have come during the handler, and the call would not see them.
-                    if processes::has_signals() {
+                    if processes::has_signals() || trace::is_traced() {
                         if again {
                             let interrupted = i64::from(-Errno::INTR.0);
                             state.words[frame::ANSWER] = interrupted.cast_unsigned();
@@ -131,6 +145,23 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
         let answer = match is_narrow {
             true => frame::narrow_answer(block, number, a),
             false => answer(block, number, a),
+        };
+        #[cfg(windows)]
+        let answer = match answer {
+            Err(Errno::ELSEWHERE) if is_narrow => {
+                // The same four calls, and the place is in two halves.
+                let place = a[3] & 0xffff_ffff | a[4] << 32;
+                let number = match number {
+                    3 => 0,
+                    4 => 1,
+                    180 => 17,
+                    181 => 18,
+                    _ => u64::MAX,
+                };
+                trace::requests::use_file(number, [a[0], a[1], a[2], place, 0, 0])
+            }
+            Err(Errno::ELSEWHERE) => trace::requests::use_file(number, a),
+            other => other,
         };
         if *TRACE || *MEMORY && matches!(answer, Err(Errno::NOMEM)) {
             {
@@ -173,7 +204,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             Err(Errno::TOO_LONG) => i64::from(-Errno::FBIG.0).cast_unsigned(),
             Err(error) => i64::from(-error.0).cast_unsigned(),
         });
-        if processes::has_signals() {
+        if processes::has_signals() || trace::is_traced() {
             let call = (answer == Err(Errno::INTR)).then_some(number);
             if block.look_later(call) {
                 return;

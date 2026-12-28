@@ -26,6 +26,8 @@ pub struct Start {
     pub stack: u64,
     /// Whether it is of 32 bits.
     pub is_narrow: bool,
+    /// Where what it is told of itself is, and its size.
+    pub facts: (u64, u64),
 }
 
 /// A piece of the file that goes to memory.
@@ -581,6 +583,7 @@ pub fn load(
     words.push(0);
     words.extend(environment);
     words.push(0);
+    let before = words.len();
     match door {
         // How to make a call, and the functions for the time.
         Some([door, quick]) => words.extend([32, door, 33, quick]),
@@ -622,6 +625,10 @@ pub fn load(
         entry,
         stack,
         is_narrow: elf.is_narrow,
+        facts: (
+            stack + (before * word) as u64,
+            bytes.len() as u64 - (before * word) as u64,
+        ),
     })
 }
 

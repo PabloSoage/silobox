@@ -109,7 +109,7 @@ pub struct List {
 /// How an open file is. Leaves in `waits` what would change it.
 pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
     match &open.what {
-        What::Node(_) | What::Text(..) | What::Lent(_) => Ready {
+        What::Node(_) | What::Text(..) | What::Lent(_) | What::Memory(_) => Ready {
             events: IN | OUT,
             changes: 0,
         },

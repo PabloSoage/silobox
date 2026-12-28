@@ -21,6 +21,7 @@ use crate::shared::{self, SLOTS};
 use crate::signals::{self, CHILD, HANG_UP, Mask, Signals};
 use crate::thread::Registers;
 use crate::timers::Timers;
+use crate::trace::{self, Gone, Traced};
 use crate::tree::{Id, Tree};
 use crate::usage::Usage;
 use crate::users::User;
@@ -43,6 +44,8 @@ pub enum Key {
     Word(u64),
     /// This process to go on after having stopped.
     Continued(u32),
+    /// This thread to go on after having stopped for who looks at it.
+    Traced(u32),
     /// Something for the thread that talks to the outside: a connection, or 0.
     Bridge(u32),
     /// A lock on a file to go away.
@@ -153,6 +156,8 @@ pub struct Thread {
     pub clear: u64,
     /// The list of the locks that others have to know that it had, if it ends with them.
     pub locks: Option<crate::futex::Locks>,
+    /// What there is about who looks at it, if somebody does.
+    pub traced: Option<Box<Traced>>,
     /// Its name, if it has given itself one.
     pub name: Option<String>,
     /// The processors that it may use, a bit for each, if they are not all.
@@ -193,6 +198,8 @@ pub struct Process {
     pub stopped: Option<u32>,
     /// What its parent does not know yet.
     pub news: Option<News>,
+    /// Who looked at it and has to know of its end before its parent does.
+    pub told_first: Option<u32>,
     /// Whether it is in the memory of its parent, after a `vfork`.
     pub borrowed: bool,
     /// For those who want to know about it, if there is any.
@@ -228,6 +235,8 @@ pub struct Slot {
 /// The state of a container.
 #[derive(Default)]
 pub struct Kernel {
+    /// The threads that have ended, for those who looked at them.
+    pub gone: Vec<Gone>,
     /// The files.
     pub tree: Tree,
     /// The network.
@@ -346,6 +355,8 @@ impl Kernel {
                 .is_some_and(|t| !Signals::takes(&t.mask, signal)),
             None => target.is_none(),
         };
+        // Who looks at a thread gets to know about all of its signals.
+        let is_traced = target.is_some_and(|n| threads.get(&n).is_some_and(|t| t.traced.is_some()));
         for thread in threads.values() {
             if thread.waits.contains(&Key::Signal) {
                 shared::wake(thread.event);
@@ -354,7 +365,7 @@ impl Kernel {
         let mask = thread
             .and_then(|n| threads.get_mut(&n))
             .map(|t| &mut t.mask);
-        signals.raise(mask, signal, blocked);
+        signals.raise(mask, signal, blocked || is_traced);
         if let Some(number_of_thread) = target
             && let Some(thread) = threads.get(&number_of_thread)
             && signals.any(&thread.mask)
@@ -397,6 +408,25 @@ impl Kernel {
         }
     }
 
+    /// To be called when who looked at a process that has ended knows it: now its parent.
+    pub fn tell_parent(&mut self, number: u32) {
+        let Some(process) = self.processes.get_mut(&number) else {
+            return;
+        };
+        process.told_first = None;
+        let (Some(end), parent) = (process.ended, process.parent) else {
+            return;
+        };
+        let above = self.processes.get(&parent);
+        if number != 1 && above.is_none_or(|p| p.ended.is_some() || p.signals.forgets_children()) {
+            self.processes.remove(&number);
+            return;
+        }
+        self.explain_child(parent, number, end);
+        self.wake(&[Key::Child(parent)]);
+        self.raise(parent, None, CHILD);
+    }
+
     /// Ends a process: closes its files, and tells its parent and its children.
     pub fn end(&mut self, number: u32, end: End) {
         let Some(process) = self.processes.get_mut(&number) else {
@@ -409,11 +439,26 @@ impl Kernel {
         process.usage.finish();
         let is_leader = process.session == number;
         let threads: Vec<_> = process.threads.keys().copied().collect();
-        for thread in std::mem::take(&mut process.threads).into_values() {
+        let mut watchers = Vec::new();
+        for (which, thread) in std::mem::take(&mut process.threads) {
             if thread.event >= SLOTS && !process.borrowed {
                 self.slots[process.slot].events.push(thread.event);
             }
+            let Some(by) = thread.traced.as_ref().filter(|t| !t.leaves).map(|t| t.by) else {
+                continue;
+            };
+            watchers.push(by);
+            if which != number {
+                self.gone.push(Gone {
+                    by,
+                    thread: which,
+                    end,
+                });
+            } else if by != process.parent {
+                process.told_first = Some(by);
+            }
         }
+        let is_waited_for = process.told_first.is_some();
         let empty = process.memory.empty();
         let memory = std::mem::replace(&mut process.memory, empty);
         if !process.borrowed {
@@ -470,12 +515,20 @@ impl Kernel {
             .processes
             .get(&parent)
             .is_none_or(|p| p.ended.is_some() || p.signals.forgets_children());
-        if ignored && number != 1 {
+        for by in watchers {
+            keys.push(Key::Child(by));
+            self.explain_child(by, number, end);
+            self.raise(by, None, CHILD);
+        }
+        if is_waited_for {
+            // Its parent, after that one.
+        } else if ignored && number != 1 {
             self.processes.remove(&number);
         } else {
             self.explain_child(parent, number, end);
             self.raise(parent, None, CHILD);
         }
+        trace::leaves(self, number);
         if let Some(asked) = self.asked.get_mut(&number) {
             *asked = Some(end);
         }

@@ -53,6 +53,11 @@ pub fn interrupt((slot, process): (usize, u32), known: &Thread, may: impl Fn(u64
     open(slot, process).is_ok_and(|p| thread::interrupt(p, known.handle, known.block, may))
 }
 
+/// Changes the debug registers of a thread that waits. `known` is its handle.
+pub fn set_debug((slot, process): (usize, u32), known: usize, all: &[u64; 8]) -> bool {
+    open(slot, process).is_ok_and(|p| thread::set_debug(p, known, all))
+}
+
 /// A process whose memory is read or written.
 pub struct Other(HANDLE);
 
@@ -82,6 +87,11 @@ impl Other {
         // SAFETY: as in `read`.
         let good = unsafe { WriteProcessMemory(self.0, at as _, from, size, &mut moved) };
         if good == 0 { Err(Errno::FAULT) } else { Ok(()) }
+    }
+
+    /// Writes there even if its program could not. Nobody else sees it.
+    pub fn force(&self, at: u64, bytes: &[u8]) -> Result<(), Errno> {
+        crate::memory::force(self.0, at, bytes)
     }
 
     /// Stops all its threads, for it to be ended after that.

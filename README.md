@@ -61,7 +61,9 @@ them, nor images for x86-64.
   on Linux, where it lets, it also reads the counters of the processor.
 - **Looking for mistakes**: `valgrind` works in Linux containers on Windows, so it needs neither Linux nor an administrator:
   memory that is lost or used wrongly, threads that write the same (Helgrind, DRD), and what a cache would do (Cachegrind,
-  Callgrind), which is simulated and not what the processor counts ([test](tests/linux.ps1)).
+  Callgrind), which is simulated and not what the processor counts ([test](tests/linux.ps1)). So do `gdb` and `strace`,
+  also with programs of 32 bits and with those that already run: breakpoints, one instruction after another, what a
+  program asks the system for, and a stop when a variable changes ([test](tests/debug.sh)).
 - **Files**: shared folders and volumes, also read-only. Programs in Linux containers are told at once of what
   changes in them, also from Windows (`inotify`), so servers that reload on save do it.
 - **Graphics cards**: `--gpus all`, with the driver of the computer; the image needs none. CUDA has been tried

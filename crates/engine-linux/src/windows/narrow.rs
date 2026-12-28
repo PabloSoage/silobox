@@ -128,7 +128,7 @@ pub fn info(from: &[u8]) -> [u8; 128] {
 }
 
 /// The opposite, for those that programs send.
-fn long_info(from: &[u8]) -> Vec<u8> {
+pub fn long_info(from: &[u8]) -> Vec<u8> {
     let mut out = from[..12].to_vec();
     out.extend([0; 4]);
     out.extend(&from[12..24]);

@@ -60,6 +60,10 @@ pub enum Topic {
     MountInfo,
     Groups,
     Io,
+    /// All that it has in memory, as a file.
+    Memory,
+    /// What it was told when it started.
+    Facts,
     /// The position and flags of an open file, whose number is in the place of the thread.
     Descriptor,
 }
@@ -98,6 +102,8 @@ pub struct Info {
     pub arguments: Vec<String>,
     /// Its environment.
     pub environment: Vec<String>,
+    /// What it was told of itself and of the system.
+    pub facts: Vec<u8>,
     /// When the process started, in hundredths of a second.
     pub started: u64,
 }
@@ -132,6 +138,8 @@ const ABOUT: &[(&str, Topic, u32)] = &[
     ("mountinfo", Topic::MountInfo, 0o444),
     ("cgroup", Topic::Groups, 0o444),
     ("io", Topic::Io, 0o400),
+    ("mem", Topic::Memory, 0o600),
+    ("auxv", Topic::Facts, 0o400),
 ];
 
 const SYSTEM: &[(&str, Subject)] = &[
@@ -199,7 +207,7 @@ const FIXED: &[(&str, &str)] = &[
     ("sys/kernel/core_pattern", "core\n"),
     ("sys/kernel/randomize_va_space", "2\n"),
     ("sys/kernel/perf_event_paranoid", "4\n"),
-    ("sys/kernel/yama/ptrace_scope", "1\n"),
+    ("sys/kernel/yama/ptrace_scope", "0\n"),
     (
         "sys/kernel/random/boot_id",
         "6f0c5b1e-5d0f-4b0e-9d3b-73696c6f626f\n",
@@ -592,8 +600,10 @@ impl Kernel {
             crate::shared::asleep(t.event).load(std::sync::atomic::Ordering::Relaxed)
         };
         let waits = process.threads.get(&thread).is_none_or(waits);
+        let traced = process.threads.get(&thread).and_then(|t| t.traced.as_ref());
         let state = match (ended, waits) {
             (true, _) => 'Z',
+            _ if traced.is_some_and(|t| t.stop.is_some()) => 't',
             _ if process.stopped.is_some() => 'T',
             (false, true) => 'S',
             (false, false) => 'R',
@@ -609,6 +619,9 @@ impl Kernel {
             Some(t) => (136 << 8 | t.borrow().number, i64::from(t.borrow().group())),
             None => (0, -1),
         };
+        if matches!(topic, Topic::Facts) {
+            return info.facts.clone();
+        }
         let mut out = String::new();
         // Writing in a string does not fail.
         let _ = match topic {
@@ -625,6 +638,7 @@ impl Kernel {
                 Ok(())
             }
             Topic::Name => writeln!(out, "{name}"),
+            Topic::Memory | Topic::Facts => Ok(()),
             Topic::Stat => {
                 let count = process.threads.len();
                 let (parent, group, session) = (process.parent, process.group, process.session);
@@ -655,6 +669,8 @@ impl Kernel {
                 let (ignored, caught) = process.signals.sets();
                 let state_name = match state {
                     'Z' => "zombie",
+                    'T' => "stopped",
+                    't' => "tracing stop",
                     'S' => "sleeping",
                     _ => "running",
                 };
@@ -671,7 +687,7 @@ impl Kernel {
                 writeln!(
                     out,
                     "Name:\t{name}\nUmask:\t{:04o}\nState:\t{state} ({state_name})\n\
-                     Tgid:\t{number}\nNgid:\t0\nPid:\t{thread}\nPPid:\t{}\nTracerPid:\t0\n\
+                     Tgid:\t{number}\nNgid:\t0\nPid:\t{thread}\nPPid:\t{}\nTracerPid:\t{}\n\
                      Uid:\t{u}\t{eu}\t{su}\t{eu}\nGid:\t{g}\t{eg}\t{sg}\t{eg}\nFDSize:\t64\n\
                      Groups:\t{}\nVmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmLck:\t       0 kB\n\
                      VmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\nVmData:\t{:8} kB\nVmStk:\t    8192 kB\n\
@@ -684,6 +700,7 @@ impl Kernel {
                      nonvoluntary_ctxt_switches:\t0",
                     process.files.mask,
                     process.parent,
+                    traced.map_or(0, |t| t.by),
                     groups.join(" "),
                     all >> 10,
                     all >> 10,
@@ -746,6 +763,17 @@ impl Kernel {
                         }
                         sums[usize::from(is_shared)] += here;
                     }
+                }
+                #[cfg(windows)]
+                if matches!(topic, Topic::Maps) && !process.signals.is_narrow {
+                    // It is not of the program, but debuggers look for it here.
+                    let clock = crate::vdso::wide().as_ptr_range();
+                    let (start, end) = (
+                        clock.start as u64,
+                        (clock.end as u64).next_multiple_of(4096),
+                    );
+                    let line = format!("{start:08x}-{end:08x} r-xp 00000000 00:00 0 ");
+                    let _ = writeln!(out, "{line:<73}[vdso]");
                 }
                 if !each {
                     let _ = writeln!(
@@ -1059,6 +1087,7 @@ fn name_of(what: &What) -> String {
         What::Notifier(_) => "anon_inode:inotify".into(),
         What::Queue(_) => "/dev/mqueue".into(),
         What::Process(_) => "anon_inode:[pidfd]".into(),
+        What::Memory(process) => format!("/proc/{process}/mem"),
         What::Usb(_) => "/dev/bus/usb".into(),
         What::Reports(_) => "/dev/hidraw".into(),
         What::Lent(_) => "anon_inode:dxgresource".into(),

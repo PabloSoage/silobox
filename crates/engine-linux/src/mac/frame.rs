@@ -82,6 +82,9 @@ pub fn is_return(number: u64, _is_narrow: bool) -> bool {
     number == 15
 }
 
+/// Makes a thread stop after its next instruction, or not. Nobody can ask for it here yet.
+pub fn set_step(_state: &mut State, _does: bool) {}
+
 /// How filters call the processor.
 pub fn arch(_block: &Block) -> u32 {
     crate::facts::FILTERS

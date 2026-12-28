@@ -13,7 +13,7 @@ use crate::net::Socket;
 use crate::notify::{self, Notifier};
 use crate::pipe::{Address, Common, Pipe, SIZE, common, key};
 use crate::poll::{self, Counter, List, Timer, Waits};
-use crate::proc::{Live, Text};
+use crate::proc::{Live, Text, Topic};
 use crate::processes;
 use crate::queues::Queue;
 use crate::signals::{HANG_UP, Info};
@@ -118,6 +118,8 @@ pub enum What {
     Queue(Common<Queue>),
     /// A process: `pidfd_open`.
     Process(Common<Handle>),
+    /// The memory of one: `/proc/PID/mem`.
+    Memory(u32),
     /// A device of USB.
     Usb(Common<Opened>),
     /// The reports of one.
@@ -371,6 +373,9 @@ impl Files {
             (Some(Live::Open(what)), _) => {
                 let what = what.clone();
                 return self.open_again(tree, what, flags);
+            }
+            (Some(Live::About(Topic::Memory, process, _)), _) => {
+                return self.add(What::Memory(*process), flags & !CLOSE_ON_EXEC, flags);
             }
             (Some(_), Kind::File(_)) => {
                 tree.need(found)?;
@@ -864,6 +869,7 @@ impl Files {
                 }
                 return Ok(size as u64);
             }
+            What::Memory(_) => return Err(Errno::ELSEWHERE),
             _ if at.is_some() => return Err(Errno::SPIPE),
             What::Terminal(_) | What::Master(_) => {
                 let what = open.what.clone();
@@ -954,6 +960,7 @@ impl Files {
             What::Node(id) => *id,
             // What can be changed there is of no use here.
             What::Text(..) => return Ok(bytes.len() as u64),
+            What::Memory(_) => return Err(Errno::ELSEWHERE),
             _ if at.is_some() => return Err(Errno::SPIPE),
             What::Terminal(_) | What::Master(_) => {
                 let what = open.what.clone();
@@ -1047,6 +1054,14 @@ impl Files {
         let id = match open.what {
             _ if open.flags & ONLY_PATH != 0 => return Err(Errno::BADF),
             What::Node(id) | What::Text(id, _) => id,
+            What::Memory(_) => {
+                open.offset = match from {
+                    0 => by.cast_unsigned(),
+                    1 => open.offset.wrapping_add_signed(by),
+                    _ => return Err(Errno::INVAL),
+                };
+                return Ok(open.offset);
+            }
             _ => return Err(Errno::SPIPE),
         };
         let start = match (from, &tree.node(id).kind) {

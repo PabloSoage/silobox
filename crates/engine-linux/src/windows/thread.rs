@@ -17,10 +17,10 @@ use windows_sys::Win32::Foundation::{
     STATUS_WX86_BREAKPOINT, STATUS_WX86_SINGLE_STEP,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_XSTATE_AMD64,
-    EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, EXCEPTION_RECORD,
-    GetThreadContext, GetXStateFeaturesMask, LocateXStateFeature, ReadProcessMemory,
-    SetThreadContext,
+    AddVectoredExceptionHandler, CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_DEBUG_REGISTERS_AMD64,
+    CONTEXT_XSTATE_AMD64, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+    EXCEPTION_POINTERS, EXCEPTION_RECORD, GetThreadContext, GetXStateFeaturesMask,
+    LocateXStateFeature, ReadProcessMemory, SetThreadContext,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
@@ -28,7 +28,8 @@ use windows_sys::Win32::System::Threading::{
     THREAD_SUSPEND_RESUME, TlsAlloc, TlsFree, TlsGetValue, TlsSetValue,
 };
 
-use crate::frame::{DATA, NARROW_CODE, PC, SP, State, WIDE_CODE, WINDOWS_DATA};
+use crate::frame::{DATA, NARROW_CODE, PC, SP, STEP, State, WIDE_CODE, WINDOWS_DATA};
+use crate::processes::Then;
 use crate::signals::Info;
 use crate::{calls, memory, processes, rewrite, shared};
 
@@ -492,6 +493,12 @@ unsafe extern "C" {
 pub fn other_pointer() -> u64 {
     // SAFETY: the slot is ours.
     unsafe { TlsGetValue(slots().other) as u64 }
+}
+
+/// The address of what belongs to this thread, as the program set it.
+pub fn own_pointer() -> u64 {
+    // SAFETY: the slot is ours.
+    unsafe { TlsGetValue(slots().pointer) as u64 }
 }
 
 /// Where a detour can keep a register for a moment, in `gs`.
@@ -1286,6 +1293,7 @@ pub fn run(registers: Registers, [pointer, other]: [u64; 2]) -> Result<(), Strin
     set_other_pointer(other);
     let canary = crate::shared::kernel(|k| k.canary);
     let place = &raw mut *block;
+    let stack = block.registers.rsp;
     // SAFETY: the slots are ours, and the block outlives the program, whose code is loaded.
     unsafe {
         TlsSetValue(slots().canary, canary as *const _);
@@ -1295,7 +1303,11 @@ pub fn run(registers: Registers, [pointer, other]: [u64; 2]) -> Result<(), Strin
         if memory::is_for_narrow() && !are_low() {
             return Err("there are too many threads for programs of 32 bits".into());
         }
-        if processes::begin(place as u64, block.registers.rsp) {
+        if processes::begin(place as u64, stack) {
+            if crate::trace::begins() {
+                // It has to be told before its first instruction.
+                (*place).way = SIGNALS;
+            }
             asm!("wrfsbase {}", in(reg) pointer);
             start(place);
         }
@@ -1504,6 +1516,62 @@ unsafe fn vectors(context: &CONTEXT) -> Vec<u8> {
     out
 }
 
+/// All the vector registers in the form that `ptrace` tells them, from the ones of a [`State`].
+pub fn whole_vectors(kept: &[u8]) -> Vec<u8> {
+    let whole = parts().fold(576, |all, (_, place, size)| all.max(place + size));
+    let known = parts().fold(3_u64, |all, (i, ..)| all | 1 << i);
+    let mut out = vec![0; whole];
+    if kept.is_empty() {
+        // How they are at first.
+        out[..2].copy_from_slice(&0x37f_u16.to_le_bytes());
+        out[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes());
+        out[512] = 3;
+    } else {
+        // What follows is a mark.
+        let size = (kept.len() - 4).min(whole);
+        out[..size].copy_from_slice(&kept[..size]);
+    }
+    out[464..512].fill(0);
+    out[464..472].copy_from_slice(&known.to_le_bytes());
+    out
+}
+
+/// The opposite. With `only_first`, only the ones that all processors have were changed.
+pub fn kept_vectors(mut whole: Vec<u8>, only_first: bool) -> Vec<u8> {
+    let known = parts().fold(3_u64, |all, (i, ..)| all | 1 << i);
+    let told = u64::from_le_bytes(std::array::from_fn(|i| whole[512 + i]));
+    let there = told & known | if only_first { 3 } else { 0 };
+    whole[464..512].fill(0);
+    whole[520..576].fill(0);
+    // Bits that the processor does not take.
+    whole[26..28].fill(0);
+    mark(&mut whole, there);
+    whole
+}
+
+/// Changes the debug registers of a thread of another process, that waits.
+pub fn set_debug(process: HANDLE, thread: usize, all: &[u64; 8]) -> bool {
+    let rights = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT;
+    // SAFETY: the structures are right, and only the debug registers change.
+    unsafe {
+        let mut handle = null_mut();
+        let me = GetCurrentProcess();
+        if DuplicateHandle(process, thread as HANDLE, me, &mut handle, rights, 0, 0) == 0 {
+            return false;
+        }
+        let mut context: Context = std::mem::zeroed();
+        context.0.ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64;
+        [context.0.Dr0, context.0.Dr1, context.0.Dr2, context.0.Dr3] =
+            [all[0], all[1], all[2], all[3]];
+        context.0.Dr7 = all[7];
+        SuspendThread(handle);
+        let done = SetThreadContext(handle, &context.0) != 0;
+        ResumeThread(handle);
+        CloseHandle(handle);
+        done
+    }
+}
+
 /// Adds the marks of Linux to what `xsave` writes: which ones there are, and the size.
 fn mark(out: &mut Vec<u8>, there: u64) {
     out[512..520].copy_from_slice(&there.to_le_bytes());
@@ -1563,7 +1631,8 @@ fn explain(code: i32, kind: u64, address: u64, state: &mut State) -> Option<Info
         EXCEPTION_ACCESS_VIOLATION => (11, 1),
         EXCEPTION_ILLEGAL_INSTRUCTION => (4, 2),
         EXCEPTION_INT_DIVIDE_BY_ZERO | EXCEPTION_INT_OVERFLOW => (8, 1),
-        EXCEPTION_BREAKPOINT | EXCEPTION_SINGLE_STEP => (5, 1),
+        EXCEPTION_BREAKPOINT => (5, 128),
+        EXCEPTION_SINGLE_STEP => (5, 2),
         EXCEPTION_PRIV_INSTRUCTION | ASSERTION => (11, 128),
         EXCEPTION_DATATYPE_MISALIGNMENT => (7, 1),
         _ => return None,
@@ -1583,7 +1652,7 @@ fn explain(code: i32, kind: u64, address: u64, state: &mut State) -> Option<Info
         code: cause,
         address: match code {
             EXCEPTION_ACCESS_VIOLATION => address,
-            EXCEPTION_PRIV_INSTRUCTION | ASSERTION => 0,
+            EXCEPTION_PRIV_INSTRUCTION | ASSERTION | EXCEPTION_BREAKPOINT => 0,
             _ => at,
         },
         value: 0,
@@ -1631,6 +1700,14 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     if code == EXCEPTION_BREAKPOINT
         && let Some(detour) = rewrite::trap(context.Rip)
     {
+        if detour == rewrite::CALL {
+            // As the detour would do. If the program goes on for only one instruction, this is it.
+            context.R11 = &raw mut *block as u64;
+            context.Rcx = context.Rip + 2;
+            context.Rip = enter as *const () as u64;
+            context.EFlags = 0x202;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         context.Rip = detour;
         return go_on(block, context);
     }
@@ -1639,6 +1716,15 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     // `DeallocationStack`, which has not moved since the first Windows of 64 bits.
     unsafe {
         asm!("mov {}, gs:[8]", "mov {}, gs:[0x1478]", out(reg) top, out(reg) bottom);
+    }
+    if code == EXCEPTION_SINGLE_STEP
+        && !stopped
+        && (context.Rip == enter as *const () as u64 || (bottom..top).contains(&context.Rsp))
+    {
+        // It is already in a call, which is the instruction that it had to do, or this engine writes
+        // where somebody looks at.
+        context.EFlags &= !(STEP as u32);
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
     if !stopped && (bottom..top).contains(&context.Rsp) {
         // A mistake in this engine.
@@ -1745,9 +1831,13 @@ unsafe extern "system" fn exception(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
     } else {
         let [kind, address] = told.map(|n| n as u64);
-        let Some(info) = explain(code, kind, address, &mut state) else {
+        let Some(mut info) = explain(code, kind, address, &mut state) else {
             return EXCEPTION_CONTINUE_SEARCH;
         };
+        if code == EXCEPTION_SINGLE_STEP {
+            // Which of the debug registers it was, if it was one.
+            info.value = context.Dr6 & 15;
+        }
         Some(info)
     };
     // Windows has left all this on the stack of the program, where the signal has to write. So
@@ -1948,13 +2038,18 @@ unsafe extern "C" fn deal(block: *mut Block) {
     let Some((mut state, info)) = block.found.take() else {
         std::process::abort();
     };
-    let goes_on = match info {
+    let then = match info {
         Some(info) => processes::fault(&mut state, info),
         None => processes::see_signals(&mut state),
     };
-    if goes_on {
-        block.restore(&state);
-    } else {
-        processes::after_end(block);
+    match then {
+        Then::Go => block.restore(&state),
+        Then::End => processes::after_end(block),
+        Then::Call(number) => {
+            block.restore(&state);
+            block.registers.ask_again(number);
+            block.registers.set_place(state.words[PC]);
+            block.way = AGAIN;
+        }
     }
 }

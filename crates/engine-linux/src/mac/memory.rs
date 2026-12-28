@@ -922,6 +922,12 @@ impl Memory {
         self.map(Some(at), size, Rights::WRITE)
     }
 
+    /// Where the program is, for who looks at it, which nobody can yet.
+    #[expect(clippy::unused_self, reason = "as in Windows")]
+    pub fn shown_place(&self, place: u64) -> u64 {
+        place
+    }
+
     /// Whether an address is in the code that this engine adds to the program.
     pub fn is_detour(&self, address: u64) -> bool {
         self.overlapping(&(address..address + 1))

@@ -239,6 +239,7 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
         stopped: None,
         news: None,
         handle: None,
+        told_first: None,
         borrowed: false,
     };
     k.processes.insert(number, process);

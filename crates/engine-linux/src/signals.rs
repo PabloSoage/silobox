@@ -190,6 +190,12 @@ impl Mask {
         self.blocked = blocked & !ALWAYS;
     }
 
+    /// Changes what is blocked.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    pub fn set(&mut self, blocked: u64) {
+        self.blocked = blocked & !ALWAYS;
+    }
+
     /// Undoes [`Mask::suspend`], if no handler did.
     pub fn resume(&mut self) {
         if let Some(before) = self.before.take() {
@@ -379,27 +385,41 @@ impl Signals {
 
     /// Takes the next signal for a thread to deal with.
     pub fn next(&mut self, mask: &mut Mask) -> Next {
-        while self.any(mask) {
-            let ready = (self.pending | mask.pending) & !mask.blocked;
-            let signal = if ready & bit(KILL) != 0 {
-                KILL
-            } else {
-                ready.trailing_zeros() + 1
-            };
-            self.less(mask, signal);
-            if self.is_ignored(signal) {
-                self.cause(signal);
-                continue;
+        while let Some(signal) = self.first(mask) {
+            match self.what(signal) {
+                Next::Nothing => drop(self.cause(signal)),
+                what => return what,
             }
-            return if self.stops_with(signal) {
-                Next::Stop(signal)
-            } else if self.actions[signal as usize].handler == 0 {
-                Next::End(signal)
-            } else {
-                Next::Handle(signal)
-            };
         }
         Next::Nothing
+    }
+
+    /// The same, whatever it does.
+    pub fn first(&mut self, mask: &mut Mask) -> Option<u32> {
+        let ready = (self.pending | mask.pending) & !mask.blocked;
+        if ready == 0 {
+            return None;
+        }
+        let signal = if ready & bit(KILL) != 0 {
+            KILL
+        } else {
+            ready.trailing_zeros() + 1
+        };
+        self.less(mask, signal);
+        Some(signal)
+    }
+
+    /// What a signal does.
+    pub fn what(&self, signal: u32) -> Next {
+        if signal == 0 || self.is_ignored(signal) {
+            Next::Nothing
+        } else if self.stops_with(signal) {
+            Next::Stop(signal)
+        } else if self.actions[signal as usize].handler == 0 {
+            Next::End(signal)
+        } else {
+            Next::Handle(signal)
+        }
     }
 
     /// The signals that are waiting: those of a thread, and those of the process.

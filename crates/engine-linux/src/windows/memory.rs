@@ -268,6 +268,30 @@ pub struct Move {
     pub leaves: bool,
 }
 
+/// How the code of a program is not as it was, for whoever [looks at it](crate::trace).
+#[derive(Clone, Default)]
+pub struct Changed {
+    /// Somebody was looking when the program started: so as little as possible changes, always in its
+    /// place, and it is known.
+    pub is_plain: bool,
+    /// What there was at each address that has changed since then.
+    pub changed: BTreeMap<u64, u8>,
+    /// Where whoever looks has written: what this engine had there, and what they want.
+    pub breaks: BTreeMap<u64, (u8, u8)>,
+    /// Where there is a call that is now an exception.
+    pub calls: BTreeSet<u64>,
+}
+
+impl Changed {
+    fn forget(&mut self, range: &Range<u64>) {
+        if self.is_plain || !self.breaks.is_empty() || !self.calls.is_empty() {
+            self.changed.retain(|at, _| !range.contains(at));
+            self.breaks.retain(|at, _| !range.contains(at));
+            self.calls.retain(|at| !range.contains(at));
+        }
+    }
+}
+
 /// The address space.
 #[derive(Clone)]
 pub struct Memory {
@@ -296,6 +320,8 @@ pub struct Memory {
     /// The program does not let the processor run the code that it has: it reads it, and makes its
     /// own from it. So that code has to be as in the file.
     reads_code: bool,
+    /// What there is in its code that is not of it.
+    pub code: Changed,
     /// Whether there is, or was, memory left for [later](Contents::Later).
     later: bool,
     /// Exceptions of this program do not fit in its stacks, though Windows could write them there.
@@ -486,6 +512,32 @@ pub fn write_to(process: HANDLE, address: u64, bytes: &[u8]) -> Result<(), Errno
             std::ptr::null_mut(),
         ) != 0
     })
+}
+
+/// The same where its program cannot write, as in its code.
+pub fn force(process: HANDLE, address: u64, bytes: &[u8]) -> Result<(), Errno> {
+    // Each page may have other rights.
+    let here = bytes.len().min((PAGE - address % PAGE) as usize);
+    if here < bytes.len() {
+        force(process, address, &bytes[..here])?;
+        return force(process, address + here as u64, &bytes[here..]);
+    }
+    let place = address as *const c_void;
+    // First as for files, which have to stay as they are.
+    for rights in [PAGE_EXECUTE_WRITECOPY, PAGE_EXECUTE_READWRITE] {
+        let mut old = 0;
+        // SAFETY: Windows checks the addresses, and the rights are put back.
+        unsafe {
+            if VirtualProtectEx(process, place, bytes.len(), rights, &mut old) == 0 {
+                continue;
+            }
+            let done = write_to(process, address, bytes);
+            VirtualProtectEx(process, place, bytes.len(), old, &mut old);
+            FlushInstructionCache(process, place, bytes.len());
+            return done;
+        }
+    }
+    Err(Errno::IO)
 }
 
 /// Whether all of `range` can be written in another process.
@@ -966,6 +1018,7 @@ impl Memory {
             more: Vec::new(),
             libraries: false,
             reads_code: false,
+            code: Changed::default(),
             later: false,
             has_short_stacks: false,
             now: Cell::default(),
@@ -1428,7 +1481,7 @@ impl Memory {
     ) -> Result<u64, Errno> {
         let size = self::pages(size)?;
         let origin = match pages.stamp() {
-            Some(stamp) if rights.executes() && !self.reads_code => {
+            Some(stamp) if rights.executes() && !self.reads_code && !self.code.is_plain => {
                 (pages.offset() + offset, size as usize, stamp)
             }
             _ => {
@@ -2193,6 +2246,7 @@ impl Memory {
 
     /// Takes memory back. What was not given is not a mistake.
     pub fn unmap(&mut self, mut range: Range<u64>) -> Result<(), Errno> {
+        self.code.forget(&range);
         let is_page = |at: u64| at.is_multiple_of(PAGE);
         if range.is_empty() || range.end > TOP || !is_page(range.start) || !is_page(range.end) {
             return Err(Errno::INVAL);
@@ -2417,6 +2471,9 @@ impl Memory {
         }
         // SAFETY: committed and writable, and no other thread knows about it yet.
         let code = unsafe { std::slice::from_raw_parts_mut(range.start as *mut u8, length(range)) };
+        if self.code.is_plain {
+            return self.make_plain(range, code, codes.parts(after));
+        }
         let reused = codes.reuse(code, range.start, |at, bytes| {
             let Ok(size) = pages(bytes.len() as u64) else {
                 return false;
@@ -2453,6 +2510,64 @@ impl Memory {
         codes.keep(before, code, range.start, at, &bytes);
         self.note_changes(range);
         Ok(())
+    }
+
+    /// The same when somebody looks at the program.
+    fn make_plain(
+        &mut self,
+        range: &Range<u64>,
+        code: &mut [u8],
+        parts: Option<Vec<Range<usize>>>,
+    ) -> Result<(), Errno> {
+        let before = shared::privately(|| code.to_vec());
+        let plan = shared::privately(|| {
+            rewrite::plan(code, range.start, self.narrow, parts, Vec::new).map(rewrite::Plan::plain)
+        });
+        if let Some(plan) = plan {
+            let at = match pages(plan.room() as u64)? {
+                0 => range.start,
+                size => self.find_near(range, size)?,
+            };
+            let bytes = plan.apply(code, at).ok_or(Errno::NOEXEC)?;
+            if !bytes.is_empty() {
+                self.put_detours(at, pages(bytes.len() as u64)?, &bytes)?;
+            }
+        }
+        for ((at, &old), &new) in (range.start..).zip(&before).zip(&*code) {
+            if old != new {
+                self.code.changed.insert(at, old);
+            }
+        }
+        self.note_changes(range);
+        Ok(())
+    }
+
+    /// Whether what is at an address is code.
+    pub fn is_code(&self, address: u64) -> bool {
+        let place = address..address + 1;
+        self.overlapping(&place)
+            .any(|(_, r)| r.rights.executes() && !matches!(r.kind, Contents::Detours))
+    }
+
+    /// Where the program is, for who looks at it. In a detour, that is where it goes back to, less
+    /// what it still has to do there.
+    pub fn shown_place(&self, place: u64) -> u64 {
+        /// The most that is read of one.
+        const MOST: u64 = 160;
+        if !self.is_detour(place) {
+            return place;
+        }
+        let size = MOST.min(PAGE - place % PAGE);
+        let Ok(code) = self.read(place, size) else {
+            return place;
+        };
+        let way = rewrite::way_out(code, place, |at| self.is_detour(at));
+        way.map_or(place, |(to, left)| to - left)
+    }
+
+    /// To be told that somebody else has written in `range`.
+    pub fn has_changed(&mut self, range: &Range<u64>) {
+        self.note_changes(range);
     }
 
     /// Where there is code in `range`, from its start, if it is of a library of Windows. Those who
