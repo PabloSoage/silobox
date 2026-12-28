@@ -22,6 +22,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use silobox_common::UsbWay;
+use silobox_profile::Profile;
 
 use crate::codes::Spot;
 use crate::disk::{self, SEPARATOR};
@@ -645,6 +646,34 @@ pub fn capture(mut to: impl FnMut(Duration, &[u8]) -> bool) {
             return;
         }
     }
+}
+
+/// Takes so many samples per second of what the programs of the container do, for that time, or until
+/// somebody [says](end_profile) that it is enough, or it ends. Without a rate, tells what has been seen
+/// since the start of one with [`Program::profile`].
+pub fn profile(rate: Option<u32>, time: Option<Duration>) -> Result<Profile, String> {
+    /// The most that is taken from the other half.
+    const MOST: usize = 1 << 30;
+    let lost = |_| "the container has ended".to_owned();
+    let time = time.map(|t| t.as_micros() as u64);
+    let mut from = order(Order::Profile(rate.unwrap_or(0), time))?;
+    if let Reply::Failed(error) = receive(&mut from).map_err(lost)? {
+        return Err(error);
+    }
+    let mut all = Vec::new();
+    while all.len() < MOST {
+        let piece = wire::receive_bytes(&mut from, 1 << 20).map_err(lost)?;
+        if piece.is_empty() {
+            break;
+        }
+        all.extend(piece);
+    }
+    Profile::read(&all)
+}
+
+/// Takes no more samples: [`profile`] tells what it has.
+pub fn end_profile() {
+    tell(Order::EndProfile);
 }
 
 /// What the container that this process runs has used.

@@ -136,6 +136,8 @@ pub struct Extra {
     pub same_network: bool,
     /// Whether it cannot come to what only listens inside the computer.
     pub no_host: bool,
+    /// Where to tell, when it ends, what its programs did with their time.
+    pub profile: Option<PathBuf>,
 }
 
 impl Extra {

@@ -73,6 +73,9 @@ pub struct Block {
     found: Option<(State, Option<Info>)>,
     /// For [`see_signals`], the number of the call that a signal interrupted.
     interrupted: Option<u64>,
+    /// The number of the last call, for [who looks from outside](crate::sampler): the answer takes its
+    /// place in the registers.
+    pub called: u64,
 }
 
 /// The places of the table of the processor that Linux has for the segments of each thread.
@@ -563,6 +566,18 @@ pub fn prepare() -> Result<(), String> {
 /// Where the code that is made for programs, and kept for other times, looks in a [`Block`].
 pub const LAYOUT: usize = offset_of!(Block, enter) << 16 | offset_of!(Block, pointer);
 
+/// Where, in a [`Block`], there is what tells where a program made a call: the address, the stack, the
+/// frame, and the number of the call.
+pub fn places(is_narrow: bool) -> [usize; 4] {
+    const START: usize = offset_of!(Block, registers);
+    let at = match is_narrow {
+        true => offset_of!(Registers, r8),
+        false => offset_of!(Registers, rcx),
+    };
+    let stack = START + offset_of!(Registers, rsp);
+    let frame = START + offset_of!(Registers, rbp);
+    [START + at, stack, frame, offset_of!(Block, called)]
+}
 /// Writes, at the end of `out`, what does the work of a `syscall`. It only changes `rcx` and
 /// `r11`, as the instruction does, and does not touch the stack, which may be in use below its
 /// end.
@@ -1260,6 +1275,7 @@ pub fn run(registers: Registers, [pointer, other]: [u64; 2]) -> Result<(), Strin
         wrong: [0; 4],
         found: None,
         interrupted: None,
+        called: u64::MAX,
     });
     block.go_back();
     if block.registers.is_narrow {

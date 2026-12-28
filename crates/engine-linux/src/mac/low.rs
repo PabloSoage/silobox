@@ -92,6 +92,16 @@ pub fn to_program(place: u64) -> u64 {
     }
 }
 
+/// The same for a program that may be another one: here it is not known whether it runs so.
+pub fn to_other(place: u64) -> u64 {
+    let address = place & !CODE;
+    if address < END || HIGH.contains(&address) {
+        address
+    } else {
+        place
+    }
+}
+
 /// Where it really is.
 pub fn to_real(address: u64) -> u64 {
     if is_active() { address | CODE } else { address }

@@ -100,6 +100,7 @@ mod queues;
 #[cfg_attr(windows, path = "windows/rewrite.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/rewrite.rs")]
 mod rewrite;
+mod sampler;
 #[cfg_attr(windows, path = "windows/screen.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/screen.rs")]
 mod screen;
@@ -126,8 +127,8 @@ mod wires;
 mod worker;
 
 pub use guard::{
-    Setup, Started, capture, copy_changes, exec, pause, processes, resize, run, set_hosts, set_usb,
-    share_volumes, signal, stop, usage,
+    Setup, Started, capture, copy_changes, end_profile, exec, pause, processes, profile, resize,
+    run, set_hosts, set_usb, share_volumes, signal, stop, usage,
 };
 pub use silobox_common::{
     Change, Extra, Folder, Image, ImageKind, Layer, MOUNTS, ProcessInfo, Program, Streams, Tag,

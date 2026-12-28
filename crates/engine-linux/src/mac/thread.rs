@@ -151,6 +151,21 @@ impl Registers {
     }
 }
 
+/// Where in a [`Block`] is what tells where the program was when it made a call: where in its detour,
+/// or where in its code, its stack, its frame, where its function goes back to, and which call.
+pub fn places() -> [usize; 6] {
+    const START: usize = offset_of!(Block, registers);
+    let x = |i: usize| START + offset_of!(Registers, x) + i * 8;
+    [
+        START + offset_of!(Registers, tail),
+        START + offset_of!(Registers, place),
+        START + offset_of!(Registers, stack),
+        x(29),
+        x(30),
+        x(NUMBER),
+    ]
+}
+
 impl Block {
     /// The registers of a child, with this stack if it is not 0.
     pub fn for_child(&self, stack: u64) -> Registers {

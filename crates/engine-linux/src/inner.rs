@@ -18,8 +18,8 @@ use crate::shared::{self, EVENTS, SLOTS, kernel};
 use crate::tree::{Kind, Node, Tree};
 use crate::wire::{self, Command, Order, Reply, Start, Want};
 use crate::{
-    Program, bridge, changes, folders, gpu, memory, net, pack, plug, processes, serial, thread,
-    timers, vulkan, wires,
+    Program, bridge, changes, folders, gpu, memory, net, pack, plug, processes, sampler, serial,
+    thread, timers, vulkan, wires,
 };
 
 #[path = "workers.rs"]
@@ -122,6 +122,9 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         // Fails if they cannot start.
         workers.look_after()?;
     }
+    if let Some(rate) = program.profile {
+        sampler::start_first(rate);
+    }
     let first = host::launch(program, streams(start.streams), low)?;
     std::thread::spawn(move || obey(orders));
     let _ = wire::send(answers, &Reply::Started(first.number));
@@ -138,6 +141,7 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         });
         if let Some(end) = end {
             workers.end();
+            sampler::SESSION.finish();
             first.finish();
             folders::finish();
             pack::save_codes();
@@ -195,6 +199,13 @@ fn obey(mut orders: File) {
                     std::thread::spawn(move || capture(answers));
                 }
             }
+            Order::Profile(rate, time) => {
+                if let Some(answers) = answers {
+                    let time = time.map(Duration::from_micros);
+                    std::thread::spawn(move || sampler::answer(rate, time, answers));
+                }
+            }
+            Order::EndProfile => sampler::SESSION.stop(),
             Order::Share => {
                 std::thread::spawn(move || {
                     folders::share();

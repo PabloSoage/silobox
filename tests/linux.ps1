@@ -378,6 +378,28 @@ print(seen > 25, good)
         'valgrind --tool=cachegrind --cache-sim=yes --cachegrind-out-file=/c /m 2>&1 | grep "D1  misses"'
     $text = (sb run --rm -v "$PSScriptRoot\memory.c:/m.c:ro" alpine sh -c $look) -join ' '
     Test 'valgrind' 'uninitialised value.*m\.c:16.*Invalid read of size 4.*m\.c:18.*4 bytes in 1 blocks are definitely lost.*3 errors.*code 9 Possible data race.*D1  misses: +[1-9]' $text
+    # Which functions take the time.
+    New-Item -ItemType Directory "$folder\p" | Out-Null
+    Copy-Item "$PSScriptRoot\profile.c" "$folder\p\p.c"
+    $of = '-v', "$folder\p:/p", 'alpine'
+    sb run --rm @of sh -c 'apk add -q gcc musl-dev && gcc -O2 -pthread -o /p/p /p/p.c' | Out-Null
+    foreach ($system in 'amd64', '386') {
+        if ($system -eq '386') {
+            sb run --rm --platform linux/386 @of sh -c 'apk add -q gcc musl-dev && gcc -O2 -pthread -o /p/p /p/p.c' | Out-Null
+        }
+        sb run --rm --platform "linux/$system" --profile "$folder\p\a.json" @of /p/p 3 | Out-Null
+        $parts = @{}
+        foreach ($line in (sb profile --read "$folder\p\a.json")) {
+            if ($line -match '^ *([\d.]+) % +[\d.]+ % +(sixty|thirty|ten) ') { $parts[$matches[2]] = [double]$matches[1] }
+        }
+        $right = $parts.sixty -gt 50 -and $parts.sixty -lt 70 -and $parts.thirty -gt 20 -and $parts.thirty -lt 40 -and
+            $parts.ten -gt 4 -and $parts.ten -lt 17
+        Test "profile: $system" '^right$' ($right ? 'right' : ($parts | Out-String))
+    }
+    sb run -d --name test-profile @of /p/p 60 x | Out-Null
+    Test 'profile of one that runs' 'sixty' (sb profile -t 1 -n 1 -o "$folder\p\a.svg" test-profile)
+    Test 'flame graph' '</svg>\s*$' (Get-Content -Raw "$folder\p\a.svg")
+    sb rm -f test-profile | Out-Null
     # Go has very small stacks, and tells the system nothing about them.
     sb run --rm -e GOARCH=386 -v "$PSScriptRoot\many.go:/many.go:ro" -v "$folder\narrow:/to" golang:1-alpine go build -o /to/many /many.go | Out-Null
     foreach ($image in 'test-narrow', 'alpine') {

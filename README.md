@@ -53,6 +53,12 @@ them, nor images for x86-64.
   through no wire, their packets are made from it: the data, its order and its time are real, but retransmissions,
   windows and the like are not there to be seen, and neither are the packets of the rest of the computer. On Linux
   the packets are real, and `capture` also has what the container says to itself.
+- **Looking for what is slow**: `profile` tells which functions take the time in a Linux container, in any computer with
+  AMD, Intel or ARM processors, without being an administrator and with nothing to install in the image. It is off until
+  it is asked for (`run --profile FILE`, or `profile NAME` for one that already runs). It gives a summary, flame graphs, a
+  comparison of two runs, and files for Perfetto, speedscope or whatever reads `perf script`
+  ([Linux and macOS](tests/profile.sh), [Windows](tests/linux.ps1)). It takes samples, and does not use the counters of the
+  processor yet.
 - **Looking for mistakes**: `valgrind` works in Linux containers on Windows, so it needs neither Linux nor an administrator:
   memory that is lost or used wrongly, threads that write the same (Helgrind, DRD), and what a cache would do (Cachegrind,
   Callgrind), which is simulated and not what the processor counts ([test](tests/linux.ps1)).

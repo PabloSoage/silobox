@@ -28,6 +28,7 @@ mod manage;
 mod more;
 mod pcap;
 mod ports;
+mod profile;
 mod quote;
 mod record;
 mod resources;
@@ -103,6 +104,8 @@ Containers:
   port     Tell where the ports of a container are published: port NAME [PORT]
   capture  Save the packets of a container for Wireshark: capture -w FILE NAME;
            also those of this computer, with one of its addresses as NAME
+  profile  Tell where the programs of a container spend their time (Linux):
+           profile [-t SECONDS] [-o FILE] NAME. See help profile
 
 Images and volumes:
   pull     Download an image; --platform, of this kind, as for run
@@ -201,6 +204,8 @@ with the same exit code.
   --restart POLICY     When its program ends: no (default), always, on-failure,
                        or on-failure:TIMES
   --stop-signal NAME   The signal that asks its program to end (Linux)
+  --profile FILE       When it ends, write there where its time went; see
+                       help profile (Linux)
   --stop-timeout N     Seconds that it has then, instead of 10
   --health-cmd LINE    Check that it is well with this command
   --health-interval, --health-timeout, --health-start-period TIME
@@ -227,6 +232,30 @@ Only when silobox runs in Linux:
   --sysctl NAME=VALUE  A setting of Linux only for it, such as net.core.somaxconn
   --group-add GROUP    One more group for its user
   --dns ADDRESS        Who to ask for names";
+
+const PROFILE_USAGE: &str = "\
+Usage: silobox profile [OPTIONS] CONTAINER
+       silobox profile --read FILE [OPTIONS]
+       silobox profile --compare BEFORE AFTER
+
+Looks many times per second at where each thread that is running is, and tells
+which functions take the time. Programs run as always meanwhile, and nothing has
+to be changed or installed in them. To see one from its start to its end, use
+the --profile FILE of run.
+
+  -t SECONDS       For how long (10); Ctrl+C ends before
+  -r RATE          Samples per second of each thread (997)
+  -n LINES         How many functions to print (25)
+  -o FILE          Write it to a file, and only a few lines here
+  --format FORMAT  How, if the name of the file does not say it:
+                   svg     a flame graph, for any browser
+                   json    all of it, for --read and --compare
+                   text    all the functions
+                   folded  stacks for other tools, such as speedscope
+                   perf    as perf script
+                   chrome  what each thread did at each moment, for Perfetto
+  --read FILE      One that was written as json, to print it or write it again
+  --compare        Tell what has changed between two of them";
 
 const EXEC_USAGE: &str = "\
 Usage: silobox exec [OPTIONS] CONTAINER COMMAND [ARGUMENT...]
@@ -592,6 +621,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             let names = options.names(1..=1)?;
             pcap::capture(&names[0], options.value("-w").unwrap_or("-"))?;
         }
+        "profile" => profile::profile(rest)?,
         "pull" => {
             let options = Options::parse(rest, &[], &["--platform"])?;
             let names = options.names(1..=1)?;
@@ -749,6 +779,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             Some("app") => app::USAGE,
             Some("linux") => distro::USAGE,
             Some("exec") => EXEC_USAGE,
+            Some("profile") => PROFILE_USAGE,
             Some("build") => BUILD_USAGE,
             Some("compose") => COMPOSE_USAGE,
             _ => USAGE,

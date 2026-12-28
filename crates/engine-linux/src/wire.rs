@@ -120,6 +120,11 @@ pub enum Order {
     Share,
     /// To give the packets of its network.
     Capture,
+    /// To take so many samples per second of what its programs do, for so many microseconds if that is
+    /// said. Without a rate, to tell what has been seen since the start.
+    Profile(u32, Option<u64>),
+    /// To take no more.
+    EndProfile,
     /// To stop all its programs where they are, or to let them go on.
     Pause(bool),
 }

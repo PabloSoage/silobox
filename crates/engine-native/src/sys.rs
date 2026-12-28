@@ -275,6 +275,18 @@ pub fn send_signal(process: &OwnedFd, signal: u32) -> Result {
 
 /// Waits for a child to end, and returns how it did, as a shell says it.
 pub fn wait_for(number: i32) -> Result<i32> {
+    // While it is looked at as a debugger does, only its end is for this one.
+    if let Ok(process) = open_process(number) {
+        let mut about = libc::pollfd {
+            fd: process.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: there is one, which can be written.
+        while unsafe { libc::poll(&mut about, 1, -1) } < 0
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
+    }
     let mut status = 0;
     loop {
         // SAFETY: `status` can be written.

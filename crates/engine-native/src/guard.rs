@@ -15,10 +15,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use silobox_common::{FILES, ProcessInfo, Program, Streams, Usage, UsbDevice, UsbNews, WORK};
+use silobox_profile::{Profile, Session};
 
 use crate::groups::Group;
 use crate::wire::{Order, Plug, Reply, Start, receive, send};
-use crate::{WORKER, gpu, inside, net, plain, sys};
+use crate::{WORKER, gpu, inside, net, plain, sampler, sys};
 
 /// The files of a container, before it starts.
 #[derive(Default)]
@@ -741,6 +742,31 @@ pub fn capture(to: impl FnMut(Duration, &[u8]) -> bool) {
     }
 }
 
+/// Takes so many samples per second of what the programs of the container do, for that time, or until
+/// somebody [says](end_profile) that it is enough, or it ends. Without a rate, tells what has been seen
+/// since the start of one with [`Program::profile`].
+pub fn profile(rate: Option<u32>, time: Option<Duration>) -> Result<Profile, String> {
+    running()?;
+    let mut out = Err(String::new());
+    sampler::SESSION.take(rate, time, look, |made| out = made);
+    out
+}
+
+/// Takes no more samples: [`profile`] tells what it has.
+pub fn end_profile() {
+    sampler::SESSION.stop();
+}
+
+fn look(rate: u32, time: Option<Duration>, session: &Session) -> Result<Profile, String> {
+    let running = running()?;
+    let roots = running.plain.as_ref().map(|start| {
+        let mut roots = start.layers.clone();
+        roots.push(start.changes.clone());
+        roots
+    });
+    sampler::look(running.first, roots, rate, time, session)
+}
+
 /// What the container that this process runs has used.
 pub fn usage() -> Usage {
     let Ok(running) = running() else {
@@ -929,6 +955,9 @@ pub fn run(
         RUNNING
             .set(running)
             .map_err(|_| "only once per process".to_owned())?;
+        if let Some(rate) = program.profile {
+            sampler::SESSION.begin_first(rate, look);
+        }
         Ok((coming.go(terminal.as_ref())?, network))
     };
     let result = start();
@@ -941,6 +970,7 @@ pub fn run(
             };
             started(&first);
             let code = first.wait();
+            sampler::SESSION.finish();
             drop(network);
             Ok(code)
         }

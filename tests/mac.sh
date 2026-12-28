@@ -149,6 +149,7 @@ check power-cut "10000" '$s run -d --name nt4 -e POSTGRES_PASSWORD=x -v nt-data:
 check java "*21.*" '$s run eclipse-temurin:21-alpine java -version'
 check node "*42*" '$s run node:22-alpine node -e "console.log(6*7)"'
 check go "*done" '$s run -v "$here/ends.go:/ends.go:ro" golang:1-alpine sh -c "go build -o /ends /ends.go && /ends 2>&1"'
+check profile "[!F]*compared" 'bash "$here/profile.sh" "$s"'
 clean
 check left "" 'sleep 1; pgrep -fl "silobox (supervise|linux-worker)"'
 echo "$good good, $bad bad"; [ $bad = 0 ]

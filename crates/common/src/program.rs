@@ -49,6 +49,9 @@ pub struct Program {
     /// The devices of USB that it has when it starts.
     #[serde(default)]
     pub usb: Vec<UsbDevice>,
+    /// How many samples to take per second of what it does, since it starts. None if nothing is said.
+    #[serde(default)]
+    pub profile: Option<u32>,
     /// Folders and files of this computer that it uses.
     pub folders: Vec<Folder>,
     /// What only Linux itself can do.

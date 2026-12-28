@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use silobox_engine_linux::{Extra, ProcessInfo, Program, Streams, Usage};
 use silobox_engine_windows::{Keys, Terminal, interrupted};
 use silobox_host::{Mailbox, write_to};
+use silobox_profile::Profile;
 
 use crate::Failure;
 use crate::attach::{Output, raw};
@@ -39,6 +40,13 @@ enum Question {
     Share { answer: String },
     /// The packets that go through its network.
     Capture { answer: String },
+    /// Where its programs spend their time: how many samples per second, and for how many
+    /// microseconds.
+    Profile {
+        answer: String,
+        rate: u32,
+        time: u64,
+    },
     /// The programs that run in it.
     Processes { answer: String },
     /// To write what it has changed in a file.
@@ -106,6 +114,8 @@ const LEAVE: u8 = b'l';
 const END: u8 = b'x';
 /// It could not be done, and why.
 const FAILED: u8 = b'f';
+/// The most bytes of a piece.
+const PIECE: usize = 1 << 20;
 
 fn send(to: &mut impl Write, kind: u8, bytes: &[u8]) -> io::Result<()> {
     let mut piece = Vec::with_capacity(bytes.len() + 5);
@@ -378,6 +388,31 @@ fn answer(from: File) -> Result<(), Failure> {
                 send(&mut to, OUTPUT, &[&time, packet].concat()).is_ok()
             });
         }
+        Question::Profile { answer, rate, time } => {
+            let mut to = write_to(&answer)?;
+            let over = Arc::new(AtomicBool::new(false));
+            thread::spawn({
+                let over = over.clone();
+                move || {
+                    // It says so, or it is not there any more.
+                    let _ = receive(&mut from);
+                    if !over.load(Ordering::SeqCst) {
+                        silobox_engine_linux::end_profile();
+                    }
+                }
+            });
+            let made = silobox_engine_linux::profile(Some(rate), Some(Duration::from_micros(time)));
+            over.store(true, Ordering::SeqCst);
+            match made {
+                Ok(profile) => {
+                    for piece in profile.bytes().chunks(PIECE) {
+                        send(&mut to, OUTPUT, piece)?;
+                    }
+                    send(&mut to, END, &[])?;
+                }
+                Err(error) => send(&mut to, FAILED, error.as_bytes())?,
+            }
+        }
         Question::Exec { answer, program } => {
             let to = Sender(Arc::new(Mutex::new(write_to(&answer)?)));
             if is_paused() {
@@ -576,6 +611,43 @@ pub fn capture(id: &str) -> Result<mpsc::Receiver<Packet>, Failure> {
         }
     });
     Ok(receiver)
+}
+
+/// Finds out where the programs of a container spend their time, for that time or until Ctrl+C.
+pub fn profile(id: &str, rate: u32, time: Duration) -> Result<Profile, Failure> {
+    let answer = new_id();
+    let question = Question::Profile {
+        answer: answer.clone(),
+        rate,
+        time: time.as_micros() as u64,
+    };
+    let (mut to, mut mailbox) = ask(id, &question, &answer)?;
+    let mut from = BufReader::with_capacity(256 << 10, mailbox.accept()?);
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut all = Vec::new();
+        let made = loop {
+            match receive(&mut from) {
+                Ok((OUTPUT, piece)) => all.extend(piece),
+                Ok((END, _)) => break Ok(all),
+                Ok((_, why)) => break Err(String::from_utf8_lossy(&why).into_owned()),
+                Err(_) => break Err("the container has ended".into()),
+            }
+        };
+        let _ = sender.send(made);
+    });
+    let mut told = false;
+    loop {
+        if interrupted() && !told {
+            told = true;
+            let _ = send(&mut to, LEAVE, &[]);
+        }
+        match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(made) => return Ok(Profile::read(&made?)?),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// Runs a program in a container, with the input and output of this process. Returns its code.

@@ -178,6 +178,7 @@ read bad good < "$work/n"
 # Programs of Windows.
 mkdir "$work/e"; printf 'type %%1\r\ncd\r\nexit 5\r\n' > "$work/e/a.bat"; echo of-windows > "$work/e/f.txt"
 check windows "*of-windows*files*5" "$(cd "$work/e"; $s app a.bat f.txt 2>&1 </dev/null; echo $?)"
+bash "$(dirname "$0")/profile.sh" "$s" || bad=$((bad+1))
 clean
 # Nothing is left.
 check left "" "$(pgrep -af 'pasta.*ns/net' | grep -v pgrep)"

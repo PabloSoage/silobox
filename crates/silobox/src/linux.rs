@@ -407,6 +407,11 @@ impl Session<'_> {
             folders,
             usb: usb.now(),
             extra: settings.extra.clone(),
+            profile: settings
+                .extra
+                .profile
+                .as_ref()
+                .map(|_| silobox_profile::RATE),
         };
         let hosts = self.hosts()?;
         // The others know this one before anybody is told that it runs.
@@ -454,6 +459,9 @@ impl Session<'_> {
                 let sender = sender;
                 let _ = sender.send(started.resizer());
                 let listens = control::listen(&record.id);
+                if let Some(path) = &settings.extra.profile {
+                    scope.spawn(|| crate::profile::keep(path));
+                }
                 // For those that have not found this one listening.
                 control::ask_for_names();
                 for one in telling {

@@ -307,6 +307,13 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 reader.leave_out();
             }
             "--no-host" => settings.extra.no_host = true,
+            "--profile" => {
+                let file = reader.value()?;
+                crate::profile::format_of(file)?;
+                // Another program, that starts elsewhere, may be the one that writes it.
+                let path = std::path::absolute(file).map_err(|e| format!("{file}: {e}"))?;
+                settings.extra.profile = Some(path);
+            }
             "--usb" => add_extra(&mut settings.extra, "usb", reader.value()?)?,
             name @ ("--init" | "--privileged" | "--read-only") => {
                 if cfg!(any(target_os = "linux", target_os = "android")) {

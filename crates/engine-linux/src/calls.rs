@@ -60,6 +60,10 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
     loop {
         let (number, a) = block.registers.call();
         let is_narrow = frame::is_narrow(block);
+        #[cfg(windows)]
+        {
+            block.called = number;
+        }
         match filters::look(block, a) {
             Verdict::Go => {}
             Verdict::Done => return,
