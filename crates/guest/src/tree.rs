@@ -105,6 +105,11 @@ fn place_of(inside: &[u8]) -> Option<(&'static Place, &[u8])> {
     found.max_by_key(|(p, _)| p.inside.len())
 }
 
+/// Whether something is a device of USB.
+pub fn is_usb(found: &Found) -> bool {
+    is(found.mode, REGULAR) && place_of(found.inside.text()).is_some_and(|(p, _)| p.is_usb)
+}
+
 /// A path in one of the folders of the container.
 fn join(folder: &[u8], inside: &[u8], real: &mut Path) -> Result<()> {
     real.cut(0);

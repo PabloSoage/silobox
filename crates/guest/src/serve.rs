@@ -643,7 +643,13 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
             if matches!(state().network, Network::None) && matches!(a[0] as u16, INTERNET | NEWER) {
                 return Err(EACCES as i32);
             }
-            own(number, [a[0], a[1], a[2], 0, 0])
+            let done = own(number, [a[0], a[1], a[2], 0, 0]);
+            if a[0] as u16 == KERNEL && a[2] == NEWS && done == Err(EACCES as i32) {
+                // Android does not tell the news of the devices, and libusb does not go on without
+                // somewhere to listen. In this one nobody ever speaks.
+                return own(number, [UNIX.into(), a[1], 0, 0, 0]);
+            }
+            done
         }
         __NR_bind | __NR_connect => socket(number, a, frame),
         __NR_getsockname => {
@@ -994,6 +1000,7 @@ fn open(a: [u64; 6], frame: &Frame) -> Result {
         }
         _ if is_alone => Err(EEXIST as i32),
         From::Outside(true) if writes => Err(EROFS as i32),
+        From::Outside(_) if how & O_PATH == 0 && tree::is_usb(&found) => open_usb(&found, how),
         From::Outside(_) => real(&found, how),
         _ => {
             // Also a file with no name, that needs a folder to be in.
@@ -1018,10 +1025,59 @@ fn open(a: [u64; 6], frame: &Frame) -> Result {
     }
 }
 
+/// Opens a device of USB. In Android only the application can, once the user has let it.
+fn open_usb(found: &Found, how: u32) -> Result {
+    /// With no file, and seen by all: only the application answers there.
+    const NAME: &[u8] = b"\0dev.silobox.usb";
+    let mut address = [0_u8; 2 + NAME.len()];
+    address[..2].copy_from_slice(&UNIX.to_ne_bytes());
+    address[2..].copy_from_slice(NAME);
+    let mut asked = Path::of(b"open ")?;
+    asked.add(found.inside.text())?;
+    asked.add(b"\n")?;
+    let mut answer = 0_u8;
+    let mut part = [&raw mut answer as u64, 1];
+    // The head of what comes beside the byte, and the number of the file.
+    let mut beside = [0_u64; 3];
+    let mut message = [
+        0,
+        0,
+        &raw mut part as u64,
+        1,
+        beside.as_mut_ptr() as u64,
+        size_of_val(&beside) as u64,
+        0,
+    ];
+    let kept = if how & O_CLOEXEC != 0 { CLOSED } else { 0 };
+    // SAFETY: all that they point to is here until the end.
+    unsafe {
+        let line = own(__NR_socket, [UNIX.into(), 1 | O_CLOEXEC as u64, 0, 0, 0])?;
+        let line = File(line as i32);
+        let to = line.0 as u64;
+        let known = [to, address.as_ptr() as u64, address.len() as u64, 0, 0];
+        own(__NR_connect, known).map_err(|_| ENODEV as i32)?;
+        let text = [to, asked.at(), asked.text().len() as u64, 0, 0];
+        own(__NR_write, text)?;
+        let at = &raw mut message as u64;
+        while own(__NR_recvmsg, [to, at, kept, 0, 0]) == Err(EINTR as i32) {}
+    }
+    match (answer, beside[1]) {
+        // It is of `SOL_SOCKET`, and has a file.
+        (b'y', 0x1_0000_0001) => Ok(beside[2] as u32 as usize),
+        (b'n', _) => Err(EACCES as i32),
+        _ => Err(ENODEV as i32),
+    }
+}
+
+/// For a file that comes from another process to close with the program: `MSG_CMSG_CLOEXEC`.
+const CLOSED: u64 = 0x4000_0000;
+
 /// Changes what the kernel has said of a file into what the container has to see.
 fn show(at: u64, is_new: bool, real: &Path) -> Result {
     // Nothing else would know the ones of the kernel, as pipes: they have none.
     let tag = tag(real);
+    // The others have the ones of the kernel.
+    let device = tag.and_then(|t| (t[3] != 0).then_some(u64::from(t[3])));
     // SAFETY: the kernel has just written it there.
     unsafe {
         if is_new {
@@ -1029,6 +1085,10 @@ fn show(at: u64, is_new: bool, real: &Path) -> Result {
             let mut mode = out.stx_mode.into();
             dress(&mut out.stx_uid, &mut out.stx_gid, &mut mode, None, tag);
             out.stx_mode = mode as u16;
+            if let Some(number) = device {
+                out.stx_rdev_major = (number >> 8) as u32 & 0xfff;
+                out.stx_rdev_minor = (number & 0xff | number >> 12 & !0xff) as u32;
+            }
         } else {
             let out = &mut *(at as *mut stat);
             dress(
@@ -1038,6 +1098,9 @@ fn show(at: u64, is_new: bool, real: &Path) -> Result {
                 None,
                 tag,
             );
+            if let Some(number) = device {
+                out.st_rdev = number;
+            }
         }
     }
     Ok(0)
@@ -1437,6 +1500,9 @@ fn send(socket: u64, message: &[u64; 7], flags: u64, frame: &Frame) -> Result {
 
 /// The kind of the sockets that are files.
 const UNIX: u16 = 1;
+/// The kind of the sockets where the kernel speaks, and the one of its news.
+const KERNEL: u16 = 16;
+const NEWS: u64 = 15;
 
 /// `bind` and `connect`: the sockets that are files have paths.
 fn socket(number: u32, a: [u64; 6], frame: &Frame) -> Result {
@@ -1454,7 +1520,11 @@ fn socket(number: u32, a: [u64; 6], frame: &Frame) -> Result {
     }
     let Some(path) = path_in(family, a[1], size)? else {
         // SAFETY: as it came.
-        return unsafe { own(number, [a[0], a[1], a[2], 0, 0]) };
+        let done = unsafe { own(number, [a[0], a[1], a[2], 0, 0]) };
+        if family == KERNEL && done == Err(EINVAL as i32) && is_silent(a[0]) {
+            return Ok(0);
+        }
+        return done;
     };
     if number == __NR_connect {
         let short = Short::of(&there(&path)?)?;
@@ -1468,6 +1538,21 @@ fn socket(number: u32, a: [u64; 6], frame: &Frame) -> Result {
     let short = Short::of(&found)?;
     // SAFETY: it is there.
     unsafe { own(number, [a[0], short.at(), short.size, 0, 0]) }
+}
+
+/// Whether a socket is one of those that take the place of the news of the kernel.
+fn is_silent(socket: u64) -> bool {
+    const KIND: u64 = 39;
+    let (mut kind, mut size) = (0_i32, 4_u32);
+    let to = [&raw mut kind as u64, &raw mut size as u64];
+    // SAFETY: there is room for what it writes.
+    let done = unsafe {
+        own(
+            __NR_getsockopt,
+            [socket, SOL_SOCKET as u64, KIND, to[0], to[1]],
+        )
+    };
+    done.is_ok() && kind == i32::from(UNIX)
 }
 
 /// The path of the address of a socket, if it is a file: not one of the network, nor one with only

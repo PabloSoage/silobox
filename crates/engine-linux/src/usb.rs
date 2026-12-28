@@ -1352,22 +1352,6 @@ pub fn read(reader: &Common<Reader>, buffer: &mut [u8], waits: &mut Waits) -> An
     answer
 }
 
-/// How Linux writes a speed, in Mbit/s.
-fn speed(device: &UsbDevice) -> &'static str {
-    match device.speed {
-        1 => "1.5",
-        2 => "12",
-        3 => "480",
-        5 => "5000",
-        _ => "10000",
-    }
-}
-
-/// A number of two bytes as `1.10`.
-fn version(number: u16) -> String {
-    format!("{:x}.{:02x}", number >> 8, number & 0xff)
-}
-
 /// The hub of the computer that a bus starts with.
 fn root(bus: u8) -> UsbDevice {
     let mut descriptors = vec![18, 1, 0, 2, 9, 0, 1, 64, 0x6b, 0x1d, 2, 0, 0, 6, 0, 2, 0, 1];
@@ -1589,75 +1573,10 @@ impl Tree {
     ) -> Result<(), Errno> {
         let own = path.rsplit('/').next().unwrap_or_default().to_owned();
         names.paths.push(path.to_owned());
-        let about = |at: usize| device.descriptors.get(at).copied().unwrap_or(0);
-        let two = |at: usize| u16::from_le_bytes([about(at), about(at + 1)]);
-        let current = device.current();
-        let head = current.first().copied().unwrap_or(&[0; 9]);
-        let head = |at: usize| head.get(at).copied().unwrap_or(0);
-        let (vendor, product) = (device.vendor(), device.product());
         let node = Device::Usb(device.bus, device.address);
         let (major, minor) = node.numbers();
         let place = format!("bus/usb/{:03}/{:03}", device.bus, device.address);
-        // Each unit of power is of 2 mA, and from USB 3 on, of 8.
-        let power = u32::from(head(8)) * if device.speed >= 5 { 8 } else { 2 };
-        let ports: Vec<_> = device.ports.iter().map(u8::to_string).collect();
-        let ports = if ports.is_empty() {
-            "0".into()
-        } else {
-            ports.join(".")
-        };
-        let kind = format!("{vendor:x}/{product:x}/{:x}", two(12));
-        let class = format!("{}/{}/{}", about(4), about(5), about(6));
-        let mut texts = vec![
-            (
-                "uevent",
-                format!(
-                    "MAJOR={major}\nMINOR={minor}\nDEVNAME={place}\nDEVTYPE=usb_device\nDRIVER=usb\n\
-                 PRODUCT={kind}\nTYPE={class}\nBUSNUM={:03}\nDEVNUM={:03}",
-                    device.bus, device.address
-                ),
-            ),
-            ("dev", format!("{major}:{minor}")),
-            ("busnum", device.bus.to_string()),
-            ("devnum", device.address.to_string()),
-            ("devpath", ports),
-            ("idVendor", format!("{vendor:04x}")),
-            ("idProduct", format!("{product:04x}")),
-            ("bcdDevice", format!("{:04x}", two(12))),
-            ("bDeviceClass", format!("{:02x}", about(4))),
-            ("bDeviceSubClass", format!("{:02x}", about(5))),
-            ("bDeviceProtocol", format!("{:02x}", about(6))),
-            (
-                "bMaxPacketSize0",
-                match device.speed {
-                    5.. => "512".into(),
-                    _ => about(7).to_string(),
-                },
-            ),
-            ("bNumConfigurations", about(17).to_string()),
-            ("bConfigurationValue", device.configuration.to_string()),
-            ("bNumInterfaces", format!("{:2}", head(4))),
-            ("bmAttributes", format!("{:02x}", head(7))),
-            ("bMaxPower", format!("{power}mA")),
-            ("version", format!("{:>5}", version(two(2)))),
-            ("speed", speed(device).into()),
-            (
-                "maxchild",
-                if device.ports.is_empty() { "16" } else { "0" }.into(),
-            ),
-            ("authorized", "1".into()),
-            ("removable", "removable".into()),
-            ("urbnum", "0".into()),
-            ("configuration", String::new()),
-            ("rx_lanes", "1".into()),
-            ("tx_lanes", "1".into()),
-        ];
-        for (name, text) in ["manufacturer", "product", "serial"]
-            .into_iter()
-            .zip(&device.texts)
-        {
-            texts.extend(text.clone().map(|t| (name, t)));
-        }
+        let texts = device.facts((major, minor));
         names.told.push((path.into(), "usb", texts[0].1.clone()));
         for (name, text) in texts {
             self.put_text(path, name, text + "\n")?;
@@ -1684,34 +1603,7 @@ impl Tree {
             };
             let name = format!("{shown}:{}.{number}", device.configuration);
             let there = format!("{path}/{name}");
-            let [class, subclass, protocol] = [5, 6, 7].map(|at| interface[at]);
-            let alias = format!(
-                "usb:v{vendor:04X}p{product:04X}d{:04X}dc{:02X}dsc{:02X}dp{:02X}ic{class:02X}\
-                 isc{subclass:02X}ip{protocol:02X}in{number:02X}",
-                two(12),
-                about(4),
-                about(5),
-                about(6)
-            );
-            for (file, text) in [
-                (
-                    "uevent",
-                    format!(
-                        "DEVTYPE=usb_interface\nPRODUCT={kind}\nTYPE={}/{}/{}\n\
-                     INTERFACE={class}/{subclass}/{protocol}\nMODALIAS={alias}",
-                        about(4),
-                        about(5),
-                        about(6)
-                    ),
-                ),
-                ("modalias", alias.clone()),
-                ("bInterfaceNumber", format!("{number:02x}")),
-                ("bAlternateSetting", " 0".into()),
-                ("bNumEndpoints", format!("{:02x}", interface[4])),
-                ("bInterfaceClass", format!("{class:02x}")),
-                ("bInterfaceSubClass", format!("{subclass:02x}")),
-                ("bInterfaceProtocol", format!("{protocol:02x}")),
-            ] {
+            for (file, text) in device.interface_facts(interface) {
                 if file == "uevent" {
                     names.told.push((there.clone(), "usb", text.clone()));
                 }

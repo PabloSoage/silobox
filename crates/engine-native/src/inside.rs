@@ -46,7 +46,7 @@ pub fn run() -> Result<(), String> {
         Order::Join(first, program) => join(&line, *first, program, translator.as_ref()),
         Order::Plug(plug) => change(&line, plug),
         Order::Enter(start) => go_on(&line, 0).and_then(|()| {
-            let mut view = View::new(start).map_err(about("the files of the container"))?;
+            let mut view = View::new(start, false).map_err(about("the files of the container"))?;
             view.made.clear();
             enter(&line, &view, &start.program, Vec::new())
         }),
@@ -225,7 +225,7 @@ fn tell(comes: bool, news: &UsbNews) -> io::Result<()> {
 fn begin_plain(line: &UnixStream, start: &Start) -> Result<(), Failure> {
     go_on(line, 0)?;
     let program = &start.program;
-    let mut view = View::new(start).map_err(about("the files of the container"))?;
+    let mut view = View::new(start, true).map_err(about("the files of the container"))?;
     let made = std::mem::take(&mut view.made);
     enter(line, &view, program, made)
 }

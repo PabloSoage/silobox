@@ -190,6 +190,126 @@ impl UsbDevice {
             .collect()
     }
 
+    /// How many millions of bits it can carry each second, as Linux writes it.
+    fn speed_text(&self) -> &'static str {
+        match self.speed {
+            1 => "1.5",
+            2 => "12",
+            3 => "480",
+            5 => "5000",
+            _ => "10000",
+        }
+    }
+
+    /// The files that Linux has in `/sys` about it, with their text, and `uevent` first. Its file in
+    /// `/dev` has these numbers.
+    pub fn facts(&self, (major, minor): (u32, u32)) -> Vec<(&'static str, String)> {
+        let about = |at: usize| self.descriptors.get(at).copied().unwrap_or(0);
+        let two = |at: usize| u16::from_le_bytes([about(at), about(at + 1)]);
+        let current = self.current();
+        let head = current.first().copied().unwrap_or(&[0; 9]);
+        let head = |at: usize| head.get(at).copied().unwrap_or(0);
+        let (vendor, product) = (self.vendor(), self.product());
+        let place = format!("bus/usb/{:03}/{:03}", self.bus, self.address);
+        // Each unit of power is of 2 mA, and from USB 3 on, of 8.
+        let power = u32::from(head(8)) * if self.speed >= 5 { 8 } else { 2 };
+        let ports: Vec<_> = self.ports.iter().map(u8::to_string).collect();
+        let ports = if ports.is_empty() {
+            "0".into()
+        } else {
+            ports.join(".")
+        };
+        let kind = format!("{vendor:x}/{product:x}/{:x}", two(12));
+        let class = format!("{}/{}/{}", about(4), about(5), about(6));
+        let mut texts = vec![
+            (
+                "uevent",
+                format!(
+                    "MAJOR={major}\nMINOR={minor}\nDEVNAME={place}\nDEVTYPE=usb_device\nDRIVER=usb\n\
+                 PRODUCT={kind}\nTYPE={class}\nBUSNUM={:03}\nDEVNUM={:03}",
+                    self.bus, self.address
+                ),
+            ),
+            ("dev", format!("{major}:{minor}")),
+            ("busnum", self.bus.to_string()),
+            ("devnum", self.address.to_string()),
+            ("devpath", ports),
+            ("idVendor", format!("{vendor:04x}")),
+            ("idProduct", format!("{product:04x}")),
+            ("bcdDevice", format!("{:04x}", two(12))),
+            ("bDeviceClass", format!("{:02x}", about(4))),
+            ("bDeviceSubClass", format!("{:02x}", about(5))),
+            ("bDeviceProtocol", format!("{:02x}", about(6))),
+            (
+                "bMaxPacketSize0",
+                match self.speed {
+                    5.. => "512".into(),
+                    _ => about(7).to_string(),
+                },
+            ),
+            ("bNumConfigurations", about(17).to_string()),
+            ("bConfigurationValue", self.configuration.to_string()),
+            ("bNumInterfaces", format!("{:2}", head(4))),
+            ("bmAttributes", format!("{:02x}", head(7))),
+            ("bMaxPower", format!("{power}mA")),
+            (
+                "version",
+                format!("{:>5}", format!("{:x}.{:02x}", about(3), about(2))),
+            ),
+            ("speed", self.speed_text().into()),
+            (
+                "maxchild",
+                if self.ports.is_empty() { "16" } else { "0" }.into(),
+            ),
+            ("authorized", "1".into()),
+            ("removable", "removable".into()),
+            ("urbnum", "0".into()),
+            ("configuration", String::new()),
+            ("rx_lanes", "1".into()),
+            ("tx_lanes", "1".into()),
+        ];
+        for (name, text) in ["manufacturer", "product", "serial"]
+            .into_iter()
+            .zip(&self.texts)
+        {
+            texts.extend(text.clone().map(|t| (name, t)));
+        }
+        texts
+    }
+
+    /// The same about one of its interfaces.
+    pub fn interface_facts(&self, interface: &[u8]) -> [(&'static str, String); 8] {
+        let about = |at: usize| self.descriptors.get(at).copied().unwrap_or(0);
+        let (vendor, product, version) = (self.vendor(), self.product(), self.number(12));
+        let [number, class, subclass, protocol] = [2, 5, 6, 7].map(|at| interface[at]);
+        let alias = format!(
+            "usb:v{vendor:04X}p{product:04X}d{version:04X}dc{:02X}dsc{:02X}dp{:02X}ic{class:02X}\
+             isc{subclass:02X}ip{protocol:02X}in{number:02X}",
+            about(4),
+            about(5),
+            about(6)
+        );
+        [
+            (
+                "uevent",
+                format!(
+                    "DEVTYPE=usb_interface\nPRODUCT={vendor:x}/{product:x}/{version:x}\nTYPE={}/{}/{}\n\
+                     INTERFACE={class}/{subclass}/{protocol}\nMODALIAS={alias}",
+                    about(4),
+                    about(5),
+                    about(6)
+                ),
+            ),
+            ("modalias", alias),
+            ("bInterfaceNumber", format!("{number:02x}")),
+            ("bAlternateSetting", " 0".into()),
+            ("bNumEndpoints", format!("{:02x}", interface[4])),
+            ("bInterfaceClass", format!("{class:02x}")),
+            ("bInterfaceSubClass", format!("{subclass:02x}")),
+            ("bInterfaceProtocol", format!("{protocol:02x}")),
+        ]
+    }
+
     /// The part with an interface.
     pub fn part_of(&self, interface: u8) -> Option<usize> {
         let has = |p: &UsbPart| (p.first..p.first.saturating_add(p.count)).contains(&interface);

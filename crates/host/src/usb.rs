@@ -5,10 +5,13 @@ use std::time::Duration;
 
 #[cfg_attr(windows, path = "usb/windows.rs")]
 #[cfg_attr(target_os = "macos", path = "usb/mac.rs")]
-#[cfg_attr(not(any(windows, target_os = "macos")), path = "usb/linux.rs")]
+#[cfg_attr(target_os = "android", path = "usb/android.rs")]
+#[cfg_attr(target_os = "linux", path = "usb/linux.rs")]
 mod system;
 
 pub use silobox_common::{UsbDevice, UsbPart, UsbReports, UsbWanted, UsbWay};
+#[cfg(target_os = "android")]
+pub use system::ask_for;
 #[cfg(any(windows, target_os = "macos"))]
 pub use system::change;
 pub use system::list;

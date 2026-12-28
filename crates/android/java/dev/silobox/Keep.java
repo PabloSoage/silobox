@@ -32,6 +32,7 @@ public class Keep extends Service {
         } else {
             startForeground(1, notification);
         }
+        Usb.serve(this);
         return START_NOT_STICKY;
     }
 

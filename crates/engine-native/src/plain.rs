@@ -286,8 +286,8 @@ pub struct View {
 const PLACES: usize = 128;
 
 impl View {
-    /// The one of a container that starts.
-    pub fn new(start: &Start) -> io::Result<Self> {
+    /// The one of a container that starts, or of another program in it.
+    pub fn new(start: &Start, is_first: bool) -> io::Result<Self> {
         let program = &start.program;
         let lower = start.layers.first().ok_or(io::ErrorKind::NotFound)?;
         // As the kernel says them, which is how the paths of what is open come back.
@@ -312,7 +312,7 @@ impl View {
         let empty = ["dev/shm".to_owned()].into_iter();
         for (i, path) in empty.chain(program.empty.iter().cloned()).enumerate() {
             let folder = own.join(format!("empty{i}"));
-            if folder.exists() {
+            if is_first && folder.exists() {
                 fs::remove_dir_all(&folder)?;
             }
             fs::create_dir_all(&folder)?;
@@ -327,6 +327,14 @@ impl View {
             out.add('r', to, from, from.is_dir())?;
         }
         copy_proc(&own.join("proc"))?;
+        if is_first && cfg!(target_os = "android") && !program.extra.usb.is_empty() {
+            crate::usb::start(&own, &program.usb)?;
+        } else if is_first {
+            crate::usb::clear(&own)?;
+        }
+        for (how, inside, folder) in crate::usb::places(&own) {
+            out.add(how, inside, &folder, true)?;
+        }
         for folder in &program.folders {
             let how = if folder.read_only { 'r' } else { 'w' };
             let is_folder = folder.path.is_dir();
@@ -358,7 +366,7 @@ impl View {
         if parts.iter().any(|p| matches!(*p, "." | "..")) {
             return Err(io::Error::other("a path with .."));
         }
-        let is_of_system = parts.first() == Some(&"dev") && parts.len() > 1;
+        let is_of_system = matches!(parts.first(), Some(&"dev" | &"sys")) && parts.len() > 1;
         for (i, part) in parts.iter().enumerate().filter(|_| !is_of_system) {
             if i > 0 {
                 so_far.push('/');

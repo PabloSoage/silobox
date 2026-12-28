@@ -42,13 +42,13 @@ def find(product):
     return device
 
 
-def present(product):
+def present(product, vendor=0x1209):
     import usb.backend.libusb1
     import usb.core
 
     # In Alpine, Python does not know how to look for it.
     backend = usb.backend.libusb1.get_backend(find_library=lambda _: LIBRARY)
-    return usb.core.find(idVendor=0x1209, idProduct=product, backend=backend)
+    return usb.core.find(idVendor=vendor, idProduct=product, backend=backend)
 
 
 def loop():
@@ -307,6 +307,32 @@ def away():
         except (OSError, SystemExit) as error:
             if left == 1:
                 check("it works again", False, error)
+
+
+def emulator():
+    """The serial device of the emulator of Android, as one of FTDI, with an echo in the other end."""
+    device = present(0x6001, 0x0403)
+    if device is None:
+        sys.exit("there is no serial device")
+    if device.is_kernel_driver_active(0):
+        device.detach_kernel_driver(0)
+    device.set_configuration()
+    check("its name", device.product == "QEMU USB SERIAL", device.product)
+    check("its serial number", bool(device.serial_number), device.serial_number)
+    device.ctrl_transfer(0x40, 0, 0, 0)
+    for size in (1, 60, 5000):
+        sent = bytes(i * 7 % 251 for i in range(size))
+        got = b""
+        for at in range(0, size, 256):
+            device.write(2, sent[at : at + 256])
+            end = time.monotonic() + 10
+            while len(got) < min(at + 256, size) and time.monotonic() < end:
+                # The one of the emulator does not tell when something comes: it has to be there.
+                time.sleep(0.05)
+                packet = bytes(device.read(0x81, 64, 2000))
+                # Each packet starts with how the lines are.
+                got += packet[2:]
+        check(f"there and back, {size}", got == sent, f"{len(got)} bytes")
 
 
 def main():

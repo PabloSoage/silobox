@@ -13,6 +13,7 @@ public class Test extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        Usb.serve(this);
         run(getIntent());
     }
 

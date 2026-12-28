@@ -535,7 +535,11 @@ fn all_of(all: &[UsbDevice]) -> (BTreeSet<String>, Vec<UsbNews>) {
 pub fn set_usb(all: Vec<UsbDevice>) -> Result<(), String> {
     let running = running()?;
     if running.plain.is_some() {
-        // It sees the ones of the computer.
+        // It sees the ones of the computer, but in Android.
+        let own = running.changes.join("own");
+        if crate::usb::places(&own).next().is_some() {
+            return crate::usb::put(&own, &all).map_err(|e| e.to_string());
+        }
         return Ok(());
     }
     let mut known = hold(&running.usb);

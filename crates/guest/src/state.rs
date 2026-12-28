@@ -29,6 +29,8 @@ pub struct Place {
     pub is_fixed: bool,
     /// Whether it is of the kernel, that knows itself how to go through its links.
     pub is_system: bool,
+    /// Whether it has the devices of USB, that the application opens.
+    pub is_usb: bool,
 }
 
 /// How it is in the network, which is always the one of the computer.
@@ -184,6 +186,7 @@ pub unsafe fn read(text: &'static [u8]) -> Result<()> {
             outside: &place[end + 1..],
             is_fixed: matches!(how[0], b'r' | b'k'),
             is_system: matches!(how[0], b's' | b'k'),
+            is_usb: how[0] == b'u',
         });
     }
     (state.upper, state.lower, state.name) = (upper, lower, name);

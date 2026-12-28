@@ -727,6 +727,20 @@ impl Plugged {
         let mut now = silobox_host::usb::list();
         // One that has just come may not have its number yet. The first one is of the computer.
         now.retain(|d| d.address > 1 && self.wanted.iter().any(|w| w.takes(d)));
+        #[cfg(target_os = "android")]
+        {
+            let is_new = |d: &&UsbDevice| !self.known.iter().any(|k| k.place() == d.place());
+            let asked = now.iter().filter(is_new).map(silobox_host::usb::ask_for);
+            // All of them, and not only until the first one.
+            if asked.fold(false, |any, one| any | one) {
+                let all = silobox_host::usb::list();
+                for device in &mut now {
+                    if let Some(told) = all.iter().find(|d| d.place() == device.place()) {
+                        device.clone_from(told);
+                    }
+                }
+            }
+        }
         for device in &mut now {
             // One in use looks as if somebody else had it: it is this container.
             if let Some(known) = self.known.iter().find(|k| is_same(k, device)) {

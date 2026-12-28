@@ -28,6 +28,7 @@ mod net;
 mod plain;
 mod seccomp;
 mod sys;
+mod usb;
 mod wire;
 
 pub use guard::{

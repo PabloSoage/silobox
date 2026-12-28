@@ -31,7 +31,7 @@ pub use extra::{Extra, MOUNTS, limit, rights};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use file::{MAP_FROM, list, read_list};
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use folder::{FILES, WORK, close, copy, flatten, lay, open_in, reopen};
+pub use folder::{FILES, TAG, WORK, close, copy, flatten, lay, open_in, reopen};
 pub use image::{Change, Image, Kind as ImageKind, Layer, Tag, unpack};
 pub use item::{Device, Item, Piece};
 pub use program::{Folder, ProcessInfo, Program, Streams, Usage};
