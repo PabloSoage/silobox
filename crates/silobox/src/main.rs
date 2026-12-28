@@ -36,6 +36,7 @@ mod startup;
 mod template;
 mod ui;
 mod unzip;
+mod update;
 mod usb;
 mod watch;
 
@@ -135,10 +136,13 @@ Other:
   events   Tell what happens to containers, images and volumes; --since, --until,
            --filter event=start, --format
   usb      List the devices of USB, for the --usb of run, and what containers get
-           of each; -q; --format json
+           of each; -q; --format json. usb take DEVICE has the drivers of Windows
+           or macOS leave one, for containers to have all of it; give, the opposite
   info     Print how many images, containers and volumes there are, and where
   doctor   Check whether this computer can run containers; changes nothing
   version  Print the version
+  update   Put the newest version of silobox in the place of this one; --check,
+           only tell which it is and what it brings; --pre, also those to try
   help     Print this, or the options of `run`, `exec`, `build`
            or `compose`
 
@@ -562,6 +566,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             let home = Home::having_image(&name.parse()?)?;
             more::history(&home, name, options.has("--no-trunc"))?;
         }
+        "update" => update::update(rest)?,
         "usb" => usb::usb(rest)?,
         "info" => {
             Options::parse(rest, &[], &[])?.names(0..=0)?;

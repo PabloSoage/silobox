@@ -11,11 +11,14 @@ use eframe::egui::{
 use egui_plot::{Line, Plot, PlotPoints};
 use silobox_panel::{Action, Container, Item, Model, cleaning, short, size};
 
-use crate::client::{self, Message, Owned, Teller};
+use crate::client::{self, Message, News, Owned, Teller};
 use crate::new::New;
 use crate::screen::Screen;
 #[cfg(unix)]
 use crate::terminal::Terminal;
+
+/// What the change of version is called while it goes on.
+const UPDATE: &str = "Update silobox";
 
 const GOOD: Color32 = Color32::from_rgb(63, 185, 80);
 const FAIR: Color32 = Color32::from_rgb(210, 153, 34);
@@ -76,6 +79,8 @@ pub struct App {
     question: Option<(String, Action)>,
     doing: Vec<String>,
     mistake: Option<String>,
+    /// A newer version, and whether what it brings is being shown.
+    news: Option<(News, bool)>,
     /// What is being written for a new container.
     new: Option<New>,
     #[cfg(unix)]
@@ -94,6 +99,7 @@ impl App {
         let mut app = Self::without_silobox(context);
         app.trouble = None;
         client::watch(app.teller.clone());
+        client::look_for_news(false, &app.teller);
         app
     }
 
@@ -111,6 +117,7 @@ impl App {
             question: None,
             doing: Vec::new(),
             mistake: None,
+            news: None,
             new: None,
             #[cfg(unix)]
             terminal: None,
@@ -145,9 +152,25 @@ impl App {
                 self.text.lines = text.lines().map(str::to_owned).collect();
             }
             Message::Log(..) | Message::Text(..) => {}
+            Message::News(news, is_asked) => match news {
+                Ok(news) if news.latest.is_some() || is_asked => {
+                    self.news = Some((news, is_asked));
+                }
+                Err(why) if is_asked => self.mistake = Some(format!("updates: {why}")),
+                _ => {}
+            },
             Message::Done(name, result) => {
                 if let Some(at) = self.doing.iter().position(|d| *d == name) {
                     self.doing.remove(at);
+                }
+                if name == UPDATE && result.is_ok() {
+                    // This window goes on being the old one.
+                    let notes = "It is in its place. Close this window and open it again.";
+                    let news = News {
+                        notes: notes.into(),
+                        ..News::default()
+                    };
+                    self.news = Some((news, true));
                 }
                 if let Err(why) = result {
                     self.mistake = Some(format!("{name}: {why}"));
@@ -411,6 +434,27 @@ impl App {
                     }
                 }
             });
+            match &mut self.news {
+                Some((
+                    News {
+                        latest: Some(latest),
+                        ..
+                    },
+                    is_open,
+                )) => {
+                    let text = RichText::new(format!("silobox {latest}")).color(GOOD);
+                    let button = ui.button(text);
+                    if button.on_hover_text("There is a newer version").clicked() {
+                        *is_open = true;
+                    }
+                }
+                _ => {
+                    let button = ui.button("Updates");
+                    if button.on_hover_text("Look for a newer version").clicked() {
+                        client::look_for_news(true, &self.teller);
+                    }
+                }
+            }
             let total = self.model.total();
             let used = format!("CPU {:.1}%  Memory {}", total.processor, size(total.memory));
             let show = |ui: &mut Ui| {
@@ -751,8 +795,57 @@ impl App {
     }
 
     /// The windows over the rest.
+    /// What a newer version brings.
+    fn show_news(&mut self, context: &Context) {
+        let Some((news, is_open)) = &mut self.news else {
+            return;
+        };
+        if !*is_open {
+            return;
+        }
+        let mut installs = false;
+        egui::Modal::new(egui::Id::unique("news")).show(context, |ui| {
+            ui.set_max_width(fitting(ui, 560.0));
+            match &news.latest {
+                Some(latest) => ui.heading(format!("silobox {latest} is out")),
+                None if news.notes.is_empty() => ui.label("This is the newest version."),
+                None => ui.heading("silobox has been updated"),
+            };
+            if !news.notes.is_empty() {
+                let most = (ui.ctx().content_rect().height() - 160.0).max(80.0);
+                ScrollArea::vertical().max_height(most).show(ui, |ui| {
+                    ui.label(&news.notes);
+                });
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if news.can_install && ui.button("Update").clicked() {
+                    installs = true;
+                }
+                if !news.page.is_empty() {
+                    ui.hyperlink_to("See its page", &news.page);
+                }
+                if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    *is_open = false;
+                }
+            });
+        });
+        if installs {
+            *is_open = false;
+            let action = Action {
+                key: 'u',
+                name: "Update",
+                arguments: vec!["update".into()],
+                question: None,
+                is_terminal: false,
+            };
+            self.act("silobox", action);
+        }
+    }
+
     fn show_windows(&mut self, context: &Context) {
         self.show_new(context);
+        self.show_news(context);
         if let Some((of, mut action)) = self.question.take() {
             let mut answer = None;
             egui::Modal::new(egui::Id::unique("question")).show(context, |ui| {
@@ -1009,6 +1102,37 @@ mod tests {
             window.run_steps(3);
             window.get_by_label(text);
         }
+    }
+
+    #[test]
+    fn a_newer_version_is_told() {
+        let mut window = harness();
+        let news = News {
+            latest: Some("9.0.0".into()),
+            notes: "What it brings".into(),
+            page: "https://example.com".into(),
+            can_install: true,
+        };
+        window.state_mut().hear(Message::News(Ok(news), false));
+        window.run_steps(3);
+        assert!(window.query_by_label("What it brings").is_none());
+        window.get_by_label("silobox 9.0.0").click();
+        window.run_steps(3);
+        window.get_by_label("What it brings");
+        window.get_by_label("Update");
+        window.get_by_label("Close").click();
+        window.run_steps(3);
+        assert!(window.query_by_label("What it brings").is_none());
+        window
+            .state_mut()
+            .hear(Message::Done(UPDATE.into(), Ok(())));
+        window.run_steps(3);
+        window.get_by_label("silobox has been updated");
+        // Without network it only says so if somebody has asked.
+        window
+            .state_mut()
+            .hear(Message::News(Err("no".into()), false));
+        assert!(window.state().mistake.is_none());
     }
 
     #[test]

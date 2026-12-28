@@ -2,10 +2,12 @@
 
 mod reference;
 mod registry;
+mod release;
 mod store;
 
 pub use reference::Reference;
 pub use registry::{Platform, Registry, download};
+pub use release::{Asset, Release, Releases, version};
 pub use store::{Digest, Hashing, NewBlob, Store, Stored};
 
 use serde::{Deserialize, Serialize};

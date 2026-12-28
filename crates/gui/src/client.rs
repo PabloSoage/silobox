@@ -20,8 +20,22 @@ pub enum Message {
     Log(u64, Vec<String>),
     /// What a command wrote, for the one that asked with that number.
     Text(u64, String),
+    /// What `silobox update` says that there is, and whether it was asked for with the mouse.
+    News(Result<News, String>, bool),
     /// What was asked for is done, or why not.
     Done(String, Result<(), String>),
+}
+
+/// A newer version of silobox.
+#[derive(Debug, Clone, Default)]
+pub struct News {
+    /// Its number, or nothing if this is the newest one.
+    pub latest: Option<String>,
+    /// What it brings.
+    pub notes: String,
+    pub page: String,
+    /// Whether silobox can put it in the place of this one.
+    pub can_install: bool,
 }
 
 /// Tells the window, and wakes it up. Fails when it is no longer there.
@@ -264,6 +278,29 @@ pub fn read(arguments: Vec<String>, number: u64, teller: &Teller) {
     thread::spawn(move || {
         let text = ask(&arguments).unwrap_or_else(|why| why);
         teller.tell(Message::Text(number, text));
+    });
+}
+
+/// Looks for a newer version. If nobody has asked for it, at most once each day.
+pub fn look_for_news(is_asked: bool, teller: &Teller) {
+    let teller = teller.clone();
+    thread::spawn(move || {
+        let how: &[&str] = match is_asked {
+            true => &["update", "--check", "--format", "json"],
+            false => &["update", "--daily"],
+        };
+        let how: Vec<_> = how.iter().map(|w| (*w).to_owned()).collect();
+        let news = ask(&how).and_then(|text| {
+            let all: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            let text = |name: &str| all[name].as_str().map(str::to_owned);
+            Ok(News {
+                latest: text("latest"),
+                notes: text("notes").unwrap_or_default(),
+                page: text("page").unwrap_or_default(),
+                can_install: all["can_install"] == true,
+            })
+        });
+        teller.tell(Message::News(news, is_asked));
     });
 }
 
