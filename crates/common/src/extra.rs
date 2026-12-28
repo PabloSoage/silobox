@@ -118,6 +118,10 @@ pub struct Extra {
     pub devices: Vec<(PathBuf, String)>,
     /// Which devices of USB it gets, as [`crate::UsbWanted`] reads them.
     pub usb: Vec<String>,
+    /// What else of the computer it gets, such as `gpio` or `fpga=0`.
+    pub hardware: Vec<String>,
+    /// Folders of `/sys` that it can change. They are found out at each start.
+    pub knobs: Vec<PathBuf>,
     /// Whether it can ask Linux for anything.
     pub unfiltered: bool,
     /// Whether no program can have more rights than who starts it.

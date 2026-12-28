@@ -90,7 +90,11 @@ fn begin(line: &UnixStream, start: &Start, translator: Option<&OwnedFd>) -> Resu
         root.bind(from, to, false).map_err(about(to))?;
     }
     for (from, to) in &extra.devices {
-        root.bind(from, to, false).map_err(about(from.display()))?;
+        root.bind_devices(from, to).map_err(about(from.display()))?;
+    }
+    for knob in &extra.knobs {
+        root.bind(knob, &knob.to_string_lossy(), false)
+            .map_err(about(knob.display()))?;
     }
     for node in program.usb.iter().flat_map(|d| &d.nodes) {
         root.bind(Path::new(node), node, false)
@@ -413,7 +417,18 @@ fn become_program(
         let found = account("", &read("/etc/group"), &format!("0:{name}"));
         groups.push(found.map_err(|e| (e, None))?.user.1);
     }
-    match sys::set_groups(&groups) {
+    // The files of devices are often of a group, as `gpio`, that who runs silobox is in. Without being
+    // root it is not known here, and once left there is no way back to it: it stays instead of those
+    // of the image.
+    let has_users = |map: String| map.split_whitespace().eq(["0", "0", "4294967295"]);
+    let is_real = fs::read_to_string("/proc/self/uid_map").map_or(true, has_users);
+    let keeps = !extra.devices.is_empty() && extra.groups.is_empty() && !is_real;
+    let set = if keeps {
+        Ok(())
+    } else {
+        sys::set_groups(&groups)
+    };
+    match set {
         // Where root is the only user, Linux does not let them be changed, and there are no others
         // to be in. Images such as Alpine have root in several. Those asked for do count.
         Err(e) if extra.groups.is_empty() && e.raw_os_error() == Some(libc::EPERM) => {}

@@ -19,7 +19,7 @@ use silobox_profile::{Profile, Session};
 
 use crate::groups::Group;
 use crate::wire::{Order, Plug, Reply, Start, receive, send};
-use crate::{WORKER, gpu, inside, net, plain, sampler, sys};
+use crate::{WORKER, fpga, gpu, inside, net, plain, sampler, sys};
 
 /// The files of a container, before it starts.
 #[derive(Default)]
@@ -893,11 +893,12 @@ pub fn run(
         }
     };
     open_changes(setup.changes.as_deref(), &changes).map_err(bad)?;
-    let graphics = if program.graphics {
+    let mut graphics = if program.graphics {
         gpu::files(&mut program)?
     } else {
         Vec::new()
     };
+    graphics.extend(fpga::files(&mut program, &setup.layers));
     let address = match program.address {
         _ if program.alone || program.extra.same_network => Ipv4Addr::LOCALHOST,
         Some(address) => address,

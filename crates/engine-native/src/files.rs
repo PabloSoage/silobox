@@ -279,6 +279,13 @@ impl Root {
         self.bind_open(&from, to, read_only)
     }
 
+    /// Puts a device of the computer, or a folder of them.
+    pub fn bind_devices(&mut self, from: &Path, to: &str) -> io::Result<()> {
+        let from = open(from)?;
+        let over = self.place_for(to, !fs::metadata(path(&from))?.is_dir())?;
+        sys::put_tree(&sys::copy_tree(&from, c"", true)?, &over)
+    }
+
     fn bind_open(&mut self, from: &OwnedFd, to: &str, read_only: bool) -> io::Result<()> {
         let is_device = {
             use std::os::unix::fs::FileTypeExt;

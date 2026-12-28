@@ -8,6 +8,7 @@ mod credentials;
 #[cfg(unix)]
 #[path = "secrets.rs"]
 mod credentials;
+pub mod hardware;
 mod language;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;

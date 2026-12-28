@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use silobox_engine_linux::{Extra, MOUNTS, limit, rights};
 use silobox_engine_windows::Folder;
+use silobox_host::hardware::HardwareWanted;
 use silobox_host::usb::UsbWanted;
 
 use crate::ports::parse_ports;
@@ -323,6 +324,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 settings.extra.profile = Some(path);
             }
             "--usb" => add_extra(&mut settings.extra, "usb", reader.value()?)?,
+            "--hardware" => add_extra(&mut settings.extra, "hardware", reader.value()?)?,
             "--read-only" => settings.extra.read_only = true,
             name @ ("--init" | "--privileged") => {
                 if cfg!(any(target_os = "linux", target_os = "android")) {
@@ -490,6 +492,14 @@ pub fn add_extra(extra: &mut Extra, name: &str, value: &str) -> Result<(), Usage
             extra.usb.push(wanted.to_string());
         }
         // What is written for Docker to give all of them.
+        "hardware" => {
+            if !cfg!(any(target_os = "linux", target_os = "android")) {
+                let why = "--hardware is only where silobox runs in Linux; there are --usb and --device COM1";
+                return Err(UsageError(why.into()));
+            }
+            let wanted: HardwareWanted = value.parse().map_err(UsageError)?;
+            extra.hardware.push(wanted.to_string());
+        }
         "device" if value.split(':').next() == Some("/dev/bus/usb") => {
             extra.usb.push(UsbWanted::All.to_string());
         }
@@ -572,6 +582,7 @@ pub fn settle_extra(settings: &mut Settings) -> Result<(), UsageError> {
             || !extra.add.is_empty()
             || !extra.devices.is_empty()
             || !extra.usb.is_empty()
+            || !extra.hardware.is_empty()
             || settings.resources.gpus;
         if opens {
             let why = "--sandbox does not go with what opens it: more rights, devices, graphics cards, \

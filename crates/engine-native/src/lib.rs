@@ -18,6 +18,7 @@ mod asks;
 mod bionic;
 mod bus;
 mod files;
+mod fpga;
 #[cfg(not(target_os = "android"))]
 use libc as bionic;
 mod gpu;

@@ -23,6 +23,7 @@ mod distro;
 mod dockerfile;
 mod events;
 mod gzip;
+mod hardware;
 mod home;
 mod linux;
 mod log;
@@ -144,6 +145,7 @@ Other:
   watch    Print how everything is, a line of JSON each second; --once, only one
   events   Tell what happens to containers, images and volumes; --since, --until,
            --filter event=start, --format
+  hardware List what else containers can be given: cards with an FPGA, pins...
   usb      List the devices of USB, for the --usb of run, and what containers get
            of each; -q; --format json. usb take DEVICE has the drivers of Windows
            or macOS leave one, for containers to have all of it; give, the opposite
@@ -240,7 +242,12 @@ Only when silobox runs in Linux:
                        Let it ask its kernel for anything
   --init               Put a small program first, that ends well and takes care
                        of what others leave
-  --device PATH[:PATH] Give it a device of this computer
+  --device PATH[:PATH] Give it a device of this computer, or a folder of them
+  --hardware KIND[=NAME,...]
+                       Give it all that there is of a kind, or only some: fpga,
+                       uio (what is in the AXI bus of the processor), gpio, i2c,
+                       spi, serial, jtag, iio, pwm or vfio. `silobox hardware`
+                       lists them. Those of USB, with --usb
   --shm-size SIZE      The most that /dev/shm holds (64m)
   --memory-swap SIZE   The most memory together with that in the disk
   --cpuset-cpus LIST   The processors it uses, such as 0-3,8
@@ -629,6 +636,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         }
         "update" => update::update(rest)?,
         "usb" => usb::usb(rest)?,
+        "hardware" => hardware::hardware(rest)?,
         "info" => {
             Options::parse(rest, &[], &[])?.names(0..=0)?;
             more::info()?;

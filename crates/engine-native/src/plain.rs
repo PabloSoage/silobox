@@ -328,8 +328,11 @@ impl View {
         }
         // The devices are already there.
         let files = start.graphics.iter();
-        for (from, to) in files.filter(|(_, to)| !to.starts_with("/dev/")) {
+        for (from, to) in files.filter(|(_, to)| !Path::new(to).starts_with("/dev")) {
             out.add('r', to, from, from.is_dir())?;
+        }
+        for (from, to) in program.extra.devices.iter().filter(|(from, to)| from != to) {
+            out.add('w', to, from, from.is_dir())?;
         }
         copy_proc(&own.join("proc"))?;
         if is_first && cfg!(target_os = "android") && !program.extra.usb.is_empty() {

@@ -1114,6 +1114,10 @@ fn read_service(
     for value in list(fields.take("x-usb")) {
         add_extra(&mut settings.extra, "usb", &scalar("x-usb", value)?)?;
     }
+    for value in list(fields.take("x-hardware")) {
+        let value = scalar("x-hardware", value)?;
+        add_extra(&mut settings.extra, "hardware", &value)?;
+    }
     settle_extra(settings)?;
     if !settings.network && !settings.ports.is_empty() {
         return Err("ports need a network".into());

@@ -1,0 +1,57 @@
+# Containers with hardware that is not USB: what is in the AXI bus of an FPGA, JTAG, GPIO, I2C, SPI and PWM. It is a module of
+# Linux that says to have it.
+name: Hardware
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/host/src/hardware.rs
+      - crates/engine-native/**
+      - tests/hardware**
+      - .github/workflows/hardware.yml
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --release --locked -p silobox
+      - run: cargo build --release --locked && cp target/release/silobox-guest ../../target/release/
+        working-directory: crates/guest
+      - name: The hardware
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy uidmap passt "linux-headers-$(uname -r)" "linux-modules-extra-$(uname -r)" || sudo apt-get install -qy uidmap passt "linux-headers-$(uname -r)"
+          uname -r
+          make -C "/lib/modules/$(uname -r)/build" M="$PWD/tests/hardware" modules
+          gcc -O1 -Wall -static -o tests/hardware/use tests/hardware/use.c
+          for m in uio i2c-dev spidev; do sudo modprobe $m || true; done
+          sudo insmod tests/hardware/sim.ko
+          sleep 1; sudo dmesg | grep 'sim:'
+          for f in /dev/uio* /dev/xvc* /dev/gpiochip* /dev/i2c-* /dev/spidev*; do
+            sudo chgrp 9100 "$f" && sudo chmod 660 "$f"
+          done
+          sudo chgrp -R 9100 /sys/class/pwm/pwmchip*/ && sudo chmod g+w /sys/class/pwm/pwmchip*/*export
+          ls -l /dev/uio* /dev/xvc* /dev/gpiochip* /dev/i2c-* /dev/spidev* || true
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Containers
+        run: |
+          user="sudo setpriv --reuid $(id -u) --regid $(id -g) --groups $(id -G | tr ' ' ,),9100 env HOME=$HOME XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR PATH=$PATH"
+          $user bash tests/hardware.sh target/release/silobox
+          echo "== without namespaces"
+          $user SILOBOX_PLAIN=1 XDG_DATA_HOME=$RUNNER_TEMP/plain bash tests/hardware.sh target/release/silobox
+          echo "== as root"
+          sudo env -u XDG_RUNTIME_DIR PATH="$PATH" target/release/silobox run --rm -v "$PWD/tests/hardware:/t:ro" --hardware uio --hardware jtag --hardware gpio alpine /t/use

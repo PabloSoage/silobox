@@ -2,3 +2,7 @@
 /crates/debugger/target
 /crates/guest/target
 /crates/arm/target
+
+/tests/hardware/*.o
+/tests/hardware/*.ko
+/tests/hardware/use
