@@ -427,7 +427,7 @@ pub fn change(which: &UsbDevice, take: bool) -> std::io::Result<bool> {
     let (node, name) = found.ok_or(std::io::ErrorKind::NotFound)?;
     match take {
         true => driver::take(node, &name),
-        false => driver::give(&name),
+        false => driver::give(node, &name),
     }
 }
 

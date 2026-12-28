@@ -2,25 +2,26 @@
 //! one that Windows would choose.
 
 use std::io::{Error, Result};
-use std::ptr::null_mut;
+use std::ptr::{from_ref, null, null_mut};
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    DI_ENUMSINGLEINF, DI_FLAGSEX_ALLOWEXCLUDEDDRVS, DiInstallDevice, HDEVINFO,
-    RegDisposition_OpenAlways, SP_DEVINFO_DATA, SP_DEVINSTALL_PARAMS_W, SP_DRVINFO_DATA_V2_W,
-    SPDIT_CLASSDRIVER, SetupDiBuildDriverInfoList, SetupDiCreateDeviceInfoList,
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDriverInfoW, SetupDiGetDeviceInstallParamsW,
-    SetupDiOpenDeviceInfoW, SetupDiSetDeviceInstallParamsW, SetupDiSetSelectedDriverW,
+    DI_ENUMSINGLEINF, DI_FLAGSEX_ALLOWEXCLUDEDDRVS, DIIDFLAG_INSTALLNULLDRIVER, DiInstallDevice,
+    HDEVINFO, RegDisposition_OpenAlways, SP_DEVINFO_DATA, SP_DEVINSTALL_PARAMS_W,
+    SP_DRVINFO_DATA_V2_W, SPDIT_CLASSDRIVER, SetupDiBuildDriverInfoList,
+    SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList, SetupDiEnumDriverInfoW,
+    SetupDiGetDeviceInstallParamsW, SetupDiOpenDeviceInfoW, SetupDiSetDeviceInstallParamsW,
+    SetupDiSetSelectedDriverW,
 };
-use windows_sys::Win32::System::Registry::{KEY_WRITE, REG_MULTI_SZ, RegCloseKey, RegSetValueExW};
-use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::ERROR_NO_DRIVER_SELECTED;
+use windows_sys::Win32::System::Registry::{
+    KEY_WRITE, REG_MULTI_SZ, RegCloseKey, RegDeleteValueW, RegSetValueExW,
+};
 
-use super::{Node, wide};
+use super::{Node, RegDisposition_OpenExisting, wide};
 
 /// What programs look for to find the ones that silobox has taken.
 const FOR_PROGRAMS: &str = "{5B0E9C1D-36F2-4B0C-8E0B-7C6D2C1D9A54}";
 const NAME: &str = "DeviceInterfaceGUIDs";
-/// The class of those that have WinUSB: `USBDevice`.
-const CLASS: GUID = GUID::from_u128(0x88bae032_5a81_49f0_bc3d_a4ff138216d6);
 
 /// A list with one device.
 struct One {
@@ -65,9 +66,28 @@ fn good(done: i32) -> Result<()> {
     }
 }
 
+/// Changes the driver of a device to this one, or to what `how` says without one. Tells whether the
+/// computer has to start again.
+fn install(one: &One, driver: Option<&SP_DRVINFO_DATA_V2_W>, how: u32) -> Result<bool> {
+    let mut again = 0;
+    let driver = driver.map_or(null(), from_ref);
+    // SAFETY: the structures have the sizes that they say.
+    good(unsafe { DiInstallDevice(null_mut(), one.list, &one.device, driver, how, &mut again) })?;
+    Ok(again != 0)
+}
+
 /// Has a device use WinUSB, whatever it is. Tells whether the computer has to start again.
 pub fn take(node: Node, name: &str) -> Result<bool> {
     leave_setting(node)?;
+    // Only for those without a driver, and so without a class, does Windows look in all of them.
+    let first = install(&One::open(name)?, None, DIIDFLAG_INSTALLNULLDRIVER)?;
+    choose(name).map(|again| first || again).inspect_err(|_| {
+        // Better the one that it had than none.
+        let _ = give(node, name);
+    })
+}
+
+fn choose(name: &str) -> Result<bool> {
     let mut one = One::open(name)?;
     let folder = std::env::var("windir").map_err(Error::other)?;
     let file = wide(&format!(r"{folder}\INF\winusb.inf"));
@@ -79,12 +99,9 @@ pub fn take(node: Node, name: &str) -> Result<bool> {
         cbSize: size_of::<SP_DRVINFO_DATA_V2_W>() as u32,
         ..Default::default()
     };
-    let mut again = 0;
     // SAFETY: the structures have the sizes that they say, and the path fits where it is copied,
     // with a zero after it.
     unsafe {
-        // Its drivers are of this class, and only those of the class of the device are seen.
-        one.device.ClassGuid = CLASS;
         good(SetupDiGetDeviceInstallParamsW(
             one.list,
             &one.device,
@@ -113,27 +130,30 @@ pub fn take(node: Node, name: &str) -> Result<bool> {
             &mut one.device,
             &mut driver,
         ))?;
-        good(DiInstallDevice(
-            null_mut(),
-            one.list,
-            &one.device,
-            &driver,
-            0,
-            &mut again,
-        ))?;
     }
-    Ok(again != 0)
+    install(&one, Some(&driver), 0)
 }
 
 /// Lets Windows choose the driver of a device.
-pub fn give(name: &str) -> Result<bool> {
+pub fn give(node: Node, name: &str) -> Result<bool> {
+    if node.setting(NAME).is_some_and(|all| all == [FOR_PROGRAMS])
+        && let Some(key) = node.key(KEY_WRITE, RegDisposition_OpenExisting)
+    {
+        let name = wide(NAME);
+        // SAFETY: the text ends in zero, and the key is closed once.
+        unsafe {
+            RegDeleteValueW(key, name.as_ptr());
+            RegCloseKey(key);
+        }
+    }
     let one = One::open(name)?;
-    let mut again = 0;
-    // SAFETY: the structures have the sizes that they say. Without a driver, Windows looks for it.
-    let done =
-        unsafe { DiInstallDevice(null_mut(), one.list, &one.device, null_mut(), 0, &mut again) };
-    good(done)?;
-    Ok(again != 0)
+    install(&one, None, 0).or_else(|error| match error.raw_os_error() {
+        // It has none for it.
+        Some(why) if why == ERROR_NO_DRIVER_SELECTED as i32 => {
+            install(&one, None, DIIDFLAG_INSTALLNULLDRIVER)
+        }
+        _ => Err(error),
+    })
 }
 
 /// Leaves with the device what programs look for. Without it WinUSB has it, but nobody finds it.

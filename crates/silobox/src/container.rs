@@ -537,6 +537,7 @@ impl<'a> Session<'a> {
         } else {
             None
         };
+        resources.classes = crate::usb::classes(&settings.extra)?;
         let system = System::create(
             &record.id,
             &settings.host_name,

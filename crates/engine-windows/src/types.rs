@@ -20,6 +20,9 @@ pub struct Resources {
     /// who starts the programs has to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub only_gpus: Vec<u32>,
+    /// The classes of devices that it gets, as Windows calls them. They are found out at each start.
+    #[serde(skip)]
+    pub classes: Vec<String>,
     /// What to add to its registry. It is found out at each start.
     #[serde(skip)]
     pub registry: Vec<RegistryValue>,

@@ -1,6 +1,8 @@
 //! The devices of USB of this computer: `silobox usb`.
 
 #[cfg(windows)]
+use silobox_engine_linux::Extra;
+#[cfg(windows)]
 use silobox_host::usb::UsbWanted;
 use silobox_host::usb::{UsbDevice, UsbWay};
 
@@ -48,6 +50,48 @@ pub fn usb(arguments: &[String]) -> Result<(), Failure> {
         ))
         .into()),
     }
+}
+
+/// The classes of Windows of the devices that a container asks for. Containers of Windows images
+/// get all that there is of a class, and only what is there when they start.
+#[cfg(windows)]
+pub fn classes(extra: &Extra) -> Result<Vec<String>, Failure> {
+    /// What all the serial ports are.
+    const PORTS: &str = "86e0d1e0-8089-11d0-9ce4-08003e301f73";
+    let wanted = extra.usb.iter().map(|w| w.parse()).collect();
+    let wanted: Vec<UsbWanted> = Result::map_err(wanted, UsageError)?;
+    let all = match wanted.is_empty() {
+        true => Vec::new(),
+        false => silobox_host::usb::list(),
+    };
+    let mut paths = Vec::new();
+    let mut classes = Vec::new();
+    for wanted in &wanted {
+        let found: Vec<_> = all.iter().filter(|d| wanted.takes(d)).collect();
+        if found.is_empty() {
+            return Err(format!("no USB device is {wanted} now").into());
+        }
+        for part in found.iter().flat_map(|d| &d.parts) {
+            match &part.way {
+                UsbWay::Whole(path) => paths.push(path.as_str()),
+                UsbWay::Reports(all) => paths.extend(all.iter().map(|r| r.path.as_str())),
+                UsbWay::Serial(_) => classes.push(PORTS.to_owned()),
+                UsbWay::Taken => {}
+            }
+        }
+    }
+    if !extra.devices.is_empty() {
+        classes.push(PORTS.to_owned());
+    }
+    // Each path ends with the class that it is of.
+    let class = |path: &&str| Some(path.rsplit_once('{')?.1.split_once('}')?.0.to_owned());
+    classes.extend(paths.iter().filter_map(class));
+    classes.sort_unstable();
+    classes.dedup();
+    if classes.is_empty() && !wanted.is_empty() {
+        return Err("no program can use that USB device; see silobox usb".into());
+    }
+    Ok(classes)
 }
 
 /// Takes devices from the drivers of Windows for the containers to have all of them, or gives them

@@ -341,11 +341,12 @@ fn configuration(
     if let Some(maximum) = resources.processor {
         document["Container"]["Processor"] = json!({"Maximum": maximum});
     }
-    if resources.gpus {
-        document["Container"]["AssignedDevices"] = json!([{
-            "Type": "ClassGuid",
-            "InterfaceClassGuid": GPU_CLASS,
-        }]);
+    let classes = resources.gpus.then_some(GPU_CLASS).into_iter();
+    let classes = classes.chain(resources.classes.iter().map(String::as_str));
+    let class = |class| json!({"Type": "ClassGuid", "InterfaceClassGuid": class});
+    let classes: Vec<_> = classes.map(class).collect();
+    if !classes.is_empty() {
+        document["Container"]["AssignedDevices"] = json!(classes);
     }
     if !resources.registry.is_empty() {
         let value = |v: &RegistryValue| {
@@ -563,6 +564,7 @@ mod tests {
             folders: vec![folder],
             gpus: true,
             only_gpus: Vec::new(),
+            classes: vec!["ports".into()],
             registry: vec![RegistryValue {
                 key: "a".into(),
                 name: "b".into(),
@@ -579,6 +581,7 @@ mod tests {
         assert_eq!(mapped["ReadOnly"], true);
         let devices = &json["Container"]["AssignedDevices"];
         assert_eq!(devices[0]["InterfaceClassGuid"], GPU_CLASS);
+        assert_eq!(devices[1]["InterfaceClassGuid"], "ports");
         let value = &json["Container"]["RegistryChanges"]["AddValues"][0];
         assert_eq!(value["Key"]["Name"], "a");
         assert_eq!(value["StringValue"], "c");

@@ -1402,7 +1402,12 @@ impl Tree {
         for device in all {
             if !old.iter().any(|(_, o)| *o == device) {
                 // Without a place for its names it cannot be used, and that is all.
-                let _ = self.plug(device, &mut wakes);
+                let mut names = Names::default();
+                if self.plug(device, &mut names, &mut wakes).is_err() {
+                    for path in names.paths.iter().rev() {
+                        self.prune(path);
+                    }
+                }
             }
         }
         self.user = user;
@@ -1446,7 +1451,12 @@ impl Tree {
         self.usb.leave(number, Work::End, wakes);
     }
 
-    fn plug(&mut self, device: UsbDevice, wakes: &mut Vec<Key>) -> Result<(), Errno> {
+    fn plug(
+        &mut self,
+        device: UsbDevice,
+        names: &mut Names,
+        wakes: &mut Vec<Key>,
+    ) -> Result<(), Errno> {
         let bus = device.bus;
         let has_bus = self.usb.plugged.values().any(|p| p.device.bus == bus);
         if !has_bus && self.find(ROOT, &format!("{HOME}/usb{bus}"), true).is_err() {
@@ -1457,7 +1467,6 @@ impl Tree {
                 &BTreeMap::new(),
             )?;
         }
-        let mut names = Names::default();
         let mut numbers = BTreeMap::new();
         for interface in device.interfaces() {
             let part = device.part_of(interface[2]).map(|p| &device.parts[p].way);
@@ -1488,9 +1497,9 @@ impl Tree {
             }
         }
         let path = format!("{HOME}/usb{bus}/{}", device.place());
-        self.name_usb(&device, &path, &mut names, &numbers)?;
+        self.name_usb(&device, &path, names, &numbers)?;
         for (interface, (port, name)) in &ports {
-            self.name_serial(&device, *interface, *port, name, &path, &mut names)?;
+            self.name_serial(&device, *interface, *port, name, &path, names)?;
         }
         self.usb.last_device += 1;
         let number = self.usb.last_device;
@@ -1502,7 +1511,7 @@ impl Tree {
             reports: BTreeMap::new(),
             numbers,
             serials: ports.values().map(|(device, _)| *device).collect(),
-            names,
+            names: std::mem::take(names),
             opened: 0,
             openers: Vec::new(),
         };

@@ -725,7 +725,8 @@ impl Plugged {
             return false;
         }
         let mut now = silobox_host::usb::list();
-        now.retain(|d| self.wanted.iter().any(|w| w.takes(d)));
+        // One that has just come may not have its number yet. The first one is of the computer.
+        now.retain(|d| d.address > 1 && self.wanted.iter().any(|w| w.takes(d)));
         for device in &mut now {
             // One in use looks as if somebody else had it: it is this container.
             if let Some(known) = self.known.iter().find(|k| is_same(k, device)) {
