@@ -87,14 +87,16 @@ impl Root {
 
     /// Takes away what was put at a path.
     pub fn take(&self, path: &str) -> io::Result<()> {
-        let at = sys::open_in(&self.root, &c(path)?, libc::O_PATH | libc::O_NOFOLLOW)?;
-        // SAFETY: the text ends in NUL.
-        sys::check(unsafe { libc::umount2(sys::path_of(&at).as_ptr(), libc::MNT_DETACH) })?;
-        drop(at);
         let (folder, name) = path.rsplit_once('/').unwrap_or(("/", path));
-        let folder = sys::open_in(&self.root, &c(folder)?, DIRECTORY)?;
-        // SAFETY: as above.
-        sys::check(unsafe { libc::unlinkat(folder.as_raw_fd(), c(name)?.as_ptr(), 0) }).map(drop)
+        let (folder, name) = (sys::open_in(&self.root, &c(folder)?, DIRECTORY)?, c(name)?);
+        // SAFETY: the text ends in NUL. It goes from its directory, as what `/proc` has there is
+        // not of this process.
+        unsafe {
+            sys::check(libc::fchdir(folder.as_raw_fd()))?;
+            let how = libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW;
+            sys::check(libc::umount2(name.as_ptr(), how))?;
+            sys::check(libc::unlinkat(folder.as_raw_fd(), name.as_ptr(), 0)).map(drop)
+        }
     }
 
     /// Finds a place, and makes it if it is not there: a file or a directory.

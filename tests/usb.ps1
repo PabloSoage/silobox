@@ -47,6 +47,22 @@ try {
     "--- $port by its name"
     sb run --rm --device "${port}:/dev/ttyUSB9" -v "$PSScriptRoot\usb:/tests:ro" test-usb python /tests/check.py serial /dev/ttyUSB9
     Test 'by its name' ($LASTEXITCODE -eq 0) $LASTEXITCODE
+    '--- the same without a container'
+    pip install -q pyserial
+    python "$PSScriptRoot\usb\check.py" serial $port
+    # Those that Windows has, or that nobody has.
+    foreach ($kind in '1209:0004', '1209:0003') {
+        sb usb take $kind
+        Test "take $kind" ($LASTEXITCODE -eq 0) $LASTEXITCODE
+        Start-Sleep 3
+        sb usb
+        Check $kind whole
+        sb usb give $kind
+        Test "give $kind" ($LASTEXITCODE -eq 0) $LASTEXITCODE
+    }
+    Start-Sleep 3
+    $all = (sb usb) -join ' '
+    Test 'given back' ($all -match 'serial \(COM\d+\).*no driver') $all
     # One that goes away and comes back.
     "--- away"
     sb run -d --name test-away --usb 1209:0001 -v "$PSScriptRoot\usb:/tests:ro" test-usb python /tests/check.py away

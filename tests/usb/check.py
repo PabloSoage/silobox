@@ -36,15 +36,19 @@ def refuses(name, number, what):
 
 
 def find(product):
+    device = present(product)
+    if device is None:
+        sys.exit(f"there is no device {product}")
+    return device
+
+
+def present(product):
     import usb.backend.libusb1
     import usb.core
 
     # In Alpine, Python does not know how to look for it.
     backend = usb.backend.libusb1.get_backend(find_library=lambda _: LIBRARY)
-    device = usb.core.find(idVendor=0x1209, idProduct=product, backend=backend)
-    if device is None:
-        sys.exit(f"there is no device {product}")
-    return device
+    return usb.core.find(idVendor=0x1209, idProduct=product, backend=backend)
 
 
 def loop():
@@ -167,6 +171,19 @@ def serial():
     check("open again", port.read(5) == b"again")
 
 
+def whole():
+    """One of those that only come back, however many interfaces it has."""
+    (device,) = [d for d in [present(3), present(4)] if d]
+    for interface in device.get_active_configuration():
+        check(f"interface {interface.bInterfaceNumber} is free", not device.is_kernel_driver_active(interface.bInterfaceNumber))
+    data = os.urandom(3000)
+    device.write(1, data, 2000)
+    back = b""
+    while len(back) < len(data):
+        back += bytes(device.read(0x81, 4096, 2000))
+    check("there and back", back == data)
+
+
 def taken():
     device = find(4)
     try:
@@ -240,6 +257,11 @@ def away():
             break
         except (OSError, SystemExit) as error:
             if left == 1:
+                import subprocess
+
+                look = "ls -lR /dev/bus/usb; ls -l /sys/bus/usb/devices/; LIBUSB_DEBUG=4 python -c "
+                look += "\"import sys; sys.argv=['', 'reports']; exec(open('/tests/check.py').read())\" 2>&1 | head -60"
+                subprocess.run(look, shell=True)
                 check("it works again", False, error)
 
 

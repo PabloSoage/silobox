@@ -77,6 +77,8 @@ pub struct Port {
     pub wires: u32,
     /// Something is on its way.
     pub sends: bool,
+    /// How many changes have not been made yet. What comes after them has to wait.
+    pub changing: u32,
 }
 
 /// All of them.
@@ -96,6 +98,7 @@ impl Ports {
             state: State::Closed,
             wires: 0,
             sends: false,
+            changing: 0,
         };
         self.all.insert(device, port);
     }
@@ -180,7 +183,8 @@ impl Call<'_> {
         let Some(port) = self.tree.ports.all.get_mut(&device) else {
             return Some(Err(Errno::IO));
         };
-        if waits && (port.sends || !terminal.borrow().has_sent()) {
+        let is_sending = waits && (port.sends || !terminal.borrow().has_sent());
+        if port.changing > 0 || is_sending {
             self.files.waits.keys.push(key(terminal));
             return Some(Err(Errno::WAIT));
         }
@@ -212,14 +216,31 @@ impl Call<'_> {
             0x540e => return Some(Err(Errno::PERM)),
             _ => return None,
         };
-        self.tree.ports.work.push_back((device, work));
-        self.files.wakes.push(Key::Ports);
+        self.change_port(device, work);
         Some(Ok(0))
     }
 
     /// A port has another way from now on.
     pub fn set_way(&mut self, device: Device, way: Way) {
-        self.tree.ports.work.push_back((device, Work::Set(way)));
-        self.files.wakes.push(Key::Ports);
+        self.change_port(device, Work::Set(way));
+    }
+
+    fn change_port(&mut self, device: Device, work: Work) {
+        if let Some(port) = self.tree.ports.all.get_mut(&device) {
+            port.changing += 1;
+            self.tree.ports.work.push_back((device, work));
+            self.files.wakes.push(Key::Ports);
+        }
+    }
+
+    /// Waits until a port is as the program wants before writing in it.
+    pub fn before_sending(&mut self, terminal: &Common<Terminal>) -> Result<(), Errno> {
+        let device = terminal.borrow().port;
+        let port = device.and_then(|d| self.tree.ports.all.get(&d));
+        if port.is_some_and(|p| p.changing > 0) {
+            self.files.waits.keys.push(key(terminal));
+            return Err(Errno::WAIT);
+        }
+        Ok(())
     }
 }

@@ -30,6 +30,7 @@ pub fn run() {
             next.ok_or_else(|| vec![Key::Ports])
         });
         let port = open.get(&device);
+        let is_change = matches!(work, Work::Set(_) | Work::Hold(_) | Work::Break(_));
         match work {
             Work::Open(name, way) => {
                 let done = Port::open(device, &name, way);
@@ -56,6 +57,15 @@ pub fn run() {
                     }
                 }
             }
+        }
+        if is_change {
+            kernel(|k| {
+                if let Some(port) = k.tree.ports.all.get_mut(&device) {
+                    port.changing = port.changing.saturating_sub(1);
+                    let key = key(&port.terminal);
+                    k.wake(&[key]);
+                }
+            });
         }
     }
 }

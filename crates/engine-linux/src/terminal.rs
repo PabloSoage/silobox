@@ -744,6 +744,7 @@ impl Call<'_> {
             What::Terminal(terminal) if terminal.borrow().has(STOP_OUTPUT) => {
                 self.in_front(terminal, TERMINAL_OUT)
             }
+            What::Terminal(terminal) => self.before_sending(terminal),
             _ => Ok(()),
         }
     }

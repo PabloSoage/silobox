@@ -9,6 +9,8 @@ use std::time::Duration;
 mod system;
 
 pub use silobox_common::{UsbDevice, UsbPart, UsbReports, UsbWanted, UsbWay};
+#[cfg(windows)]
+pub use system::change;
 pub use system::list;
 
 /// How long it has to be quiet: a device comes in pieces.

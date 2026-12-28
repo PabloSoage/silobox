@@ -1,5 +1,7 @@
 //! The devices of USB of this computer: `silobox usb`.
 
+#[cfg(windows)]
+use silobox_host::usb::UsbWanted;
 use silobox_host::usb::{UsbDevice, UsbWay};
 
 use crate::Failure;
@@ -40,8 +42,54 @@ pub fn usb(arguments: &[String]) -> Result<(), Failure> {
     match what.as_str() {
         "ls" => list(rest),
         "-q" | "--format" => list(arguments),
-        other => Err(UsageError(format!("usb {other}: not known; there is ls")).into()),
+        "take" | "give" => change(rest, what == "take"),
+        other => Err(UsageError(format!(
+            "usb {other}: not known; there are ls, take and give"
+        ))
+        .into()),
     }
+}
+
+/// Takes devices from the drivers of Windows for the containers to have all of them, or gives them
+/// back.
+#[cfg(windows)]
+fn change(arguments: &[String], take: bool) -> Result<(), Failure> {
+    let options = Options::parse(arguments, &[], &[])?;
+    let wanted = options.names(1..=usize::MAX)?.iter().map(|n| n.parse());
+    let wanted = wanted.collect::<Result<Vec<UsbWanted>, _>>();
+    let wanted = wanted.map_err(UsageError)?;
+    let all = silobox_host::usb::list();
+    for wanted in wanted {
+        if matches!(wanted, UsbWanted::All) {
+            // The keyboard would go too.
+            return Err(UsageError("say which devices, one by one".into()).into());
+        }
+        let mut found = all.iter().filter(|d| wanted.takes(d)).peekable();
+        if found.peek().is_none() {
+            return Err(format!("no USB device is {wanted}").into());
+        }
+        for device in found {
+            let name = format!("{} ({})", device.title(), device.place());
+            let done = silobox_host::usb::change(device, take);
+            let again = done.map_err(|e| match e.kind() {
+                std::io::ErrorKind::PermissionDenied => {
+                    format!("{name}: only an administrator can change its driver")
+                }
+                _ => format!("{name}: {e}"),
+            })?;
+            print_line(&name);
+            if again {
+                eprintln!("silobox: Windows has to start again for {name} to change");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn change(_: &[String], _: bool) -> Result<(), Failure> {
+    let why = "here programs take the devices by themselves when they use them";
+    Err(UsageError(why.into()).into())
 }
 
 fn list(arguments: &[String]) -> Result<(), Failure> {

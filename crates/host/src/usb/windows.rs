@@ -1,5 +1,7 @@
 //! The devices of USB that Windows has. All of it can be read without being an administrator.
 
+#[path = "driver.rs"]
+mod driver;
 #[path = "hid.rs"]
 mod hid;
 #[path = "reports.rs"]
@@ -108,19 +110,23 @@ impl Node {
         self.text(&DEVPKEY_Device_InstanceId)
     }
 
+    /// Where its settings are. Who gets it has to close it.
+    fn key(self, rights: u32, how: u32) -> Option<HKEY> {
+        let mut key: HKEY = null_mut();
+        let flags = CM_REGISTRY_HARDWARE;
+        // SAFETY: where to leave the key.
+        let done = unsafe { CM_Open_DevNode_Key(self.0, rights, 0, how, &mut key, flags) };
+        (done == CR_SUCCESS).then_some(key)
+    }
+
     /// A setting of the device, that its driver has left.
     fn setting(self, name: &str) -> Option<Vec<String>> {
-        let mut key: HKEY = null_mut();
+        let key = self.key(KEY_READ, RegDisposition_OpenExisting)?;
         let name = wide(name);
         let mut buffer = [0_u16; 1024];
         let mut size = size_of_val(&buffer) as u32;
-        // SAFETY: the key is only used if it could be opened, and the place has that size.
+        // SAFETY: the place has that size, and the key is closed once.
         unsafe {
-            let how = RegDisposition_OpenExisting;
-            let flags = CM_REGISTRY_HARDWARE;
-            if CM_Open_DevNode_Key(self.0, KEY_READ, 0, how, &mut key, flags) != CR_SUCCESS {
-                return None;
-            }
             let to = buffer.as_mut_ptr().cast();
             let done = RegQueryValueExW(key, name.as_ptr(), null(), null_mut(), to, &mut size);
             RegCloseKey(key);
@@ -392,6 +398,12 @@ fn parts(node: Node, device: &UsbDevice) -> Vec<UsbPart> {
 
 /// All that is plugged in, but for the hubs.
 pub fn list() -> Vec<UsbDevice> {
+    let mut all: Vec<_> = nodes().into_iter().map(|(_, device)| device).collect();
+    all.sort_by_key(|d| (d.bus, d.ports.clone()));
+    all
+}
+
+fn nodes() -> Vec<(Node, UsbDevice)> {
     let hubs = paths(&GUID_DEVINTERFACE_USB_HUB, None);
     let hubs: Vec<_> = hubs.iter().filter_map(|p| owner(p)).collect();
     let names: Vec<_> = hubs.iter().filter_map(|h| h.name()).collect();
@@ -399,12 +411,24 @@ pub fn list() -> Vec<UsbDevice> {
     roots.sort();
     // From where they are plugged, as those without a driver are not in any other list.
     let devices = hubs.iter().flat_map(|h| h.below());
-    let mut all: Vec<_> = devices
+    devices
         .filter(|d| d.name().is_some_and(|n| !names.contains(&n)))
-        .filter_map(|d| device(d, &roots))
-        .collect();
-    all.sort_by_key(|d| (d.bus, d.ports.clone()));
-    all
+        .filter_map(|d| Some((d, device(d, &roots)?)))
+        .collect()
+}
+
+/// Has WinUSB in a device, for programs to have all of it, or has Windows choose its driver again.
+/// Tells whether the computer has to start again for that. Only an administrator can do it.
+pub fn change(which: &UsbDevice, take: bool) -> std::io::Result<bool> {
+    let found = nodes()
+        .into_iter()
+        .find(|(_, d)| d.place() == which.place());
+    let found = found.and_then(|(node, _)| Some((node, node.name()?)));
+    let (node, name) = found.ok_or(std::io::ErrorKind::NotFound)?;
+    match take {
+        true => driver::take(node, &name),
+        false => driver::give(&name),
+    }
 }
 
 fn is_root(name: &str) -> bool {
