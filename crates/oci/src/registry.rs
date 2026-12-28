@@ -111,7 +111,7 @@ type Response = ureq::http::Response<ureq::Body>;
 pub fn download(url: &str) -> Result<impl std::io::Read, Error> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
-        .timeout_connect(Some(SILENCE))
+        .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_per_read(Some(SILENCE))
         .build()
         .into();
@@ -126,7 +126,7 @@ impl Registry {
             agent: ureq::Agent::config_builder()
                 // A 401 carries the address to ask for a token, so it is not an error.
                 .http_status_as_error(false)
-                .timeout_connect(Some(SILENCE))
+                .timeout_connect(Some(Duration::from_secs(15)))
                 .timeout_per_read(Some(SILENCE))
                 .timeout_per_write(Some(SILENCE))
                 .build()
