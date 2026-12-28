@@ -21,8 +21,9 @@ sudo python3 usb/port.py & sleep 2
 check --device /dev/cu.test:/dev/ttyUSB0 'line /dev/ttyUSB0'
 sudo "$s" usb take 05ac:8105 || failed=$((failed + 1))
 $s usb
-ioreg -c IOUSBHostDevice -r -w0 -l | grep -E "\+-o|Capture|Owner" | cut -c1-200
-check --usb 05ac:8105 taken_keyboard
+# macOS only lets the administrator use it from then on.
+sudo "$s" build -t test-usb -f "$folder/file" usb || exit 1
+s="sudo $s" check --usb 05ac:8105 taken_keyboard
 sudo "$s" usb give 05ac:8105 || failed=$((failed + 1))
 $s usb
 sudo pkill -f usb/port.py

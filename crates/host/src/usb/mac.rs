@@ -47,8 +47,10 @@ fn device(entry: &Entry) -> Option<UsbDevice> {
         descriptors.push(number(name) as u8);
     }
     descriptors.push(count);
-    let unit = Unit::device(entry).ok()?;
-    descriptors.extend((0..count).filter_map(|i| unit.configuration(i)).flatten());
+    // One that the administrator has taken is only for programs of his.
+    let unit = Unit::device(entry).ok();
+    let configurations = (0..count).filter_map(|i| unit.as_ref()?.configuration(i));
+    descriptors.extend(configurations.flatten());
     let text = |name, other| entry.text(name).or_else(|| entry.text(other));
     let mut device = UsbDevice {
         bus: ((location >> 24) as u8).saturating_add(1),
@@ -72,7 +74,15 @@ fn device(entry: &Entry) -> Option<UsbDevice> {
         parts: Vec::new(),
         nodes: Vec::new(),
     };
-    device.parts = parts(entry, &device);
+    device.parts = match unit {
+        Some(_) => parts(entry, &device),
+        None => vec![UsbPart {
+            first: 0,
+            count: u8::MAX,
+            driver: "the administrator".into(),
+            way: UsbWay::Taken,
+        }],
+    };
     Some(device)
 }
 

@@ -118,6 +118,9 @@ fn change(arguments: &[String], take: bool) -> Result<(), Failure> {
                 _ => format!("{name}: {e}"),
             })?;
             print_line(&name);
+            if cfg!(target_os = "macos") && take {
+                eprintln!("silobox: macOS only lets the containers of `sudo silobox` use {name}");
+            }
             if again {
                 eprintln!("silobox: the computer has to start again for {name} to change");
             }

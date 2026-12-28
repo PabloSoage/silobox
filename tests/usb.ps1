@@ -66,6 +66,8 @@ try {
     Test 'given back' ($all -match 'serial \(COM\d+\).*no driver') $all
     # A container of Windows gets all that there is of the class.
     '--- Windows'
+    # It has got another number.
+    $port = [regex]::Match(((sb usb) -join ' '), 'COM\d+').Value
     $image = 'nanoserver:ltsc2025'
     New-Item -ItemType Directory -Force "$folder\tools" | Out-Null
     rustc -C target-feature=+crt-static -o "$folder\tools\open.exe" "$PSScriptRoot\usb\open.rs"
