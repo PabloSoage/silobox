@@ -65,6 +65,8 @@ const STOPPED: &[u32] = &[
     __NR_socket,
     __NR_getsockname,
     __NR_connect,
+    __NR_sendmsg,
+    __NR_sendmmsg,
     __NR_rt_sigaction,
     __NR_rt_sigprocmask,
     __NR_rt_sigsuspend,
@@ -147,6 +149,8 @@ const BPF_JEQ: u32 = 0x10;
 const BPF_JSET: u32 = 0x40;
 const BPF_K: u32 = 0;
 const BPF_RET: u32 = 6;
+/// The same in all processors that this is for.
+const SO_PEERCRED: u32 = 17;
 const ALLOW: u32 = 0x7fff_0000;
 const TRAP: u32 = 0x0003_0000;
 
@@ -171,6 +175,11 @@ pub fn start() -> Result<()> {
         add(step(ANSWER, ALLOW, 0, 0));
     }
     let all = STOPPED.len() + OLD.len();
+    // Only when it asks who is at the other end, and as with the next one.
+    add(step(EQUAL, __NR_getsockopt, 0, 3));
+    add(step(LOAD, FIRST + 2 * 8, 0, 0));
+    add(step(EQUAL, SO_PEERCRED, all as u8 + 6, 0));
+    add(step(ANSWER, ALLOW, 0, 0));
     // For code, and then only if it is not of here: that is looked at after all the others.
     add(step(EQUAL, __NR_mprotect, 0, 3));
     add(step(LOAD, FIRST + 2 * 8, 0, 0));

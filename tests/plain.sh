@@ -81,6 +81,11 @@ END
 $s build -t pt-build "$work/b" >"$work/log" 2>&1 || tail -5 "$work/log"
 check built "built 1000 0 sent" "$($s run --rm pt-build)"
 check built-without "*No such file*" "$($s run --rm pt-build ls /a.c 2>&1)"
+# Who sends a message, and to where, as with namespaces.
+if gcc -O2 -static "$here/senders.c" -o "$work/d/senders" 2>/dev/null; then
+    wanted=$(env -u SILOBOX_PLAIN $s run --rm -v "$work/d:/d" alpine /d/senders 2>&1)
+    check senders "$wanted" "$($s run --rm -v "$work/d:/d" alpine /d/senders 2>&1)"
+fi
 # Linux seen from inside. Those that are not said are not the same as with namespaces.
 if gcc -O2 -static -pthread "$here/stopped.c" -o "$work/d/stopped" 2>/dev/null; then
     check stopped "*many signals*" "$(timeout 60 $s run --rm -v "$work/d:/d" alpine /d/stopped 2>&1)"

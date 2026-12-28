@@ -646,26 +646,55 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
             unsafe { tell_port(a[1], a[2]) }
         }
         __NR_sendto => {
-            // The mark does not go in this one. The other one is the same, and does not come here.
+            // The mark does not go in this one. The other one is the same, and has a place for it.
             let part = [a[1], a[2]];
-            let send = |address, size| {
-                let message = [address, size, &raw const part as u64, 1, 0, 0, 0];
-                let message = &raw const message as u64;
-                frame.wait(__NR_sendmsg, [a[0], message, a[3], 0, 0, MARK], None)
-            };
+            send(
+                a[0],
+                &[a[4], a[5], &raw const part as u64, 1, 0, 0, 0],
+                a[3],
+                frame,
+            )
+        }
+        __NR_sendmsg => {
             // SAFETY: the program says that it is there.
-            let family = unsafe { family(a[4], a[5])? };
-            if matches!(family, INTERNET | NEWER) {
-                return reach(a[4], a[5], family, a[0], false, send);
-            }
-            let size = a[5].min(110) as usize;
-            match path_in(family, a[4], size)? {
-                Some(path) => {
-                    let short = Short::of(&there(&path)?)?;
-                    send(short.at(), short.size)
+            let message = unsafe { read(a[1])? };
+            send(a[0], &message, a[2], frame)
+        }
+        __NR_sendmmsg => {
+            for i in 0..a[2] {
+                /// With how much of it has been sent, which takes as much as an address.
+                const EACH: u64 = 64;
+                let at = a[1] + i * EACH;
+                // SAFETY: the same, and there is room for the size.
+                let done = unsafe { read(at) }
+                    .and_then(|message| send(a[0], &message, a[3], frame))
+                    .and_then(|size| unsafe { put(at + EACH - 8, size as u32) });
+                match done {
+                    Ok(_) => {}
+                    Err(why) if i == 0 => return Err(why),
+                    Err(_) => return Ok(i as usize),
                 }
-                None => send(a[4], a[5]),
             }
+            Ok(a[2] as usize)
+        }
+        __NR_getsockopt => {
+            own(number, [a[0], a[1], a[2], a[3], a[4]])?;
+            const SOL_SOCKET: u64 = 1;
+            if a[1] != SOL_SOCKET {
+                return Ok(0);
+            }
+            // SAFETY: the kernel has just written the size, and that much of who it is.
+            unsafe {
+                if read::<u32>(a[4])? == size_of::<Sender>() as u32 {
+                    let mut other: Sender = read(a[3])?;
+                    if other.user == real_user() {
+                        // Nobody knows who others say that they are. Most are the same as this one.
+                        (other.user, other.group) = (user(1), user(4));
+                        put(a[3], other)?;
+                    }
+                }
+            }
+            Ok(0)
         }
         __NR_uname => {
             own(number, [a[0], 0, 0, 0, 0])?;
@@ -1254,6 +1283,91 @@ unsafe fn tell_port(address: u64, size: u64) -> Result {
         }
     }
     Ok(0)
+}
+
+/// Who sends something, as the kernel tells it to who gets it.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Sender {
+    process: u32,
+    user: u32,
+    group: u32,
+}
+
+/// Who this process is for the kernel, that never changes.
+fn real_user() -> u32 {
+    // SAFETY: takes nothing.
+    unsafe { own(__NR_getuid, [0; 5]) }.unwrap_or(0) as u32
+}
+
+/// `sendmsg`, with the address where it is here, and who sends it as the kernel knows it: it does
+/// not let anybody say that it is root.
+///
+/// The message has the address and its size, the parts and how many, and what goes beside them, as
+/// open files, and its size.
+fn send(socket: u64, message: &[u64; 7], flags: u64, frame: &Frame) -> Result {
+    /// Room for the most files that can go in one, and who sends them.
+    const MOST: usize = 1280;
+    const SOL_SOCKET: i32 = 1;
+    const SENDER: i32 = 2;
+    let mut message = *message;
+    let mut beside = [0_u64; MOST / 8];
+    let size = message[5] as usize;
+    if message[4] != 0 && (16..=MOST).contains(&size) {
+        let to: *mut u8 = beside.as_mut_ptr().cast();
+        // SAFETY: the program says that it is there, and it fits.
+        unsafe { core::ptr::copy_nonoverlapping(message[4] as *const u8, to, size) };
+        let (mut at, mut has_sender) = (0, false);
+        while at + 16 <= size {
+            // SAFETY: the head of each one is in what has been copied, and so is the sender if its size says it.
+            unsafe {
+                let part = to.add(at);
+                let length = part.cast::<u64>().read() as usize;
+                let kind = part.add(8).cast::<[i32; 2]>().read();
+                let whole = 16 + size_of::<Sender>();
+                if kind == [SOL_SOCKET, SENDER] && length == whole && at + whole <= size {
+                    let sender = part.add(16).cast::<Sender>();
+                    let known = [user(0), user(1), user(2)];
+                    if user(1) != 0 && !known.contains(&(*sender).user) {
+                        return Err(EPERM as i32);
+                    }
+                    (*sender).user = real_user();
+                    (*sender).group = own(__NR_getgid, [0; 5])? as u32;
+                    has_sender = true;
+                }
+                if length < 16 {
+                    break;
+                }
+                at = at.saturating_add(length).next_multiple_of(8);
+            }
+        }
+        if has_sender {
+            message[4] = to as u64;
+        }
+    }
+    let send = |address, size| {
+        let message = [
+            address, size, message[2], message[3], message[4], message[5], 0,
+        ];
+        let message = &raw const message as u64;
+        frame.wait(__NR_sendmsg, [socket, message, flags, 0, 0, MARK], None)
+    };
+    let (address, size) = (message[0], u64::from(message[1] as u32));
+    if address == 0 {
+        return send(0, 0);
+    }
+    // SAFETY: the program says that it is there.
+    let family = unsafe { family(address, size)? };
+    if matches!(family, INTERNET | NEWER) {
+        return reach(address, size, family, socket, false, send);
+    }
+    match path_in(family, address, size as usize)? {
+        Some(path) => {
+            let short = Short::of(&there(&path)?)?;
+            send(short.at(), short.size)
+        }
+        None => send(address, size),
+    }
 }
 
 /// The kind of the sockets that are files.
