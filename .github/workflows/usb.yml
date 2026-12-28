@@ -48,7 +48,9 @@ jobs:
       - name: Virtual ports of USB
         run: |
           sudo apt-get update -q
-          sudo apt-get install -qy "linux-modules-extra-$(uname -r)" "linux-tools-$(uname -r)" linux-tools-common uidmap passt
+          sudo apt-get install -qy uidmap passt "linux-tools-$(uname -r)" linux-tools-common
+          # The module is in this package only in some of the kernels.
+          modinfo vhci_hcd || sudo apt-get install -qy "linux-modules-extra-$(uname -r)"
           # Ubuntu does not let everybody make namespaces.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: tests/usb.sh
