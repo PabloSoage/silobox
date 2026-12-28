@@ -36,6 +36,8 @@ mod profile;
 mod quote;
 mod record;
 mod resources;
+mod rpm;
+mod scan;
 mod screen;
 mod startup;
 mod template;
@@ -127,6 +129,10 @@ Images and volumes:
   logout   Forget the password of a registry
   images   List images; -q, only names; --format '{{.Repository}}', only that
   history  Print how an image was made; --no-trunc, with whole lines
+  scan     Look for known flaws (CVE) in the packages of an image; it tells osv.dev their names
+           and versions. --fixed, only those that a newer version does not have; --severity high,
+           only those as bad as that; --fail-on high, ends with 1 if there is one; --packages,
+           only what there is, asking nobody; --json
   rmi      Delete images; their files go with the next prune
   volume   ls, create [NAME], inspect NAME..., rm NAME..., or prune: those without
            a name that no container has; with -a, also those with one
@@ -397,7 +403,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 | ("container", "attach" | "pause" | "unpause")
                 | ("image", "import")
                 | ("image", "pull" | "push" | "tag" | "save" | "load" | "build")
-                | ("image", "inspect" | "history") => what,
+                | ("image", "inspect" | "history" | "scan") => what,
                 _ => return Err(UsageError(format!("unknown command: {command} {what}")).into()),
             };
             return dispatch(what, rest);
@@ -633,6 +639,11 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             let name = &options.names(1..=1)?[0];
             let home = Home::having_image(&name.parse()?)?;
             more::history(&home, name, options.has("--no-trunc"))?;
+        }
+        "scan" => {
+            if scan::scan(rest)? {
+                return Ok(ExitCode::from(1));
+            }
         }
         "update" => update::update(rest)?,
         "usb" => usb::usb(rest)?,

@@ -1,10 +1,12 @@
 //! Container images: references, registries and the local blob store.
 
+mod flaws;
 mod reference;
 mod registry;
 mod release;
 mod store;
 
+pub use flaws::{Flaw, Package, Severity, known};
 pub use reference::Reference;
 pub use registry::{Platform, Registry, download};
 pub use release::{Asset, Release, Releases, version};

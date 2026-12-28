@@ -344,6 +344,21 @@ impl Home {
         Ok(nearest_first)
     }
 
+    /// Gives the files of each layer to `to`, as a tar, from the lowest one.
+    pub fn read_layers(
+        &self,
+        layers: &[Descriptor],
+        mut to: impl FnMut(Box<dyn Read>) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let store = self.store()?;
+        for layer in layers {
+            let blob = File::open(store.path(&layer.digest))?;
+            let blob = BufReader::with_capacity(1 << 20, blob);
+            to(open_layer(&layer.media_type, blob)?)?;
+        }
+        Ok(())
+    }
+
     /// Where the layer with this identifier is, or would be.
     pub fn layer(&self, id: &Digest) -> PathBuf {
         self.root.join("layers").join(id.hex())

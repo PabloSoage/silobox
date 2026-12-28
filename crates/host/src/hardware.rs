@@ -209,9 +209,8 @@ fn list_in(root: &Path) -> Vec<Thing> {
         }
         if let Some(class) = kind.class {
             for name in names(&root.join("sys/class").join(class)) {
-                if let Some(folder) = real(root, &format!("sys/class/{class}/{name}")) {
-                    add(&name, None, Some(folder));
-                }
+                let folder = Path::new("/sys/class").join(class).join(&name);
+                add(&name, None, Some(folder));
             }
         }
         all.extend(found.into_values().map(|mut thing| {

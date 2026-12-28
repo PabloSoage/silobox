@@ -93,7 +93,9 @@ fn begin(line: &UnixStream, start: &Start, translator: Option<&OwnedFd>) -> Resu
         root.bind_devices(from, to).map_err(about(from.display()))?;
     }
     for knob in &extra.knobs {
-        root.bind(knob, &knob.to_string_lossy(), false)
+        // Its usual name is a link to it.
+        let real = knob.canonicalize().map_err(about(knob.display()))?;
+        root.bind(&real, &real.to_string_lossy(), false)
             .map_err(about(knob.display()))?;
     }
     for node in program.usb.iter().flat_map(|d| &d.nodes) {
