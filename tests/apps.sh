@@ -71,11 +71,14 @@ elif command -v aapt dalvik-exchange >/dev/null; then
 else
     platform=
 fi
+# Waits, up to 30 s, until the program has said something.
+told() { for _ in $(seq 60); do ! grep -aq "$1" log || return 0; sleep 0.5; done; }
 # Opens one, presses its button, and looks for what it has to say.
 application() {
     "$s" app "$1" > log 2>&1 </dev/null &
     window dev.silobox.hello
-    sleep 3; xdotool mousemove 100 110 click 1; sleep 2
+    told 'hasFocus: true'
+    sleep 3; xdotool mousemove 100 110 click 1; told "hello .*: pressed 1"
     for word in "$2" started "pressed 1"; do
         if grep -aq "hello .*: $word" log; then echo "ok    $word"; else echo "FAIL  $word"; bad=1; fi
     done

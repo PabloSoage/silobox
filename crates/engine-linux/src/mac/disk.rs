@@ -712,6 +712,23 @@ mod events {
     }
 }
 
+/// Opens a serial port, as `/dev/cu.usbserial-1`.
+pub fn open_port(name: &str) -> Result<File, Errno> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !name.starts_with("/dev/cu.") && !name.starts_with("/dev/tty.") {
+        return Err(Errno::NODEV);
+    }
+    let mut how = std::fs::OpenOptions::new();
+    // Without waiting for somebody to be at the other end.
+    how.read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    how.open(name).map_err(|e| match e.raw_os_error() {
+        Some(libc::EBUSY) => Errno::BUSY,
+        _ => Errno::NODEV,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,21 +759,4 @@ mod tests {
         assert_eq!(list(&base).unwrap().len(), 2);
         std::fs::remove_dir_all(base).unwrap();
     }
-}
-
-/// Opens a serial port, as `/dev/cu.usbserial-1`.
-pub fn open_port(name: &str) -> Result<File, Errno> {
-    use std::os::unix::fs::OpenOptionsExt;
-    if !name.starts_with("/dev/cu.") && !name.starts_with("/dev/tty.") {
-        return Err(Errno::NODEV);
-    }
-    let mut how = std::fs::OpenOptions::new();
-    // Without waiting for somebody to be at the other end.
-    how.read(true)
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-    how.open(name).map_err(|e| match e.raw_os_error() {
-        Some(libc::EBUSY) => Errno::BUSY,
-        _ => Errno::NODEV,
-    })
 }
