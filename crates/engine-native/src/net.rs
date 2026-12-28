@@ -470,6 +470,8 @@ pub fn names(extra: &Extra) -> String {
 /// Gives each packet that comes to a container or goes from it to `to`, until it says that it is
 /// enough, or the container ends. The first one is empty.
 pub fn capture(process: i32, mut to: impl FnMut(Duration, &[u8]) -> bool) -> io::Result<()> {
+    /// `PACKET_OUTGOING`, which the crate does not have for Android.
+    const GOES: u8 = 4;
     let network = File::open(format!("/proc/{process}/ns/net"))?;
     let all = i32::from((libc::ETH_P_ALL as u16).to_be());
     let packets = within(&network, || {
@@ -517,7 +519,7 @@ pub fn capture(process: i32, mut to: impl FnMut(Duration, &[u8]) -> bool) -> io:
         // the container for itself, where each packet is seen when it goes and when it comes.
         let protocol = i32::from(u16::from_be(from.sll_protocol));
         let is_ip = protocol == libc::ETH_P_IP || protocol == libc::ETH_P_IPV6;
-        let is_again = from.sll_ifindex == 1 && from.sll_pkttype == libc::PACKET_OUTGOING;
+        let is_again = from.sll_ifindex == 1 && from.sll_pkttype == GOES;
         if is_again || !is_ip {
             continue;
         }
