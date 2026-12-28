@@ -9,7 +9,7 @@ use crate::data::Data;
 use crate::errno::Errno;
 use crate::pack;
 use crate::shared::{self, kernel};
-use crate::tree::{Id, Kind, ROOT, Tree};
+use crate::tree::{Device, Id, Kind, ROOT, Tree};
 use crate::wire::{self, Want};
 
 /// What is of the engine, and not of the container.
@@ -57,6 +57,16 @@ impl Changes<'_> {
             if node.host.is_some() {
                 // A folder of Windows. What it hides is as it was.
                 remove(&mut self.below, &path, false);
+                continue;
+            }
+            if path.starts_with("sys/")
+                || path.starts_with("run/udev/")
+                || matches!(
+                    node.kind,
+                    Kind::Device(Device::Usb(..) | Device::Reports(_))
+                )
+            {
+                // They are of the computer, and may not be there the next time.
                 continue;
             }
             let what = match &node.kind {

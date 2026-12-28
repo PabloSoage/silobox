@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::Extra;
+use crate::{Extra, UsbDevice};
 
 /// What to run.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -46,6 +46,9 @@ pub struct Program {
     /// run too, but slower.
     #[serde(default)]
     pub narrow: bool,
+    /// The devices of USB that it has when it starts.
+    #[serde(default)]
+    pub usb: Vec<UsbDevice>,
     /// Folders and files of this computer that it uses.
     pub folders: Vec<Folder>,
     /// What only Linux itself can do.

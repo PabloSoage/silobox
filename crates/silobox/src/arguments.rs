@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use silobox_engine_linux::{Extra, MOUNTS, limit, rights};
 use silobox_engine_windows::Folder;
+use silobox_host::usb::UsbWanted;
 
 use crate::ports::parse_ports;
 use silobox_oci::Healthcheck;
@@ -306,6 +307,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 reader.leave_out();
             }
             "--no-host" => settings.extra.no_host = true,
+            "--usb" => add_extra(&mut settings.extra, "usb", reader.value()?)?,
             name @ ("--init" | "--privileged" | "--read-only") => {
                 if cfg!(any(target_os = "linux", target_os = "android")) {
                     add_extra(&mut settings.extra, &name[2..], "true")?;
@@ -320,6 +322,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 // To mount is the only right that the other engines tell apart.
                 let is_known =
                     name.starts_with("cap-") && rights(&value).is_some_and(|r| r & MOUNTS != 0);
+                let is_known = is_known || name == "device" && is_for_all(&value);
                 if cfg!(any(target_os = "linux", target_os = "android")) || is_known {
                     add_extra(&mut settings.extra, &name, &value)?;
                 } else {
@@ -382,6 +385,19 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
     })
 }
 
+/// Whether every engine can give this device: those of USB, and serial ports.
+pub fn is_for_all(device: &str) -> bool {
+    let from = device.split(':').next().unwrap_or_default();
+    let starts: &[&str] = &["/dev/cu.", "/dev/tty."];
+    from == "/dev/bus/usb" || is_port(from) || starts.iter().any(|s| from.starts_with(s))
+}
+
+/// Whether this is how Windows calls a serial port.
+fn is_port(name: &str) -> bool {
+    let number = name.strip_prefix("COM").map(str::parse::<u8>);
+    number.is_some_and(|n| n.is_ok_and(|n| n > 0))
+}
+
 /// Notes one of the options that only Linux can do, called without its dashes.
 pub fn add_extra(extra: &mut Extra, name: &str, value: &str) -> Result<(), UsageError> {
     let wrong = || UsageError(format!("--{name} {value}: not understood"));
@@ -426,6 +442,14 @@ pub fn add_extra(extra: &mut Extra, name: &str, value: &str) -> Result<(), Usage
         "memory-swap" => extra.swap = Some(parse_bytes(value)?),
         "pids-limit" if value == "-1" || value == "0" => extra.processes = None,
         "pids-limit" => extra.processes = Some(value.parse().map_err(|_| wrong())?),
+        "usb" => {
+            let wanted: UsbWanted = value.parse().map_err(UsageError)?;
+            extra.usb.push(wanted.to_string());
+        }
+        // What is written for Docker to give all of them.
+        "device" if value.split(':').next() == Some("/dev/bus/usb") => {
+            extra.usb.push(UsbWanted::All.to_string());
+        }
         "device" => {
             let mut parts = value.split(':');
             let from = parts.next().unwrap_or_default();
@@ -433,7 +457,8 @@ pub fn add_extra(extra: &mut Extra, name: &str, value: &str) -> Result<(), Usage
                 Some(to) if to.starts_with('/') => to,
                 _ => from,
             };
-            if !Path::new(from).exists() || !to.starts_with('/') {
+            let is_there = Path::new(from).exists() || cfg!(windows) && is_port(from);
+            if !is_there || !to.starts_with('/') {
                 return Err(UsageError(format!(
                     "--device {value}: there is no such device"
                 )));

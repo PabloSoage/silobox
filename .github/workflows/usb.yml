@@ -1,0 +1,37 @@
+# Containers with devices of USB, that are simulated, on computers that GitHub lends.
+name: USB
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, usb]
+    paths: ["crates/common/**", "crates/host/**", "crates/engine-linux/**", "crates/engine-native/**", "crates/silobox/**", "tests/usb*", "tests/usb/**", ".github/workflows/usb.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --release --locked -p silobox
+      - name: Virtual ports of USB
+        run: |
+          $file = 'USBip-0.9.8.1-x64.exe'
+          Invoke-WebRequest "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/$file" -OutFile "$env:RUNNER_TEMP\$file"
+          $sum = (Get-FileHash "$env:RUNNER_TEMP\$file").Hash
+          if ($sum -ne '38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a') { throw $sum }
+          $setup = Start-Process "$env:RUNNER_TEMP\$file" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$env:RUNNER_TEMP\usbip.log" -PassThru
+          if (-not $setup.WaitForExit(240000)) { Get-Content "$env:RUNNER_TEMP\usbip.log" -Tail 40; throw 'it does not end' }
+          "ended with $($setup.ExitCode)"
+          Get-ChildItem "$env:ProgramFiles\USBip"
+      - run: tests\usb.ps1

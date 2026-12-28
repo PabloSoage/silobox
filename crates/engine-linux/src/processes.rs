@@ -257,6 +257,13 @@ pub fn pause_for(event: usize, until: Option<Instant>) {
     asleep.store(false, Ordering::Relaxed);
 }
 
+/// This thread does not wait any more for what it had asked.
+fn gives_up(k: &mut Kernel) {
+    k.counters.gives_up(THREAD.get());
+    let wakes = k.tree.usb.gives_up(THREAD.get());
+    k.wake(&wakes);
+}
+
 /// Tries something until it does not have to wait, a signal comes or it is too late.
 pub fn wait(
     mut until: Option<Instant>,
@@ -296,7 +303,7 @@ pub fn wait(
             }
             LOOK.set(signals);
             if answer == Err(Errno::WAIT) && signals {
-                k.counters.gives_up(THREAD.get());
+                gives_up(k);
                 return Err(Errno::INTR);
             }
             answer
@@ -316,7 +323,7 @@ pub fn wait(
         if until.is_some_and(|until| until <= Instant::now()) {
             kernel(|k| {
                 set_waits(k, Vec::new());
-                k.counters.gives_up(THREAD.get());
+                gives_up(k);
             });
             // One may have come since it looked.
             LOOK.set(true);

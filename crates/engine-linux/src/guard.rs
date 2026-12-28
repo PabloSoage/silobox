@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use silobox_common::UsbWay;
+
 use crate::codes::Spot;
 use crate::disk::{self, SEPARATOR};
 use crate::errno::Errno;
@@ -31,7 +33,8 @@ use crate::pack::{self, codes_of};
 use crate::shared::{self, SLOTS};
 use crate::wire::{self, Command, Echoed, HANDLE, Order, Raw, Reply, Section, Start, Step, Want};
 use crate::{
-    Folder, ProcessInfo, Program, Streams, Usage, WORKER, again, gpu, limits, memory, thread,
+    Folder, ProcessInfo, Program, Streams, Usage, UsbDevice, WORKER, again, gpu, limits, memory,
+    thread,
 };
 
 fn hold<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -180,6 +183,8 @@ struct Guard {
     done: Mutex<HashSet<usize>>,
     /// Where other containers find this one. While it is held, they know that it is there.
     place: Option<(Ipv4Addr, Option<Held>)>,
+    /// The devices of USB that it may use.
+    usb: Mutex<Vec<UsbDevice>>,
     /// Whether the container has no network.
     alone: bool,
     /// No program has run yet. Until then the folders that are only to be read can be filled.
@@ -268,6 +273,9 @@ impl Guard {
                     answer!(change.and_then(|()| disk::change_other(&path, kind, owner, written)))
                 }
                 Want::Watch(path) => return self.watch(&path, &mut to),
+                Want::Usb(place, address, interface, which) => {
+                    answer!(self.usb(&place, address, interface, which))
+                }
                 Want::Echo(whom, hops, what) => answer!(self.echo(whom, hops, &what)),
                 Want::Codes(layer, places, all) => answer!(self.codes(layer, places, all)),
                 Want::Known(layer) => answer!(self.known(layer)),
@@ -342,6 +350,24 @@ impl Guard {
                 let _ = wire::send(to, &paths);
             }
         });
+    }
+
+    /// Opens a device of USB, if it is one of the container.
+    fn usb(&self, place: &str, address: u8, interface: u8, which: usize) -> Result<usize, Errno> {
+        let path = {
+            let all = hold(&self.usb);
+            let device = all
+                .iter()
+                .find(|d| d.address == address && d.place() == place);
+            let device = device.ok_or(Errno::NODEV)?;
+            let part = device.part_of(interface).ok_or(Errno::NOENT)?;
+            match &device.parts[part].way {
+                UsbWay::Whole(path) => path.clone(),
+                UsbWay::Reports(all) => all.get(which).ok_or(Errno::NOENT)?.path.clone(),
+                _ => return Err(Errno::BUSY),
+            }
+        };
+        self.give(&disk::open_device(&path)?)
     }
 
     fn echo(&self, to: Ipv4Addr, hops: u8, data: &[u8]) -> Result<Echoed, Errno> {
@@ -517,6 +543,14 @@ pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
     }
 }
 
+/// The devices of USB that the container has from now on, and no others.
+pub fn set_usb(all: Vec<UsbDevice>) {
+    if let Ok(running) = running() {
+        hold(&running.guard.usb).clone_from(&all);
+        tell(Order::Usb(all));
+    }
+}
+
 /// Tells the container that another one is going to use its volumes. When this returns, all that
 /// it has done is in the disk, and what it does from then on is there at once.
 pub fn share_volumes() -> Result<(), String> {
@@ -686,6 +720,7 @@ pub fn run(
         known: Mutex::default(),
         done: Mutex::default(),
         place,
+        usb: Mutex::new(program.usb.clone()),
         alone: program.alone,
         fills: AtomicBool::new(true),
     });

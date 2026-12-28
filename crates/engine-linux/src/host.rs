@@ -87,15 +87,16 @@ pub struct Started {
 }
 
 /// A thread of the supervisor that waits for things of the container.
-struct Watch(usize);
+pub struct Watch(usize);
 
 impl Watch {
-    fn new() -> Self {
+    /// With an event of its own.
+    pub fn new() -> Self {
         Self(kernel(|k| k.events.pop()).unwrap_or(crate::kernel::SUPERVISOR))
     }
 
     /// Tries something until it does not have to wait.
-    fn until<T>(&self, mut f: impl FnMut(&mut Kernel) -> Result<T, Vec<Key>>) -> T {
+    pub fn until<T>(&self, mut f: impl FnMut(&mut Kernel) -> Result<T, Vec<Key>>) -> T {
         loop {
             let done = kernel(|k| {
                 k.watchers.retain(|w| w.0 != self.0);

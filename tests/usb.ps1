@@ -1,0 +1,56 @@
+# Gives containers the devices of tests/usb/devices.py. It needs usbip-win2 and administrator, as
+# they are plugged in this computer: only for one that is used for nothing else.
+#   tests\usb.ps1 [path of silobox.exe] [path of usbip.exe]
+param(
+    [string]$Silobox = "$PSScriptRoot\..\target\release\silobox.exe",
+    [string]$Usbip = "$env:ProgramFiles\USBip\usbip.exe"
+)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+$program = (Resolve-Path $Silobox).Path
+$failed = 0
+function sb { & $program @args 2>&1 }
+function Test($name, $good, $answer) {
+    if (!$good) { $script:failed++ }
+    "$($good ? 'good  ' : 'FAILED') $name$($good ? '' : ": $answer")"
+}
+function Check($kinds, $what) {
+    "--- $what"
+    $usb = $kinds | ForEach-Object { '--usb', $_ }
+    sb run --rm @usb -v "$PSScriptRoot\usb:/tests:ro" test-usb python /tests/check.py $what
+    Test $what ($LASTEXITCODE -eq 0) $LASTEXITCODE
+}
+function Attach($place) { & $Usbip attach -r 127.0.0.1 -b $place }
+
+$server = Start-Process python -ArgumentList "$PSScriptRoot\usb\devices.py" -PassThru -NoNewWindow
+try {
+    Start-Sleep 2
+    "FROM python:3-alpine`nRUN apk add --no-cache libusb && pip install --no-cache-dir pyusb" |
+        Set-Content "$env:TEMP\usb.dockerfile"
+    sb build -t test-usb -f "$env:TEMP\usb.dockerfile" $PSScriptRoot\usb
+    '1-1', '1-2', '1-3', '1-4' | ForEach-Object { Attach $_ }
+    foreach ($i in 1..60) {
+        if (((sb usb) -join ' ') -match 'Loop\s+S0001\s+all.*Serial.*serial \(COM') { break }
+        Start-Sleep 1
+    }
+    sb usb
+    Check '1209:0001' loop
+    Check '1209:0002' reports
+    Check '1209:0004' taken
+    Check '1209:0001' speed
+    # One that goes away and comes back.
+    "--- away"
+    sb run -d --name test-away --usb 1209:0001 -v "$PSScriptRoot\usb:/tests:ro" test-usb python /tests/check.py away
+    foreach ($i in 1..60) { if ((sb logs test-away) -match 'plug it in') { break }; Start-Sleep 1 }
+    Start-Sleep 2
+    Attach '1-1'
+    $code = sb wait test-away
+    sb logs test-away
+    Test 'away' ("$code" -eq '0') $code
+    sb rm -f test-away
+    "$failed failed"
+} finally {
+    & $Usbip detach --all
+    Stop-Process -Id $server.Id
+}
+exit $failed

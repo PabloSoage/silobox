@@ -20,9 +20,9 @@ use silobox_oci::{Digest, Healthcheck, Reference};
 
 use crate::Failure;
 use crate::arguments::{
-    Options, UsageError, add_extra, add_variable, add_variables, parse_cards, parse_empty,
-    parse_folder, parse_memory, parse_platform, parse_processors, parse_restart, parse_seconds,
-    parse_time, settle_extra,
+    Options, UsageError, add_extra, add_variable, add_variables, is_for_all, parse_cards,
+    parse_empty, parse_folder, parse_memory, parse_platform, parse_processors, parse_restart,
+    parse_seconds, parse_time, settle_extra,
 };
 use crate::attach::raw;
 use crate::builder::Build;
@@ -1035,6 +1035,16 @@ fn read_service(
     settings.extra.no_host = fields.take("x-no-host") == Some(&Value::Bool(true));
     if cfg!(any(target_os = "linux", target_os = "android")) {
         read_extra(&mut fields, &mut settings.extra)?;
+    } else {
+        for value in list(fields.take("devices")) {
+            let device = scalar("devices", value)?;
+            if is_for_all(&device) {
+                add_extra(&mut settings.extra, "device", &device)?;
+            }
+        }
+    }
+    for value in list(fields.take("x-usb")) {
+        add_extra(&mut settings.extra, "usb", &scalar("x-usb", value)?)?;
     }
     settle_extra(settings)?;
     if !settings.network && !settings.ports.is_empty() {

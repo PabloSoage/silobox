@@ -19,6 +19,7 @@ use crate::queues::Queue;
 use crate::signals::{HANG_UP, Info};
 use crate::terminal::Terminal;
 use crate::tree::{Device, Id, Kind, ROOT, Tree, now};
+use crate::usb::{self, Opened, Reader};
 use crate::users::{READ, RUN, WRITE};
 
 /// Stands for the current directory in the place of a descriptor.
@@ -117,6 +118,10 @@ pub enum What {
     Queue(Common<Queue>),
     /// A process: `pidfd_open`.
     Process(Common<Handle>),
+    /// A device of USB.
+    Usb(Common<Opened>),
+    /// The reports of one.
+    Reports(Common<Reader>),
     /// Something of the cards that processes share, by its number.
     #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
     Lent(Rc<u64>),
@@ -376,6 +381,9 @@ impl Files {
             }
             (_, &Kind::Device(device)) if device.is_terminal() => {
                 return self.open_terminal(tree, device, flags);
+            }
+            (_, &Kind::Device(device @ (Device::Usb(..) | Device::Reports(_)))) => {
+                return self.open_usb(tree, found, device, flags);
             }
             (_, Kind::Fifo(pipe)) => {
                 let pipe = pipe.clone();
@@ -664,6 +672,10 @@ impl Files {
                     }
                     self.wakes.push(key(&terminal));
                 }
+                What::Usb(opened) => tree.usb.close(&opened.borrow(), &mut self.wakes),
+                What::Reports(reader) => {
+                    tree.usb.close_reader(&reader.borrow(), &mut self.wakes);
+                }
                 What::Socket(socket) => {
                     left.extend(socket.borrow_mut().close(&mut self.wakes));
                 }
@@ -869,6 +881,18 @@ impl Files {
                         Err(error)
                     }
                 };
+                return Self::or_again(&open, answer);
+            }
+            What::Usb(opened) => {
+                let all = tree.usb.described(&opened.borrow())?;
+                let start = (open.offset as usize).min(all.len());
+                let size = buffer.len().min(all.len() - start);
+                buffer[..size].copy_from_slice(&all[start..start + size]);
+                open.offset += size as u64;
+                return Ok(size as u64);
+            }
+            What::Reports(reader) => {
+                let answer = usb::read(reader, buffer, &mut self.waits);
                 return Self::or_again(&open, answer);
             }
             other => {

@@ -116,6 +116,8 @@ pub struct Extra {
     pub first: bool,
     /// Devices of the computer, and where they go.
     pub devices: Vec<(PathBuf, String)>,
+    /// Which devices of USB it gets, as [`crate::UsbWanted`] reads them.
+    pub usb: Vec<String>,
     /// Whether it can ask Linux for anything.
     pub unfiltered: bool,
     /// Whether no program can have more rights than who starts it.

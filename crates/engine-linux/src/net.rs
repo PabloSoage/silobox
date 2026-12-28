@@ -21,6 +21,7 @@ use crate::pipe::{Address, Common, Extra, LARGE, Pipe, common, key};
 use crate::poll::{CLOSED, ERROR, IN, OUT, READ_CLOSED, Ready, Waits};
 use crate::shared;
 use crate::tree::{Kind, Node};
+use crate::usb::News;
 
 const UNIX: u16 = 1;
 /// The fourth version of the protocol of the network, and the sixth.
@@ -31,6 +32,8 @@ const NETLINK: u16 = 16;
 /// What can be asked there: the interfaces with their routes, and the sockets.
 const ROUTES: u64 = 0;
 const SOCKETS: u64 = 4;
+/// What devices come and go.
+const DEVICES: u64 = 15;
 const STREAM: u32 = 1;
 const PACKETS: u32 = 2;
 
@@ -114,6 +117,8 @@ pub struct Socket {
     options: Vec<(u32, u32, u32)>,
     /// Whether the system chose its address: the port, and the rest.
     chosen: [bool; 2],
+    /// Which news of the devices it wants: the ones of Linux are the first, and of udev the second.
+    news: u32,
     /// Whether it knows that nobody gets what it sends.
     knows: bool,
     /// The start of a packet, whose end comes later.
@@ -206,6 +211,8 @@ pub struct Net {
     accepted: (Vec<Weak<std::cell::RefCell<Socket>>>, usize),
     /// The ones that see all that comes of ICMP.
     pub raw: Vec<Weak<std::cell::RefCell<Socket>>>,
+    /// The ones that want to know what devices come and go.
+    news: Vec<Weak<std::cell::RefCell<Socket>>>,
     last_port: u16,
     /// Connections with the outside.
     pub outside: BTreeMap<u32, Outside>,
@@ -233,6 +240,28 @@ pub struct Net {
 }
 
 impl Net {
+    /// Tells of the devices that come and go. Returns whom to wake.
+    pub fn tell_news(&self, all: &[News]) -> Vec<Key> {
+        let mut wakes = Vec::new();
+        for socket in self.news.iter().filter_map(Weak::upgrade) {
+            let s = socket.borrow();
+            let Some(input) = &s.input else {
+                continue;
+            };
+            for news in all {
+                for (group, bytes) in [1, 2].into_iter().zip(news.messages()) {
+                    if s.news & group != 0 {
+                        // Who does not read them loses them, as in Linux.
+                        let from = Address::System(group);
+                        let _ = input.borrow_mut().give(&bytes, from, Vec::new());
+                    }
+                }
+            }
+            wakes.push(key(input));
+        }
+        wakes
+    }
+
     /// The address of the container.
     pub fn own(&self) -> Ipv4Addr {
         self.address.unwrap_or(OWN)
@@ -768,6 +797,7 @@ impl Socket {
             shares: [false; 2],
             options: Vec::new(),
             chosen: [false; 2],
+            news: 0,
             knows: false,
             held: Vec::new(),
         }
@@ -1087,6 +1117,11 @@ fn unparse(address: &Address, family: u16) -> Vec<u8> {
             }
         }
         Address::Link(address) => out.extend(address),
+        Address::System(group) => {
+            out.extend(NETLINK.to_le_bytes());
+            out.resize(8, 0);
+            out.extend(group.to_le_bytes());
+        }
         Address::Net(SocketAddr::V4(a)) => {
             out.extend(INET.to_le_bytes());
             out.extend(a.port().to_be_bytes());
@@ -1146,8 +1181,8 @@ impl Call<'_> {
         }
         let family = u16::try_from(family).map_err(|_| Errno::AFNOSUPPORT)?;
         if family == NETLINK {
-            // Only about the network and its sockets. The others that can be asked are not there.
-            if !matches!(protocol, ROUTES | SOCKETS) {
+            // The others that can be asked are not there.
+            if !matches!(protocol, ROUTES | SOCKETS | DEVICES) {
                 return Err(Errno::PROTONOSUPPORT);
             }
             base = PACKETS;
@@ -1301,7 +1336,7 @@ impl Call<'_> {
                 self.net.names.push((name, Rc::downgrade(socket)));
                 Address::Unix(path)
             }
-            Address::None | Address::Link(_) => return Err(Errno::INVAL),
+            Address::None | Address::Link(_) | Address::System(_) => return Err(Errno::INVAL),
         };
         let port = match &address {
             Address::Net(at) if !stream && !at.ip().is_loopback() => at.port(),
@@ -1662,6 +1697,13 @@ impl Call<'_> {
             }
             return out;
         }
+        if socket.family == NETLINK {
+            // SCM_CREDENTIALS: from the system.
+            if socket.wants(1, 16) {
+                out.push((1, 2, vec![0; 12]));
+            }
+            return out;
+        }
         if socket.kind != PACKETS {
             return out;
         }
@@ -1942,6 +1984,9 @@ impl Call<'_> {
     /// Leaves in a netlink socket the answers to what a program asks.
     fn ask_system(&mut self, socket: &Common<Socket>, request: &[u8]) -> Answer {
         let s = socket.borrow();
+        if u64::from(s.protocol) == DEVICES {
+            return Err(Errno::CONNREFUSED);
+        }
         let input = s.input.clone().ok_or(Errno::INVAL)?;
         for answer in self
             .net
@@ -1973,7 +2018,7 @@ impl Call<'_> {
     ) -> Result<Common<Pipe>, Errno> {
         self.bind_any(socket, to)?;
         let target = match to {
-            Address::Link(_) => return Err(Errno::AFNOSUPPORT),
+            Address::Link(_) | Address::System(_) => return Err(Errno::AFNOSUPPORT),
             Address::None => {
                 // A pair, made by `socketpair`.
                 return socket.borrow().output.clone().ok_or(Errno::DESTADDRREQ);
@@ -2211,6 +2256,19 @@ impl Call<'_> {
         Ok(size)
     }
 
+    /// Has a socket told of the devices that come and go, if it is for that.
+    fn want_news(&mut self, socket: &Common<Socket>, groups: u32) {
+        let mut s = socket.borrow_mut();
+        if u64::from(s.protocol) == DEVICES {
+            s.news = groups;
+            let news = &mut self.net.news;
+            news.retain(|n| n.strong_count() > 0);
+            if !news.iter().any(|n| n.ptr_eq(&Rc::downgrade(socket))) {
+                news.push(Rc::downgrade(socket));
+            }
+        }
+    }
+
     fn is_netlink(&self, number: u64) -> bool {
         self.socket(number)
             .is_ok_and(|s| s.borrow().family == NETLINK)
@@ -2242,6 +2300,16 @@ impl Call<'_> {
                 12 => echo.tells = value != 0,
                 _ if value == 0 => return Err(Errno::INVAL),
                 _ => echo.hops = value,
+            }
+            return Ok(0);
+        }
+        // NETLINK_ADD_MEMBERSHIP
+        if (a[1], a[2]) == (270, 1) && a[4] >= 4 {
+            let bytes = self.memory.read(a[3], 4)?;
+            let group = bytes.first().copied().unwrap_or(0);
+            if (1..=32).contains(&group) {
+                let before = socket.borrow().news;
+                self.want_news(&socket, before | 1 << (group - 1));
             }
             return Ok(0);
         }
@@ -2479,7 +2547,13 @@ impl Call<'_> {
                 self.add_socket(socket, a[1])
             }),
             // They have the number of the process as address, whatever they ask for.
-            49 | 42 if self.is_netlink(a[0]) => Ok(0),
+            49 | 42 if self.is_netlink(a[0]) => self.socket(a[0]).and_then(|socket| {
+                if number == 49 && a[2] >= 12 {
+                    let address = self.memory.number(a[1] + 4)?;
+                    self.want_news(&socket, (address >> 32) as u32);
+                }
+                Ok(0)
+            }),
             42 => self
                 .address(a[1], a[2])
                 .and_then(|address| self.connect(a[0], address)),

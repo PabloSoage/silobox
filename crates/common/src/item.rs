@@ -21,6 +21,10 @@ pub enum Device {
     Multiplexer,
     /// Tells that there are graphics cards: they are used in another way.
     Graphics,
+    /// A device of USB, by its bus and its number there.
+    Usb(u8, u8),
+    /// The reports of one: `/dev/hidraw`.
+    Reports(u32),
 }
 
 impl Device {
@@ -46,6 +50,11 @@ impl Device {
             Self::Control => (5, 0),
             Self::Multiplexer => (5, 2),
             Self::Graphics => (10, 125),
+            Self::Usb(bus, address) => {
+                let before = u32::from(bus.saturating_sub(1)) * 128;
+                (189, before + u32::from(address.saturating_sub(1)))
+            }
+            Self::Reports(number) => (241, number),
         }
     }
 

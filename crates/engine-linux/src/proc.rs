@@ -1059,6 +1059,8 @@ fn name_of(what: &What) -> String {
         What::Notifier(_) => "anon_inode:inotify".into(),
         What::Queue(_) => "/dev/mqueue".into(),
         What::Process(_) => "anon_inode:[pidfd]".into(),
+        What::Usb(_) => "/dev/bus/usb".into(),
+        What::Reports(_) => "/dev/hidraw".into(),
         What::Lent(_) => "anon_inode:dxgresource".into(),
         What::Node(_) | What::Text(..) => String::new(),
     }

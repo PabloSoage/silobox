@@ -117,6 +117,14 @@ pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
             waits.keys.push(key(notifier));
             notifier.borrow().ready()
         }
+        What::Usb(opened) => {
+            waits.keys.push(key(opened));
+            opened.borrow().ready()
+        }
+        What::Reports(reader) => {
+            waits.keys.push(key(reader));
+            reader.borrow().ready()
+        }
         What::Terminal(terminal) => {
             waits.keys.push(key(terminal));
             terminal.borrow().ready()

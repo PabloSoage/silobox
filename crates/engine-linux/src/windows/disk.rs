@@ -28,8 +28,8 @@ use windows_sys::Win32::Foundation::{HANDLE, RtlNtStatusToDosError, UNICODE_STRI
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
-    FILE_CASE_SENSITIVE_INFO, FILE_FULL_DIR_INFO, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+    FILE_CASE_SENSITIVE_INFO, FILE_FLAG_OVERLAPPED, FILE_FULL_DIR_INFO, FILE_GENERIC_EXECUTE,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
     FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
     FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_READ_ATTRIBUTES, FILE_READ_EA,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_EA, FileBasicInfo,
@@ -220,6 +220,20 @@ fn folder(path: &str) -> Result<(String, String), String> {
 fn below<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
     let rest = path.strip_prefix(folder)?;
     (rest.is_empty() || rest.starts_with('\\')).then_some(rest)
+}
+
+/// Opens a device by the name that Windows gives it.
+pub fn open_device(path: &str) -> Result<File, Errno> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut how = std::fs::OpenOptions::new();
+    how.read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_OVERLAPPED);
+    how.open(path).map_err(|e| match e.raw_os_error() {
+        // Somebody else has it, or it is only for Windows.
+        Some(5 | 32) => Errno::BUSY,
+        _ => Errno::NODEV,
+    })
 }
 
 fn open(

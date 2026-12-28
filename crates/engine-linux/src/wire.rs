@@ -13,11 +13,11 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::Program;
 use crate::codes::Spot;
 use crate::disk::{Owner, What};
 use crate::errno::Errno;
 use crate::shared;
+use crate::{Program, UsbDevice};
 
 #[cfg_attr(windows, path = "windows/ends.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/ends.rs")]
@@ -61,6 +61,9 @@ pub enum Want {
     ChangeOther(String, u32, Option<Owner>, Option<i64>),
     /// To be told what changes under a directory. The line is only for that from then on.
     Watch(String),
+    /// To open a device of USB: where it is plugged, its number, the interface, and which of its
+    /// collections of reports.
+    Usb(String, u8, u8, usize),
     /// An echo of the network: to whom, for how many hops, and what to say.
     Echo(Ipv4Addr, u8, Vec<u8>),
     /// To leave for others the code of a layer, by its number, that is in these places. Whether they
@@ -98,6 +101,8 @@ pub enum Order {
     Resize(u32, (u16, u16)),
     /// To write `/etc/hosts` again.
     Hosts(String, Vec<(String, String)>),
+    /// That these are the devices of USB from now on.
+    Usb(Vec<UsbDevice>),
     /// To tell how much memory its files take.
     Used,
     /// To tell its processes.

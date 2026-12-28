@@ -41,6 +41,8 @@ pub enum Address {
     Unix(Vec<u8>),
     /// An interface, as Linux writes it.
     Link([u8; 20]),
+    /// The system itself, for one of the groups of those that listen to it.
+    System(u32),
 }
 
 /// What goes with a packet, for those who ask.

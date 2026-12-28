@@ -86,6 +86,7 @@ mod packets;
 #[cfg_attr(target_os = "macos", path = "mac/pe.rs")]
 mod pe;
 mod pipe;
+mod plug;
 mod poll;
 #[cfg(target_os = "macos")]
 #[path = "mac/ports.rs"]
@@ -108,6 +109,7 @@ mod thread;
 mod timers;
 mod tree;
 mod usage;
+mod usb;
 mod users;
 #[cfg_attr(windows, path = "windows/vdso.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/vdso.rs")]
@@ -119,12 +121,12 @@ mod wire;
 mod worker;
 
 pub use guard::{
-    Setup, Started, capture, copy_changes, exec, pause, processes, resize, run, set_hosts,
+    Setup, Started, capture, copy_changes, exec, pause, processes, resize, run, set_hosts, set_usb,
     share_volumes, signal, stop, usage,
 };
 pub use silobox_common::{
     Change, Extra, Folder, Image, ImageKind, Layer, MOUNTS, ProcessInfo, Program, Streams, Tag,
-    Usage, discard, is_settled, limit, pack, private_folder, rights, settle, unpack,
+    Usage, UsbDevice, discard, is_settled, limit, pack, private_folder, rights, settle, unpack,
 };
 
 pub use worker::worker;

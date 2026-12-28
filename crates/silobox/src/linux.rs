@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use silobox_engine_linux::{Folder, Program, Setup, Started, Streams, is_settled, settle};
 use silobox_engine_windows::{Protocol, Terminal, interrupted, mark};
+use silobox_host::usb::{Changes, UsbDevice, UsbWanted};
 use silobox_oci::{Descriptor, Healthcheck, Image, RunConfig};
 
 use crate::Failure;
@@ -385,6 +386,7 @@ impl Session<'_> {
         let folders = folders.collect();
         let has_own = settings.network && !settings.extra.same_network;
         let address = has_own.then(|| self.take_address()).transpose()?;
+        let mut usb = Plugged::new(&settings.extra.usb)?;
         let program = Program {
             arguments: linux.arguments,
             environment: linux.environment,
@@ -403,6 +405,7 @@ impl Session<'_> {
             cards: settings.resources.only_gpus.clone(),
             narrow: linux.narrow,
             folders,
+            usb: usb.now(),
             extra: settings.extra.clone(),
         };
         let hosts = self.hosts()?;
@@ -428,6 +431,9 @@ impl Session<'_> {
             let watcher = scope.spawn(move || {
                 self.watch(over, stopped, linux.stop_signal, terminal, &resizer);
             });
+            if !settings.extra.usb.is_empty() {
+                scope.spawn(|| usb.follow(over));
+            }
             if settings.group.is_some() {
                 scope.spawn(|| self.follow_names(&settings.host_name, over));
             }
@@ -678,6 +684,81 @@ fn check(record: &Record, health: &Healthcheck, timeout: Duration, over: &Atomic
             }
         }
     }
+}
+
+/// The devices of USB that a container has, of those that there are.
+struct Plugged {
+    wanted: Vec<UsbWanted>,
+    changes: Option<Changes>,
+    known: Vec<UsbDevice>,
+}
+
+impl Plugged {
+    fn new(wanted: &[String]) -> Result<Self, Failure> {
+        let wanted: Result<Vec<UsbWanted>, _> = wanted.iter().map(|w| w.parse()).collect();
+        let wanted = wanted.map_err(crate::arguments::UsageError)?;
+        // Before the first list, not to miss anything in between.
+        let changes = (!wanted.is_empty()).then(Changes::new);
+        let mut plugged = Self {
+            wanted,
+            changes,
+            known: Vec::new(),
+        };
+        plugged.look();
+        for wanted in &plugged.wanted {
+            if !plugged.known.iter().any(|d| wanted.takes(d)) {
+                eprintln!(
+                    "silobox: no USB device is {wanted} now; the container gets it when it is plugged in"
+                );
+            }
+        }
+        Ok(plugged)
+    }
+
+    fn now(&self) -> Vec<UsbDevice> {
+        self.known.clone()
+    }
+
+    /// Looks at what there is. Tells whether it has changed.
+    fn look(&mut self) -> bool {
+        if self.wanted.is_empty() {
+            return false;
+        }
+        let mut now = silobox_host::usb::list();
+        now.retain(|d| self.wanted.iter().any(|w| w.takes(d)));
+        for device in &mut now {
+            // One in use looks as if somebody else had it: it is this container.
+            if let Some(known) = self.known.iter().find(|k| is_same(k, device)) {
+                device.clone_from(known);
+            }
+        }
+        let is_new = now != self.known;
+        self.known = now;
+        is_new
+    }
+
+    /// Gives to the container what is plugged in while it runs, and takes away what is not there.
+    fn follow(&mut self, over: &AtomicBool) {
+        while !over.load(Ordering::Relaxed) {
+            let changes = self.changes.as_ref();
+            if changes.is_some_and(|c| c.wait(Duration::from_millis(100))) && self.look() {
+                silobox_engine_linux::set_usb(self.now());
+            }
+        }
+    }
+}
+
+/// Whether two lists tell of the same device, with the same drivers.
+fn is_same(a: &UsbDevice, b: &UsbDevice) -> bool {
+    let drivers = |d: &UsbDevice| -> Vec<_> {
+        let parts = d.parts.iter();
+        parts
+            .map(|p| (p.first, p.driver.clone(), std::mem::discriminant(&p.way)))
+            .collect()
+    };
+    (a.place(), a.address, &a.descriptors, &a.texts)
+        == (b.place(), b.address, &b.descriptors, &b.texts)
+        && drivers(a) == drivers(b)
 }
 
 #[cfg(test)]

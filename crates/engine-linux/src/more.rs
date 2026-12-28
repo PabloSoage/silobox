@@ -18,6 +18,8 @@ impl Call<'_> {
             0x0102_1994
         } else if path.starts_with("/sys/fs/cgroup") {
             0x6367_7270
+        } else if path.starts_with("/sys") {
+            0x6265_6572
         } else {
             // overlayfs
             0x794c_7630

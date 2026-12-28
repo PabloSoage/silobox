@@ -587,6 +587,11 @@ impl Structure {
     }
 }
 
+/// The number of a device, with the low part of the second one where it always was.
+fn device_number((major, minor): (u32, u32)) -> u64 {
+    u64::from(minor & 0xff | major << 8 | (minor & !0xff) << 12)
+}
+
 /// What `stat` and `statx` tell.
 struct Facts {
     /// What it is in: 1, the container; from there on, its folders.
@@ -654,7 +659,7 @@ impl Facts {
             .u32(self.names as u32)
             .u32(self.user)
             .u32(self.group)
-            .u64(u64::from(self.device.0 << 8 | self.device.1))
+            .u64(device_number(self.device))
             .u64(0)
             .u64(self.size)
             .u64(PAGE)
@@ -676,7 +681,7 @@ impl Facts {
             .u32(self.user)
             .u32(self.group)
             .u32(0)
-            .u64(u64::from(self.device.0 << 8 | self.device.1))
+            .u64(device_number(self.device))
             .u64(self.size)
             .u64(PAGE)
             .u64(self.size.div_ceil(512))
@@ -790,6 +795,8 @@ impl Call<'_> {
             return Ok(match self.files.what_there(descriptor)? {
                 What::Node(id) | What::Text(id, _) => Facts::of(self.tree, id),
                 What::Terminal(terminal) => Facts::of(self.tree, terminal::node(&terminal)),
+                What::Usb(opened) => Facts::of(self.tree, opened.borrow().node),
+                What::Reports(reader) => Facts::of(self.tree, reader.borrow().node),
                 What::Master(_) => Facts {
                     mode: 0o020_666,
                     device: Device::Multiplexer.numbers(),
@@ -1072,6 +1079,10 @@ impl Call<'_> {
             // FIOCLEX, FIONCLEX
             0x5451 => self.files.set_close_on_exec(a[0], true).map(|()| 0),
             0x5450 => self.files.set_close_on_exec(a[0], false).map(|()| 0),
+            request if let What::Usb(opened) = &what => self.control_usb(opened, request, a[2]),
+            request if let What::Reports(reader) = &what => {
+                self.control_reports(reader, request, a[2])
+            }
             request if matches!(what, What::Socket(_)) => self.control_socket(request, a[2]),
             request => self.control_terminal(&what, request, a[2]),
         }
@@ -1158,6 +1169,9 @@ impl Call<'_> {
         }
         match self.files.what(descriptor)? {
             What::Socket(_) if at.is_none() => return self.write_socket(descriptor, from, size),
+            What::Reports(reader) if at.is_none() => {
+                return self.write_report(&reader, from, size);
+            }
             what => self.before_writing(&what)?,
         }
         let bytes = self.memory.read(from, size)?;

@@ -22,6 +22,7 @@ mod pipe;
 #[cfg(windows)]
 mod probe;
 mod scale;
+pub mod usb;
 #[cfg(windows)]
 mod windows;
 
