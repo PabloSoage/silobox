@@ -54,6 +54,9 @@ jobs:
         run: |
           cargo build --release --locked
           tests\linux.ps1
+      - name: The licenses that a release carries
+        shell: pwsh
+        run: .github\scripts\licenses.ps1 -Out licenses.txt
 
   # silobox on Linux itself, for real, and its speed next to that of Docker.
   linux-containers:

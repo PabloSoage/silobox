@@ -31,6 +31,7 @@ use windows_sys::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, DeviceIoControl, GetQueuedCompletionStatus, OVERLAPPED,
     PostQueuedCompletionStatus,
 };
+use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 
 use super::{arrived, end};
 use crate::errno::Errno;
@@ -138,6 +139,14 @@ struct Shared {
 unsafe impl Send for Shared {}
 // SAFETY: as above.
 unsafe impl Sync for Shared {}
+
+/// Loads the library of Windows for these devices, which is only looked for when it is used.
+pub fn prepare() {
+    let name: Vec<u16> = "winusb.dll\0".encode_utf16().collect();
+    // SAFETY: the name ends in zero, and is only looked for among the ones of Windows. Without it
+    // there are no devices of this kind, and nobody asks for its functions.
+    unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+}
 
 /// A device of the container.
 pub struct Device {

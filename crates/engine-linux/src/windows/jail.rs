@@ -849,6 +849,7 @@ pub fn lock() -> Result<(), String> {
         )
     };
     let _ = std::hash::RandomState::new();
+    crate::plug::prepare();
     let mut own = null_mut();
     // SAFETY: the pointer can be written.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT, &mut own) } == 0 {

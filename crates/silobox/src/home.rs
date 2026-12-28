@@ -611,7 +611,8 @@ impl Home {
                 // First the mark, so that half a layer is never taken for a whole one.
                 match fs::remove_file(path.with_extension("ready")) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-                    _ => destroy_layer(&path)?,
+                    // A container that has just ended may still be letting it go.
+                    _ => insist(|| Ok(destroy_layer(&path)?))?,
                 }
             } else if path.is_dir() {
                 fs::remove_dir_all(&path)?;

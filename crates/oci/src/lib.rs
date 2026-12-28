@@ -29,6 +29,9 @@ pub enum Error {
     /// The registry answered something unexpected.
     #[error("registry: {0}")]
     Protocol(String),
+    /// A version of a program could not be brought.
+    #[error("{0}")]
+    Release(String),
     /// The registry wants a name and a password, or others.
     #[error("{0} does not let you in: sign in with `silobox login`")]
     SignIn(String),

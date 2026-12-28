@@ -93,9 +93,9 @@ impl Releases {
             404 => return Ok(None),
             403 | 429 => {
                 let why = "GitHub does not want to answer more for now; try later";
-                return Err(Error::Protocol(why.into()));
+                return Err(Error::Release(why.into()));
             }
-            other => return Err(Error::Protocol(format!("{other} for {url}"))),
+            other => return Err(Error::Release(format!("{other} for {url}"))),
         }
         let mut text = Vec::new();
         let mut body = response.into_body().into_reader().take(MOST);
@@ -148,7 +148,7 @@ impl Releases {
         to: &mut impl Write,
         mut tell: impl FnMut(u64),
     ) -> Result<(), Error> {
-        let wrong = |why: String| Error::Protocol(format!("{}: {why}", asset.name));
+        let wrong = |why: String| Error::Release(format!("{}: {why}", asset.name));
         let digest = asset.digest.as_deref();
         let digest = digest.and_then(|d| d.strip_prefix("sha256:"));
         let digest = digest.filter(|d| d.len() == 64);
