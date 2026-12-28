@@ -5,7 +5,7 @@
 //! that is asked for goes on by itself, and a thread for each device waits for it to end.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ptr::{from_mut, null, null_mut};
+use std::ptr::{NonNull, from_mut, null, null_mut};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -640,18 +640,20 @@ impl Shared {
     /// Takes care of what ends, for as long as the device is there.
     fn finish_all(&self) {
         loop {
-            let (mut size, mut key, mut going) = (0, 0, null_mut());
-            // SAFETY: where to leave each of them.
+            let (mut size, mut key, mut going) = (0, 0, None::<NonNull<Going>>);
+            // SAFETY: where to leave each of them. Nothing is the same as a null pointer, and the
+            // others are the start of what was made here.
             let good = unsafe {
-                GetQueuedCompletionStatus(self.port, &mut size, &mut key, &mut going, u32::MAX)
+                let going = (&raw mut going).cast();
+                GetQueuedCompletionStatus(self.port, &mut size, &mut key, going, u32::MAX)
             };
             let error = if good == 0 { last_error() } else { 0 };
-            if going.is_null() {
+            let Some(going) = going else {
                 // SAFETY: nobody else waits in it.
                 unsafe { CloseHandle(self.port) };
                 return;
-            }
-            self.finish(going.cast(), size as usize, error);
+            };
+            self.finish(going.as_ptr(), size as usize, error);
         }
     }
 

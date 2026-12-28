@@ -281,7 +281,10 @@ mod tests {
             0x05, 1, 0x85, 1, 0x95, 1, 0x81, 2, 0x81, 1, 0x85, 2, 0x81, 2, 0xb1, 2, 0xc0,
         ];
         assert_eq!(numbers(&some), [vec![1, 2], vec![], vec![2]]);
-        assert_eq!(numbers(&[0x81, 2, 0x91, 2]), [const { Vec::new() }; 3]);
+        assert_eq!(
+            numbers(&[0x81, 2, 0x91, 2]),
+            [const { Vec::<u8>::new() }; 3]
+        );
         for size in 0..some.len() {
             let _ = numbers(&some[..size]);
         }

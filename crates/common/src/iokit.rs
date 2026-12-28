@@ -2,7 +2,7 @@
 //! `IOKit`. The numbers of the functions are their places in `IOUSBLib.h`.
 
 use std::ffi::{CStr, c_char, c_void};
-use std::ptr::{null, null_mut};
+use std::ptr::{NonNull, null, null_mut};
 
 type Object = u32;
 type Thing = *const c_void;
@@ -256,14 +256,17 @@ macro_rules! unit_call {
 impl Unit {
     fn new(entry: &Entry, kind: Id, class: Id) -> Result<Self, i32> {
         let (kind, plugin) = (Own::id(kind), Own::id(PLUGIN));
-        let (mut first, mut score) = (null_mut(), 0);
-        // SAFETY: all are of the kinds that it takes, with where to leave the answers.
+        let (mut first, mut score) = (None::<NonNull<Functions>>, 0);
+        // SAFETY: all are of the kinds that it takes, with where to leave the answers. Nothing is
+        // the same as a null pointer.
         let done = unsafe {
-            IOCreatePlugInInterfaceForService(entry.0, kind.0, plugin.0, &mut first, &mut score)
+            let first = (&raw mut first).cast();
+            IOCreatePlugInInterfaceForService(entry.0, kind.0, plugin.0, first, &mut score)
         };
-        if done != 0 || first.is_null() {
+        let (0, Some(first)) = (done, first) else {
             return Err(done);
-        }
+        };
+        let first = first.as_ptr();
         let mut found: *mut Functions = null_mut();
         // SAFETY: the second one asks for others.
         unsafe {

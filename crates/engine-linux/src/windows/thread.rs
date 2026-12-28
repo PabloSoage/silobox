@@ -120,6 +120,8 @@ pub struct Registers {
     pub is_narrow: bool,
     /// Where the calls of a thread of 32 bits write what is of 64. 0 before the first one.
     pub desk: u64,
+    /// What is left of the stack of a thread that has taken it away, to end. 0 if it has not.
+    pub left: u64,
 }
 
 impl Registers {
@@ -190,6 +192,7 @@ impl Registers {
             rsp: if stack == 0 { self.rsp } else { stack },
             // Each thread has its own.
             desk: 0,
+            left: 0,
             ..self.clone()
         }
     }

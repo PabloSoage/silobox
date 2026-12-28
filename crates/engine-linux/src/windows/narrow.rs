@@ -348,11 +348,21 @@ struct Desk<'a> {
 /// Serves the call in the registers of `block`.
 pub fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     const EXIT: u64 = 1;
+    const UNMAP: u64 = 91;
     if number == EXIT {
+        let left = std::mem::take(&mut block.registers.left);
+        if left != 0 {
+            let _ = kernel(|k| me(k, |p| p.memory.unmap(left..left + LEFT)));
+        }
         let desk = std::mem::take(&mut block.registers.desk);
         if desk != 0 {
             let _ = kernel(|k| me(k, |p| p.memory.unmap(desk..desk + DESK)));
         }
+    }
+    if number == UNMAP
+        && let Some(answer) = unmap_stack(block, a[0], a[1])
+    {
+        return answer;
     }
     let mut desk = Desk {
         block,
@@ -365,6 +375,33 @@ pub fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
         let _ = kernel(|k| me(k, |p| p.memory.unmap(range)));
     }
     answer
+}
+
+/// How much of a stack is left, for exceptions to fit.
+const LEFT: u64 = 4 * PAGE;
+
+/// Takes away the stack where a thread is, which is the last thing that those of musl do before
+/// they end. It does not use it any more, but what has taken the place of its calls does: a part is
+/// left until then. Nothing if this is something else.
+fn unmap_stack(block: &mut Block, from: u64, size: u64) -> Option<Answer> {
+    let end = from.checked_add(size)?.next_multiple_of(PAGE);
+    let last = block.registers.rsp.next_multiple_of(PAGE);
+    let left = last.saturating_sub(LEFT);
+    if !from.is_multiple_of(PAGE) || left < from || last > end || block.registers.left != 0 {
+        return None;
+    }
+    let done = kernel(|k| {
+        me(k, |p| {
+            for range in [from..left, last..end] {
+                if !range.is_empty() {
+                    p.memory.unmap(range)?;
+                }
+            }
+            Ok(0)
+        })
+    });
+    block.registers.left = left;
+    Some(done)
 }
 
 fn new_desk(size: u64) -> Result<u64, Errno> {

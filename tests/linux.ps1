@@ -367,6 +367,10 @@ print(seen > 25, good)
     foreach ($run in @('test-narrow', '/vectors'), ($own + 'alpine', '/n/vectors')) {
         Test "vector registers of 32 bits: $($run[-2])" '^alone 0 0 signals 0 0 1 threads 0$' ((sb run --rm @run) -join ' ')
     }
+    foreach ($system in '386', 'amd64') {
+        $text = sb run --rm --platform "linux/$system" -v "$PSScriptRoot\detached.c:/d.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -pthread -o /d /d.c && /d && /d'
+        Test "threads that take away their stack: $system" '^ended 300 ended 300$' ($text -join ' ')
+    }
     # Go has very small stacks, and tells the system nothing about them.
     sb run --rm -e GOARCH=386 -v "$PSScriptRoot\many.go:/many.go:ro" -v "$folder\narrow:/to" golang:1-alpine go build -o /to/many /many.go | Out-Null
     foreach ($image in 'test-narrow', 'alpine') {
