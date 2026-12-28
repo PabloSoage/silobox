@@ -43,7 +43,11 @@ LC_ALL=C.UTF-8 xdotool type --delay 150 'aB1 @ñ€'; xdotool key Left x ctrl+s;
 if command -v xclip >/dev/null; then
     paste() { printf '%s' "$1" | xclip -selection clipboard; }
     paste 'łódź 漢字 €'; xdotool key ctrl+a ctrl+v; sleep 2; paste other
-    xdotool key ctrl+a ctrl+c; sleep 2; got=$(timeout 5 xclip -selection clipboard -o) || true
+    xdotool key ctrl+a ctrl+c
+    for _ in $(seq 40); do
+        sleep 0.5; got=$(timeout 5 xclip -selection clipboard -o) || true
+        [ "$got" = other ] || break
+    done
     if [ "$got" = 'łódź 漢字 €' ]; then echo "ok    copied"; else echo "FAIL  copied: $got"; bad=1; fi
     xdotool key ctrl+z ctrl+s; sleep 1
 fi
