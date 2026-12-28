@@ -39,6 +39,10 @@ try {
     Check '1209:0002' reports
     Check '1209:0004' taken
     Check '1209:0001' speed
+    '--- a program of 32 bits'
+    sb build -q --platform linux/386 -t test-usb32 -f "$env:TEMP\usb.dockerfile" $PSScriptRoot\usb
+    sb run --rm --platform linux/386 --usb 1209:0001 -v "$PSScriptRoot\usb:/tests:ro" test-usb32 python /tests/check.py loop
+    Test 'a program of 32 bits' ($LASTEXITCODE -eq 0) $LASTEXITCODE
     '--- the same without a container'
     pip install -q pyusb libusb-package
     $env:LIBUSB = python -c 'import libusb_package; print(libusb_package.get_library_path())'

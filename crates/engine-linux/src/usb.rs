@@ -139,6 +139,53 @@ struct Request {
     /// Where the answer goes, and how much of it fits.
     to: u64,
     room: usize,
+    /// Whether it is of a program of 32 bits.
+    is_narrow: bool,
+}
+
+/// Where the parts of `usbdevfs_urb` are.
+#[derive(Debug)]
+struct Form {
+    /// The place of what goes or comes, of how much, and of how many parts it has.
+    to: usize,
+    size: usize,
+    count: usize,
+    /// The place of how much has gone or come, and of how many parts were wrong.
+    moved: u64,
+    wrong: u64,
+    /// The size of all but the parts.
+    whole: u64,
+}
+
+static WIDE: Form = Form {
+    to: 16,
+    size: 24,
+    count: 36,
+    moved: 28,
+    wrong: 40,
+    whole: 56,
+};
+
+/// The one of programs of 32 bits.
+static NARROW: Form = Form {
+    to: 12,
+    size: 16,
+    count: 28,
+    moved: 20,
+    wrong: 32,
+    whole: 44,
+};
+
+fn form(is_narrow: bool) -> &'static Form {
+    if is_narrow { &NARROW } else { &WIDE }
+}
+
+/// An address that a program wrote with the others of its structure.
+fn address(bytes: &[u8], at: usize, is_narrow: bool) -> u64 {
+    match is_narrow {
+        true => word(bytes, at).into(),
+        false => long(bytes, at),
+    }
 }
 
 /// Who waits for a transfer.
@@ -901,7 +948,10 @@ impl Call<'_> {
         // What has already come is good even without the device.
         match request {
             // USBDEVFS_REAPURB, USBDEVFS_REAPURBNDELAY
-            0x4008_550c | 0x4008_550d => return self.take_done(opened, request & 1 != 0, at),
+            0x4008_550c | 0x4008_550d | 0x4004_550c | 0x4004_550d => {
+                let is_narrow = request >> 16 == 0x4004;
+                return self.take_done(opened, request & 1 != 0, at, is_narrow);
+            }
             // USBDEVFS_GET_CAPABILITIES
             0x8004_551a => return self.put(at, &CAN.to_le_bytes()),
             _ if opened.borrow().gone => return Err(Errno::NODEV),
@@ -909,7 +959,9 @@ impl Call<'_> {
         }
         let number = |call: &Self| Ok::<_, Errno>(word(call.memory.read(at, 4)?, 0));
         match request {
-            0x8038_550a => self.start_request(opened, at),
+            // USBDEVFS_SUBMITURB. All that has an address is shorter with 32 bits.
+            0x8038_550a => self.start_request(opened, at, false),
+            0x802c_550a => self.start_request(opened, at, true),
             // USBDEVFS_DISCARDURB
             0x550b => {
                 let going = opened.borrow().going.iter().find(|g| g.1 == at).copied();
@@ -918,12 +970,16 @@ impl Call<'_> {
                 Ok(0)
             }
             // USBDEVFS_CONTROL
-            0xc018_5500 => {
-                let asked = self.memory.read(at, 24)?.to_vec();
+            0xc018_5500 | 0xc010_5500 => {
+                let is_narrow = request >> 16 == 0xc010;
+                let asked = self
+                    .memory
+                    .read(at, if is_narrow { 16 } else { 24 })?
+                    .to_vec();
                 let mut setup = [0; 8];
                 setup.copy_from_slice(&asked[..8]);
                 let size = u64::from(u16::from_le_bytes([setup[6], setup[7]]));
-                let to = long(&asked, 16);
+                let to = address(&asked, if is_narrow { 12 } else { 16 }, is_narrow);
                 let is_in = is_in(setup[0]);
                 let done = self.ask_usb(device, time_of(word(&asked, 8)), |call| {
                     let bytes = match is_in {
@@ -940,10 +996,14 @@ impl Call<'_> {
                 self.give_done(is_in, to, size, &done)
             }
             // USBDEVFS_BULK
-            0xc018_5502 => {
-                let asked = self.memory.read(at, 24)?.to_vec();
+            0xc018_5502 | 0xc010_5502 => {
+                let is_narrow = request >> 16 == 0xc010;
+                let asked = self
+                    .memory
+                    .read(at, if is_narrow { 16 } else { 24 })?
+                    .to_vec();
                 let (end, size) = (word(&asked, 0) as u8, u64::from(word(&asked, 4)));
-                let to = long(&asked, 16);
+                let to = address(&asked, if is_narrow { 12 } else { 16 }, is_narrow);
                 if size as usize > MOST {
                     return Err(Errno::INVAL);
                 }
@@ -1062,7 +1122,7 @@ impl Call<'_> {
             // USBDEVFS_GET_SPEED
             0x551f => Ok(self.tree.usb.plugged(device)?.device.speed.into()),
             // USBDEVFS_IOCTL, to take the driver of an interface away or to put it back
-            0xc010_5512 => {
+            0xc010_5512 | 0xc00c_5512 => {
                 let asked = self.memory.read(at, 8)?;
                 let (interface, what) = (word(asked, 0) as u8, word(asked, 4));
                 let plugged = self.tree.usb.plugged(device)?;
@@ -1076,7 +1136,7 @@ impl Call<'_> {
                 }
             }
             // USBDEVFS_DROP_PRIVILEGES, USBDEVFS_DISCSIGNAL
-            0x4004_551e | 0x8010_550e => Ok(0),
+            0x4004_551e | 0x8010_550e | 0x8008_550e => Ok(0),
             _ => Err(Errno::NOTTY),
         }
     }
@@ -1114,11 +1174,13 @@ impl Call<'_> {
     }
 
     /// `USBDEVFS_SUBMITURB`: starts a transfer without waiting for it.
-    fn start_request(&mut self, opened: &Common<Opened>, at: u64) -> Answer {
+    fn start_request(&mut self, opened: &Common<Opened>, at: u64, is_narrow: bool) -> Answer {
+        let form = form(is_narrow);
         let (device, holder) = (opened.borrow().device, opened.borrow().id);
-        let asked = self.memory.read(at, 56)?.to_vec();
+        let asked = self.memory.read(at, form.whole)?.to_vec();
         let (kind, end, flags) = (asked[0], asked[1], word(&asked, 8));
-        let (to, size) = (long(&asked, 16), word(&asked, 24) as usize);
+        let to = address(&asked, form.to, is_narrow);
+        let size = word(&asked, form.size) as usize;
         if size > MOST {
             return Err(Errno::INVAL);
         }
@@ -1142,11 +1204,11 @@ impl Call<'_> {
             }
             // With a time for each part.
             0 => {
-                let count = word(&asked, 36);
+                let count = word(&asked, form.count);
                 if count == 0 || count > MOST_PACKETS {
                     return Err(Errno::INVAL);
                 }
-                let list = self.memory.read(at + 56, u64::from(count) * 12)?;
+                let list = self.memory.read(at + form.whole, u64::from(count) * 12)?;
                 packets.extend((0..count as usize).map(|i| word(list, i * 12)));
                 let whole = packets.iter().map(|p| *p as usize).sum();
                 if whole > MOST {
@@ -1177,7 +1239,12 @@ impl Call<'_> {
             }
             _ => return Err(Errno::INVAL),
         };
-        let request = Request { at, to, room };
+        let request = Request {
+            at,
+            to,
+            room,
+            is_narrow,
+        };
         let who = (Rc::downgrade(opened), Some(request));
         let wakes = &mut self.files.wakes;
         let started = self
@@ -1197,7 +1264,13 @@ impl Call<'_> {
     }
 
     /// `USBDEVFS_REAPURB`: takes the first transfer that has ended.
-    fn take_done(&mut self, opened: &Common<Opened>, at_once: bool, at: u64) -> Answer {
+    fn take_done(
+        &mut self,
+        opened: &Common<Opened>,
+        at_once: bool,
+        at: u64,
+        is_narrow: bool,
+    ) -> Answer {
         let taken = opened.borrow_mut().done.pop_front();
         let Some((request, is_in, done)) = taken else {
             if opened.borrow().gone {
@@ -1222,19 +1295,21 @@ impl Call<'_> {
         } else {
             done.size.min(request.room)
         };
+        let form = form(request.is_narrow);
         let wrong = done.packets.iter().filter(|p| p.1 != 0).count();
         self.memory
             .put(request.at + 4, &done.status.to_le_bytes())?;
         self.memory
-            .put(request.at + 28, &(moved as u32).to_le_bytes())?;
+            .put(request.at + form.moved, &(moved as u32).to_le_bytes())?;
         self.memory
-            .put(request.at + 40, &(wrong as u32).to_le_bytes())?;
+            .put(request.at + form.wrong, &(wrong as u32).to_le_bytes())?;
         for (i, (size, status)) in done.packets.iter().enumerate() {
             let both = [size.to_le_bytes(), status.to_le_bytes()].concat();
             self.memory
-                .put(request.at + 56 + i as u64 * 12 + 4, &both)?;
+                .put(request.at + form.whole + i as u64 * 12 + 4, &both)?;
         }
-        self.memory.put(at, &request.at.to_le_bytes()).map(|()| 0)
+        let size = if is_narrow { 4 } else { 8 };
+        self.put(at, &request.at.to_le_bytes()[..size])
     }
 
     /// Writes a report, with its number first.
