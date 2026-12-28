@@ -5,6 +5,10 @@ background service. On Linux, without being root and with no service either. On 
 virtual machine that others need. On Android, in an application like any other, without root.
 One program with a command line that will feel familiar to a Docker user.
 
+![What is between a program and the processor: with a virtual machine, a second Linux, the machine and its hypervisor; with silobox, only silobox and the system](site/card.png)
+
+There is [a page](https://pablosoage.github.io/silobox/) that shows it.
+
 ```powershell
 silobox run --rm alpine echo hello
 silobox run -d --name web -p 8080:80 nginx
@@ -64,13 +68,13 @@ them, nor images for x86-64.
   on Linux, where it lets, it also reads the counters of the processor.
 - **Looking for mistakes**: `valgrind` works in Linux containers on Windows, so it needs neither Linux nor an administrator:
   memory that is lost or used wrongly, threads that write the same (Helgrind, DRD), and what a cache would do (Cachegrind,
-  Callgrind), which is simulated and not what the processor counts ([test](tests/linux.ps1)). So do `gdb` and `strace`,
+  Callgrind), which is simulated and not what the processor counts ([test](tests/linux.ps1)). So do `gdb` and `strace`, there and on macOS,
   also with programs of 32 bits and with those that already run: breakpoints, one instruction after another, what a
   program asks the system for, and a stop when a variable changes ([test](tests/debug.sh)).
-  `silobox debug NAME` lets a debugger of outside look at a program of any Linux container, on Linux and on Windows, with nothing in
+  `silobox debug NAME` lets a debugger of outside look at a program of any Linux container, on Linux, Windows and macOS, with nothing in
   the image and no port in it: `target remote | silobox debug NAME` in gdb. It works for programs of 32 bits too, and the
   program goes on if the debugger is killed ([Linux](tests/debugger.sh), [Windows](tests/debugger.ps1)). Not for ARM of
-  32 bits, on macOS, nor without namespaces, as on Android.
+  32 bits, nor without namespaces, as on Android.
 - **Files**: shared folders and volumes, also read-only. Programs in Linux containers are told at once of what
   changes in them, also from Windows (`inotify`), so servers that reload on save do it.
 - **Graphics cards**: `--gpus all`, with the driver of the computer; the image needs none. CUDA has been tried
@@ -118,6 +122,9 @@ them, nor images for x86-64.
   projects, containers, images, volumes and networks, with logs, graphs of CPU and memory, programs and settings, and
   keys or the mouse to stop, start, open a shell, delete or free space. `watch` prints the same as JSON, a line each second.
   `silobox-gui` is a small window with the same, beside `silobox`.
+
+  ![silobox ui in a terminal, with the containers on the left and graphs of one of them on the right](site/shots/ui.png)
+
 - **`build`**: Dockerfiles with stages, cache, `.dockerignore`, `ARG`, `SHELL` and `HEALTHCHECK`. For
   Linux images also `RUN --mount`, here-documents, `ONBUILD`, `ADD` of addresses and archives (gzip,
   bzip2, xz and zstd), and `FROM scratch`.

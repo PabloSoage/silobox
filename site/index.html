@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>silobox · containers without a virtual machine</title>
+<meta name="description" content="Runs container images on Windows, macOS, Linux and Android with no virtual machine and no background service. One program, written in Rust, with the commands you know from Docker.">
+<meta property="og:title" content="silobox">
+<meta property="og:description" content="Containers on Windows, macOS, Linux and Android, without a virtual machine.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://pablosoage.github.io/silobox/">
+<meta property="og:image" content="https://pablosoage.github.io/silobox/card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#try">Skip to the demo</a>
+<header class="bar">
+  <a class="mark" href="#top"><img src="icon.svg" alt="" width="26" height="26">silobox</a>
+  <nav aria-label="Page">
+    <a href="#try">Try it</a>
+    <a href="#speed">Speed</a>
+    <a href="#does">What it does</a>
+    <a href="#safe">Safety</a>
+    <a href="#get">Get it</a>
+    <a href="https://github.com/PabloSoage/silobox">GitHub</a>
+  </nav>
+</header>
+
+<main id="top">
+  <section class="hero">
+    <div class="say">
+      <h1>Containers without the virtual machine.</h1>
+      <p class="lead">Container images are for Linux, so on Windows and on a Mac other tools start a whole Linux computer first. silobox runs the program on the system that you already have.</p>
+      <p class="actions"><a class="button" href="#get">Get silobox</a> <a href="#try">See what it answers</a></p>
+    </div>
+    <div class="lift">
+      <div class="systems" role="group" aria-label="On which system"><button data-system="windows" aria-pressed="true">Windows</button><button data-system="mac" aria-pressed="false">macOS</button><button data-system="linux" aria-pressed="false">Linux</button></div>
+      <div class="stacks">
+        <figure><div class="stack" id="theirs"></div><figcaption id="theirs-name">With a virtual machine</figcaption></figure>
+        <figure><div class="stack ours" id="ours"></div><figcaption>With silobox</figcaption></figure>
+      </div>
+      <p class="note" id="lift-note" aria-live="polite"></p>
+    </div>
+  </section>
+
+  <section id="try" aria-labelledby="try-title">
+    <h2 id="try-title">See what it answers</h2>
+    <p class="intro">Pick a command. The answers were copied from silobox on Windows 11, but for the last one, which is from a computer with an FPGA card.</p>
+    <div class="term">
+      <div class="picks" id="picks" role="group" aria-label="Commands"></div>
+      <pre id="screen" tabindex="0" aria-live="polite" aria-label="Terminal"></pre>
+    </div>
+  </section>
+
+  <section id="speed" aria-labelledby="speed-title">
+    <h2 id="speed-title">Nothing to start first</h2>
+    <p class="intro">Next to Docker on the same Linux machine of GitHub (Ubuntu 24.04), where Docker needs no virtual machine either. Medians of 20, in milliseconds: less is better. <a href="https://github.com/PabloSoage/silobox/blob/main/tests/speed.sh">The test</a> runs at every change.</p>
+    <div class="chart" id="chart">
+      <p class="legend"><span><i class="a"></i>silobox</span><span><i class="b"></i>Docker</span></p>
+      <div class="rows" id="bars"></div>
+      <p class="tip" id="tip" role="status"></p>
+    </div>
+    <details><summary>As a table, with the rest</summary>
+      <div class="scroll"><table>
+        <thead><tr><th>Ubuntu 24.04</th><th>silobox</th><th>Docker</th></tr></thead>
+        <tbody>
+          <tr><td>Run a program and delete the container, with network</td><td>34 ms</td><td>251 ms</td></tr>
+          <tr><td>The same without network</td><td>27 ms</td><td>172 ms</td></tr>
+          <tr><td>Another program in a container that is up</td><td>14 ms</td><td>50 ms</td></tr>
+          <tr><td><code>iperf3</code> to a published port</td><td>42 Gbit/s</td><td>33 Gbit/s</td></tr>
+          <tr><td>20,000 small files</td><td>1.51 s</td><td>1.53 s</td></tr>
+        </tbody>
+      </table></div>
+    </details>
+    <dl class="figures">
+      <div><dt>0.07 s</dt><dd>to run a Linux program on Windows and have the prompt back, with network. Median of 40 on a Ryzen 9 9950X3D.</dd></div>
+      <div><dt>220,000</dt><dd><code>SET</code> a second from Redis in its container, on that same computer with Windows.</dd></div>
+      <div><dt>No service</dt><dd>Nothing has to be up beforehand. silobox is a program that you run, and each container has its own.</dd></div>
+    </dl>
+  </section>
+
+  <section id="does" aria-labelledby="does-title">
+    <h2 id="does-title">What it does</h2>
+    <dl class="does">
+      <div><dt>The commands you know</dt><dd><code>run</code>, <code>build</code>, <code>compose</code>, <code>exec</code>, <code>logs</code>, volumes, networks, health checks and limits, with the images of any registry.</dd></div>
+      <div><dt>Windows images too</dt><dd>On Windows, Nano Server and Server Core run side by side with Linux ones. Windows asks for an administrator for these.</dd></div>
+      <div><dt>Your graphics cards</dt><dd>CUDA, Vulkan, OpenGL and video encoding inside Linux containers on Windows, with the driver that you have. PyTorch and <code>llama.cpp</code> run on it.</dd></div>
+      <div><dt>Real hardware</dt><dd>USB devices and serial ports. On Linux also FPGA cards, AXI, JTAG, GPIO, I2C and SPI, without being root if your user can open them.</dd></div>
+      <div><dt>Finding what is slow</dt><dd><code>silobox profile</code> says which functions take the time, on Intel, AMD and ARM, with nothing to install in the image.</dd></div>
+      <div><dt>Finding what is wrong</dt><dd>gdb, strace and Valgrind work in Linux containers on Windows, and <code>silobox debug</code> lets the gdb of outside look in.</dd></div>
+      <div><dt>Programs of other systems</dt><dd><code>silobox app</code> runs one program by itself: of Windows on Linux, of Linux on Windows, and simple Android applications on both.</dd></div>
+      <div><dt>Phones and clusters</dt><dd>An application for Android, and containers without root or namespaces where nobody lets you have them, as in many clusters.</dd></div>
+    </dl>
+    <h3>See them all at once</h3>
+    <div class="shots">
+      <figure><img src="shots/ui.png" width="1156" height="688" loading="lazy" alt="silobox ui in a terminal: projects, containers, images, volumes and networks on the left, and graphs of CPU and memory of one container on the right"><figcaption><code>silobox ui</code>, in the terminal</figcaption></figure>
+      <figure><img src="shots/gui.png" width="1180" height="700" loading="lazy" alt="The window of silobox-gui: a list of containers with their state, CPU, memory and ports, and below it what one of them writes"><figcaption><code>silobox-gui</code>, in a window</figcaption></figure>
+    </div>
+  </section>
+
+  <section id="safe" aria-labelledby="safe-title">
+    <h2 id="safe-title">What it closes, and what it cannot</h2>
+    <p class="intro">Containers share the kernel of your computer. That is why they start at once, and why they are not as strong a wall as a virtual machine. Do not run hostile code in one.</p>
+    <div class="scroll"><table class="safe">
+      <thead><tr><th>On</th><th>What holds a Linux container</th></tr></thead>
+      <tbody>
+        <tr><td>Windows</td><td>Processes that Windows lets open no file, registry key or connection of the computer. All they get, silobox does for them.</td></tr>
+        <tr><td>macOS</td><td>The sandbox of the system, that denies the same.</td></tr>
+        <tr><td>Linux</td><td>Namespaces, a filter of system calls, and a root that is nobody outside.</td></tr>
+        <tr><td>Android, or no namespaces</td><td>Nothing, unless you ask for <code>--sandbox</code>. It needs Linux 5.9.</td></tr>
+      </tbody>
+    </table></div>
+    <p class="intro"><code>--sandbox</code> closes one as much as silobox can: an image that cannot be changed, no network and no rights. <a href="https://github.com/PabloSoage/silobox/blob/main/tests/escape.c">A program that looks for ways out</a> is run in it at every change. Images come over connections with post-quantum key exchange when the registry has it. <a href="https://github.com/PabloSoage/silobox/blob/main/SECURITY.md">What counts as a vulnerability</a>, and how to tell about one.</p>
+  </section>
+
+  <section id="get" aria-labelledby="get-title">
+    <h2 id="get-title">Get it</h2>
+    <p class="intro">There is no release yet, so for now you build it, with <a href="https://rustup.rs">Rust</a> 1.95 or later. It is early work: tried on one Windows 11 PC, Windows Server 2025, Ubuntu 24.04 and 26.04, and the Macs that GitHub lends.</p>
+    <div class="command"><code id="build">git clone https://github.com/PabloSoage/silobox
+cd silobox
+cargo build --release</code><button class="copy">Copy</button></div>
+    <p class="intro"><code>silobox doctor</code> then tells whether something is missing.</p>
+    <div class="scroll"><table>
+      <thead><tr><th>System</th><th>What it needs</th></tr></thead>
+      <tbody>
+        <tr><td>Windows 11 or Server, x86-64</td><td>Nothing else for Linux images. For Windows ones, an administrator and the <code>Containers</code> feature.</td></tr>
+        <tr><td>macOS 15 or later, Apple Silicon</td><td>Nothing else. Linux images for arm64.</td></tr>
+        <tr><td>Linux 5.13 or later, x86-64 or arm64</td><td><code>uidmap</code> and <code>passt</code>, from your distribution.</td></tr>
+        <tr><td>Android 12 or later</td><td><a href="https://github.com/PabloSoage/silobox#on-android">Its own build</a>. Tried only in emulators.</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+</main>
+
+<footer>
+  <p>silobox is free software, <a href="https://github.com/PabloSoage/silobox/blob/main/LICENSE">GPL-3.0 or later</a>, made in spare time. You can <a href="https://ko-fi.com/pablosoage">buy its author a coffee</a>. This page keeps nothing about you and loads nothing from anybody else.</p>
+  <p>Docker is a trademark of Docker, Inc. silobox has nothing to do with them.</p>
+</footer>
+<script src="site.js"></script>
+</body>
+</html>

@@ -334,6 +334,12 @@ impl View {
         for (from, to) in program.extra.devices.iter().filter(|(from, to)| from != to) {
             out.add('w', to, from, from.is_dir())?;
         }
+        // By the usual name, which is a link, and by where it leads.
+        for knob in &program.extra.knobs {
+            for path in [knob, &knob.canonicalize()?] {
+                out.add('s', &path.to_string_lossy(), path, true)?;
+            }
+        }
         copy_proc(&own.join("proc"))?;
         if is_first && cfg!(target_os = "android") && !program.extra.usb.is_empty() {
             crate::usb::start(&own, &program.usb)?;
