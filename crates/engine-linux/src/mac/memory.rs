@@ -1197,6 +1197,11 @@ impl Memory {
     }
 
     /// Takes memory back. What was not given is not a mistake.
+    pub fn take_back(&mut self, range: Range<u64>) -> Result<(), Errno> {
+        self.unmap(range)
+    }
+
+    /// The same, for whatever this engine wants.
     pub fn unmap(&mut self, mut range: Range<u64>) -> Result<(), Errno> {
         let is_page = |at: u64| at.is_multiple_of(PAGE);
         if range.is_empty() || range.end > TOP || !is_page(range.start) || !is_page(range.end) {

@@ -377,8 +377,8 @@ impl Target {
     /// this one cannot.
     pub fn add_watch(&mut self, kind: char, at: u64, size: u64) -> Option<io::Result<()>> {
         let size = if kind == '1' { 1 } else { size };
-        let longest = if self.kind == Kind::Wide { 8 } else { 4 };
-        if self.kind == Kind::Arm || !matches!(size, 1 | 2 | 4 | 8) || size > longest {
+        let longest = if self.kind == Kind::Narrow { 4 } else { 8 };
+        if !matches!(size, 1 | 2 | 4 | 8) || size > longest {
             return None;
         }
         if !at.is_multiple_of(size) {
@@ -442,12 +442,46 @@ impl Target {
         Ok(())
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
-    #[expect(clippy::unused_self, reason = "as in the others")]
-    fn watch_in(&self, _thread: i32) -> io::Result<()> {
+    #[cfg(target_arch = "aarch64")]
+    fn watch_in(&self, thread: i32) -> io::Result<()> {
+        let mut to_run = Vec::new();
+        let mut to_use = Vec::new();
+        for watch in self.watches.iter().flatten() {
+            // Of the eight bytes, which ones, and what for.
+            let (bytes, kind) = match watch.kind {
+                '1' => (0xf, 0),
+                kind => {
+                    let bytes = ((1 << watch.size) - 1) << (watch.at % 8);
+                    (bytes, if kind == '2' { 2 } else { 3 })
+                }
+            };
+            let at = match watch.kind {
+                '1' => watch.at,
+                _ => watch.at & !7,
+            };
+            // Of the programs, and in use.
+            let control: u32 = bytes << 5 | kind << 3 | 2 << 1 | 1;
+            let all = if kind == 0 { &mut to_run } else { &mut to_use };
+            all.push((at, control));
+        }
+        for (which, all) in [(HARD_BREAKS, to_run), (HARD_WATCHES, to_use)] {
+            let there = get_set(thread, which)
+                .map_or(0, |set| usize::from(set[0]))
+                .min(4);
+            if all.len() > there {
+                return Err(io::Error::other("the processor has no more of these"));
+            }
+            let mut set = vec![0; 8 + there * 16];
+            for (piece, (at, control)) in set[8..].as_chunks_mut::<16>().0.iter_mut().zip(all) {
+                piece[..8].copy_from_slice(&at.to_le_bytes());
+                piece[8..12].copy_from_slice(&control.to_le_bytes());
+            }
+            if there != 0 {
+                put_set(thread, which, &mut set)?;
+            }
+        }
         Ok(())
     }
-
     /// Which debug register has stopped a thread, if one has.
     #[cfg(target_arch = "x86_64")]
     fn watched(&self, thread: i32) -> Option<Watch> {
@@ -460,10 +494,21 @@ impl Target {
         all.find_map(|(i, w)| w.filter(|_| why >> i & 1 != 0))
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
-    #[expect(clippy::unused_self, reason = "as in the others")]
-    fn watched(&self, _thread: i32) -> Option<Watch> {
-        None
+    #[cfg(target_arch = "aarch64")]
+    fn watched(&self, thread: i32) -> Option<Watch> {
+        /// `TRAP_HWBKPT`
+        const HARD: i32 = 4;
+        let info = self.info(thread).ok()?;
+        if info[8..12] != HARD.to_le_bytes() {
+            return None;
+        }
+        let at = u64::from_le_bytes(info[16..24].try_into().ok()?);
+        // An instruction may use more than what is watched, and then it tells where that starts.
+        let distance = |w: &&Watch| match at {
+            _ if at < w.at => w.at - at,
+            _ => at.saturating_sub(w.at + w.size - 1),
+        };
+        self.watches.iter().flatten().min_by_key(distance).copied()
     }
 
     /// Lets the threads go on, each in its way. Those that had something to tell do it first.
@@ -688,6 +733,12 @@ impl Target {
         self.threads.clear();
     }
 }
+
+/// `NT_ARM_HW_BREAK` and `NT_ARM_HW_WATCH`: how many there are, and an address and what for of each.
+#[cfg(target_arch = "aarch64")]
+const HARD_BREAKS: i32 = 0x402;
+#[cfg(target_arch = "aarch64")]
+const HARD_WATCHES: i32 = 0x403;
 
 #[cfg(target_arch = "x86_64")]
 const DEBUG: usize = std::mem::offset_of!(libc::user, u_debugreg);

@@ -371,13 +371,17 @@ print(seen > 25, good)
         $text = sb run --rm --platform "linux/$system" -v "$PSScriptRoot\detached.c:/d.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -pthread -o /d /d.c && /d && /d'
         Test "threads that take away their stack: $system" '^ended 300 ended 300$' (($text -match '^ended') -join ' ')
     }
+    # Helgrind has a mistake with the threads of musl, also in Linux, that ends it from time to time.
     # What valgrind says, for who has no rights: it reads the programs, and makes its own code.
     $look = 'apk add -q valgrind gcc musl-dev musl-dbg && gcc -g -pthread -o /m /m.c && ' +
         'valgrind --leak-check=full --error-exitcode=9 /m 2>&1; echo code $?; ' +
-        'valgrind --tool=helgrind /m 2>&1 | grep -m 1 -o "Possible data race"; ' +
+        'for i in 1 2 3 4 5 6 7 8; do valgrind --tool=helgrind /m 2>&1 | grep -m 1 -o "Possible data race" && break; done; ' +
         'valgrind --tool=cachegrind --cache-sim=yes --cachegrind-out-file=/c /m 2>&1 | grep "D1  misses"'
     $text = (sb run --rm -v "$PSScriptRoot\memory.c:/m.c:ro" alpine sh -c $look) -join ' '
     Test 'valgrind' 'uninitialised value.*m\.c:16.*Invalid read of size 4.*m\.c:18.*4 bytes in 1 blocks are definitely lost.*3 errors.*code 9 Possible data race.*D1  misses: +[1-9]' $text
+    $look = 'apk add -q valgrind gcc musl-dev musl-dbg && gcc -g -pthread -o /m /m.c && valgrind --error-exitcode=9 /m 2>&1; echo code $?'
+    $text = (sb run --rm --platform linux/386 -v "$PSScriptRoot\memory.c:/m.c:ro" alpine sh -c $look) -join ' '
+    Test 'valgrind of 32 bits' 'uninitialised value.*m\.c:16.*Invalid read of size 4.*m\.c:18.*code 9' $text
     # What gdb and strace see: the same as in Linux.
     foreach ($system in '386', 'amd64') {
         $text = sb run --rm --platform "linux/$system" -v "${PSScriptRoot}:/tests:ro" alpine sh /tests/debug.sh

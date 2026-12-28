@@ -2244,6 +2244,27 @@ impl Memory {
         None
     }
 
+    /// The same as [`Self::unmap`], for a program, which cannot take away what this engine has put
+    /// there: its calls go through it. Some, as valgrind, take away all the code that is not theirs.
+    pub fn take_back(&mut self, range: Range<u64>) -> Result<(), Errno> {
+        let ours: Vec<_> = self
+            .overlapping(&range)
+            .filter(|(_, r)| r.kind == Contents::Detours)
+            .map(|(start, r)| start..r.end)
+            .collect();
+        let mut at = range.start;
+        for one in ours {
+            if at < one.start {
+                self.unmap(at..one.start)?;
+            }
+            at = one.end;
+        }
+        match at < range.end || range.is_empty() {
+            true => self.unmap(at..range.end),
+            false => Ok(()),
+        }
+    }
+
     /// Takes memory back. What was not given is not a mistake.
     pub fn unmap(&mut self, mut range: Range<u64>) -> Result<(), Errno> {
         self.code.forget(&range);

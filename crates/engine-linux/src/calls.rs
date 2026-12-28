@@ -1712,7 +1712,7 @@ impl Call<'_> {
                 let end = a[0]
                     .checked_add(crate::memory::pages(a[1])?)
                     .ok_or(Errno::INVAL)?;
-                self.memory.unmap(a[0]..end).map(|()| 0)
+                self.memory.take_back(a[0]..end).map(|()| 0)
             }
             12 => Ok(self.memory.brk(a[0])),
             // mremap
