@@ -34,5 +34,5 @@ pub struct open_how {
 /// The text has to end in NUL.
 pub unsafe fn mkfifoat(at: c_int, name: *const c_char, mode: u32) -> c_int {
     // SAFETY: who calls this says so.
-    unsafe { libc::mknodat(at, name, (libc::S_IFIFO as u32 | mode) as _, 0) }
+    unsafe { libc::mknodat(at, name, (0o010_000 | mode) as _, 0) }
 }

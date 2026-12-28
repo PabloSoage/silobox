@@ -11,9 +11,16 @@ use silobox_profile::{Registers, call_name};
 use super::{Looker, STACK, Sample, list_time, told};
 
 /// What tells that a thread has stopped because it was asked to.
-const ASKED: i32 = libc::PTRACE_EVENT_STOP;
+const ASKED: i32 = 128;
 
-fn ask(what: libc::c_uint, thread: i32, address: usize, data: usize) -> io::Result<()> {
+// The library of Android does not have all of them.
+const PTRACE_CONT: u32 = 7;
+const PTRACE_GETREGSET: u32 = 0x4204;
+const PTRACE_SEIZE: u32 = 0x4206;
+const PTRACE_INTERRUPT: u32 = 0x4207;
+const PTRACE_LISTEN: u32 = 0x4208;
+
+fn ask(what: u32, thread: i32, address: usize, data: usize) -> io::Result<()> {
     // SAFETY: the callers only use the ones that take numbers, or give memory that is right.
     let done = unsafe { libc::ptrace(what as _, thread, address, data) };
     if done == -1 {
@@ -27,7 +34,7 @@ fn ask(what: libc::c_uint, thread: i32, address: usize, data: usize) -> io::Resu
 pub fn may(process: i32) -> bool {
     std::thread::spawn(move || {
         // It is left alone when this thread ends.
-        ask(libc::PTRACE_SEIZE, process, 0, 0).is_ok()
+        ask(PTRACE_SEIZE, process, 0, 0).is_ok()
     })
     .join()
     .unwrap_or(false)
@@ -85,9 +92,9 @@ fn stopped(thread: i32) -> Option<(i32, Stopped)> {
 }
 fn go_on(thread: i32, how: &Stopped) {
     let _ = match how {
-        Stopped::Asked => ask(libc::PTRACE_CONT, thread, 0, 0),
-        Stopped::Signal(signal) => ask(libc::PTRACE_CONT, thread, 0, *signal as usize),
-        Stopped::Whole => ask(libc::PTRACE_LISTEN, thread, 0, 0),
+        Stopped::Asked => ask(PTRACE_CONT, thread, 0, 0),
+        Stopped::Signal(signal) => ask(PTRACE_CONT, thread, 0, *signal as usize),
+        Stopped::Whole => ask(PTRACE_LISTEN, thread, 0, 0),
     };
 }
 
@@ -96,7 +103,7 @@ type Held = HashMap<i32, bool>;
 
 /// Starts to look at a thread.
 fn hold(held: &mut Held, thread: i32) -> bool {
-    if ask(libc::PTRACE_SEIZE, thread, 0, 0).is_err() {
+    if ask(PTRACE_SEIZE, thread, 0, 0).is_err() {
         return false;
     }
     let status = told(&format!("/proc/{thread}/status")).unwrap_or_default();
@@ -151,13 +158,7 @@ fn registers(thread: i32) -> Option<(Registers, Option<&'static str>)> {
         iov_base: words.as_mut_ptr().cast(),
         iov_len: size_of_val(&words),
     };
-    ask(
-        libc::PTRACE_GETREGSET,
-        thread,
-        GENERAL,
-        (&raw mut room) as usize,
-    )
-    .ok()?;
+    ask(PTRACE_GETREGSET, thread, GENERAL, (&raw mut room) as usize).ok()?;
     // SAFETY: any bits are right for numbers.
     let words = unsafe { words.assume_init() };
     let half = |i: usize| (words[i / 2] >> (i % 2 * 32)) & 0xffff_ffff;
@@ -201,12 +202,7 @@ fn registers(thread: i32) -> Option<(Registers, Option<&'static str>)> {
             iov_base: (&raw mut call).cast(),
             iov_len: 4,
         };
-        let _ = ask(
-            libc::PTRACE_GETREGSET,
-            thread,
-            CALL,
-            (&raw mut room) as usize,
-        );
+        let _ = ask(PTRACE_GETREGSET, thread, CALL, (&raw mut room) as usize);
         let call = u64::try_from(call).ok().map(call_name);
         let registers = Registers {
             at: words[32],
@@ -276,7 +272,7 @@ pub fn look(it: &mut Looker, rate: u32, goes_on: impl Fn() -> bool) {
         }
         let all: BTreeMap<i32, i32> = it.threads.iter().map(|(&t, k)| (t, k.process)).collect();
         for (thread, process) in all {
-            if !runs(process, thread) || ask(libc::PTRACE_INTERRUPT, thread, 0, 0).is_err() {
+            if !runs(process, thread) || ask(PTRACE_INTERRUPT, thread, 0, 0).is_err() {
                 continue;
             }
             while let Some(how) = wait(thread) {

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use framehop::{CacheNative, FrameAddress, UnwindRegsNative, UnwinderNative};
 
 use crate::elf::{File, Names};
-use crate::{DEEPEST, Profile, Thread};
+use crate::{Counter, DEEPEST, Profile, Thread};
 
 /// With how many stacks that have no names yet they get them, for memory not to grow without end.
 const MANY: usize = 100_000;
@@ -337,6 +337,15 @@ impl Collector {
             stacks: self.stacks.1,
             counts,
             ..self.profile
+        }
+    }
+
+    /// Adds what the processor has counted.
+    pub fn add_counter(&mut self, which: Counter, more: u64) {
+        let all = &mut self.profile.counters;
+        match all.iter_mut().find(|c| c.0 == which) {
+            Some(one) => one.1 = one.1.saturating_add(more),
+            None => all.push((which, more)),
         }
     }
 

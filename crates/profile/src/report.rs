@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
-use crate::Profile;
+use crate::{Counter, Profile};
 
 /// How a profile is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +125,7 @@ pub fn summary(profile: &Profile, most: usize) -> String {
         "it calculates"
     };
     let _ = writeln!(out, "{calls:.1} % in system calls: {verdict}");
+    counters(&mut out, profile);
     threads(&mut out, profile);
 
     let mut functions: Vec<_> = shares(profile).into_iter().collect();
@@ -146,6 +147,45 @@ pub fn summary(profile: &Profile, most: usize) -> String {
         let _ = writeln!(out, "and {} functions more", functions.len() - most);
     }
     notes(out, profile)
+}
+
+/// What the processor says of how well it was used, if it could be asked.
+fn counters(out: &mut String, profile: &Profile) {
+    use Counter::{BranchMisses, Branches, CacheMisses, CacheUses, Cycles, Instructions};
+    let of = |a: Counter, b: Counter| {
+        let (a, b) = (profile.counter(a)?, profile.counter(b)?);
+        (b > 0).then_some(a as f64 / b as f64)
+    };
+    let mut told = Vec::new();
+    let each = of(Instructions, Cycles);
+    if let Some(each) = each {
+        told.push(format!("{each:.2} instructions per cycle"));
+    }
+    if let Some(missed) = of(BranchMisses, Branches) {
+        told.push(format!("{:.1} % of the jumps not guessed", missed * 100.0));
+    }
+    let missed = of(CacheMisses, Instructions).map(|m| m * 1000.0);
+    if let (Some(missed), Some(part)) = (missed, of(CacheMisses, CacheUses)) {
+        told.push(format!(
+            "{missed:.1} misses of the cache per 1000 instructions ({:.0} % of its uses)",
+            part * 100.0
+        ));
+    }
+    if told.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "{}", told.join(", "));
+    // Rules of thumb: a processor of today can do 4 or more per cycle.
+    if each.is_some_and(|e| e < 1.0) {
+        if missed.is_some_and(|m| m > 5.0) {
+            let _ = writeln!(
+                out,
+                "it seems to wait for the memory: use less of it, or in order"
+            );
+        } else if of(BranchMisses, Instructions).is_some_and(|m| m > 0.01) {
+            let _ = writeln!(out, "it seems to lose its time in jumps that go either way");
+        }
+    }
 }
 
 /// Whether the threads share the work well, if there are several.
@@ -465,6 +505,12 @@ mod tests {
             threads: vec![thread(1, 900_000), thread(2, 100_000)],
             counts: vec![(0, 0, 50), (0, 1, 20), (1, 2, 20), (0, 3, 10)],
             samples: vec![(0, 0, 0), (10_000, 0, 0), (20_000, 0, 1), (900_000, 0, 3)],
+            counters: vec![
+                (Counter::Cycles, 200),
+                (Counter::Instructions, 100),
+                (Counter::CacheMisses, 1),
+                (Counter::CacheUses, 4),
+            ],
             notes: vec!["something".into()],
         }
     }
@@ -472,6 +518,11 @@ mod tests {
     #[test]
     fn a_summary_adds_up() {
         let text = summary(&one(), 10);
+        assert!(
+            text.contains("0.50 instructions per cycle, 10.0 misses"),
+            "{text}"
+        );
+        assert!(text.contains("wait for the memory"), "{text}");
         assert!(
             text.contains("100 samples; 2 threads of 1 processes used 1.00 s"),
             "{text}"

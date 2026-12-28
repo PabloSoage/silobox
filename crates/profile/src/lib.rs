@@ -52,8 +52,29 @@ pub struct Profile {
     /// When each sample was taken, in microseconds, and its thread and stack. There may be fewer than
     /// there were.
     pub samples: Vec<(u64, u32, u32)>,
+    /// What the processor counted while the threads ran, where the system lets it be read.
+    #[serde(default)]
+    pub counters: Vec<(Counter, u64)>,
     /// What whoever reads it has to know.
     pub notes: Vec<String>,
+}
+
+/// What processors count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Counter {
+    /// Turns of its clock.
+    Cycles,
+    /// Instructions that were done.
+    Instructions,
+    /// Times that the last cache was asked for something.
+    CacheUses,
+    /// Those in which it did not have it, so the memory had to give it.
+    CacheMisses,
+    /// Jumps.
+    Branches,
+    /// Those that it had not guessed.
+    BranchMisses,
 }
 
 /// A thread that was seen running.
@@ -92,6 +113,12 @@ impl Profile {
             .iter_mut()
             .for_each(|t| t.used = t.used.min(1 << 50));
         Ok(it)
+    }
+
+    /// What a counter had, if it was read.
+    pub fn counter(&self, which: Counter) -> Option<u64> {
+        let found = self.counters.iter().find(|c| c.0 == which);
+        found.map(|c| c.1)
     }
 
     fn has(&self, thread: u32, stack: u32) -> bool {

@@ -3,13 +3,13 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use silobox_profile::Registers;
+use silobox_profile::{Counter, Registers};
 
 use super::{Looker, STACK, Sample, list_time};
 
@@ -81,22 +81,71 @@ fn open(thread: i32, rate: u32, kernel: bool) -> io::Result<OwnedFd> {
         clock: libc::CLOCK_MONOTONIC,
         ..Wanted::default()
     };
+    ask(&wanted, thread)
+}
+
+fn ask(wanted: &Wanted, thread: i32) -> io::Result<OwnedFd> {
     const CLOSE: libc::c_ulong = 8;
     // SAFETY: the structure says its size, and lives while Linux reads it. What comes is new.
     unsafe {
-        let made = libc::syscall(
-            libc::SYS_perf_event_open,
-            &raw const wanted,
-            thread,
-            -1,
-            -1,
-            CLOSE,
-        );
+        let wanted = std::ptr::from_ref(wanted);
+        let made = libc::syscall(libc::SYS_perf_event_open, wanted, thread, -1, -1, CLOSE);
         if made < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(OwnedFd::from_raw_fd(made as i32))
     }
+}
+/// What the processor counts, with its number for Linux.
+const COUNTERS: [(u64, Counter); 6] = [
+    (0, Counter::Cycles),
+    (1, Counter::Instructions),
+    (2, Counter::CacheUses),
+    (3, Counter::CacheMisses),
+    (4, Counter::Branches),
+    (5, Counter::BranchMisses),
+];
+
+/// The counters of a thread, as many as there are.
+fn counters(thread: i32, kernel: bool) -> Vec<(Counter, File)> {
+    const HARDWARE: u32 = 0;
+    /// For how long it was wanted, and for how long it was there, as there may not be for all.
+    const TIMES: u64 = 3;
+    let not = if kernel { 0 } else { NOT_KERNEL };
+    let all = COUNTERS.iter().filter_map(|&(which, counter)| {
+        let wanted = Wanted {
+            kind: HARDWARE,
+            size: size_of::<Wanted>() as u32,
+            which,
+            read: TIMES,
+            flags: not | NOT_VIRTUAL,
+            ..Wanted::default()
+        };
+        Some((counter, ask(&wanted, thread).ok()?.into()))
+    });
+    all.collect()
+}
+
+/// Notes what they have. Returns whether some had to take turns.
+fn count(it: &mut Looker, all: Vec<(Counter, File)>) -> bool {
+    let mut shared = false;
+    for (counter, mut file) in all {
+        let mut bytes = [0; 24];
+        if file.read(&mut bytes).is_ok_and(|n| n == bytes.len()) {
+            let word = |i: usize| {
+                bytes[i * 8..]
+                    .first_chunk()
+                    .map_or(0, |b| u64::from_ne_bytes(*b))
+            };
+            let (value, wanted, had) = (word(0), word(1), word(2));
+            shared |= had < wanted;
+            if had > 0 {
+                let value = value as f64 * wanted as f64 / had as f64;
+                it.collector.add_counter(counter, value as u64);
+            }
+        }
+    }
+    shared
 }
 
 /// Whether Linux lets this be used, and if so whether also for what it does itself for the program.
@@ -255,6 +304,7 @@ pub fn look(it: &mut Looker, rate: u32, kernel: bool, goes_on: impl Fn() -> bool
     const SAMPLE: u32 = 9;
     const LOST: u32 = 2;
     let mut rings: BTreeMap<i32, Ring> = BTreeMap::new();
+    let (mut counted, mut shared) = (BTreeMap::new(), false);
     let mut buffer = Vec::new();
     let (began, every) = (clock(), list_time());
     let mut listed = None::<Instant>;
@@ -272,6 +322,7 @@ pub fn look(it: &mut Looker, rate: u32, kernel: bool, goes_on: impl Fn() -> bool
             listed = Some(Instant::now());
             it.list(
                 |thread| {
+                    counted.insert(thread, counters(thread, kernel));
                     let ring = open(thread, rate, kernel).and_then(Ring::new);
                     refused |= ring
                         .as_ref()
@@ -298,10 +349,19 @@ pub fn look(it: &mut Looker, rate: u32, kernel: bool, goes_on: impl Fn() -> bool
         }
         for thread in gone {
             rings.remove(&thread);
+            let own = counted.remove(&thread).unwrap_or_default();
+            shared |= count(it, own);
         }
         if !is_last {
             std::thread::sleep(PAUSE);
         }
+    }
+    for own in counted.into_values() {
+        shared |= count(it, own);
+    }
+    if shared {
+        it.collector
+            .note("the processor cannot count everything at once, so its counters are estimates");
     }
     if it.is_many(lost, rate) {
         it.collector
