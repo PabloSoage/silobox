@@ -1,25 +1,51 @@
 #!/bin/bash
-# How long containers take with silobox and with others: speed.sh PROGRAM...
-# Each program is called as `docker` is.
-stats() { sort -n | awk '{a[NR]=$1} END {printf "%.0f ms (%.0f to %.0f)\n", a[int((NR+1)/2)], a[1], a[NR]}'; }
-now() { echo $(($(date +%s%N)/1000)); }
+# How long things take in containers, with silobox and with others: speed.sh PROGRAM...
+# Each program is called as `docker` is. In macOS that of Docker Desktop or of Colima is
+# `docker --context desktop-linux` or `docker --context colima`.
+# A folder of the user, as in macOS the others only show those to their virtual machines.
+shared=$(mktemp -d "$HOME/speed.XXXXXX"); trap 'rm -rf "$shared"' EXIT
+# Times a command some times. In Python, as `date` of macOS may not know of less than a second.
 repeat() { # times, command...
-    local n=$1 i a; shift
-    for i in $(seq "$n"); do a=$(now); "$@" >/dev/null 2>&1; echo $((($(now)-a)/10)) | awk '{print $1/100}'; done | stats
+    python3 -c '
+import subprocess, sys, time
+all = []
+for _ in range(int(sys.argv[1])):
+    start = time.monotonic()
+    done = subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL, capture_output=True)
+    all.append((time.monotonic() - start) * 1000)
+    if done.returncode: sys.exit(print("failed:", done.stderr[-200:]))
+all.sort()
+print("%.0f ms (%.0f to %.0f)" % (all[len(all) // 2], all[0], all[-1]))' "$@"
+}
+# What the shell in the container says that something takes, the median of 5.
+inside() { # program, command
+    for _ in 1 2 3 4 5; do $1 exec speed sh -c "time -p sh -c '$2' >/dev/null" 2>&1 | awk '/^real/ {print $2}'; done |
+        sort -n | awk '{a[NR]=$1} END {if (NR < 5) print "failed"; else print a[3] " s (" a[1] " to " a[5] ")"}'
 }
 for p in "$@"; do
-    d=$(basename "${p%% *}")
+    case $p in docker*) d=${p##* } ;; *) d=$(basename "${p%% *}") ;; esac
+    say() { printf '%s: %-24s %s\n' "$d" "$1" "$2"; }
     $p pull alpine >/dev/null 2>&1; $p rm -f speed >/dev/null 2>&1
-    echo "$d: start and end          $(repeat 20 $p run --rm alpine true)"
-    echo "$d: without network        $(repeat 20 $p run --rm --network none alpine true)"
-    $p run -d --name speed -p 18099:5201 alpine sleep 1000 >/dev/null
-    echo "$d: exec                   $(repeat 20 $p exec speed true)"
-    $p exec speed apk add iperf3 >/dev/null 2>&1; $p exec -d speed iperf3 -s >/dev/null 2>&1 || ($p exec speed iperf3 -s >/dev/null 2>&1 &)
-    sleep 1
-    if command -v iperf3 >/dev/null; then
-        echo "$d: to a published port    $(iperf3 -c 127.0.0.1 -p 18099 -t 3 -J | grep -A8 sum_received | grep bits_per | grep -oE '[0-9]+' | head -1 | awk '{print $1/1e9}') Gbit/s"
+    say 'start and end' "$(repeat 20 $p run --rm alpine true)"
+    say 'without network' "$(repeat 20 $p run --rm --network none alpine true)"
+    $p run -d --name speed -p 18099:5201 -v "$shared:/shared" alpine sleep 3000 >/dev/null
+    say 'exec' "$(repeat 20 $p exec speed true)"
+    say '2 M system calls' "$(inside "$p" 'dd if=/dev/zero of=/dev/null bs=1 count=1000000')"
+    say '500 programs' "$(inside "$p" 'i=0; while [ $i -lt 500 ]; do /bin/true; i=$((i+1)); done')"
+    say '500 forks' "$(inside "$p" 'i=0; while [ $i -lt 500 ]; do (:); i=$((i+1)); done')"
+    say '200 pipelines' "$(inside "$p" 'i=0; while [ $i -lt 200 ]; do echo a | cat | cat; i=$((i+1)); done')"
+    say 'calculating' "$(inside "$p" 'i=0; while [ $i -lt 1000000 ]; do i=$((i+1)); done')"
+    for where in /m /shared/m; do
+        say "2000 files in $where" "$(inside "$p" "mkdir $where; i=0; while [ \$i -lt 2000 ]; do echo \$i > $where/\$i; i=\$((i+1)); done; cat $where/*; rm -r $where")"
+        say "256 MB in $where" "$(inside "$p" "dd if=/dev/zero of=$where bs=1M count=256; cat $where; rm $where")"
+    done
+    if $p exec speed apk add -q iperf3 redis >/dev/null 2>&1; then
+        $p exec speed redis-server --daemonize yes --save "" >/dev/null 2>&1; sleep 1
+        say 'redis, no pipeline' "$($p exec speed redis-benchmark -q -t set,get -n 100000 2>/dev/null | tr '\r' '\n' | grep 'requests per second' | sed 's/ requests.*//' | tr '\n' ' ')"
+        say 'redis, 16 at once' "$($p exec speed redis-benchmark -q -t set,get -n 1000000 -P 16 2>/dev/null | tr '\r' '\n' | grep 'requests per second' | sed 's/ requests.*//' | tr '\n' ' ')"
+        $p exec speed sh -c 'iperf3 -s -D' >/dev/null 2>&1; sleep 1
+        command -v iperf3 >/dev/null && say 'to a published port' "$(iperf3 -c 127.0.0.1 -p 18099 -t 3 -J |
+            python3 -c 'import json, sys; print("%.1f Gbit/s" % (json.load(sys.stdin)["end"]["sum_received"]["bits_per_second"] / 1e9))' 2>&1 | tail -1)"
     fi
-    echo "$d: many small files       $($p exec speed sh -c 'mkdir /m; cd /m; a=$(cut -d" " -f1 /proc/uptime); i=0; while [ $i -lt 20000 ]; do echo $i > $i; i=$((i+1)); done; rm -r /m; b=$(cut -d" " -f1 /proc/uptime); echo "$a $b"' | awk '{print $2-$1}') s"
-    echo "$d: write 1 GB             $($p exec speed sh -c 'dd if=/dev/zero of=/big bs=1M count=1024 2>&1 | tail -1; rm /big')"
-    echo "$d: end                    $(a=$(now); $p rm -f speed >/dev/null 2>&1; echo $((($(now)-a)/1000))) ms"
+    say 'end' "$(repeat 1 $p rm -f speed)"
 done
