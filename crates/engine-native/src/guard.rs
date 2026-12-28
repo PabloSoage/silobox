@@ -1,7 +1,7 @@
 //! Looks after the container of this process: starts its programs, carries what they read and write,
 //! and knows what they use.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::net::Ipv4Addr;
@@ -91,8 +91,8 @@ struct Running {
     address: Ipv4Addr,
     /// Whether its image is for 32 bits.
     narrow: bool,
-    /// Its devices of USB, and what Linux told of each one.
-    usb: Mutex<Vec<(UsbDevice, Vec<UsbNews>)>>,
+    /// The files of its devices of USB, and what Linux told of them.
+    usb: Mutex<(BTreeSet<String>, Vec<UsbNews>)>,
     /// What it was started with, if it has no namespaces.
     plain: Option<Start>,
 }
@@ -526,6 +526,11 @@ pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
     write().map_err(|e: io::Error| e.to_string())
 }
 
+fn all_of(all: &[UsbDevice]) -> (BTreeSet<String>, Vec<UsbNews>) {
+    let nodes = all.iter().flat_map(|d| d.nodes.clone()).collect();
+    (nodes, all.iter().flat_map(UsbDevice::news).collect())
+}
+
 /// The devices of USB that the container has from now on, and no others.
 pub fn set_usb(all: Vec<UsbDevice>) -> Result<(), String> {
     let running = running()?;
@@ -534,28 +539,24 @@ pub fn set_usb(all: Vec<UsbDevice>) -> Result<(), String> {
         return Ok(());
     }
     let mut known = hold(&running.usb);
-    let mut plug = Plug {
+    let now = all_of(&all);
+    let old = std::mem::replace(&mut *known, now);
+    // Programs take the drivers away from a device, and then only some of its files go.
+    let is_told = |all: &[UsbNews], one: &UsbNews| all.iter().any(|n| n.path == one.path);
+    let gone = old.1.iter().rev().filter(|n| !is_told(&known.1, n));
+    let come = known.1.iter().filter(|n| !is_told(&old.1, n));
+    let plug = Plug {
         first: running.first,
-        ..Plug::default()
+        put: known.0.difference(&old.0).cloned().collect(),
+        take: old.0.difference(&known.0).cloned().collect(),
+        news: gone
+            .map(|n| (false, n.clone()))
+            .chain(come.map(|n| (true, n.clone())))
+            .collect(),
     };
-    let mut now = Vec::new();
-    for (device, news) in known.drain(..) {
-        if all.contains(&device) {
-            now.push((device, news));
-        } else {
-            plug.take.extend(device.nodes);
-            plug.news.extend(news.into_iter().rev().map(|n| (false, n)));
-        }
+    if plug.put.is_empty() && plug.take.is_empty() && plug.news.is_empty() {
+        return Ok(());
     }
-    for device in all {
-        if !now.iter().any(|(d, _)| *d == device) {
-            let news = device.news();
-            plug.put.extend(device.nodes.iter().cloned());
-            plug.news.extend(news.iter().map(|n| (true, n.clone())));
-            now.push((device, news));
-        }
-    }
-    *known = now;
     let nobody = Streams {
         input: None,
         output: Box::new(io::sink()),
@@ -914,7 +915,7 @@ pub fn run(
             made,
             address,
             narrow: program.narrow,
-            usb: Mutex::new(program.usb.iter().map(|d| (d.clone(), d.news())).collect()),
+            usb: Mutex::new(all_of(&program.usb)),
             plain,
         };
         let copy = terminal.as_ref().map(OwnedFd::try_clone).transpose();

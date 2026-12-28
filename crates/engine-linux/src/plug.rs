@@ -60,9 +60,11 @@ fn with(all: &HashMap<u32, Device>, number: u32, f: impl FnOnce(&Device)) {
 }
 
 /// Tells how a transfer has ended.
-fn end(id: u64, done: Done) {
+fn end(id: u64, mut done: Done) {
+    let parts = std::mem::take(&mut done.packets);
     kernel(|k| {
-        // Its bytes were of all, and they still are.
+        // The bytes came from the memory of all, and are there. This was only of this process.
+        done.packets.clone_from(&parts);
         let wake = k.tree.usb.end(id, done);
         k.wake(wake.as_slice());
     });

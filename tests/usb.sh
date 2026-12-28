@@ -35,6 +35,9 @@ sleep 3
 check 1209:0001 loop
 check 1209:0002 reports
 check 1209:0001 speed
+echo "--- the same without a container"
+python3 -m venv "$folder/python" && "$folder/python/bin/pip" install -q pyusb
+"$folder/python/bin/python" usb/check.py speed
 check 1209:0003 serial
 echo "--- away"
 "$silobox" run -d --name test-away --usb 1209:0001 -v "$PWD/usb:/tests:ro" test-usb python /tests/check.py away

@@ -4,7 +4,6 @@
 """
 
 import errno
-import fcntl
 import glob
 import os
 import socket
@@ -12,6 +11,13 @@ import struct
 import sys
 import time
 
+try:
+    import fcntl
+except ImportError:
+    # In Windows, only `speed`, to compare.
+    fcntl = None
+
+LIBRARY = os.environ.get("LIBUSB", "libusb-1.0.so.0")
 failed = 0
 
 
@@ -34,7 +40,7 @@ def find(product):
     import usb.core
 
     # In Alpine, Python does not know how to look for it.
-    backend = usb.backend.libusb1.get_backend(find_library=lambda _: "libusb-1.0.so.0")
+    backend = usb.backend.libusb1.get_backend(find_library=lambda _: LIBRARY)
     device = usb.core.find(idVendor=0x1209, idProduct=product, backend=backend)
     if device is None:
         sys.exit(f"there is no device {product}")
@@ -87,7 +93,7 @@ def raw():
     import ctypes
 
     at = ctypes.addressof((ctypes.c_char * 512).from_buffer(room))
-    ask = lambda end, size, time: struct.pack("IIIxxxxQ", end, size, time, at)
+    ask = lambda end, size, time: bytearray(struct.pack("IIIxxxxQ", end, size, time, at))
     fcntl.ioctl(file, 0x8004550F, struct.pack("I", 0))
     room[:5] = b"hello"
     sent = fcntl.ioctl(file, 0xC0185502, ask(1, 5, 1000))
@@ -167,7 +173,9 @@ def taken():
         device.write(1, b"x")
         check("one without driver", False)
     except OSError as error:
-        check("one without driver", error.errno in (errno.EBUSY, errno.EIO), error)
+        # Windows does not even give it a configuration.
+        good = error.errno in (errno.EBUSY, errno.EIO) or "not set" in str(error)
+        check("one without driver", good, error)
 
 
 def speed():
@@ -222,9 +230,17 @@ def away():
     print("plug it in", flush=True)
     message = hear(b"add@")
     check("the news that it is back", b"PRODUCT=1209/1/100" in message, message)
-    device = find(1)
-    device.write(1, b"again")
-    check("it works again", bytes(device.read(0x81, 512, 2000)) == b"again")
+    # It is told before all of it is ready, also in Linux.
+    for left in range(50, 0, -1):
+        time.sleep(0.2)
+        try:
+            device = find(1)
+            device.write(1, b"again")
+            check("it works again", bytes(device.read(0x81, 512, 2000)) == b"again")
+            break
+        except (OSError, SystemExit) as error:
+            if left == 1:
+                check("it works again", False, error)
 
 
 def main():

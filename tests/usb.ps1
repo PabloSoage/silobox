@@ -38,6 +38,10 @@ try {
     Check '1209:0002' reports
     Check '1209:0004' taken
     Check '1209:0001' speed
+    '--- the same without a container'
+    pip install -q pyusb libusb-package
+    $env:LIBUSB = python -c 'import libusb_package; print(libusb_package.get_library_path())'
+    python "$PSScriptRoot\usb\check.py" speed
     Check '1209:0003' serial
     $port = [regex]::Match(((sb usb) -join ' '), 'COM\d+').Value
     "--- $port by its name"

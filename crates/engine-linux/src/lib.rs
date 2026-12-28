@@ -88,7 +88,6 @@ mod pe;
 mod pipe;
 mod plug;
 mod poll;
-mod ports;
 #[cfg(target_os = "macos")]
 #[path = "mac/ports.rs"]
 mod ports;
@@ -120,6 +119,7 @@ mod vdso;
 #[cfg_attr(target_os = "macos", path = "mac/vulkan.rs")]
 mod vulkan;
 mod wire;
+mod wires;
 mod worker;
 
 pub use guard::{

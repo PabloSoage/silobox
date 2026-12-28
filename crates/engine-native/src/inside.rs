@@ -141,6 +141,8 @@ fn begin(line: &UnixStream, start: &Start, translator: Option<&OwnedFd>) -> Resu
 /// Puts and takes away files of `/dev` in a container that runs, and tells its programs.
 fn change(line: &UnixStream, plug: &Plug) -> Result<(), Failure> {
     let gone = |_| ("the container has ended".to_owned(), None);
+    // Only who has its own place for the files can copy what is mounted.
+    sys::unshare(libc::CLONE_NEWNS).map_err(about("the files"))?;
     // The files of the computer cannot be found once in the container.
     let files = plug.put.iter().map(|node| {
         let file = files::open(Path::new(node)).map_err(about(node))?;

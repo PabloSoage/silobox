@@ -698,7 +698,12 @@ impl Shared {
         state.going.remove(&transfer.id);
         let mut done = Done {
             status: status_of(error),
-            size,
+            // What it says of the ones that were stopped is not to be trusted.
+            size: if error == ERROR_OPERATION_ABORTED {
+                0
+            } else {
+                size
+            },
             ..Done::default()
         };
         let mut bytes = transfer.bytes;

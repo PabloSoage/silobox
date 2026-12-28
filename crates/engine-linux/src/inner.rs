@@ -18,8 +18,8 @@ use crate::shared::{self, EVENTS, SLOTS, kernel};
 use crate::tree::{Kind, Node, Tree};
 use crate::wire::{self, Command, Order, Reply, Start, Want};
 use crate::{
-    Program, bridge, changes, folders, gpu, memory, net, pack, plug, ports, processes, serial,
-    thread, timers, vulkan,
+    Program, bridge, changes, folders, gpu, memory, net, pack, plug, processes, serial, thread,
+    timers, vulkan, wires,
 };
 
 #[path = "workers.rs"]
@@ -115,7 +115,7 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
     folders::mount(&program.folders)?;
     std::thread::spawn(bridge::run);
     std::thread::spawn(plug::run);
-    std::thread::spawn(ports::run);
+    std::thread::spawn(wires::run);
     workers.look_after()?;
     while kernel(|k| k.idle.is_empty()) {
         processes::sleep_until(SUPERVISOR, Some(Instant::now() + Duration::from_millis(10)));
