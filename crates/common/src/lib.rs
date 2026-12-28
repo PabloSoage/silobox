@@ -35,7 +35,7 @@ pub use item::{Device, Item, Piece};
 pub use program::{Folder, ProcessInfo, Program, Streams, Usage};
 pub use store::{Pack, Part, Writer, discard, is_settled, settle};
 pub use text::{decode, encode};
-pub use usb::{UsbDevice, UsbPart, UsbReports, UsbWanted, UsbWay, split};
+pub use usb::{UsbDevice, UsbNews, UsbPart, UsbReports, UsbWanted, UsbWay, split};
 
 /// Makes a folder for a while, that only this user can enter. Others may write where it is, so its
 /// name cannot be known before, and one that is already there is never used.

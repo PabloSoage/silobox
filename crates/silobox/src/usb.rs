@@ -12,6 +12,7 @@ fn how(device: &UsbDevice) -> String {
     let mut all = Vec::new();
     for part in &device.parts {
         let what = match &part.way {
+            UsbWay::Whole(file) if !can_open(file) => "nothing without being root".to_owned(),
             UsbWay::Whole(_) => "all".to_owned(),
             UsbWay::Reports(all) if all.iter().any(|r| r.is_free) => "reports".to_owned(),
             UsbWay::Reports(_) => "taken by Windows".to_owned(),
@@ -24,6 +25,11 @@ fn how(device: &UsbDevice) -> String {
         }
     }
     all.join(", ")
+}
+
+/// In Linux, whether its file lets this user in. There is a rule of udev for those that do not.
+fn can_open(file: &str) -> bool {
+    !cfg!(target_os = "linux") || std::fs::File::options().write(true).open(file).is_ok()
 }
 
 /// Does what follows `usb`.

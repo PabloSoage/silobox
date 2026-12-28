@@ -27,7 +27,7 @@ pub struct Root {
     pub made: Vec<String>,
 }
 
-fn open(path: &Path) -> io::Result<OwnedFd> {
+pub fn open(path: &Path) -> io::Result<OwnedFd> {
     sys::open_at(
         libc::AT_FDCWD,
         &sys::text(path.as_os_str().as_bytes())?,
@@ -69,6 +69,32 @@ impl Root {
             root: open(&files)?,
             made: Vec::new(),
         })
+    }
+
+    /// The one that this process is in.
+    pub fn here() -> io::Result<Self> {
+        Ok(Self {
+            root: open(Path::new("/"))?,
+            made: Vec::new(),
+        })
+    }
+
+    /// Puts the copy of a file of the computer at a path.
+    pub fn put(&mut self, tree: &OwnedFd, path: &str) -> io::Result<()> {
+        let over = self.place(path, true)?;
+        sys::put_tree(tree, &over)
+    }
+
+    /// Takes away what was put at a path.
+    pub fn take(&self, path: &str) -> io::Result<()> {
+        let at = sys::open_in(&self.root, &c(path)?, libc::O_PATH | libc::O_NOFOLLOW)?;
+        // SAFETY: the text ends in NUL.
+        sys::check(unsafe { libc::umount2(sys::path_of(&at).as_ptr(), libc::MNT_DETACH) })?;
+        drop(at);
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("/", path));
+        let folder = sys::open_in(&self.root, &c(folder)?, DIRECTORY)?;
+        // SAFETY: as above.
+        sys::check(unsafe { libc::unlinkat(folder.as_raw_fd(), c(name)?.as_ptr(), 0) }).map(drop)
     }
 
     /// Finds a place, and makes it if it is not there: a file or a directory.

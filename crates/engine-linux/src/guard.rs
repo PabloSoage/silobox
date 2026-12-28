@@ -544,11 +544,10 @@ pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
 }
 
 /// The devices of USB that the container has from now on, and no others.
-pub fn set_usb(all: Vec<UsbDevice>) {
-    if let Ok(running) = running() {
-        hold(&running.guard.usb).clone_from(&all);
-        tell(Order::Usb(all));
-    }
+pub fn set_usb(all: Vec<UsbDevice>) -> Result<(), String> {
+    hold(&running()?.guard.usb).clone_from(&all);
+    tell(Order::Usb(all));
+    Ok(())
 }
 
 /// Tells the container that another one is going to use its volumes. When this returns, all that

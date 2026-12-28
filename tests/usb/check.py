@@ -109,7 +109,8 @@ def reports():
     os.close(file)
     # The same through libusb, as if nobody had it.
     device = find(2)
-    device.set_configuration()
+    if device.is_kernel_driver_active(0):
+        device.detach_kernel_driver(0)
     data = bytes([1]) + os.urandom(31)
     device.write(1, data)
     check("through libusb", bytes(device.read(0x81, 32, 2000)) == data)

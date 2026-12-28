@@ -5,11 +5,11 @@ use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use silobox_common::{UsbDevice, UsbPart, UsbWay};
+use silobox_common::{UsbDevice, UsbNews, UsbPart, UsbWay};
 
 const DEVICES: &str = "/sys/bus/usb/devices";
 /// How often to look whether something has changed.
-const OFTEN: Duration = Duration::from_millis(300);
+const OFTEN: Duration = Duration::from_millis(500);
 
 /// All that are plugged in, without the ones of the computer itself.
 pub fn list() -> Vec<UsbDevice> {
@@ -51,9 +51,11 @@ fn device(name: &str) -> Option<UsbDevice> {
             .unwrap_or(0),
         texts: ["manufacturer", "product", "serial"].map(text),
         parts: Vec::new(),
+        nodes: Vec::new(),
     };
     let node = format!("/dev/bus/usb/{:03}/{:03}", device.bus, device.address);
-    let parts = device.interfaces().iter().map(|i| i[2]).map(|first| {
+    let interfaces: Vec<_> = device.interfaces().iter().map(|i| i[2]).collect();
+    let parts = interfaces.into_iter().map(|first| {
         let own = at.join(format!("{name}:{}.{first}", device.configuration));
         let driver = fs::read_link(own.join("driver")).ok();
         let driver = driver.and_then(|d| Some(d.file_name()?.to_str()?.to_owned()));
@@ -67,23 +69,19 @@ fn device(name: &str) -> Option<UsbDevice> {
     });
     let parts = parts.collect();
     device.parts = parts;
+    device.nodes = device.news().iter().filter_map(UsbNews::node).collect();
     Some(device)
 }
 
 /// Tells each time that something changes.
 pub fn watch(tell: Sender<()>) {
-    // The messages of the kernel do not reach all the places where this runs, and this does.
-    let look = || -> Vec<_> {
-        let number = |name: &String| fs::read(Path::new(DEVICES).join(name).join("devnum")).ok();
-        let mut all: Vec<_> = names().into_iter().map(|n| (number(&n), n)).collect();
-        all.sort();
-        all
-    };
-    let mut last = look();
+    // The messages of the kernel do not reach all the places where this runs, and this does. The
+    // files that the drivers make come after the device.
+    let mut last = list();
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(OFTEN);
-            let now = look();
+            let now = list();
             if now != last {
                 last = now;
                 if tell.send(()).is_err() {

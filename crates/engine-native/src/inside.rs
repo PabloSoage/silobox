@@ -10,12 +10,13 @@ use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 
-use silobox_common::{Account, Program, account, encode};
+use silobox_common::{Account, Program, UsbNews, account, encode};
 
 use crate::files::{self, Root};
 use crate::plain::View;
-use crate::wire::{Order, Reply, Start, receive, send};
+use crate::wire::{Order, Plug, Reply, Start, receive, send};
 use crate::{seccomp, sys};
 
 /// What these processes are called.
@@ -43,6 +44,7 @@ pub fn run() -> Result<(), String> {
     let done = match &order {
         Order::Start(start) => begin(&line, start, translator.as_ref()),
         Order::Join(first, program) => join(&line, *first, program, translator.as_ref()),
+        Order::Plug(plug) => change(&line, plug),
         Order::Enter(start) => go_on(&line, 0).and_then(|()| {
             let mut view = View::new(start).map_err(about("the files of the container"))?;
             view.made.clear();
@@ -90,6 +92,10 @@ fn begin(line: &UnixStream, start: &Start, translator: Option<&OwnedFd>) -> Resu
     for (from, to) in &extra.devices {
         root.bind(from, to, false).map_err(about(from.display()))?;
     }
+    for node in program.usb.iter().flat_map(|d| &d.nodes) {
+        root.bind(Path::new(node), node, false)
+            .map_err(about(node))?;
+    }
     for path in &program.empty {
         root.add_empty(path).map_err(about(path))?;
     }
@@ -130,6 +136,87 @@ fn begin(line: &UnixStream, start: &Start, translator: Option<&OwnedFd>) -> Resu
     // Now that it is in its group.
     files::see_groups(!extra.privileged);
     become_program(program, terminal, true, translator)
+}
+
+/// Puts and takes away files of `/dev` in a container that runs, and tells its programs.
+fn change(line: &UnixStream, plug: &Plug) -> Result<(), Failure> {
+    let gone = |_| ("the container has ended".to_owned(), None);
+    // The files of the computer cannot be found once in the container.
+    let files = plug.put.iter().map(|node| {
+        let file = files::open(Path::new(node)).map_err(about(node))?;
+        Ok::<_, Failure>((node, file))
+    });
+    let files = files.collect::<Result<Vec<_>, _>>()?;
+    let trees = files.iter().map(|(node, file)| {
+        let tree = sys::copy_tree(file, c"", false).map_err(about(node))?;
+        Ok::<_, Failure>((node, tree))
+    });
+    let trees = trees.collect::<Result<Vec<_>, _>>()?;
+    let container = sys::open_process(plug.first).map_err(gone)?;
+    let network = |process: &str| fs::read_link(format!("/proc/{process}/ns/net"));
+    let is_apart =
+        network(&plug.first.to_string()).map_err(gone)? != network("self").map_err(gone)?;
+    let _ = sys::process_control(libc::PR_SET_DUMPABLE, 0);
+    // SAFETY: takes a number.
+    unsafe { libc::umask(0) };
+    let net = if is_apart { libc::CLONE_NEWNET } else { 0 };
+    sys::setns(&container, libc::CLONE_NEWNS | net).map_err(gone)?;
+    let mut root = Root::here().map_err(about("the files of the container"))?;
+    for node in &plug.take {
+        // A program may have taken it away before.
+        let _ = root.take(node);
+    }
+    for (node, tree) in trees {
+        root.put(&tree, node).map_err(about(node))?;
+    }
+    if is_apart {
+        // Where the network is the one of the computer, Linux itself tells them.
+        for (comes, news) in &plug.news {
+            let _ = tell(*comes, news);
+        }
+    }
+    send(line, &Reply::Process(0), None).map_err(about("what looks after it"))?;
+    send(line, &Reply::Ready(Vec::new()), None).map_err(about("what looks after it"))
+}
+
+/// Has Linux tell the programs of this network of a device, as it does with those of the computer.
+fn tell(comes: bool, news: &UsbNews) -> io::Result<()> {
+    let action = if comes { "add" } else { "remove" };
+    let path = &news.path;
+    let mut body = format!(
+        "{action}@{path}\0ACTION={action}\0DEVPATH={path}\0SUBSYSTEM={}\0",
+        news.kind
+    );
+    for line in news.text.lines() {
+        body.push_str(line);
+        body.push('\0');
+    }
+    let mut message = Vec::new();
+    message.extend((16 + body.len() as u32).to_ne_bytes());
+    // The first kind that is free, and that it is a request.
+    message.extend(16_u16.to_ne_bytes());
+    message.extend(1_u16.to_ne_bytes());
+    message.extend([0; 8]);
+    message.extend(body.into_bytes());
+    // SAFETY: the address is a structure of the size that is said, for which zero is good, and the
+    // message has its length. Nobody else has the socket.
+    unsafe {
+        let kind = libc::SOCK_RAW | libc::SOCK_CLOEXEC;
+        let socket = libc::socket(libc::AF_NETLINK, kind, libc::NETLINK_KOBJECT_UEVENT);
+        sys::check(socket)?;
+        let socket = OwnedFd::from_raw_fd(socket);
+        let mut to: libc::sockaddr_nl = std::mem::zeroed();
+        to.nl_family = libc::AF_NETLINK as _;
+        sys::check(libc::sendto(
+            socket.as_raw_fd(),
+            message.as_ptr().cast(),
+            message.len(),
+            0,
+            (&raw const to).cast(),
+            size_of_val(&to) as _,
+        ) as i64)?;
+    }
+    Ok(())
 }
 
 /// The same without namespaces.

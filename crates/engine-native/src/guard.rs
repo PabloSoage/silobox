@@ -14,10 +14,10 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use silobox_common::{FILES, ProcessInfo, Program, Streams, Usage, WORK};
+use silobox_common::{FILES, ProcessInfo, Program, Streams, Usage, UsbDevice, UsbNews, WORK};
 
 use crate::groups::Group;
-use crate::wire::{Order, Reply, Start, receive, send};
+use crate::wire::{Order, Plug, Reply, Start, receive, send};
 use crate::{WORKER, gpu, inside, net, plain, sys};
 
 /// The files of a container, before it starts.
@@ -91,6 +91,8 @@ struct Running {
     address: Ipv4Addr,
     /// Whether its image is for 32 bits.
     narrow: bool,
+    /// Its devices of USB, and what Linux told of each one.
+    usb: Mutex<Vec<(UsbDevice, Vec<UsbNews>)>>,
     /// What it was started with, if it has no namespaces.
     plain: Option<Start>,
 }
@@ -222,7 +224,7 @@ fn translator(order: &Order) -> Result<Option<OwnedFd>, String> {
         Order::Start(start) if start.guest.is_none() => &start.program,
         Order::Join(_, program) => program,
         // There it is what loads them that knows.
-        Order::Start(_) | Order::Enter(_) => return Ok(None),
+        Order::Start(_) | Order::Enter(_) | Order::Plug(_) => return Ok(None),
     };
     // To try it, or to measure it, where there is no need of it.
     let is_asked = std::env::var_os("SILOBOX_TRANSLATE").is_some();
@@ -522,6 +524,45 @@ pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
         file.set_len(text.len() as u64)
     };
     write().map_err(|e: io::Error| e.to_string())
+}
+
+/// The devices of USB that the container has from now on, and no others.
+pub fn set_usb(all: Vec<UsbDevice>) -> Result<(), String> {
+    let running = running()?;
+    if running.plain.is_some() {
+        // It sees the ones of the computer.
+        return Ok(());
+    }
+    let mut known = hold(&running.usb);
+    let mut plug = Plug {
+        first: running.first,
+        ..Plug::default()
+    };
+    let mut now = Vec::new();
+    for (device, news) in known.drain(..) {
+        if all.contains(&device) {
+            now.push((device, news));
+        } else {
+            plug.take.extend(device.nodes);
+            plug.news.extend(news.into_iter().rev().map(|n| (false, n)));
+        }
+    }
+    for device in all {
+        if !now.iter().any(|(d, _)| *d == device) {
+            let news = device.news();
+            plug.put.extend(device.nodes.iter().cloned());
+            plug.news.extend(news.iter().map(|n| (true, n.clone())));
+            now.push((device, news));
+        }
+    }
+    *known = now;
+    let nobody = Streams {
+        input: None,
+        output: Box::new(io::sink()),
+        errors: Box::new(io::sink()),
+    };
+    let order = Order::Plug(Box::new(plug));
+    Coming::new(&order, false, nobody)?.ready().map(drop)
 }
 
 /// Tells the container that another one is going to use its volumes. Here all of them have the
@@ -873,6 +914,7 @@ pub fn run(
             made,
             address,
             narrow: program.narrow,
+            usb: Mutex::new(program.usb.iter().map(|d| (d.clone(), d.news())).collect()),
             plain,
         };
         let copy = terminal.as_ref().map(OwnedFd::try_clone).transpose();

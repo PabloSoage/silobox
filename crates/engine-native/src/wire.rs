@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use silobox_common::Program;
+use silobox_common::{Program, UsbNews};
 
 /// What to do inside.
 #[derive(Debug, Serialize, Deserialize)]
@@ -16,8 +16,23 @@ pub enum Order {
     Start(Box<Start>),
     /// To run another one in the container of this process.
     Join(i32, Box<Program>),
+    /// To put files of `/dev` in the container of this process, and to take others away.
+    Plug(Box<Plug>),
     /// The same in one without namespaces, that has to be told all again.
     Enter(Box<Start>),
+}
+
+/// What changes in the devices of a container that runs.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Plug {
+    /// The first process of the container.
+    pub first: i32,
+    /// The files that come.
+    pub put: Vec<String>,
+    /// The ones that go.
+    pub take: Vec<String>,
+    /// What to tell to the programs of the container: whether it comes, and what.
+    pub news: Vec<(bool, UsbNews)>,
 }
 
 /// What a container is made of.

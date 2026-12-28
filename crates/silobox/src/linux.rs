@@ -741,8 +741,11 @@ impl Plugged {
     fn follow(&mut self, over: &AtomicBool) {
         while !over.load(Ordering::Relaxed) {
             let changes = self.changes.as_ref();
-            if changes.is_some_and(|c| c.wait(Duration::from_millis(100))) && self.look() {
-                silobox_engine_linux::set_usb(self.now());
+            if changes.is_some_and(|c| c.wait(Duration::from_millis(100)))
+                && self.look()
+                && let Err(why) = silobox_engine_linux::set_usb(self.now())
+            {
+                eprintln!("silobox: the USB devices are not the same in the container: {why}");
             }
         }
     }
@@ -759,6 +762,7 @@ fn is_same(a: &UsbDevice, b: &UsbDevice) -> bool {
     (a.place(), a.address, &a.descriptors, &a.texts)
         == (b.place(), b.address, &b.descriptors, &b.texts)
         && drivers(a) == drivers(b)
+        && a.nodes == b.nodes
 }
 
 #[cfg(test)]

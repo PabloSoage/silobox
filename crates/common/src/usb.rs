@@ -24,6 +24,9 @@ pub struct UsbDevice {
     pub texts: [Option<String>; 3],
     /// Who has its interfaces.
     pub parts: Vec<UsbPart>,
+    /// In Linux, its files in `/dev`: its own, and the ones that its drivers make.
+    #[serde(default)]
+    pub nodes: Vec<String>,
 }
 
 /// Interfaces of a device that go together, and who has them in this computer.
@@ -68,7 +71,67 @@ pub struct UsbReports {
     pub is_free: bool,
 }
 
+/// What Linux tells of one of the parts of a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbNews {
+    /// Where it is, from `/sys` on.
+    pub path: String,
+    /// What kind of thing it is.
+    pub kind: String,
+    /// All the rest: names with their values, a line for each one.
+    pub text: String,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl UsbNews {
+    /// All that there is below a directory of `/sys`, from the outside in.
+    fn below(at: &std::path::Path, all: &mut Vec<Self>) {
+        let read = |name| std::fs::read_to_string(at.join(name)).unwrap_or_default();
+        let kind = std::fs::read_link(at.join("subsystem")).ok();
+        let kind = kind.and_then(|k| Some(k.file_name()?.to_str()?.to_owned()));
+        if let (Some(kind), Ok(path)) = (kind, at.strip_prefix("/sys")) {
+            all.push(Self {
+                path: format!("/{}", path.display()),
+                kind,
+                text: read("uevent"),
+            });
+        }
+        for entry in std::fs::read_dir(at).into_iter().flatten().flatten() {
+            // Links go to other places.
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                Self::below(&entry.path(), all);
+            }
+        }
+    }
+
+    /// The file in `/dev`, if it has one.
+    pub fn node(&self) -> Option<String> {
+        let mut lines = self.text.lines();
+        lines.find_map(|l| Some(format!("/dev/{}", l.strip_prefix("DEVNAME=")?)))
+    }
+}
+
 impl UsbDevice {
+    /// All that Linux tells of it now.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn news(&self) -> Vec<UsbNews> {
+        let mut all = Vec::new();
+        let at = std::path::Path::new("/sys/bus/usb/devices").join(self.place());
+        if let Ok(at) = at.canonicalize() {
+            UsbNews::below(&at, &mut all);
+        }
+        // One that is plugged in it, if it is a hub, is another device.
+        let own = all.first().map(|n| n.path.clone()).unwrap_or_default();
+        let others = |n: &UsbNews| n.path != own && n.text.contains("DEVTYPE=usb_device");
+        let others: Vec<_> = all
+            .iter()
+            .filter(|n| others(n))
+            .map(|n| n.path.clone())
+            .collect();
+        all.retain(|n| !others.iter().any(|o| n.path.starts_with(o)));
+        all
+    }
+
     /// A number of two bytes of what it says of itself.
     fn number(&self, at: usize) -> u16 {
         match self.descriptors.get(at..at + 2) {

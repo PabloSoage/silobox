@@ -454,6 +454,7 @@ fn device(node: Node, roots: &[String]) -> Option<UsbDevice> {
         configuration: found.CurrentConfigurationValue,
         texts,
         parts: Vec::new(),
+        nodes: Vec::new(),
     };
     device.parts = parts(node, &device);
     Some(device)
