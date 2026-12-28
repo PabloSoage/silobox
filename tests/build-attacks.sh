@@ -8,9 +8,10 @@ echo THESECRET > "$folder/secret"; mkdir -p "$folder/outside" "$folder/in/sub"; 
 echo fine > "$folder/in/good"; echo fine > "$folder/in/sub/good"
 if command -v cygpath >/dev/null; then
     # A junction, that needs no rights, and links if Windows lets make them.
-    cmd //c mklink //J "$(cygpath -w "$folder/in/folder")" "$(cygpath -w "$folder/outside")" >/dev/null
-    cmd //c mklink //J "$(cygpath -w "$folder/in/sub/folder")" "$(cygpath -w "$folder/outside")" >/dev/null
-    cmd //c mklink "$(cygpath -w "$folder/in/link")" "$(cygpath -w "$folder/secret")" >/dev/null 2>&1
+    MSYS_NO_PATHCONV=1 cmd /c mklink /J "$(cygpath -w "$folder/in/folder")" "$(cygpath -w "$folder/outside")" </dev/null >/dev/null
+    MSYS_NO_PATHCONV=1 cmd /c mklink /J "$(cygpath -w "$folder/in/sub/folder")" "$(cygpath -w "$folder/outside")" </dev/null >/dev/null
+    MSYS_NO_PATHCONV=1 cmd /c mklink "$(cygpath -w "$folder/in/link")" "$(cygpath -w "$folder/secret")"  </dev/null >/dev/null 2>&1
+    [ -e "$folder/in/folder/file" ] && [ -e "$folder/in/sub/folder/file" ] || { echo "FAIL there are no links to try"; failed=1; }
 else
     ln -s "$folder/secret" "$folder/in/link"; ln -s ../secret "$folder/in/near"
     ln -s "$folder/outside" "$folder/in/folder"; ln -s ../../outside "$folder/in/sub/folder"

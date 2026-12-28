@@ -64,6 +64,8 @@ use crate::{memory, shared};
 /// What `GetTokenInformation` tells about a group that only serves to deny.
 const DENY_ONLY: u32 = 0x10;
 const IS_INTEGRITY: u32 = 0x20;
+/// All the application containers.
+const APPLICATIONS: &str = "S-1-15-2-1";
 /// Nothing can be lower.
 const UNTRUSTED: &str = "S-1-16-0";
 
@@ -234,6 +236,9 @@ impl Cell {
         narrow: bool,
     ) -> Result<Jail, String> {
         let package = Some(&self.package);
+        if graphics {
+            crate::desktop::share(sid(APPLICATIONS)?.0)?;
+        }
         let jail = self.jail(false, job, (handles, errors()), graphics, package)?;
         Ok(Jail { narrow, ..jail })
     }

@@ -23,6 +23,9 @@ mod data;
 #[cfg_attr(windows, path = "windows/deep.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/deep.rs")]
 mod deep;
+#[cfg(windows)]
+#[path = "windows/desktop.rs"]
+mod desktop;
 #[cfg(target_os = "macos")]
 #[path = "mac/devices.rs"]
 mod devices;
