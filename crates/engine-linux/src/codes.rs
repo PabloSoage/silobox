@@ -278,12 +278,19 @@ impl Codes {
         } else {
             "-"
         };
-        format!("{VERSION}{kind}{block}-{pointer}-{scratch}-{other}-{second}-{canary}")
+        let own = Self::own_mark();
+        format!("{own}{kind}{block}-{pointer}-{scratch}-{other}-{second}-{canary}")
+    }
+
+    /// The part of it that is of this silobox: how it makes code, and where that code looks for
+    /// what it needs, which the compiler may change with anything that is added there.
+    fn own_mark() -> String {
+        format!("{VERSION}x{:x}", thread::LAYOUT)
     }
 
     /// Whether a mark is of another silobox, which made code in another way.
     pub fn is_other(mark: &str) -> bool {
-        mark.split('-').next() != Some(VERSION.to_string().as_str())
+        mark.split('-').next() != Some(Self::own_mark().as_str())
     }
 
     /// Takes what other containers know of the code that runs in another place.

@@ -288,6 +288,9 @@ pub fn take_slots() -> Result<(), String> {
         .map_err(|_| "prepared twice".into())
 }
 
+/// Where the code that is made for programs, and kept for other times, looks in a [`Block`].
+pub const LAYOUT: usize = offset_of!(Block, enter) << 16 | offset_of!(Block, enter_to_end);
+
 /// The keys, which are in the code of the programs.
 pub fn slot_numbers() -> [u64; 7] {
     let (block, pointer) = keys();

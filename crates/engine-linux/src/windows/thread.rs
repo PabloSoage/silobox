@@ -560,6 +560,9 @@ pub fn prepare() -> Result<(), String> {
     Ok(())
 }
 
+/// Where the code that is made for programs, and kept for other times, looks in a [`Block`].
+pub const LAYOUT: usize = offset_of!(Block, enter) << 16 | offset_of!(Block, pointer);
+
 /// Writes, at the end of `out`, what does the work of a `syscall`. It only changes `rcx` and
 /// `r11`, as the instruction does, and does not touch the stack, which may be in use below its
 /// end.
