@@ -531,7 +531,11 @@ fn keep_tag(at: &OwnedFd, name: &Path, item: &Item) -> io::Result<()> {
             let tag = [item.user, item.group, item.mode | kind, 0].map(u32::to_ne_bytes);
             let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
             let file = openat(at, name, how, Mode::empty())?;
-            fsetxattr(&file, TAG, tag.as_flattened(), XattrFlags::empty())?;
+            match fsetxattr(&file, TAG, tag.as_flattened(), XattrFlags::empty()) {
+                // The disks of some clusters, as Lustre, have no place for it.
+                Err(Errno::OPNOTSUPP) => {}
+                done => done?,
+            }
         }
     }
     times(at, name, item)

@@ -971,6 +971,10 @@ impl Call<'_> {
             return Err(Errno::EXIST);
         }
         self.tree.allow(directory, WRITE | RUN)?;
+        // What cannot be changed is as if it was in another disk.
+        if self.tree.is_closed(id) {
+            return Err(Errno::XDEV);
+        }
         self.tree.name_there(directory, name, id)?;
         self.tree.name(directory, name, id)?;
         self.tree.tell_names(id);

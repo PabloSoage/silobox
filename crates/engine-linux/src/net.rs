@@ -233,6 +233,8 @@ pub struct Net {
     pub alone: bool,
     /// Whether this computer is not to be found at [`HOST`].
     pub no_host: bool,
+    /// Whether there are only the usual sockets.
+    pub is_narrow: bool,
     /// Whether there are only other containers.
     pub inside: bool,
     /// The ends of the addresses of the containers of its networks, and no others are for it. None if it is
@@ -1226,6 +1228,9 @@ impl Call<'_> {
             return Err(Errno::INVAL);
         }
         let family = u16::try_from(family).map_err(|_| Errno::AFNOSUPPORT)?;
+        if self.net.is_narrow && matches!(family, NETLINK | LINK) {
+            return Err(Errno::PERM);
+        }
         if family == NETLINK {
             // The others that can be asked are not there.
             if !matches!(protocol, ROUTES | SOCKETS | DEVICES) {
@@ -1250,7 +1255,7 @@ impl Call<'_> {
             return Ok(socket);
         }
         if family == INET && protocol == 1 && matches!(base, 2 | 3) {
-            if base == 3 && self.user.effective.0 != 0 {
+            if base == 3 && (self.user.effective.0 != 0 || self.net.is_narrow) {
                 return Err(Errno::PERM);
             }
             let mut socket = Socket::new(family, PACKETS, 1, process);
@@ -1495,6 +1500,12 @@ impl Call<'_> {
             if address == Address::None && socket.borrow().family != UNIX {
                 self.disconnect(&socket);
                 return Ok(0);
+            }
+            if let Address::Net(to) = address
+                && !self.net.is_inside(to.ip())
+                && self.net.is_closed(to.ip())
+            {
+                return Err(Errno::NETUNREACH);
             }
             self.bind_any(&socket, &address)?;
             if let Address::Net(to) = address {

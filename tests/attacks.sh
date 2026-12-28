@@ -65,7 +65,7 @@ if [ "$(uname -m)" = x86_64 ] && ! grep -qi microsoft /proc/version; then
     here=$(cd "$(dirname "$0")" && pwd)
     for user in 0 1000; do
         [ $user = 0 ] && raw=raw || raw='not raw'
-        seen=$(run -u $user --platform linux/386 -v "$here/sockets.pl:/s.pl:ro" debian:stable-slim perl /s.pl | grep -v unpacking)
+        seen=$(run -u $user --platform linux/386 -v "$here/sockets.pl:/s.pl:ro" debian:stable-slim perl /s.pl | grep -vE 'unpacking|downloading')
         [ "$seen" = "$(printf "talks hello\npair\nnetlink\n$raw\nmany")" ] && seen=fine
         check "sockets of 32 bits, user $user" fine "$seen"
     done
