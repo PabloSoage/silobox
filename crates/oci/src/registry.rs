@@ -21,6 +21,8 @@ const DOCUMENT_LIMIT: u64 = 8 << 20;
 const DOWNLOADS: usize = 3;
 /// How many times a download is taken up again after a cut.
 const RETRIES: u32 = 4;
+/// How long a connection may give nothing, before trying with another one.
+const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 
 /// Which variant of an image to take.
 #[derive(Debug, Clone)]
@@ -109,6 +111,8 @@ type Response = ureq::http::Response<ureq::Body>;
 pub fn download(url: &str) -> Result<impl std::io::Read, Error> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .timeout_connect(Some(SILENCE))
+        .timeout_per_read(Some(SILENCE))
         .build()
         .into();
     let response = agent.get(url).call().map_err(Box::new)?;
@@ -122,6 +126,9 @@ impl Registry {
             agent: ureq::Agent::config_builder()
                 // A 401 carries the address to ask for a token, so it is not an error.
                 .http_status_as_error(false)
+                .timeout_connect(Some(SILENCE))
+                .timeout_per_read(Some(SILENCE))
+                .timeout_per_write(Some(SILENCE))
                 .build()
                 .into(),
             sign_in: Box::new(sign_in),
@@ -578,11 +585,12 @@ mod tests {
     }
 
     /// A registry in this computer that takes and gives images, asks for a password, and cuts
-    /// each download the first time.
+    /// each download the first time, the long ones without telling.
     fn serve(listener: std::net::TcpListener) {
         use std::io::{BufRead, BufReader, Write};
         let blobs = Mutex::new(HashMap::<String, Vec<u8>>::new());
         let cut = Mutex::new(HashMap::<String, ()>::new());
+        let mut silent = Vec::new();
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -638,6 +646,9 @@ mod tests {
                         && cut.lock().unwrap().insert(name, ()).is_none() =>
                     {
                         answer("200 OK", "", &blob[..blob.len() / 2], blob.len());
+                        if blob.len() > 1000 {
+                            silent.push(stream);
+                        }
                     }
                     None => answer("200 OK", "", blob, blob.len()),
                 },
