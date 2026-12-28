@@ -35,8 +35,14 @@ static void get(int from) {
     struct iovec part = {text, 15};
     struct msghdr message = {0, 0, &part, 1, beside, sizeof beside, 0};
     int size = recvmsg(from, &message, MSG_DONTWAIT), files = 0;
-    for (struct cmsghdr *at = CMSG_FIRSTHDR(&message); at; at = CMSG_NXTHDR(&message, at))
+    for (struct cmsghdr *at = CMSG_FIRSTHDR(&message); at; at = CMSG_NXTHDR(&message, at)) {
         files += at->cmsg_type == SCM_RIGHTS;
+        if (at->cmsg_type == SCM_CREDENTIALS) {
+            struct ucred who;
+            memcpy(&who, CMSG_DATA(at), sizeof who);
+            printf("from %d, %u %u: ", who.pid == getpid(), who.uid - getuid(), who.gid - getgid());
+        }
+    }
     printf("%d %s, %d files\n", size, text, files);
 }
 
@@ -49,6 +55,12 @@ int main(void) {
     socklen_t size = sizeof who;
     getsockopt(pair[1], SOL_SOCKET, SO_PEERCRED, &who, &size);
     printf("other end: %d, %u %u\n", who.pid == getpid(), who.uid - getuid(), who.gid - getgid());
+    // Who sends it is told to who wants to know it.
+    setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &one, sizeof one);
+    with_all(pair[0], 0, 0, getuid());
+    get(pair[1]);
+    if (write(pair[0], "alone", 5) != 5) return 1;
+    get(pair[1]);
     // By the path of a file.
     struct sockaddr_un path = {AF_UNIX, "/tmp/senders"};
     unlink(path.sun_path);

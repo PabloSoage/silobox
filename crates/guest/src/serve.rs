@@ -683,10 +683,35 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
             }
             Ok(a[2] as usize)
         }
+        __NR_setsockopt => {
+            static ARE_HEARD: AtomicU32 = AtomicU32::new(0);
+            let done = own(number, [a[0], a[1], a[2], a[3], a[4]])?;
+            let is_it = a[1] == SOL_SOCKET as u64 && a[2] == crate::filter::SO_PASSCRED.into();
+            // SAFETY: the kernel has just read it.
+            let is_on = is_it && unsafe { read::<u32>(a[3])? } != 0;
+            if is_on && ARE_HEARD.swap(1, Ordering::Relaxed) == 0 {
+                // Without it, they are the ones that the kernel knows.
+                let _ = crate::filter::hear_senders();
+            }
+            Ok(done)
+        }
+        __NR_recvmsg => {
+            let done = frame.wait(number, [a[0], a[1], a[2], 0, 0, MARK], None)?;
+            // SAFETY: the kernel has just written it.
+            unsafe { name_senders(&read(a[1])?) };
+            Ok(done)
+        }
+        __NR_recvmmsg => {
+            let done = frame.wait(number, [a[0], a[1], a[2], a[3], a[4], MARK], None)?;
+            for i in 0..done as u64 {
+                // SAFETY: the same, and each one takes this.
+                unsafe { name_senders(&read(a[1] + i * 64)?) };
+            }
+            Ok(done)
+        }
         __NR_getsockopt => {
             own(number, [a[0], a[1], a[2], a[3], a[4]])?;
-            const SOL_SOCKET: u64 = 1;
-            if a[1] != SOL_SOCKET {
+            if a[1] != SOL_SOCKET as u64 {
                 return Ok(0);
             }
             // SAFETY: the kernel has just written the size, and that much of who it is.
@@ -1306,6 +1331,42 @@ fn real_user() -> u32 {
     unsafe { own(__NR_getuid, [0; 5]) }.unwrap_or(0) as u32
 }
 
+/// Changes who has sent a message into who they are in the container.
+///
+/// # Safety
+///
+/// What goes beside it has to be there, as the kernel leaves it.
+unsafe fn name_senders(message: &[u64; 7]) {
+    const HEAD: usize = 16;
+    let (beside, size) = (message[4] as *mut u8, message[5] as usize);
+    let mut at = 0;
+    while !beside.is_null() && at + HEAD <= size {
+        // SAFETY: the head of each one is in it, and so is the sender if its size says it.
+        unsafe {
+            let part = beside.add(at);
+            let length = part.cast::<u64>().read_unaligned() as usize;
+            let kind = part.add(8).cast::<[i32; 2]>().read_unaligned();
+            if kind == [SOL_SOCKET, SENDER] && length == HEAD + size_of::<Sender>() {
+                let sender = part.add(HEAD).cast::<Sender>();
+                let mut who = sender.read_unaligned();
+                if at + length <= size && who.user == real_user() {
+                    // As with who is at the other end.
+                    (who.user, who.group) = (user(1), user(4));
+                    sender.write_unaligned(who);
+                }
+            }
+            if length < HEAD {
+                return;
+            }
+            at = at.saturating_add(length).next_multiple_of(8);
+        }
+    }
+}
+
+/// What goes beside a message is of the socket, and which of them is who sends it.
+const SOL_SOCKET: i32 = 1;
+const SENDER: i32 = 2;
+
 /// `sendmsg`, with the address where it is here, and who sends it as the kernel knows it: it does
 /// not let anybody say that it is root.
 ///
@@ -1314,8 +1375,6 @@ fn real_user() -> u32 {
 fn send(socket: u64, message: &[u64; 7], flags: u64, frame: &Frame) -> Result {
     /// Room for the most files that can go in one, and who sends them.
     const MOST: usize = 1280;
-    const SOL_SOCKET: i32 = 1;
-    const SENDER: i32 = 2;
     let mut message = *message;
     let mut beside = [0_u64; MOST / 8];
     let size = message[5] as usize;

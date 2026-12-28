@@ -151,6 +151,7 @@ const BPF_K: u32 = 0;
 const BPF_RET: u32 = 6;
 /// The same in all processors that this is for.
 const SO_PEERCRED: u32 = 17;
+pub const SO_PASSCRED: u32 = 16;
 const ALLOW: u32 = 0x7fff_0000;
 const TRAP: u32 = 0x0003_0000;
 
@@ -175,11 +176,17 @@ pub fn start() -> Result<()> {
         add(step(ANSWER, ALLOW, 0, 0));
     }
     let all = STOPPED.len() + OLD.len();
-    // Only when it asks who is at the other end, and as with the next one.
-    add(step(EQUAL, __NR_getsockopt, 0, 3));
-    add(step(LOAD, FIRST + 2 * 8, 0, 0));
-    add(step(EQUAL, SO_PEERCRED, all as u8 + 6, 0));
-    add(step(ANSWER, ALLOW, 0, 0));
+    // Only when it asks who is at the other end, or to be told who sends, and as with the next one.
+    let asks = [
+        (__NR_setsockopt, SO_PASSCRED, 10),
+        (__NR_getsockopt, SO_PEERCRED, 6),
+    ];
+    for (number, what, left) in asks {
+        add(step(EQUAL, number, 0, 3));
+        add(step(LOAD, FIRST + 2 * 8, 0, 0));
+        add(step(EQUAL, what, all as u8 + left, 0));
+        add(step(ANSWER, ALLOW, 0, 0));
+    }
     // For code, and then only if it is not of here: that is looked at after all the others.
     add(step(EQUAL, __NR_mprotect, 0, 3));
     add(step(LOAD, FIRST + 2 * 8, 0, 0));
@@ -196,18 +203,42 @@ pub fn start() -> Result<()> {
         add(step(ANSWER, TRAP, 0, 0));
     }
     add(step(ANSWER, ALLOW, 0, 0));
+    // SAFETY: takes numbers.
+    unsafe { own(__NR_prctl, [PR_SET_NO_NEW_PRIVS.into(), 1, 0, 0, 0])? };
+    put(&steps[..size], 0)
+}
+
+/// Asks also for those that receive messages, once somebody wants to know who sends them. The others
+/// do not pay for it.
+pub fn hear_senders() -> Result<()> {
+    /// For all the threads.
+    const TOGETHER: u64 = 1;
+    let steps = [
+        step(LOAD, NUMBER, 0, 0),
+        step(EQUAL, __NR_recvmsg, 2, 0),
+        step(EQUAL, __NR_recvmmsg, 1, 0),
+        step(ANSWER, ALLOW, 0, 0),
+        step(LOAD, LAST, 0, 0),
+        step(EQUAL, MARK as u32, 1, 0),
+        step(ANSWER, TRAP, 0, 0),
+        step(LOAD, LAST + 4, 0, 0),
+        step(EQUAL, (MARK >> 32) as u32, 1, 0),
+        step(ANSWER, TRAP, 0, 0),
+        step(ANSWER, ALLOW, 0, 0),
+    ];
+    put(&steps, TOGETHER)
+}
+
+fn put(steps: &[sock_filter], how: u64) -> Result<()> {
     #[repr(C)]
     struct Program {
         size: u16,
         steps: *const sock_filter,
     }
     let program = Program {
-        size: size as u16,
+        size: steps.len() as u16,
         steps: steps.as_ptr(),
     };
     // SAFETY: takes numbers, and a program that is there until the call ends.
-    unsafe {
-        own(__NR_prctl, [PR_SET_NO_NEW_PRIVS.into(), 1, 0, 0, 0])?;
-        own(__NR_seccomp, [1, 0, &raw const program as u64, 0, 0]).map(drop)
-    }
+    unsafe { own(__NR_seccomp, [1, how, &raw const program as u64, 0, 0]).map(drop) }
 }
