@@ -51,8 +51,12 @@ const FAR: [Range<u64>; 3] = [
     0x4000_0000_0000..0x4800_0000_0000,
     0x5c00_0000_0000..0x6000_0000_0000,
 ];
-/// Where programs that cannot be moved go. Windows keeps a page of its own at 0x7ffe0000.
-const LOW: Range<u64> = 0x40_0000..0x7000_0000;
+/// Where programs that cannot be moved go, from the first address that Linux gives. Windows keeps a
+/// page of its own at 0x7ffe0000.
+const LOW: Range<u64> = 0x1_0000..0x7000_0000;
+/// Where those that do not ask for a place in it begin. What is before is only for who wants it, as
+/// valgrind for the programs that it runs.
+const LOWEST: u64 = 0x40_0000;
 /// The same in containers whose programs are all of 32 bits: what is before is of Windows, which has
 /// the first thread there, and in a jail nobody can ask it for another place. Those programs start at
 /// 0x8048000, or anywhere. What is lost is where Wine puts old programs of Windows that cannot be
@@ -73,6 +77,12 @@ pub fn is_for_narrow() -> bool {
 fn low_range() -> Range<u64> {
     if is_for_narrow() { LOW_FOR_NARROW } else { LOW }
 }
+
+/// The part of it for those that do not say where.
+fn low_for_all() -> Range<u64> {
+    low_range().start.max(LOWEST)..low_range().end
+}
+
 /// What Windows keeps in every process: a page that tells the time and what it is, and nobody can
 /// change. Libraries of Windows look there for it, so Wine wants a page of its own there.
 const TOLD: Range<u64> = 0x7ffe_0000..0x7fff_0000;
@@ -283,6 +293,9 @@ pub struct Memory {
     /// The program has libraries of Windows inside: it has asked for `gs`, which others do not
     /// use.
     libraries: bool,
+    /// The program does not let the processor run the code that it has: it reads it, and makes its
+    /// own from it. So that code has to be as in the file.
+    reads_code: bool,
     /// Whether there is, or was, memory left for [later](Contents::Later).
     later: bool,
     /// Exceptions of this program do not fit in its stacks, though Windows could write them there.
@@ -952,6 +965,7 @@ impl Memory {
             cards,
             more: Vec::new(),
             libraries: false,
+            reads_code: false,
             later: false,
             has_short_stacks: false,
             now: Cell::default(),
@@ -1414,7 +1428,9 @@ impl Memory {
     ) -> Result<u64, Errno> {
         let size = self::pages(size)?;
         let origin = match pages.stamp() {
-            Some(stamp) if rights.executes() => (pages.offset() + offset, size as usize, stamp),
+            Some(stamp) if rights.executes() && !self.reads_code => {
+                (pages.offset() + offset, size as usize, stamp)
+            }
             _ => {
                 let start = self.map_view(at, size, pages, offset, true)?;
                 if rights == Rights::NONE {
@@ -1658,13 +1674,13 @@ impl Memory {
     /// The same below 2 GB; `None` if Windows has not left those addresses to the program.
     pub fn find_low(&self, size: u64) -> Result<Option<u64>, Errno> {
         let size = pages(size)?;
-        let all = low_range().start..TOLD_APART.start;
+        let all = low_for_all().start..TOLD_APART.start;
         self.low.then(|| self.find_only_in(&all, size)).transpose()
     }
 
     fn find_in(&self, all: &Range<u64>, size: u64) -> Result<u64, Errno> {
         match self.narrow {
-            true => self.find_only_in(&(low_range().start..QUICK), size),
+            true => self.find_only_in(&(low_for_all().start..QUICK), size),
             false => self.find_only_in(all, size),
         }
     }
@@ -1864,7 +1880,7 @@ impl Memory {
     pub fn map_for_files(&mut self, size: u64, is_first: bool) -> Result<u64, Errno> {
         let size = pages(size)?;
         // One of 32 bits goes first, for the heap to have the room that follows.
-        let first = low_range().start..low_range().start.saturating_add(size);
+        let first = low_for_all().start..low_for_all().start.saturating_add(size);
         let at = match self.narrow && is_first && self.is_free(&first) {
             true => first.start,
             false => self.find_in(&VIEWS, size)?,
@@ -2271,6 +2287,11 @@ impl Memory {
         self.libraries = true;
     }
 
+    /// To be told that the program reads the code that it has from now on, and does not run it.
+    pub fn reads_code(&mut self) {
+        self.reads_code = true;
+    }
+
     /// Whether memory with these rights has to be [`Contents::Either`].
     fn is_either(&self, start: u64, rights: Rights) -> bool {
         self.libraries && rights.0 & 6 == 6 && is_apart(start)
@@ -2391,6 +2412,9 @@ impl Memory {
         after: u64,
         codes: &mut Codes,
     ) -> Result<(), Errno> {
+        if self.reads_code {
+            return Ok(());
+        }
         // SAFETY: committed and writable, and no other thread knows about it yet.
         let code = unsafe { std::slice::from_raw_parts_mut(range.start as *mut u8, length(range)) };
         let reused = codes.reuse(code, range.start, |at, bytes| {

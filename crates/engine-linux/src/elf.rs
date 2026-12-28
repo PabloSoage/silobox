@@ -502,6 +502,14 @@ pub fn check(tree: &Tree, path: &str) -> Result<(), Errno> {
     Ok(())
 }
 
+/// Whether a program runs others by itself, from what it reads of them: the tools of valgrind, which
+/// are called as `/usr/libexec/valgrind/memcheck-amd64-linux`.
+pub fn reads_code(path: &str) -> bool {
+    path.rsplit_once('/').is_some_and(|(folder, name)| {
+        folder.ends_with("/valgrind") && name.ends_with("-linux") && name.contains('-')
+    })
+}
+
 /// Loads a program and what it needs to start.
 pub fn load(
     memory: &mut Memory,

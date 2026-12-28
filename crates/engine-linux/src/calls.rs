@@ -1696,6 +1696,8 @@ impl Call<'_> {
             28 => self.advise(a[0], a[1], a[2]),
             // prctl: the names of the threads, and little else that matters.
             157 => match a[0] {
+                // Who may look at it with `ptrace`, which nobody may here.
+                0x5961_6d61 => Ok(0),
                 15 => {
                     let mut name = self.memory.text(a[1])?;
                     while name.len() > 15 {

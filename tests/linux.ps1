@@ -371,6 +371,13 @@ print(seen > 25, good)
         $text = sb run --rm --platform "linux/$system" -v "$PSScriptRoot\detached.c:/d.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -pthread -o /d /d.c && /d && /d'
         Test "threads that take away their stack: $system" '^ended 300 ended 300$' (($text -match '^ended') -join ' ')
     }
+    # What valgrind says, for who has no rights: it reads the programs, and makes its own code.
+    $look = 'apk add -q valgrind gcc musl-dev musl-dbg && gcc -g -pthread -o /m /m.c && ' +
+        'valgrind --leak-check=full --error-exitcode=9 /m 2>&1; echo code $?; ' +
+        'valgrind --tool=helgrind /m 2>&1 | grep -m 1 -o "Possible data race"; ' +
+        'valgrind --tool=cachegrind --cache-sim=yes --cachegrind-out-file=/c /m 2>&1 | grep "D1  misses"'
+    $text = (sb run --rm -v "$PSScriptRoot\memory.c:/m.c:ro" alpine sh -c $look) -join ' '
+    Test 'valgrind' 'uninitialised value.*m\.c:16.*Invalid read of size 4.*m\.c:18.*4 bytes in 1 blocks are definitely lost.*3 errors.*code 9 Possible data race.*D1  misses: +[1-9]' $text
     # Go has very small stacks, and tells the system nothing about them.
     sb run --rm -e GOARCH=386 -v "$PSScriptRoot\many.go:/many.go:ro" -v "$folder\narrow:/to" golang:1-alpine go build -o /to/many /many.go | Out-Null
     foreach ($image in 'test-narrow', 'alpine') {

@@ -1267,6 +1267,10 @@ impl Memory {
     /// Nor is this for any other.
     pub fn start_heap(&mut self, _at: u64) {}
 
+    /// To be told that the program reads the code that it has and does not run it. The tools that do
+    /// want addresses that macOS does not give, so for now it changes nothing.
+    pub fn reads_code(&mut self) {}
+
     /// To be told that the program has libraries of Windows, which never happens.
     pub fn has_libraries(&mut self) {}
 

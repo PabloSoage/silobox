@@ -1053,6 +1053,9 @@ fn exec_in(
         process.signals.kill();
         return Err(Errno::NOMEM);
     };
+    if elf::reads_code(&path) {
+        process.memory.reads_code();
+    }
     let above = tree.path_under(tree.root, ROOT);
     process.info = Rc::new(proc::Info {
         path: above.trim_end_matches('/').to_owned() + &path,
