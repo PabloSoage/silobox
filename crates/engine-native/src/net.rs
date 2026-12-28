@@ -513,10 +513,12 @@ pub fn capture(process: i32, mut to: impl FnMut(Duration, &[u8]) -> bool) -> io:
             let read = libc::recvfrom(packets.as_raw_fd(), to, room, 0, whose, &mut size);
             (sys::check(read as i64)?, from)
         };
-        // Not what it says to itself, nor what is not of IP.
+        // Only what is of IP. What this computer says to a published port comes by the interface of
+        // the container for itself, where each packet is seen when it goes and when it comes.
         let protocol = i32::from(u16::from_be(from.sll_protocol));
         let is_ip = protocol == libc::ETH_P_IP || protocol == libc::ETH_P_IPV6;
-        if from.sll_ifindex == 1 || !is_ip {
+        let is_again = from.sll_ifindex == 1 && from.sll_pkttype == libc::PACKET_OUTGOING;
+        if is_again || !is_ip {
             continue;
         }
         let time = SystemTime::now()

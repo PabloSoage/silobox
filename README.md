@@ -51,7 +51,8 @@ them, nor images for x86-64.
 - **Packets**: `capture` saves the ones of a container, or the IPv4 ones of the computer, in a file for Wireshark,
   with no driver to install. In Linux containers `tcpdump` and `tshark` work too. As what their programs send goes
   through no wire, their packets are made from it: the data, its order and its time are real, but retransmissions,
-  windows and the like are not there to be seen, and neither are the packets of the rest of the computer.
+  windows and the like are not there to be seen, and neither are the packets of the rest of the computer. On Linux
+  the packets are real, and `capture` also has what the container says to itself.
 - **Files**: shared folders and volumes, also read-only. Programs in Linux containers are told at once of what
   changes in them, also from Windows (`inotify`), so servers that reload on save do it.
 - **Graphics cards**: `--gpus all`, with the driver of the computer; the image needs none. CUDA has been tried
