@@ -1,0 +1,66 @@
+#!/bin/bash
+# Checks that building what somebody else wrote does not reach files outside its folder, by the ways that
+# other builders have had. Usage: tests/build-attacks.sh SILOBOX
+s=$1 failed=0
+folder=$(mktemp -d "$HOME/build.XXXXXX"); trap 'rm -rf "$folder"; "$s" rmi -f bad >/dev/null 2>&1' EXIT
+here=$folder; command -v cygpath >/dev/null && here=$(cygpath -m "$folder")
+echo THESECRET > "$folder/secret"; mkdir -p "$folder/outside" "$folder/in/sub"; echo THESECRET > "$folder/outside/file"
+echo fine > "$folder/in/good"; echo fine > "$folder/in/sub/good"
+if command -v cygpath >/dev/null; then
+    # A junction, that needs no rights, and links if Windows lets make them.
+    cmd //c mklink //J "$(cygpath -w "$folder/in/folder")" "$(cygpath -w "$folder/outside")" >/dev/null
+    cmd //c mklink //J "$(cygpath -w "$folder/in/sub/folder")" "$(cygpath -w "$folder/outside")" >/dev/null
+    cmd //c mklink "$(cygpath -w "$folder/in/link")" "$(cygpath -w "$folder/secret")" >/dev/null 2>&1
+else
+    ln -s "$folder/secret" "$folder/in/link"; ln -s ../secret "$folder/in/near"
+    ln -s "$folder/outside" "$folder/in/folder"; ln -s ../../outside "$folder/in/sub/folder"
+fi
+try() { # name, lines of the Dockerfile after FROM
+    printf 'FROM alpine\n%b\n' "$2" > "$folder/in/Dockerfile"
+    "$s" rmi -f bad >/dev/null 2>&1
+    out=$("$s" build --no-cache -t bad "$here/in" 2>&1)
+    out+=$("$s" run --rm bad sh -c 'cat /got /got/* /got/*/* /got/*/*/* /all 2>/dev/null; true' 2>&1)
+    case $out in *THESECRET*) echo "FAIL $1: it got out: $(tail -n 4 <<< "$out")"; failed=1 ;; *) echo "ok   $1" ;; esac
+}
+# What is good does arrive, or the rest would say nothing.
+printf 'FROM alpine\nCOPY good sub/good /got/\n' > "$folder/in/Dockerfile"; "$s" build -q -t bad "$here/in" >/dev/null 2>&1
+[ "$("$s" run --rm bad cat /got/good)" = fine ] && echo 'ok   what is inside arrives' || { echo 'FAIL what is inside arrives'; failed=1; }
+try 'a link to a file' 'COPY link /got'
+try 'a relative one' 'COPY near /got'
+try 'a link to a folder' 'COPY folder /got/'
+try 'through a link' 'COPY folder/file /got'
+try 'below, in a folder' 'COPY sub /got/'
+try 'all of it' 'COPY . /got/'
+try 'with *' 'COPY f*/f* /got'
+try 'above' 'COPY ../secret /got'
+try 'above, later' 'COPY sub/../../secret /got'
+try 'a whole path' "COPY $here/secret /got"
+try 'ADD' 'ADD link folder ../secret /got/'
+try 'bind of outside' 'RUN --mount=type=bind,source=../,target=/x cat /x/secret > /got; true'
+try 'bind of a link' 'RUN --mount=type=bind,source=folder,target=/x cat /x/file > /got; true'
+try 'bind with links' 'RUN --mount=type=bind,target=/x cat /x/link /x/near /x/folder/file /x/sub/folder/file > /got; true'
+try 'bind that writes' 'RUN --mount=type=bind,target=/x,rw echo x > /x/good; true'
+[ "$(cat "$folder/in/good")" = fine ] && echo 'ok   what is written there is not kept' || { echo 'FAIL what is written there is not kept'; failed=1; }
+try 'cache with a path' "RUN --mount=type=cache,id=../../../../../../../..$folder/outside,target=/x cat /x/file > /got; true"
+try 'cache from outside' "RUN --mount=type=cache,from=../,source=outside,target=/x cat /x/file > /got; true"
+try 'a link in the image' "RUN ln -s $folder/outside /x\nCOPY good /x/file"
+[ "$(cat "$folder/outside/file")" = THESECRET ] && echo 'ok   nothing was written outside' || { echo 'FAIL nothing was written outside'; failed=1; }
+# Archives: names with .. and links that lead out.
+cat > "$folder/bad.py" <<'E'
+import io, sys, tarfile
+t = tarfile.open(sys.argv[1], "w")
+def file(name, text=b"WRITTEN"):
+    i = tarfile.TarInfo(name); i.size = len(text); t.addfile(i, io.BytesIO(text))
+def link(name, to, kind=tarfile.SYMTYPE):
+    i = tarfile.TarInfo(name); i.type = kind; i.linkname = to; t.addfile(i)
+file("../../../../../../../../.." + sys.argv[2] + "/new"); file(sys.argv[2] + "/new")
+link("out", sys.argv[2]); file("out/new"); link("hard", sys.argv[2] + "/file", tarfile.LNKTYPE)
+t.close()
+E
+out_there=$folder/outside; command -v cygpath >/dev/null && out_there=$(cygpath -m "$folder/outside")
+"$(command -v python || command -v python3)" "$here/bad.py" "$here/in/bad.tar" "$out_there"
+if [ -s "$folder/in/bad.tar" ]; then
+    try 'an archive' 'ADD bad.tar /got/'
+    [ ! -e "$folder/outside/new" ] && echo 'ok   an archive writes nothing outside' || { echo 'FAIL an archive writes nothing outside'; failed=1; }
+fi
+exit $failed

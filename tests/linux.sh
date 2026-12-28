@@ -182,6 +182,7 @@ bash "$(dirname "$0")/profile.sh" "$s" || bad=$((bad+1))
 check debuggers "" "$($s run -v "$(cd "$(dirname "$0")" && pwd):/tests:ro" alpine sh /tests/debug.sh 2>&1 | grep -v "^ok ")"
 check networks "" "$(bash "$(dirname "$0")/networks.sh" "$s" 2>&1 | grep -v "^ok ")"
 check sandbox "" "$(bash "$(dirname "$0")/sandbox.sh" "$s" 2>&1 | grep -v "^ok ")"
+check build-attacks "" "$(bash "$(dirname "$0")/build-attacks.sh" "$s" 2>&1 | grep -v "^ok ")"
 check scan "" "$(bash "$(dirname "$0")/scan.sh" "$s" 2>&1 | grep -v "^ok ")"
 check attacks "" "$(bash "$(dirname "$0")/attacks.sh" "$s" 2>&1 | grep -vE "^ok |good, 0 bad$")"
 check debugger "" "$(bash "$(dirname "$0")/debugger.sh" "$s" 2>&1 | grep -vE "^ok |^debugger: 0 failed")"
