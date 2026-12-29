@@ -8,6 +8,7 @@ trap 'clean >/dev/null 2>&1' EXIT
 check() { # name, what is expected (a pattern), what came
     case $3 in $2) echo "ok   $1" ;; *) echo "FAIL $1: $3"; failed=1 ;; esac
 }
+"$s" pull alpine >/dev/null 2>&1
 mkdir "$folder/data" "$folder/gone" "$folder/project"; echo inside > "$folder/data/file"
 
 check 'labels' vt-plain "$("$s" volume create --label team=red vt-plain 2>&1)"

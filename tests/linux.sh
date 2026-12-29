@@ -193,6 +193,7 @@ check networks "" "$(part bash "$(dirname "$0")/networks.sh" "$s" | grep -v "^ok
 check sandbox "" "$(part bash "$(dirname "$0")/sandbox.sh" "$s" | grep -v "^ok ")"
 check volumes "" "$(part bash "$(dirname "$0")/volumes.sh" "$s" | grep -v "^ok ")"
 check trust "" "$(part bash "$(dirname "$0")/trust.sh" "$s" | grep -v "^ok ")"
+check copy-attacks "" "$(part bash "$(dirname "$0")/copy-attacks.sh" "$s" | grep -v "^ok ")"
 check build-attacks "" "$(part bash "$(dirname "$0")/build-attacks.sh" "$s" | grep -v "^ok ")"
 check scan "" "$(part bash "$(dirname "$0")/scan.sh" "$s" | grep -v "^ok ")"
 check attacks "" "$(part bash "$(dirname "$0")/attacks.sh" "$s" | grep -vE "^ok |good, 0 bad$")"
