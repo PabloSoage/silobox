@@ -253,7 +253,7 @@ def trapped():
 print(child(answers), child(killed), child(threads), child(user), child(strict), child(endless), child(trapped))
 "@
     $forbid | Set-Content "$folder\forbid.py" -Encoding utf8NoBOM
-    Test 'filters of calls' '(^| )40 -31 5 13 -9 22 72$' ((sb run --rm -v "${folder}:/s" python:3.12-alpine timeout 20 python /s/forbid.py) -join ' ')
+    Test 'filters of calls' '(^| )40 -31 5 13 -9 22 72$' ((sb run --rm --cap-add SYS_ADMIN -v "${folder}:/s" python:3.12-alpine timeout 20 python /s/forbid.py) -join ' ')
 
     Test 'a descriptor without a path' '^12 640$' ((sb run --rm python:3.12-alpine python -c "import os,ctypes; f=os.open('/x',os.O_CREAT); c=ctypes.CDLL(None); c.fchownat(f,b'',12,-1,0x1000); os.chmod(f,0o640); s=os.fstat(f); print(s.st_uid,oct(s.st_mode)[-3:])") -join ' ')
     Test 'what is about a process is of its user' '^1000 -17$' ((sb run --rm -u 1000 alpine sh -c 'cd /proc/self; echo -17 > oom_score_adj; echo $(stat -c %u status) $(cat oom_score_adj)') -join ' ')
