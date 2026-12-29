@@ -273,6 +273,27 @@ fn gives_up(k: &mut Kernel) {
     k.wake(&wakes);
 }
 
+/// Sends the signals that a call has left in the files.
+#[cold]
+fn send_told(k: &mut Kernel) {
+    let sent = me(k, |p| std::mem::take(&mut p.files.signals));
+    for (group, number) in sent {
+        signal_group(k, group, number);
+    }
+    let told = me(k, |p| std::mem::take(&mut p.files.told));
+    for (process, info) in told {
+        explain(k, process, info);
+        signal(k, process, None, info.signal);
+    }
+}
+
+/// To be called at the end of a call that has not had to wait: notes whether there are signals.
+pub fn looked(process: &mut Process) {
+    let stopped = process.stopped.is_some();
+    let (thread, signals, _) = split(process);
+    LOOK.set(stopped || is_wanted(thread, signals));
+}
+
 /// Tries something until it does not have to wait, a signal comes or it is too late.
 pub fn wait(
     mut until: Option<Instant>,
@@ -287,14 +308,10 @@ pub fn wait(
             if answer == Err(Errno::HOST) {
                 return answer;
             }
-            let sent = me(k, |p| std::mem::take(&mut p.files.signals));
-            for (group, number) in sent {
-                signal_group(k, group, number);
-            }
-            let told = me(k, |p| std::mem::take(&mut p.files.told));
-            for (process, info) in told {
-                explain(k, process, info);
-                signal(k, process, None, info.signal);
+            if me(k, |p| {
+                !p.files.signals.is_empty() || !p.files.told.is_empty()
+            }) {
+                send_told(k);
             }
             let (wakes, signals) = me(k, |p| {
                 let stopped = p.stopped.is_some();

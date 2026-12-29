@@ -29,7 +29,7 @@ use crate::thread::Block;
 use crate::tree::{Device, Id, Kind, Limits, Node, ROOT, Tree, now};
 use crate::usage::Usage;
 use crate::users::{RUN, User, WRITE};
-use crate::{Answer, frame, gpu, notify, signals, trace, vulkan};
+use crate::{Answer, frame, gpu, notify, quick, signals, trace, vulkan};
 
 /// The last thing that Linux may let a program do without being root.
 const LAST_CAPABILITY: u64 = 40;
@@ -144,7 +144,10 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
         }
         let answer = match is_narrow {
             true => frame::narrow_answer(block, number, a),
-            false => answer(block, number, a),
+            false => match quick::serve(number, a) {
+                Some(answer) => answer,
+                None => answer(block, number, a),
+            },
         };
         #[cfg(windows)]
         let answer = match answer {
@@ -241,6 +244,8 @@ pub fn ask(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     answer(block, number, a)
 }
 
+// Apart, for what it needs in the stack not to be a cost for the quick ones.
+#[inline(never)]
 fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     if number == 9 && is_for_later(&a) {
         processes::be_watched();

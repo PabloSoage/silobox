@@ -103,6 +103,7 @@ mod ports;
 mod proc;
 mod processes;
 mod queues;
+mod quick;
 #[cfg_attr(windows, path = "windows/rewrite.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/rewrite.rs")]
 mod rewrite;

@@ -69,7 +69,7 @@ pub const TRUNCATE: u32 = 0o1000;
 /// Always write at the end.
 pub const APPEND: u32 = 0o2000;
 /// The disk has to have what is written before the call ends.
-const LASTS: u32 = 0o10_000;
+pub const LASTS: u32 = 0o10_000;
 /// Fail instead of waiting.
 pub const NO_WAIT: u32 = 0o4000;
 /// Fail if it is not a directory.
