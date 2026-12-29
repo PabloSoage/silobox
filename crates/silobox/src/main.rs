@@ -42,6 +42,7 @@ mod scan;
 mod screen;
 mod startup;
 mod template;
+mod trust;
 mod ui;
 mod unzip;
 mod update;
@@ -129,6 +130,10 @@ Images and volumes:
   login    Sign in to a registry: login [-u USER] [REGISTRY]; it asks for the
            password, or reads it from its input
   logout   Forget the password of a registry
+  trust    Only take images that somebody has signed with cosign: add PREFIX --key FILE, ls,
+           or rm PREFIX. The prefix is a registry, a folder of it or an image, such as
+           ghcr.io/me, and the file, a public key
+  verify   Tell whether an image is signed, and its digest: verify [--key FILE] IMAGE
   images   List images; -q, only names; --format '{{.Repository}}', only that
   history  Print how an image was made; --no-trunc, with whole lines
   scan     Look for known flaws (CVE) in the packages of an image; it tells osv.dev their names
@@ -771,6 +776,8 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 Home::having_image(&name.parse()?)?.remove_image(name)
             })?;
         }
+        "trust" => trust::trust(rest)?,
+        "verify" => trust::verify(rest)?,
         "volume" => resources::volume(rest)?,
         "network" => resources::network(rest)?,
         "events" => {

@@ -164,6 +164,7 @@ check profile "[!F]*compared" 'bash "$here/profile.sh" "$s"'
 LIMIT=300 check networks "" 'bash "$here/networks.sh" "$s" 2>&1 | grep -v "^ok "'
 LIMIT=300 check sandbox "" 'bash "$here/sandbox.sh" "$s" 2>&1 | grep -v "^ok "'
 LIMIT=300 check volumes "" 'bash "$here/volumes.sh" "$s" 2>&1 | grep -v "^ok "'
+LIMIT=300 check trust "" 'bash "$here/trust.sh" "$s" 2>&1 | grep -v "^ok "'
 clean
 check left "" 'sleep 1; pgrep -fl "silobox (supervise|linux-worker)"'
 echo "$good good, $bad bad"; [ $bad = 0 ]

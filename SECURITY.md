@@ -47,6 +47,10 @@ last version gets corrections.
 - Everything that comes from a registry is checked against its SHA-256 digest. Connections use TLS 1.3 when the server
   has it, and agree on keys with X25519 and ML-KEM-768 together, so that what is recorded today cannot be read later with
   a quantum computer. Servers without ML-KEM are still accepted, with X25519 alone.
+- With `silobox trust add PREFIX --key FILE`, nothing of the images whose name starts so is downloaded unless one of those keys has signed
+  them, as cosign does. A signature tells who has made an image, not that it is the last one: who controls the registry can still give an
+  older one with a good signature, and a name with its digest (`image@sha256:...`) stops that too. Images that were already here, and those of `load` and
+  `import`, are not looked at. Signatures without a key of one's own (of Fulcio) are not known.
 - Passwords of registries are kept by the Credential Manager of Windows, and by the
   keychain in macOS. On Linux they are in a file that only you can read.
 - `cargo deny` looks for known vulnerabilities in the libraries at every change and every week, and the actions of the

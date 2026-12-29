@@ -9,7 +9,7 @@ use base64::prelude::BASE64_STANDARD;
 use serde::Deserialize;
 use ureq::http::Method;
 
-use crate::{Digest, Error, Image, Manifest, Reference, Store};
+use crate::{Digest, Error, Image, Key, Manifest, Reference, Store};
 
 const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
     application/vnd.docker.distribution.manifest.list.v2+json, \
@@ -226,26 +226,53 @@ impl Registry {
         succeed(sent, &url).map(drop)
     }
 
-    /// Brings an image and all its blobs into `store`. `progress` hears about each layer that
-    /// has to be downloaded.
+    /// Finds the document of an image for a platform. If there are `keys`, one of them has to have
+    /// signed it, or the list where it is.
+    fn find(&self, image: &Reference, platform: &Platform, keys: &[Key]) -> Result<Vec<u8>, Error> {
+        let (top, body) = self.manifest(image, &image.version)?;
+        let is_good = |body: &[u8]| -> Result<bool, Error> {
+            Ok(keys.is_empty() || self.is_signed(image, &Digest::of(body), keys)?)
+        };
+        let is_signed = is_good(&body)?;
+        let unsigned = || Error::Unsigned(image.to_string());
+        if top.manifests.is_none() {
+            return is_signed.then_some(body).ok_or_else(unsigned);
+        }
+        let chosen = platform
+            .choose(serde_json::from_slice(&body)?)
+            .ok_or_else(|| Error::Platform(format!("{}/{}", platform.os, platform.architecture)))?;
+        let body = self.manifest(image, &chosen.to_string())?.1;
+        match is_signed || is_good(&body)? {
+            true => Ok(body),
+            false => Err(unsigned()),
+        }
+    }
+
+    /// Checks that one of `keys` has signed an image, and gives the digest of the one for this
+    /// platform. It downloads nothing else.
+    pub fn verify(
+        &self,
+        image: &Reference,
+        platform: &Platform,
+        keys: &[Key],
+    ) -> Result<Digest, Error> {
+        if keys.is_empty() {
+            return Err(Error::Unsigned(image.to_string()));
+        }
+        Ok(Digest::of(&self.find(image, platform, keys)?))
+    }
+
+    /// Brings an image and all its blobs into `store`. If there are `keys`, only if one of them has
+    /// signed it. `progress` hears about each layer that has to be downloaded.
     pub fn pull(
         &self,
         image: &Reference,
         platform: &Platform,
         store: &Store,
+        keys: &[Key],
         progress: impl Fn(&crate::Descriptor) + Sync,
     ) -> Result<Image, Error> {
-        let (top, body) = self.manifest(image, &image.version)?;
-        let body = if top.manifests.is_some() {
-            let chosen = platform
-                .choose(serde_json::from_slice(&body)?)
-                .ok_or_else(|| {
-                    Error::Platform(format!("{}/{}", platform.os, platform.architecture))
-                })?;
-            self.manifest(image, &chosen.to_string())?.1
-        } else {
-            body
-        };
+        let body = self.find(image, platform, keys)?;
         let manifest: Manifest = serde_json::from_slice(&body)?;
         self.blob(image, &manifest.config, store)?;
         let missing: Vec<_> = manifest
@@ -331,6 +358,37 @@ impl Registry {
         Ok((serde_json::from_slice(&body)?, body))
     }
 
+    /// Something small that is beside an image, or nothing if it is not there. What is asked for by its
+    /// digest is that.
+    pub(crate) fn document(
+        &self,
+        image: &Reference,
+        path: &str,
+        accept: &str,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let (response, url) = self.ask(image, path, accept, None)?;
+        // Some do not know what is asked for, and say so in one of these ways.
+        if matches!(response.status().as_u16(), 400 | 404 | 405) {
+            return Ok(None);
+        }
+        let mut body = Vec::new();
+        succeed(response, &url)?
+            .body_mut()
+            .as_reader()
+            .take(DOCUMENT_LIMIT)
+            .read_to_end(&mut body)?;
+        let name = path.rsplit('/').next().unwrap_or_default();
+        if let Ok(expected) = name.parse::<Digest>()
+            && !path.starts_with("referrers/")
+        {
+            let actual = Digest::of(&body);
+            if actual != expected {
+                return Err(Error::Mismatch { expected, actual });
+            }
+        }
+        Ok(Some(body))
+    }
+
     fn get(
         &self,
         image: &Reference,
@@ -338,6 +396,18 @@ impl Registry {
         accept: &str,
         range: Option<&str>,
     ) -> Result<Response, Error> {
+        let (response, url) = self.ask(image, path, accept, range)?;
+        succeed(response, &url)
+    }
+
+    /// Asks for something of an image. The answer may be that there is no such thing.
+    fn ask(
+        &self,
+        image: &Reference,
+        path: &str,
+        accept: &str,
+        range: Option<&str>,
+    ) -> Result<(Response, String), Error> {
         let url = format!(
             "{}/v2/{}/{path}",
             address(&image.registry),
@@ -359,7 +429,7 @@ impl Registry {
                 None,
             )?;
             if attempt == TIMES || !is_passing(response.status().as_u16()) {
-                return succeed(response, &url);
+                return Ok((response, url));
             }
             std::thread::sleep(PAUSE * (1 << attempt));
             attempt += 1;
@@ -721,7 +791,7 @@ mod tests {
             max_build: None,
         };
         let back = registry("secreto")
-            .pull(&image, &platform, &to, |_| {})
+            .pull(&image, &platform, &to, &[], |_| {})
             .unwrap();
         let layer_back = std::fs::read(to.path(&back.manifest.layers[0].digest)).unwrap();
         assert!(layer_back == layer);

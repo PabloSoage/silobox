@@ -4,12 +4,14 @@ mod flaws;
 mod reference;
 mod registry;
 mod release;
+mod signature;
 mod store;
 
 pub use flaws::{Flaw, Package, Severity, known};
 pub use reference::Reference;
 pub use registry::{Platform, Registry, download};
 pub use release::{Asset, Release, Releases, version};
+pub use signature::Key;
 pub use store::{Digest, Hashing, NewBlob, Store, Stored};
 
 use serde::{Deserialize, Serialize};
@@ -45,6 +47,12 @@ pub enum Error {
         /// The digest of the bytes received.
         actual: Digest,
     },
+    /// Nobody of those that had to has signed the image.
+    #[error("{0} is not signed by any of the keys that it needs")]
+    Unsigned(String),
+    /// The text is not a public key.
+    #[error("not a public key: {0}")]
+    Key(String),
     /// The image exists, but not for this platform.
     #[error("the image has no variant for {0}")]
     Platform(String),

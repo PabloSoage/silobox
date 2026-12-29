@@ -46,6 +46,8 @@ them, nor images for x86-64.
   `scan` looks for known flaws (CVE) in what an image has of Alpine, Debian, Ubuntu, Rocky, Alma and openSUSE, and in its packages of
   Python, npm and Go. It asks [osv.dev](https://osv.dev), which is told the names and versions of the packages, and only when you run it.
   `--fail-on high` makes a script stop. Of distributions that are no longer looked after nobody tells ([test](tests/scan.sh)).
+  `trust add ghcr.io/me --key cosign.pub` only lets in images from there that are signed with that key by
+  [cosign](https://github.com/sigstore/cosign), and `verify` tells whether one is ([test](tests/trust.sh)).
 - **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `create`, `ps`,
   `logs`, `exec`, `cp`, `stop`, `kill`, `start`, `restart`, `rename`, `wait`, `rm`, `inspect`, `stats`;
   restart policies, health checks, memory and CPU limits, labels, and `events` to follow what happens to them.
