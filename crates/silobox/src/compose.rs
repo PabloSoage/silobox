@@ -27,6 +27,7 @@ use crate::attach::raw;
 use crate::builder::Build;
 use crate::container::Request;
 use crate::dockerfile::expand;
+use crate::git::Repository;
 use crate::home::{Home, Os, Wanted, is_attended, is_name};
 use crate::lan::{Card, Said};
 use crate::log;
@@ -1293,14 +1294,26 @@ fn read_build(
         name,
         ..Build::default()
     };
+    let place = |text: String| match Repository::parse(&text) {
+        Some(_) => text.into(),
+        None => folder.join(text),
+    };
     let Value::Object(_) = value else {
-        build.context = folder.join(scalar("build", value)?);
+        build.context = place(scalar("build", value)?);
         return Ok(build);
     };
     let mut fields = Fields::new("build", value)?;
-    build.context = folder.join(fields.text("context")?.unwrap_or(".".into()));
-    // Unlike with `build -f`, it starts at the context.
-    build.file = fields.text("dockerfile")?.map(|f| build.context.join(f));
+    build.context = place(fields.text("context")?.unwrap_or(".".into()));
+    // Unlike with `build -f`, it starts at the context. In a repository, silobox does the same.
+    let is_far = Repository::parse(&build.context.to_string_lossy()).is_some();
+    let file = fields.text("dockerfile")?;
+    build.file = file.map(|f| {
+        if is_far {
+            f.into()
+        } else {
+            build.context.join(f)
+        }
+    });
     build.target = fields.text("target")?.map(|t| t.to_lowercase());
     for pair in pairs("args", fields.take("args"), '=')? {
         match pair.split_once('=') {

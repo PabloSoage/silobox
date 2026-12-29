@@ -585,7 +585,7 @@ impl Builder<'_> {
     }
 
     /// The files of a repository of git, in `/tree` of an image.
-    fn clone_git(
+    pub fn clone_git(
         &mut self,
         stage: usize,
         url: &str,
@@ -741,7 +741,7 @@ fn place_in(to: &Path, name: &str) -> Result<PathBuf, Failure> {
 }
 
 /// Takes a file or a directory out of an image, as files of the computer in `to`.
-fn extract(image: &Image, source: &str, to: &Path) -> Result<PathBuf, Failure> {
+pub fn extract(image: &Image, source: &str, to: &Path) -> Result<PathBuf, Failure> {
     let source = if source.is_empty() { "/" } else { source };
     let mut out = to.to_owned();
     fs::create_dir(to)?;

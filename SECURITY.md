@@ -10,6 +10,9 @@ last version gets corrections.
 
 - Containers share the kernel with the computer. They are not a boundary as strong as a virtual machine, and hostile code
   should not run in them. The README says what each engine lets programs do.
+- With `--isolation kernel`, on Linux, the programs of the container do not reach the kernel: silobox serves their calls, and
+  Linux only lets their processes do the few that they need to have memory and to wait. A way to do any other call, or to open a
+  file of the computer that was not given, is a vulnerability. What a processor tells by how long it takes is not covered.
 - A way for a program in a Linux container to open files, registry keys, network connections or programs of the computer
   that its container was not given is a vulnerability. So is a file written outside its place by an image or an archive.
 - On Linux, so is a way for a program in a container to act as anybody but the users of its container, to see the files
@@ -41,6 +44,9 @@ last version gets corrections.
 
 ## What is done about it
 
+- What an image, an archive or a repository of git calls its files never decides where they go in the computer: names that
+  Windows or macOS would understand in another way are changed or refused, and links on the way are not followed. Builds are attacked too at
+  every change ([test](tests/build-attacks.sh)), as others have had it wrong. git itself, which has had such mistakes, only runs in a container.
 - What has let programs out of other containers is tried here at every change, by attacking in the same way
   ([test](tests/attacks.sh)): links of the image that take a volume over what closes the rest (CVE-2025-31133,
   CVE-2025-52565, CVE-2025-52881), directories that silobox has open (CVE-2024-21626), its own program (CVE-2019-5736), and

@@ -89,6 +89,9 @@ refused 'a branch, with what git keeps' built "ADD --keep-git-dir=true $hello#te
 refused 'another commit' 'not --checksum' "ADD --checksum=${commit//[0-9]/a} $hello /got/"
 refused 'a branch that is not' 'no branch' "ADD $hello#nothing /got/"
 refused 'above the repository' 'cannot have' "ADD $hello#:../etc /got/"
+# All the files of a build in a repository.
+seen=$("$s" build -q -t ex -f ../secret "$hello" 2>&1); case $seen in *'not in what has come'*) echo 'ok   a Dockerfile above the repository' ;; *) echo "FAIL a Dockerfile above the repository: $seen"; failed=1 ;; esac
+seen=$("$s" build -q -t ex https://github.com/docker-library/hello-world.git#master:amd64 2>&1) && [ "$("$s" run --rm ex | grep -c 'Hello from Docker')" = 1 ] && echo 'ok   a build in a repository' || { echo "FAIL a build in a repository: $seen"; failed=1; }
 # Names in an image that lead somewhere else in this computer, when it has to have its files.
 deep='..\..\..\..\..\..\..\..\..\..\..\'; there=$(cygpath -w "$folder/outside" 2>/dev/null || echo "$folder/outside")
 for name in "d/e\\$deep${there#?:\\}\\new" "d/$there\\new"; do

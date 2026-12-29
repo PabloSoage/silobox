@@ -20,9 +20,12 @@ use silobox_oci::{Descriptor, Digest, Hashing, Image, Manifest, Reference, RunCo
 use crate::Failure;
 use crate::attach::{Output, attend};
 use crate::build_linux;
+use crate::build_linux::extract;
 use crate::container::{ADMINISTRATOR, LONGEST_START, new_id, shell_line};
 use crate::context::{Ignored, Plan, absolute, plan};
 use crate::dockerfile::{Copy, Instruction, Line, Step, escape_of, expand, parse};
+use crate::git::Repository;
+use crate::given::Given;
 use crate::gzip::Gzip;
 use crate::home::{Home, Made, Os, Wanted, lock_container, number};
 use crate::log::utc;
@@ -57,6 +60,13 @@ pub struct Build {
     pub platform: Option<Wanted>,
     /// Files that a `RUN` may ask for, by their names.
     pub secrets: BTreeMap<String, PathBuf>,
+}
+
+impl Build {
+    /// Where the files are, if it is in a repository of git.
+    fn repository(&self) -> Option<Repository<'_>> {
+        Repository::parse(self.context.to_str()?)
+    }
 }
 
 /// From one `FROM` to the next.
@@ -151,6 +161,11 @@ pub struct Builder<'a> {
 impl Home {
     /// Builds an image and returns its full name. What it starts from says of which system it is.
     pub fn build_image(build: &Build) -> Result<String, Failure> {
+        if let Some(from) = build.repository() {
+            let mut build = build.clone();
+            let _given = Self::linux()?.bring(&mut build, &from)?;
+            return Self::build_image(&build);
+        }
         let reference: Reference = build.name.parse()?;
         if reference.version.contains(':') {
             return Err("an image cannot be given a digest as its name".into());
@@ -181,7 +196,40 @@ impl Home {
 
     /// The home for the image that a build makes.
     pub fn for_build(build: &Build) -> Result<Self, Failure> {
+        if build.repository().is_some() {
+            // It is not here yet, and those are the usual ones.
+            return Self::linux();
+        }
         Self::with_builder(build, |builder, last| builder.choose(last))
+    }
+
+    /// Brings the files of a build from a repository. They go away with what this returns.
+    fn bring(&self, build: &mut Build, from: &Repository) -> Result<Given, Failure> {
+        catch_interrupts()?;
+        let commit = from.commit()?;
+        eprintln!("bringing {} at {commit}", from.url);
+        let given = Given::new()?;
+        let none = Build::default();
+        let mut builder = self.builder(&none);
+        let _using = self.using()?;
+        let tree = builder.clone_git(0, from.url, &commit, false)?;
+        extract(&tree, &from.path()?, &given.files())?;
+        given.becomes(build)?;
+        Ok(given)
+    }
+
+    /// One without stages yet.
+    fn builder<'a>(&self, build: &'a Build) -> Builder<'a> {
+        Builder {
+            home: self.clone(),
+            build,
+            context: PathBuf::new(),
+            ignored: Ignored::default(),
+            escape: '\\',
+            stages: Vec::new(),
+            globals: BTreeMap::new(),
+            done: HashMap::new(),
+        }
     }
 
     /// Reads what a build needs, and calls `f` with it and the number of the last stage.
@@ -232,16 +280,7 @@ impl Home {
             return Ok(());
         }
         let build = Build::default();
-        let mut builder = Builder {
-            home: self.clone(),
-            build: &build,
-            context: PathBuf::new(),
-            ignored: Ignored::default(),
-            escape: '\\',
-            stages: Vec::new(),
-            globals: BTreeMap::new(),
-            done: HashMap::new(),
-        };
+        let mut builder = self.builder(&build);
         for step in &parse(&lines.join("\n"))? {
             if matches!(
                 step.instruction,

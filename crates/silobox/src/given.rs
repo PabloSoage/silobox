@@ -39,26 +39,49 @@ impl Given {
         }
         let is_archive = is_tar(&start);
         let mut all = start.as_slice().chain(input);
-        let files = given.0.join("files");
+        let files = given.files();
         fs::create_dir(&files)?;
         if is_archive {
             receive(all, &files)?;
-            // In the archive, and not where silobox is.
-            if let Some(file) = &build.file {
-                build.file = Some(files.join(file));
-            }
+            given.becomes(build)?;
         } else {
             if build.file.is_some() {
                 return Err("with -f, what comes through the input has to be an archive".into());
             }
             io::copy(&mut all, &mut File::create_new(files.join("Dockerfile"))?)?;
+            build.context = files;
         }
-        build.context = files;
         Ok(Some(given))
     }
 
+    /// Where the files are.
+    pub fn files(&self) -> PathBuf {
+        self.0.join("files")
+    }
+
+    /// Has a build look at them, also for its Dockerfile. What somebody else has made cannot have
+    /// silobox read other files of this computer with it.
+    pub fn becomes(&self, build: &mut Build) -> Result<(), Failure> {
+        let files = self.files();
+        let file = files.join(build.file.as_deref().unwrap_or(Path::new("Dockerfile")));
+        for read in [&file, &files.join(".dockerignore")] {
+            let name = read.strip_prefix(&files).unwrap_or(read).display();
+            match read.canonicalize() {
+                Ok(real) if real.starts_with(files.canonicalize()?) => {}
+                Ok(_) => return Err(format!("{name}: it is out of the folder").into()),
+                Err(_) if *read == file => {
+                    return Err(format!("{name}: not in what has come").into());
+                }
+                Err(_) => {}
+            }
+        }
+        build.file = Some(file);
+        build.context = files;
+        Ok(())
+    }
+
     /// Nobody else can enter it, as others may write in the folder where it is.
-    fn new() -> Result<Self, Failure> {
+    pub fn new() -> Result<Self, Failure> {
         let path = std::env::temp_dir().join(format!("silobox-build-{}", new_id()));
         let maker = DirBuilder::new();
         #[cfg(unix)]
