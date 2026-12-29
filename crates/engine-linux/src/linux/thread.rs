@@ -184,11 +184,11 @@ impl Block {
     /// The vector registers, as Linux writes them for the handlers of signals.
     fn vectors(&self) -> Vec<u8> {
         // SAFETY: they are where Linux left them, or where this file did, with their size.
-        unsafe {
+        let all = unsafe {
             let size = self.vectors.add(468).cast::<u32>().read_unaligned();
             std::slice::from_raw_parts(self.vectors, size.max(FIRST_VECTORS as u32) as usize)
-        }
-        .to_vec()
+        };
+        without_matrices(all)
     }
 
     fn set_vectors(&mut self, new: &[u8]) {
@@ -358,6 +358,16 @@ pub fn kept_vectors(mut all: Vec<u8>, only_first: bool) -> Vec<u8> {
     all.resize(whole() + 4, 0);
     settle(&mut all, known());
     all
+}
+
+/// What Linux left, without the registers of matrices: it keeps how they are set up even if nobody has
+/// asked to use them, and then it is larger than what a frame can have here.
+fn without_matrices(all: &[u8]) -> Vec<u8> {
+    if all.len() > whole() + 4 {
+        kept_vectors(all[..whole()].to_vec(), false)
+    } else {
+        all.to_vec()
+    }
 }
 
 /// Leaves vector registers that somebody has written in a way that the processor takes, as otherwise
@@ -1388,5 +1398,12 @@ mod tests {
         let size = kept_vectors(whole_vectors(&[]), false).len();
         assert_eq!(size, whole() + 4);
         assert!(size as u64 <= crate::frame::MOST_VECTORS, "{size}");
+        // As Linux leaves them where there are matrices: 64 bytes at 2752, and its mark.
+        let mut all = vec![7; 2752 + 64 + 4];
+        all[512..520].copy_from_slice(&(known() | MATRICES).to_le_bytes());
+        let kept = without_matrices(&all);
+        assert_eq!(kept.len(), size);
+        assert_eq!(kept[468..472], (size as u32).to_le_bytes());
+        assert_eq!(kept[512..520], known().to_le_bytes());
     }
 }
