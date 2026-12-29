@@ -88,11 +88,13 @@ check 'not for a registry' '*only for the files*' "$($s trust add alpine --key "
 if [ -n "$a" ]; then
     cp "$folder/plain.sif" "$folder/theirs.sif"; $a sign --key "$at/ec.pem" "$at/theirs.sif" >/dev/null 2>&1
     check 'signed by Apptainer' "$at/theirs.sif" "$(tell ec.pub theirs.sif)"
-    check 'which believes these too' '*' "$($a verify --key "$at/ec.pub" "$at/ec.sif" >/dev/null 2>&1 && echo yes || echo BAD)"
+    check 'which believes these too' yes "$($a verify --key "$at/ec.pub" "$at/ec.sif" >/dev/null 2>&1 && echo yes)"
+    # It wants all the signatures of a file to be of the key that it is given.
     for k in ec ed long; do
-        check "and those signed by silobox, $k" yes "$($a verify --key "$at/$k.pub" "$at/own.sif" >/dev/null 2>&1 && echo yes)"
+        cp "$folder/plain.sif" "$folder/one-$k.sif"; $s sign --key "$at/$k.pem" "$at/one-$k.sif" >/dev/null 2>&1
+        check "and those signed by silobox, $k" yes "$($a verify --key "$at/$k.pub" "$at/one-$k.sif" >/dev/null 2>&1 && echo yes)"
     done
-    check 'but not of another key' no "$($a verify --key "$at/other.pub" "$at/own.sif" >/dev/null 2>&1 || echo no)"
+    check 'but not of another key' no "$($a verify --key "$at/other.pub" "$at/one-ec.sif" >/dev/null 2>&1 || echo no)"
     export APPTAINER_CONFIGDIR=$folder/config
     $a key newpair -N Who -E who@example.org -C x -P '' -U=false >/dev/null 2>&1
     $a key export --armor "$folder/who.asc" >/dev/null 2>&1 <<< 0
