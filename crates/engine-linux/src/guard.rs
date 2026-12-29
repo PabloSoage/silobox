@@ -291,6 +291,10 @@ impl Guard {
                     let change = self.check(&path, true, false);
                     answer!(change.and_then(|()| disk::change_other(&path, kind, owner, written)))
                 }
+                Want::Note(path, extra) => {
+                    let note = self.check(&path, true, false);
+                    answer!(note.and_then(|()| disk::note(&path, &extra)))
+                }
                 Want::Watch(path) => return self.watch(&path, &mut to),
                 #[cfg(target_os = "macos")]
                 Want::Device(place, address) => answer!(self.device(&place, address)),

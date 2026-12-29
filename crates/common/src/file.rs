@@ -217,7 +217,7 @@ mod tests {
         let mut writer = Writer::create(&path).unwrap();
         for entry in tar::Archive::new(&tar[..]).entries().unwrap() {
             let mut entry = entry.unwrap();
-            if let Some(item) = Item::of(&entry).unwrap() {
+            if let Some(item) = Item::of(&mut entry).unwrap() {
                 writer.put(item, &mut entry).unwrap();
             }
         }

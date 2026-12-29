@@ -22,7 +22,8 @@ files that it is given
 Usage: silobox app [OPTION...] FILE [ARGUMENT...]
 
 Those of Windows (.exe, .msi, .bat) run with Wine, on Linux and Android. The first time it is
-put in an image. Those of Linux run in Debian, or in the image that you say. Applications of
+put in an image. Those of Linux run in Debian, or in the image that you say; a package
+(.deb, .rpm, .AppImage) is installed in an image of its own the first time. Applications of
 Android (.apk) run with Android Translation Layer, which has only a part of what Android has:
 some work, and many do not yet. Those of macOS without windows run with Darling, on Linux and
 Windows, if they are for Intel. All have to be for the processor of this computer; also those of 32 bits,
@@ -43,9 +44,14 @@ computer, or, if it has none, in a window of silobox.
 const WINE: &str = "silobox-wine";
 /// How it is made. Its folder is made there, for Wine not to stop to ask if it has to bring what
 /// programs of .NET and web pages need.
-const WITH_WINE: &str = "FROM alpine:edge
-RUN apk add -q --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community \\
-    wine gnutls font-dejavu mesa-gl mesa-vulkan-swrast vulkan-loader libxcursor libxrandr libxi
+/// It is the one of Debian, as with that of Alpine programs in Java crash, and it takes longer to start. It
+/// comes with what is only for debugging, which is two thirds of it.
+const WITH_WINE: &str = "FROM debian:testing-slim
+RUN apt-get update -qq && apt-get install -yqq --no-install-recommends wine wine64 llvm ca-certificates \\
+        fonts-dejavu-core libgl1-mesa-dri libegl1 mesa-vulkan-drivers libvulkan1 libasound2-plugins >/dev/null 2>&1 \\
+    && { find /usr/lib/*/wine -path '*-windows/*' -type f | xargs -n 40 llvm-strip --strip-debug 2>/dev/null; true; } \\
+    && apt-get purge -yqq --auto-remove llvm >/dev/null 2>&1 \\
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc /usr/share/man
 ENV WINEDEBUG=-all WINEPREFIX=/root/.wine
 RUN WINEDLLOVERRIDES='mscoree,mshtml=' wineboot -i >/dev/null 2>&1 && wineserver -w
 ";
@@ -64,6 +70,61 @@ if [ -e "$m" ] || ! sed -n "$s p" "$r" | grep -q '^"LogPixels"='; then
 fi
 shift
 exec "$@""#;
+
+/// How the image of a package is made: what is common, and what is of each kind. Many count on what a computer
+/// with a screen has, and do not say it.
+const COMMON: &str = r#"
+COPY <<'END' /bin/silobox-find
+#!/bin/sh
+# Reads the files of a package, and leaves how its program is started.
+list=$(cat)
+for file in $(echo "$list" | grep '\.desktop$'); do
+    [ -f "$file" ] || continue
+    entry=$(sed -n '/^\[Desktop Entry\]/,/^\[Desktop Action/p' "$file")
+    ! echo "$entry" | grep -qi '^NoDisplay=true' || continue
+    how=$(echo "$entry" | sed -n 's/^Exec=//p' | head -n 1 | sed 's/ *%[a-zA-Z]//g; s/ @@u*//g')
+    [ -n "$how" ] || continue
+    echo "$entry" | grep -qi '^Terminal=true' || touch /etc/silobox-windows
+    break
+done
+if [ -z "$how" ]; then
+    how=$(echo "$list" | grep -E '^(/usr(/local)?)?/s?bin/[^/]+$|^/usr/games/[^/]+$' | head -n 1)
+fi
+[ -n "$how" ] || { echo "there is no program in this package" >&2; exit 1; }
+# Those made with Electron do not start as root with a sandbox of their own. They are already in one.
+eval "set -- $how"
+real=$(readlink -f "$(command -v "$1")")
+if [ -e "$(dirname "$real")/chrome-sandbox" ] || [ -e /opt/package/chrome-sandbox ]; then how="$how --no-sandbox"; fi
+printf '#!/bin/sh\nexec %s "$@"\n' "$how" > /bin/silobox-start
+chmod 755 /bin/silobox-start
+END
+RUN mkdir -p /usr/share/desktop-directories /usr/share/applications /etc/xdg/menus/applications-merged \
+    && chmod 755 /bin/silobox-find && od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > /etc/machine-id
+"#;
+const WITH_DEBIAN: &str = "RUN apt-get update -qq && apt-get install -yqq --no-install-recommends ca-certificates \\
+    fonts-dejavu-core libgl1-mesa-dri libgl1 libegl1 libgtk-3-0 libnss3 libxtst6 libxss1 libxkbcommon-x11-0 \\
+    libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 libasound2-plugins xdg-utils \\
+    >/dev/null 2>&1
+";
+/// For files of Debian.
+const DEB: &str = "COPY package /tmp/package.deb
+RUN apt-get install -yqq --no-install-recommends /tmp/package.deb >/tmp/log 2>&1 || { tail -n 20 /tmp/log >&2; exit 1; }
+RUN dpkg -L \"$(dpkg-deb -f /tmp/package.deb Package)\" | silobox-find && rm -rf /tmp/* /var/lib/apt/lists/*
+";
+/// For those that have all in one. They would unpack themselves each time.
+const APP_IMAGE: &str = "COPY package /tmp/package
+RUN cd /opt && chmod 755 /tmp/package && /tmp/package --appimage-extract >/dev/null && mv squashfs-root package \\
+    && chmod -R a+rX package && sed -i 's/^Exec=[^ ]*/Exec=\\/opt\\/package\\/AppRun/' package/*.desktop \\
+    && ls /opt/package/*.desktop | silobox-find && rm -rf /tmp/*
+";
+/// For those of Fedora, and others of its family.
+const WITH_FEDORA: &str = "RUN dnf install -yq ca-certificates dejavu-sans-fonts mesa-dri-drivers mesa-libGL mesa-libEGL \\
+    gtk3 nss libXtst alsa-plugins-pulseaudio xdg-utils >/dev/null 2>&1
+";
+const RPM: &str = "COPY package /tmp/package.rpm
+RUN dnf install -yq /tmp/package.rpm >/tmp/log 2>&1 || { tail -n 20 /tmp/log >&2; exit 1; }
+RUN rpm -qlp /tmp/package.rpm 2>/dev/null | silobox-find && rm -rf /tmp/* && dnf clean -q all
+";
 
 /// The image for the applications of Android, with its virtual machine for Java and what it has in
 /// place of its libraries.
@@ -107,6 +168,42 @@ enum Kind {
     /// The number is the one that Linux has for the processor.
     Mac(u16),
     Android(u16),
+    /// One that has to be installed. If it is for another processor, who installs it says it.
+    Package(Package),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Package {
+    Debian,
+    Fedora,
+    AppImage(u16),
+}
+
+impl Package {
+    /// How its image is made.
+    fn how(self, base: Option<&str>) -> String {
+        let (usual, with, last) = match self {
+            Self::Debian => ("debian:stable-slim", WITH_DEBIAN, DEB),
+            Self::AppImage(_) => ("debian:stable-slim", WITH_DEBIAN, APP_IMAGE),
+            Self::Fedora => ("fedora:latest", WITH_FEDORA, RPM),
+        };
+        let base = base.unwrap_or(usual);
+        format!("FROM {base}\n{with}{COMMON}{last}")
+    }
+}
+
+/// The name for the image of a package: its own up to its version, for a new one to take the place of the old one.
+fn image_of(path: &Path) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let words = stem.split(['-', '_', ' ', '.']);
+    let words = words.take_while(|w| !w.starts_with(|c: char| c.is_ascii_digit()));
+    let words = words.map(|w| w.to_ascii_lowercase());
+    let words = words.map(|w| w.replace(|c: char| !c.is_ascii_alphanumeric(), ""));
+    let kind = path.extension().unwrap_or_default().to_string_lossy();
+    let words = words.filter(|w| !w.is_empty());
+    let words = ["silobox-app".to_owned()].into_iter().chain(words);
+    let words = words.chain([kind.to_ascii_lowercase()]);
+    words.collect::<Vec<_>>().join("-")
 }
 
 /// The processor that an application of Android has libraries for: the one of this computer if it
@@ -184,6 +281,9 @@ fn kind(path: &Path) -> io::Result<Option<Kind>> {
             Kind::Windows(machine)
         }
         ([0x7f, b'E', b'L', b'F', ..], _) => match start.get(18..20) {
+            Some(&[a, b]) if start.get(8..11) == Some(b"AI\x02") => {
+                Kind::Package(Package::AppImage(u16::from_le_bytes([a, b])))
+            }
             Some(&[a, b]) => Kind::Linux(u16::from_le_bytes([a, b])),
             _ => return Ok(None),
         },
@@ -206,11 +306,22 @@ fn kind(path: &Path) -> io::Result<Option<Kind>> {
             Kind::Mac(one.copied().unwrap_or(1))
         }
         ([b'P', b'K', ..], "apk") => Kind::Android(libraries(&mut file)?),
+        ([0xed, 0xab, 0xee, 0xdb, ..], _) => Kind::Package(Package::Fedora),
+        (start, _) if start.starts_with(b"!<arch>\ndebian-binary") => {
+            Kind::Package(Package::Debian)
+        }
         (_, "msi" | "bat" | "cmd") => Kind::Windows(0),
         ([b'#', b'!', ..], _) | (_, "sh") => Kind::Linux(0),
         _ => return Ok(None),
     }))
 }
+
+/// The images for the processor of this computer. Somebody may have one with the same name for another.
+const OWN: &str = if cfg!(target_arch = "aarch64") {
+    "linux/arm64"
+} else {
+    "linux/amd64"
+};
 
 /// The images that programs of 32 bits need, if this computer runs them, as `--platform` says them.
 fn narrow(kind: Kind) -> Option<&'static str> {
@@ -223,7 +334,13 @@ fn narrow(kind: Kind) -> Option<&'static str> {
 
 /// Fails if this computer cannot run what is for the processor `machine`.
 fn fits(kind: Kind) -> Result<(), String> {
+    let kind = match kind {
+        Kind::Package(Package::AppImage(machine)) => Kind::Linux(machine),
+        Kind::Package(_) => Kind::Linux(0),
+        kind => kind,
+    };
     let (machine, own): (u16, &[u16]) = match kind {
+        Kind::Package(_) => return Ok(()),
         Kind::Windows(machine) if cfg!(target_arch = "aarch64") => (machine, &[0xaa64]),
         Kind::Windows(machine) => (machine, &[0x8664, 0x14c]),
         Kind::Linux(machine) | Kind::Android(machine) if narrow(kind).is_some() => {
@@ -379,7 +496,7 @@ fn forget_others(image: &str) {
 }
 
 /// Makes one of the images of here, if it is not there.
-fn make(image: &str, how: &str, platform: &str) -> Result<(), Failure> {
+fn make(image: &str, how: &str, platform: &str, package: Option<&Path>) -> Result<(), Failure> {
     let own = std::env::current_exe()?;
     let mut look = Command::new(&own);
     look.args(["inspect", image]);
@@ -390,6 +507,10 @@ fn make(image: &str, how: &str, platform: &str) -> Result<(), Failure> {
     eprintln!("silobox: making the image {image}, only this time");
     let folder = silobox_engine_linux::private_folder()?;
     std::fs::write(folder.join("Dockerfile"), how)?;
+    if let Some(package) = package {
+        let to = folder.join("package");
+        std::fs::hard_link(package, &to).or_else(|_| std::fs::copy(package, &to).map(|_| ()))?;
+    }
     let mut build = Command::new(&own);
     let built = build
         .args(["build", "-q", "--platform", platform, "-t", image])
@@ -430,6 +551,28 @@ fn has_windows(path: &Path) -> bool {
     look().unwrap_or(false)
 }
 
+/// Whether the program of a package has windows, as was seen when it was installed.
+fn says_windows(image: &str, platform: &str) -> bool {
+    let Ok(own) = std::env::current_exe() else {
+        return false;
+    };
+    let mut look = Command::new(own);
+    look.args([
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--platform",
+        platform,
+        image,
+    ]);
+    look.args(["test", "-e", "/etc/silobox-windows"]);
+    look.stdin(Stdio::null()).stdout(Stdio::null());
+    look.stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// What has to run here.
 pub struct Run {
     /// What to say to `run`.
@@ -468,6 +611,10 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     let is_wine = matches!(kind, Kind::Windows(_));
     let is_android = matches!(kind, Kind::Android(_));
     let is_mac = matches!(kind, Kind::Mac(_));
+    let package = match kind {
+        Kind::Package(package) => Some(package),
+        _ => None,
+    };
 
     // Android Translation Layer fails with paths of fewer than 17 letters.
     let root = if is_android {
@@ -501,7 +648,11 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         "sh" if matches!(kind, Kind::Linux(0)) => vec!["sh".into()],
         _ => Vec::new(),
     };
-    command.push(named(program));
+    if package.is_some() {
+        command.push("silobox-start".into());
+    } else {
+        command.push(named(program));
+    }
     for argument in given {
         let is_path = argument.contains(['/', '\\', '.']) && !argument.starts_with('-');
         let known = whole(argument).filter(|p| is_path && p.is_file());
@@ -514,12 +665,27 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         "--rm".to_owned(),
         if terminal { "-it" } else { "-i" }.into(),
     ];
-    let platform = narrow(kind).unwrap_or("linux");
+    let platform = narrow(kind).unwrap_or(OWN);
     run.extend(["--platform", platform, "-w"].map(String::from));
     run.push(here);
+    let image = options.value("--image");
+    // One that is another file with the same name is not the same.
+    let own_image = package.map(|package| {
+        let about = path.metadata().ok();
+        let changed = about.as_ref().and_then(|a| a.modified().ok());
+        let mark = format!("{:?} {changed:?}", about.map(|a| a.len()));
+        let how = package.how(image);
+        (tagged(&image_of(&path), &format!("{how}{mark}")), how)
+    });
+    let is_dry = options.has("--dry-run");
+    if let Some((name, how)) = &own_image
+        && !is_dry
+    {
+        make(name, how, platform, Some(&path))?;
+    }
     let (home, usual, how) = match kind {
         Kind::Windows(_) => ("app-windows", WINE, WITH_WINE),
-        Kind::Android(_) if platform != "linux" => ("app-android-32", NARROW_ANDROID, WITH_ANDROID),
+        Kind::Android(_) if platform != OWN => ("app-android-32", NARROW_ANDROID, WITH_ANDROID),
         Kind::Android(_) => ("app-android", ANDROID, WITH_ANDROID),
         Kind::Mac(_) => ("app-macos", MAC, WITH_MAC),
         _ => ("app-linux", "debian:stable-slim", ""),
@@ -547,19 +713,22 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         run.extend(["-e".into(), language]);
     }
     let has_display = options.all("-e").iter().any(|v| v.starts_with("DISPLAY="));
-    let is_dry = options.has("--dry-run");
     let mut own = None;
     let known = known_screen();
-    let needs_one = is_android || is_wine && has_windows(&path);
+    let needs_one = || match &own_image {
+        // It takes a while, so only if there is nowhere else to show them.
+        Some((name, _)) => !is_dry && says_windows(name, platform),
+        None => is_android || is_wine && has_windows(&path),
+    };
     // In a Linux without a screen this could not show it either.
     let can_show = cfg!(not(target_os = "linux")) || !known.is_empty();
-    if options.has("--screen") || needs_one && known.is_empty() && !has_display {
+    if options.has("--screen") || known.is_empty() && !has_display && needs_one() {
         if !can_show {
             let why = "there is no screen: neither DISPLAY nor WAYLAND_DISPLAY say where";
             return Err(why.into());
         }
         if !is_dry {
-            make(&screen::image(), screen::HOW, "linux")?;
+            make(&screen::image(), screen::HOW, OWN, None)?;
         }
         own = Some(path.file_stem().unwrap_or_default().to_string_lossy());
     } else {
@@ -571,7 +740,6 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         }
     }
     let scale = own.as_ref().map(|_| silobox_host::scale());
-    let image = options.value("--image");
     if is_wine && image.is_none() {
         // If it is shown as usual, it says nothing.
         let dots = scale.filter(|s| *s > 1.0).map(screen::dots);
@@ -589,14 +757,15 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         "" => usual.into(),
         how => tagged(usual, how),
     };
-    run.push(image.unwrap_or(&usual).into());
+    let chosen = own_image.as_ref().map(|(name, _)| name.as_str()).or(image);
+    run.push(chosen.unwrap_or(&usual).into());
     run.extend(command);
     if is_dry {
         crate::print_line(&format!("silobox run {}", run.join(" ")));
         return Ok(None);
     }
-    if image.is_none() && !how.is_empty() {
-        make(&usual, how, platform)?;
+    if chosen.is_none() && !how.is_empty() {
+        make(&usual, how, platform, None)?;
     }
     let mut own = match own {
         Some(title) => {
@@ -655,6 +824,17 @@ mod tests {
             // One of Java starts in the same way.
             ("e.class", b"\xca\xfe\xba\xbe\0\0\0\x34", None),
             ("f.bat", b"echo hello", Some(Kind::Windows(0))),
+            (
+                "g.deb",
+                b"!<arch>\ndebian-binary   ",
+                Some(Kind::Package(Package::Debian)),
+            ),
+            ("h.a", b"!<arch>\nother", None),
+            (
+                "i.rpm",
+                b"\xed\xab\xee\xdb\x03\0",
+                Some(Kind::Package(Package::Fedora)),
+            ),
         ] {
             let path = folder.join(name);
             std::fs::write(&path, bytes).unwrap();
@@ -679,6 +859,20 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
         assert!(fits(Kind::Linux(8)).is_err());
         assert!(fits(Kind::Linux(0)).is_ok());
+    }
+
+    #[test]
+    fn a_package_has_the_name_of_what_it_brings() {
+        for (file, wanted) in [
+            (
+                "rustify-6.2.0-beta-linux-x86_64.deb",
+                "silobox-app-rustify-deb",
+            ),
+            ("Some App_1.2.AppImage", "silobox-app-some-app-appimage"),
+            ("7zip.rpm", "silobox-app-rpm"),
+        ] {
+            assert_eq!(image_of(Path::new(file)), wanted);
+        }
     }
 
     #[test]

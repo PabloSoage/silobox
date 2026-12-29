@@ -6,7 +6,7 @@
 //! Layers come from anywhere, so each path is looked up by the kernel without leaving the folder,
 //! whatever the links in it say.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Take};
@@ -16,12 +16,12 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Gid, Mode, OFlags, Timespec, Timestamps, Uid, XattrFlags, chmodat,
-    chownat, fgetxattr, fsetxattr, linkat, makedev, mkdirat, mknodat, openat, readlinkat, statat,
-    symlinkat, unlinkat, utimensat,
+    chownat, fgetxattr, flistxattr, fsetxattr, linkat, makedev, mkdirat, mknodat, openat,
+    readlinkat, statat, symlinkat, unlinkat, utimensat,
 };
 use rustix::io::Errno;
 
-use crate::item::{Item, Piece, items};
+use crate::item::{Item, Notes, Piece, is_known, items};
 use crate::text::{decode, encode};
 
 /// The files of a layer, inside its folder.
@@ -211,11 +211,13 @@ impl Found {
                 user: status.st_uid,
                 group: status.st_gid,
                 changed: (status.st_mtime, status.st_mtime_nsec as u32),
+                extra: None,
                 what: Piece::Directory,
             };
             if let Some([user, group, mode]) = own_tag(&at, &name, status.st_mode) {
                 (item.user, item.group, item.mode) = (user, group, mode & 0o7777);
             }
+            item.extra = notes(&at, &name, FileType::from_raw_mode(status.st_mode));
             match FileType::from_raw_mode(status.st_mode) {
                 FileType::Directory => {
                     let how =
@@ -391,6 +393,9 @@ impl Writer {
                 }
             }
             tag(at, &file, &item)?;
+            if let Some(extra) = &item.extra {
+                note(at, &file, extra);
+            }
         }
         if let Piece::File(place, _) = &mut item.what {
             *place = 0;
@@ -539,6 +544,55 @@ fn keep_tag(at: &OwnedFd, name: &Path, item: &Item) -> io::Result<()> {
         }
     }
     times(at, name, item)
+}
+
+/// Gives something its extended attributes. Not all disks have them, nor may everybody give rights: a
+/// container has the file all the same.
+fn note(at: &OwnedFd, name: &Path, extra: &BTreeMap<String, Vec<u8>>) {
+    let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(file) = openat(at, name, how, Mode::empty()) else {
+        return;
+    };
+    for (name, value) in extra {
+        let _ = fsetxattr(&file, &*encode(name), value, XattrFlags::empty());
+    }
+}
+
+/// Asks for something that says how much it has, first with the room that is nearly always enough.
+fn roomy(mut ask: impl FnMut(&mut [u8]) -> Result<usize, Errno>) -> Option<Vec<u8>> {
+    for room in [256, 64 << 10] {
+        let mut bytes = vec![0; room];
+        match ask(&mut bytes) {
+            Ok(size) => {
+                bytes.truncate(size);
+                return Some(bytes);
+            }
+            Err(Errno::RANGE) => {}
+            Err(_) => break,
+        }
+    }
+    None
+}
+
+/// Those that something has. Nothing if it has none, as almost all.
+fn notes(at: &BorrowedFd, name: &CStr, kind: FileType) -> Notes {
+    if !matches!(kind, FileType::RegularFile | FileType::Directory) {
+        return None;
+    }
+    let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = openat(at, name, how, Mode::empty()).ok()?;
+    let names = roomy(|room| flistxattr(&file, room))?;
+    let mut extra = Notes::None;
+    for name in names.split(|b| *b == 0) {
+        let text = decode(name);
+        if !is_known(&text) {
+            continue;
+        }
+        if let Some(value) = roomy(|room| fgetxattr(&file, name, room)) {
+            extra.get_or_insert_default().insert(text, value);
+        }
+    }
+    extra
 }
 
 /// The kinds of files in their mode.
@@ -728,6 +782,7 @@ pub fn settle(path: &Path, under: &[&Path]) -> io::Result<()> {
             user: status.st_uid,
             group: status.st_gid,
             changed: (status.st_mtime, status.st_mtime_nsec as u32),
+            extra: None,
             what: Piece::Directory,
         };
         let text = CString::new(last.as_os_str().as_bytes())?;
@@ -771,6 +826,7 @@ mod tests {
             user: own.st_uid,
             group: own.st_gid,
             changed: (5, 0),
+            extra: None,
             what,
         };
         let layer = |name: &str, items: Vec<Item>| {

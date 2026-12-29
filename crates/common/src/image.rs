@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::account::{MOST, account};
 use crate::below::{Below, below, direct};
-use crate::item::{Item, Piece};
+use crate::item::{IN_TAR, Item, Notes, Piece};
 use crate::store::{Pack, Part, Writer};
 use crate::text::encode;
 
@@ -19,7 +19,7 @@ const LAYER: u32 = 44;
 const DIRECTORY: u32 = 0o755;
 
 /// Whose something is, its permissions, and when it changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tag {
     /// User and group.
     pub owner: (u32, u32),
@@ -27,6 +27,8 @@ pub struct Tag {
     pub mode: u32,
     /// Seconds since 1970, and nanoseconds.
     pub changed: (i64, u32),
+    /// What it says besides.
+    pub extra: Notes,
 }
 
 /// What there is at a path.
@@ -115,6 +117,7 @@ impl Image {
                 owner: (0, 0),
                 mode: DIRECTORY,
                 changed: (0, 0),
+                extra: None,
             };
             return Some((Kind::Directory, tag));
         }
@@ -240,6 +243,7 @@ fn seen(item: &Item) -> (Kind, Tag) {
         owner: (item.user, item.group),
         mode: item.mode,
         changed: item.changed,
+        extra: item.extra.clone(),
     };
     (kind, tag)
 }
@@ -290,6 +294,7 @@ impl Layer {
             group: tag.owner.1,
             changed: tag.changed,
             what,
+            extra: tag.extra,
         };
         let item = self.writer.put(item, from);
         let item = item.map_err(|e| format!("/{path}: {e}"))?;
@@ -318,13 +323,11 @@ impl Layer {
             if self.image.at(&next).is_some() {
                 return Err(format!("/{next} leads nowhere"));
             }
-            let mode = if i + 1 == parts.len() {
-                tag.mode
-            } else {
-                DIRECTORY
-            };
-            let tag = Tag { mode, ..tag };
-            self.add(next.clone(), tag, Piece::Directory, &mut std::io::empty())?;
+            let mut own = tag.clone();
+            if i + 1 < parts.len() {
+                (own.mode, own.extra) = (DIRECTORY, None);
+            }
+            self.add(next.clone(), own, Piece::Directory, &mut std::io::empty())?;
             at = next;
         }
         Ok(at)
@@ -332,11 +335,15 @@ impl Layer {
 
     /// Where to put something that is not a directory. What there is there goes away, unless it
     /// is a directory.
-    fn place(&mut self, path: &str, tag: Tag) -> Result<String, String> {
+    fn place(&mut self, path: &str, tag: &Tag) -> Result<String, String> {
         let path = path.trim_end_matches('/');
         let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let mode = DIRECTORY;
-        let folder = self.directory(folder, Tag { mode, ..tag })?;
+        let above = Tag {
+            mode: DIRECTORY,
+            extra: None,
+            ..*tag
+        };
+        let folder = self.directory(folder, above)?;
         let path = if folder.is_empty() {
             name.to_owned()
         } else {
@@ -356,13 +363,13 @@ impl Layer {
         size: u64,
         from: &mut impl Read,
     ) -> Result<(), String> {
-        let path = self.place(path, tag)?;
+        let path = self.place(path, &tag)?;
         self.add(path, tag, Piece::File(0, size), from)
     }
 
     /// Puts a link.
     pub fn link(&mut self, path: &str, tag: Tag, to: String) -> Result<(), String> {
-        let path = self.place(path, tag)?;
+        let path = self.place(path, &tag)?;
         self.add(path, tag, Piece::Link(to), &mut std::io::empty())
     }
 
@@ -378,13 +385,14 @@ impl Layer {
         for entry in archive.entries().map_err(bad)? {
             let mut entry = entry.map_err(bad)?;
             let path = crate::text::decode(&entry.path_bytes());
-            let Some(item) = Item::of(&entry).map_err(bad)? else {
+            let Some(item) = Item::of(&mut entry).map_err(bad)? else {
                 continue;
             };
             let tag = Tag {
                 owner: owner.unwrap_or((item.user, item.group)),
                 mode: item.mode,
                 changed: item.changed,
+                extra: item.extra,
             };
             let path = format!("{target}/{}", path.trim_end_matches('/'));
             match item.what {
@@ -393,7 +401,7 @@ impl Layer {
                 Piece::Link(to) => self.link(&path, tag, to)?,
                 Piece::Name(of) => {
                     let of = direct(&self.image.below, &format!("{target}/{of}"));
-                    let path = self.place(&path, tag)?;
+                    let path = self.place(&path, &tag)?;
                     self.add(path, tag, Piece::Name(of), &mut std::io::empty())?;
                 }
                 _ => {}
@@ -454,6 +462,11 @@ fn write_item<R: Read>(
     } else {
         format!("{above}/")
     };
+    if let Some(extra) = &item.extra {
+        let names: Vec<_> = extra.keys().map(|n| format!("{IN_TAR}{n}")).collect();
+        let all = names.iter().map(String::as_str);
+        tar.append_pax_extensions(all.zip(extra.values().map(Vec::as_slice)))?;
+    }
     match &item.what {
         Piece::File(at, size) => {
             header.set_entry_type(tar::EntryType::Regular);
@@ -519,6 +532,7 @@ mod tests {
         owner: (5, 6),
         mode: 0o640,
         changed: (1_000, 0),
+        extra: None,
     };
 
     #[test]
@@ -551,6 +565,16 @@ mod tests {
         for (name, to) in ["/l0", "/l1"].iter().zip(&ends) {
             layer.link(name, TAG, to.clone()).unwrap();
         }
+        // One that gives rights.
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert(crate::RIGHTS.to_owned(), vec![1, 0, 0, 2, 0, b'=', 7]);
+        extra.insert("user.mine".to_owned(), Vec::new());
+        let given = Tag {
+            extra: Some(Box::new(extra)),
+            ..TAG
+        };
+        let more = "/new/ping";
+        layer.file(more, given.clone(), 1, &mut &b"p"[..]).unwrap();
         layer.finish().unwrap();
 
         // Through a tar and back, it is the same.
@@ -558,6 +582,9 @@ mod tests {
         unpack(&two, &mut tar).unwrap();
         crate::pack(&tar[..], &back).unwrap();
         for last in [&two, &back] {
+            let image = Image::open(&[one.clone(), last.clone()]).unwrap();
+            assert_eq!(image.at("new/ping").unwrap().1.extra, given.extra);
+            assert_eq!(image.at("new").unwrap().1.extra, None);
             let image = Image::open(&[last.clone(), one.clone()]).unwrap();
             let real = long.replace("/bin", "usr/bin");
             assert_eq!(image.find(&long).as_ref(), Some(&real));

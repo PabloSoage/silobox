@@ -9,7 +9,7 @@
 //! Only the supervisor touches the disk.
 
 use silobox_audit::Record;
-use silobox_common::Folder;
+use silobox_common::{Folder, Notes, RIGHTS};
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -181,6 +181,8 @@ pub enum Ask {
     Rename(String, String),
     /// Another name for a file.
     Name(String, String),
+    /// To leave something with these extended attributes.
+    Note(Id, Notes),
     /// To write all that a file has, and wait until the disk has it.
     Sync(Id),
     SyncAll,
@@ -647,6 +649,21 @@ impl Tree {
         Ok(())
     }
 
+    /// Leaves something with these extended attributes, and in the disk too.
+    pub fn note(&mut self, id: Id, extra: Notes) -> Result<(), Errno> {
+        if self.node(id).host.is_some() {
+            // Linux takes the rights away from a file that is written, and what was written before may
+            // not be there yet.
+            match extra.as_ref().is_some_and(|e| e.contains_key(RIGHTS)) {
+                true => _ = self.ask(Ask::Sync(id))?,
+                false => self.settled(id)?,
+            }
+            self.ask(Ask::Note(id, extra.clone()))?;
+        }
+        self.node_mut(id).extra = extra;
+        Ok(())
+    }
+
     /// Gives something another name in the disk too.
     pub fn name_there(&mut self, directory: Id, name: &str, id: Id) -> Result<(), Errno> {
         let node = self.node(id);
@@ -835,6 +852,7 @@ impl Tree {
             user: entry.owner.user,
             group: entry.owner.group,
             changed: disk::time(entry.written),
+            extra: entry.extra.clone(),
             host: Some(Box::new(Host {
                 mount,
                 at: vec![(directory, disk::name_there(&entry.name))],
@@ -879,6 +897,7 @@ impl Tree {
         };
         (node.mode, node.user, node.group) =
             (entry.owner.mode, entry.owner.user, entry.owner.group);
+        node.extra.clone_from(&entry.extra);
         if host.seen == (size, entry.written) {
             return;
         }
@@ -1200,6 +1219,7 @@ fn look(ask: Ask, process: Option<u32>) -> Result<u64, Errno> {
         Ask::Remove(path, false) => disk::remove(&path, false).map(|()| 0),
         Ask::Rename(from, to) => disk::rename(&from, &to).map(|()| 0),
         Ask::Name(from, to) => disk::name(&from, &to).map(|()| 0),
+        Ask::Note(id, extra) => with_path(id, |path| disk::note(path, &extra)).map(|()| 0),
         Ask::Sync(id) => {
             let number = kernel(|k| k.tree.node(id).number);
             write(id, number, true).map(|()| 0)

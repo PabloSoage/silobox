@@ -12,8 +12,10 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use silobox_common::Notes;
 
 use crate::errno::Errno;
+use crate::notes;
 use crate::wire::{self, Want};
 
 /// What is between the names of a path.
@@ -59,6 +61,8 @@ pub struct Entry {
     /// How many names it has, and what tells it from the other files of its disk.
     pub names: u32,
     pub index: u64,
+    /// What it says besides.
+    pub extra: Notes,
 }
 
 const SECOND: i64 = 1_000_000_000;
@@ -199,11 +203,15 @@ fn entry(directory: &File, name: &std::ffi::CStr) -> Result<Entry, Errno> {
             libc::O_NOFOLLOW
         };
     let mut bytes = [0_u8; 12];
+    let mut extra = Notes::None;
     // SAFETY: the sizes are the ones of what there is.
     let is_known = unsafe {
         let file = libc::openat(directory.as_raw_fd(), name.as_ptr(), how);
         file >= 0 && {
             let file = File::from_raw_fd(file);
+            if matches!(kind, FILE | DIRECTORY) {
+                extra = notes::of(&file);
+            }
             let to = bytes.as_mut_ptr().cast();
             libc::fgetxattr(file.as_raw_fd(), OWNER.as_ptr(), to, 12, 0, 0) == 12
         }
@@ -252,6 +260,7 @@ fn entry(directory: &File, name: &std::ffi::CStr) -> Result<Entry, Errno> {
             facts.st_nlink.into()
         },
         index: facts.st_ino,
+        extra,
     })
 }
 
@@ -501,6 +510,19 @@ pub fn change_other(
         ..Changes::default()
     };
     change(&other, kind, &changes)
+}
+
+/// Leaves something with these extended attributes.
+pub fn note(path: &str, extra: &Notes) -> Result<(), Errno> {
+    if wire::asks() {
+        return wire::ask(&Want::Note(path.into(), extra.clone()));
+    }
+    let file = open(path, libc::O_RDONLY)?;
+    let kind = file.metadata().map_err(|e| from_windows(&e))?.file_type();
+    if !kind.is_file() && !kind.is_dir() {
+        return Err(Errno::ACCES);
+    }
+    notes::set(&file, extra)
 }
 
 /// Changes something of this kind. Returns its size and its time as they are left.

@@ -12,6 +12,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use silobox_common::Notes;
 
 use crate::codes::Spot;
 use crate::disk::{Owner, What};
@@ -59,6 +60,8 @@ pub enum Want {
     Change(String),
     /// To change a directory: whose it is and its time.
     ChangeOther(String, u32, Option<Owner>, Option<i64>),
+    /// To leave something with these extended attributes.
+    Note(String, Notes),
     /// To be told what changes under a directory. The line is only for that from then on.
     Watch(String),
     /// To ask a device of USB for things, in a line only for that: where it is plugged, and its

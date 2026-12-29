@@ -61,6 +61,8 @@ pub mod right {
     pub const FILES: u32 = 1;
     /// To change those of others as if they were its own.
     pub const OTHERS: u32 = 3;
+    /// To leave the marks of a program that runs as its owner.
+    pub const MARKS: u32 = 4;
     /// To send signals to anybody.
     pub const SIGNALS: u32 = 5;
     /// To be of any group.
@@ -79,6 +81,8 @@ pub mod right {
     pub const MORE: u32 = 24;
     /// To make devices.
     pub const DEVICES: u32 = 27;
+    /// To make files that give rights.
+    pub const GIVEN: u32 = 31;
 }
 
 /// Those that are about files.

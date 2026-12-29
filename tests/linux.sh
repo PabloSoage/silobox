@@ -182,6 +182,9 @@ END
 printf '#!/bin/sh\necho "$(cat /built) $(cat /tmp/who) $(stat -c %%U:%%a run.sh) $A"\n' > "$work/b/run.sh"; chmod 750 "$work/b/run.sh"; ln -s run.sh "$work/b/link"
 check build 0 "$($s build -q -t nt-build "$work/b" >/dev/null; echo $?)"
 check built "built me me:750 1" "$($s run nt-build)"
+# What files say besides, and the rights that programs give.
+check extras "" "$($s build -q -t nt-build "$(dirname "$0")/extras" 2>&1 >/dev/null; mkdir "$work/x"; chmod 777 "$work/x"
+    $s run --rm nt-build 2>&1; for i in 1 2; do $s run --rm -v "$work/x:/tmp" nt-build 2>&1; done)"
 # Compose.
 mkdir "$work/c"; cat > "$work/c/compose.yaml" <<'END'
 services:

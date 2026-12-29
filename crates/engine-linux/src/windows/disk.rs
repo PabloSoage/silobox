@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use silobox_common::{Notes, is_known};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_DISPOSITION_DELETE,
@@ -93,6 +94,8 @@ pub struct Entry {
     /// How many names it has, and what tells it from the other files of its disk.
     pub names: u32,
     pub index: u64,
+    /// What it says besides.
+    pub extra: Notes,
 }
 
 /// The time of Linux, in seconds and nanoseconds, of one of Windows.
@@ -343,22 +346,87 @@ fn attributes(owner: Owner, type_bits: u32) -> Vec<u8> {
     out
 }
 
+/// The attribute with those of the container.
+const EXTRA: &[u8; 13] = b"SILOBOX.EXTRA";
+
+/// All of them as one: each name and what it has, with its size before.
+fn as_one(extra: &Notes) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, value) in extra.iter().flat_map(|e| e.iter()) {
+        for part in [name.as_bytes(), value] {
+            out.extend((part.len() as u32).to_le_bytes());
+            out.extend(part);
+        }
+    }
+    out
+}
+
+fn from_one(mut bytes: &[u8]) -> Notes {
+    let mut part = || {
+        let (size, rest) = bytes.split_first_chunk::<4>()?;
+        let (part, rest) = rest.split_at_checked(u32::from_le_bytes(*size) as usize)?;
+        bytes = rest;
+        Some(part)
+    };
+    let mut extra = Notes::None;
+    while let (Some(name), Some(value)) = (part(), part()) {
+        let name = String::from_utf8_lossy(name).into_owned();
+        // Any program of Windows may have written it.
+        if is_known(&name) {
+            extra.get_or_insert_default().insert(name, value.to_vec());
+        }
+    }
+    extra
+}
+
+/// Leaves something with these extended attributes.
+pub fn note(path: &str, extra: &Notes) -> Result<(), Errno> {
+    if wire::asks() {
+        return wire::ask(&Want::Note(path.into(), extra.clone()));
+    }
+    let value = as_one(extra);
+    let size = u16::try_from(value.len()).map_err(|_| Errno::NOSPC)?;
+    let mut list = vec![0, 0, 0, 0, 0, EXTRA.len() as u8];
+    list.extend(size.to_le_bytes());
+    list.extend(EXTRA);
+    list.push(0);
+    list.extend(value);
+    let file = open(path, FILE_WRITE_EA, FILE_OPEN, 0, &[])?;
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: the list says its size.
+    let done = unsafe {
+        NtSetEaFile(
+            file.as_raw_handle(),
+            &mut status,
+            list.as_ptr().cast(),
+            list.len() as u32,
+        )
+    };
+    match done.cast_unsigned() {
+        0 => Ok(()),
+        // STATUS_EA_TOO_LARGE
+        0xc000_0050 => Err(Errno::NOSPC),
+        _ => Err(Errno::OPNOTSUPP),
+    }
+}
+
 /// What its attributes say, if it has them.
-fn owner_of(file: &File, read_only: bool) -> Owner {
+fn owner_of(file: &File, read_only: bool) -> (Owner, Notes) {
     let mut owner = Owner {
         user: 0,
         group: 0,
         mode: if read_only { 0o555 } else { ANYONE },
     };
-    let mut buffer = [0_u32; 1024];
+    let mut extra = Notes::None;
+    let mut buffer = vec![0_u32; 128];
     let mut status = IO_STATUS_BLOCK::default();
     // SAFETY: the buffer says its size.
-    let result = unsafe {
+    let mut ask = |buffer: &mut [u32]| unsafe {
         NtQueryEaFile(
             file.as_raw_handle(),
             &mut status,
             buffer.as_mut_ptr().cast(),
-            size_of_val(&buffer) as u32,
+            size_of_val(buffer) as u32,
             0,
             null(),
             0,
@@ -366,8 +434,15 @@ fn owner_of(file: &File, read_only: bool) -> Owner {
             1,
         )
     };
+    let mut result = ask(&mut buffer);
+    // STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL
+    if matches!(result.cast_unsigned(), 0x8000_0005 | 0xc000_0023) {
+        // The most that there can be.
+        buffer = vec![0; 17 << 10];
+        result = ask(&mut buffer);
+    }
     if result < 0 {
-        return owner;
+        return (owner, extra);
     }
     let bytes: Vec<u8> = buffer.iter().flat_map(|n| n.to_le_bytes()).collect();
     let mut at = 0;
@@ -375,7 +450,10 @@ fn owner_of(file: &File, read_only: bool) -> Owner {
         let next = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
         let start = at + 8;
         let value = start + usize::from(head[5]) + 1;
-        if let (Some(name), Some(&[a, b, c, d])) = (
+        let size = usize::from(u16::from_le_bytes([head[6], head[7]]));
+        if bytes.get(start..value - 1) == Some(&EXTRA[..]) {
+            extra = from_one(bytes.get(value..value + size).unwrap_or_default());
+        } else if let (Some(name), Some(&[a, b, c, d])) = (
             bytes.get(start..start + usize::from(head[5])),
             bytes.get(value..value + 4),
         ) {
@@ -392,7 +470,7 @@ fn owner_of(file: &File, read_only: bool) -> Owner {
         }
         at += next;
     }
-    owner
+    (owner, extra)
 }
 
 /// What a link has, as the disk keeps it.
@@ -495,6 +573,7 @@ fn entry(directory: &str, name: &str, info: &FILE_FULL_DIR_INFO) -> Option<Entry
     };
     let mut written = info.LastWriteTime;
     let (mut names, mut index) = (1, 0);
+    let mut extra = Notes::None;
     let mut what = if is(FILE_ATTRIBUTE_DIRECTORY) {
         What::Directory
     } else {
@@ -513,7 +592,7 @@ fn entry(directory: &str, name: &str, info: &FILE_FULL_DIR_INFO) -> Option<Entry
     } else if info.EaSize > 0
         && let Ok(file) = open(&whole(), FILE_READ_EA, FILE_OPEN, 0, &[])
     {
-        owner = owner_of(&file, read_only);
+        (owner, extra) = owner_of(&file, read_only);
         // If a file has several names, the directory only knows how it was when this one was used.
         if let What::File(size) = &mut what
             && let Ok(facts) = facts(&file)
@@ -530,6 +609,7 @@ fn entry(directory: &str, name: &str, info: &FILE_FULL_DIR_INFO) -> Option<Entry
         written,
         names,
         index,
+        extra,
     })
 }
 
@@ -622,6 +702,7 @@ pub fn look(path: &str) -> Result<Entry, Errno> {
         return found.ok_or(Errno::NOENT);
     }
     let is_directory = is(FILE_ATTRIBUTE_DIRECTORY);
+    let (owner, extra) = owner_of(&file, is(FILE_ATTRIBUTE_READONLY) && !is_directory);
     Ok(Entry {
         name: name_here(name),
         what: if is_directory {
@@ -629,7 +710,7 @@ pub fn look(path: &str) -> Result<Entry, Errno> {
         } else {
             What::File(size_of_file(&facts))
         },
-        owner: owner_of(&file, is(FILE_ATTRIBUTE_READONLY) && !is_directory),
+        owner,
         written: written_of(&facts),
         names: if is_directory {
             1
@@ -637,6 +718,7 @@ pub fn look(path: &str) -> Result<Entry, Errno> {
             facts.nNumberOfLinks
         },
         index: index_of(&facts),
+        extra,
     })
 }
 

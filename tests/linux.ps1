@@ -496,6 +496,10 @@ print(seen > 25, good)
     Test 'what was built' '^built$' (sb run --rm silobox-test)
     if ($failed) { $log }
     sb rmi silobox-test | Out-Null
+    $log = sb build -q -t test-extras "$PSScriptRoot\extras"
+    Test 'what files say besides' '^$' "$(New-Item -ItemType Directory "$folder\extras" | Out-Null; sb run --rm test-extras 2>&1; foreach ($i in 1, 2) { sb run --rm -v "$folder\extras:/tmp" test-extras 2>&1 })"
+    if ($failed) { $log }
+    sb rmi test-extras | Out-Null
 
     # Stopped where it is, and seen from outside.
     $loop = 'while :; do echo a; sleep 0.05; done'

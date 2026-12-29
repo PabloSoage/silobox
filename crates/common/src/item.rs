@@ -1,5 +1,6 @@
 //! What layers are made of, and the list of it that goes with each.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 
 /// Devices that every container has.
@@ -71,6 +72,19 @@ impl Device {
     }
 }
 
+/// Extended attributes: what a file says besides what all of them do, by name.
+pub type Notes = Option<Box<BTreeMap<String, Vec<u8>>>>;
+
+/// The one that gives rights to who runs a program.
+pub const RIGHTS: &str = "security.capability";
+
+/// Whether a layer may say it. Others are about the computer, or change how Linux puts layers together.
+pub fn is_known(name: &str) -> bool {
+    let is_ours = |start| name.starts_with(start);
+    name == RIGHTS
+        || name.starts_with("user.") && !["user.overlay.", "user.silobox"].into_iter().any(is_ours)
+}
+
 /// Something that a layer does to the files under it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -86,6 +100,8 @@ pub struct Item {
     pub changed: (i64, u32),
     /// What it is.
     pub what: Piece,
+    /// What it says besides.
+    pub extra: Notes,
 }
 
 /// What an [`Item`] is.
@@ -109,14 +125,31 @@ pub enum Piece {
     Empty,
 }
 
+/// How the name of an extended attribute starts in a tar.
+pub(crate) const IN_TAR: &str = "SCHILY.xattr.";
+/// In a list, with the kind of something: that it has extended attributes, after all the rest.
+const MORE: u8 = 0x80;
+
 impl Item {
     /// What an entry of a tar says. Nothing for what is of no use here.
-    pub fn of(entry: &tar::Entry<'_, impl Read>) -> std::io::Result<Option<Self>> {
+    pub fn of(entry: &mut tar::Entry<'_, impl Read>) -> std::io::Result<Option<Self>> {
         let path = crate::text::decode(&entry.path_bytes());
         let target = entry
             .link_name_bytes()
             .map(|l| crate::text::decode(&l))
             .unwrap_or_default();
+        let mut extra = Notes::None;
+        for more in entry.pax_extensions()?.into_iter().flatten() {
+            // One that is not well written says nothing.
+            let Ok(more) = more else { continue };
+            if let Some(name) = more.key_bytes().strip_prefix(IN_TAR.as_bytes()) {
+                let name = crate::text::decode(name);
+                if is_known(&name) {
+                    let all = extra.get_or_insert_default();
+                    all.insert(name, more.value_bytes().to_vec());
+                }
+            }
+        }
         let header = entry.header();
         let kind = header.entry_type();
         let trimmed = path.trim_end_matches('/');
@@ -154,6 +187,7 @@ impl Item {
             group: header.gid()? as u32,
             changed: (header.mtime()?.cast_signed(), 0),
             what,
+            extra,
         }))
     }
 
@@ -174,7 +208,7 @@ impl Item {
             Piece::Gone => (6, &none, 0, 0),
             Piece::Empty => (7, &none, 0, 0),
         };
-        to.push(kind);
+        to.push(kind | (u8::from(self.extra.is_some()) * MORE));
         for number in [self.mode, self.user, self.group, self.changed.1] {
             to.extend(number.to_le_bytes());
         }
@@ -184,6 +218,15 @@ impl Item {
         for text in [&self.path, text] {
             to.extend((text.len() as u32).to_le_bytes());
             to.extend(text.as_bytes());
+        }
+        if let Some(extra) = &self.extra {
+            to.extend((extra.len() as u32).to_le_bytes());
+            for (name, value) in extra.iter() {
+                for bytes in [name.as_bytes(), value] {
+                    to.extend((bytes.len() as u32).to_le_bytes());
+                    to.extend(bytes);
+                }
+            }
         }
     }
 
@@ -197,20 +240,23 @@ impl Item {
         let seconds = i64::from_le_bytes(take(from)?);
         let a = u64::from_le_bytes(take(from)?);
         let b = u64::from_le_bytes(take(from)?);
-        let mut text = || {
-            let size = u32::from_le_bytes(take(from)?) as usize;
-            let (text, left) = from.split_at_checked(size)?;
-            *from = left;
-            Some(String::from_utf8_lossy(text).into_owned())
-        };
-        let (path, text) = (text()?, text()?);
+        let (path, text) = (text_of(from)?, text_of(from)?);
+        let mut extra = Notes::None;
+        if kind & MORE != 0 {
+            for _ in 0..u32::from_le_bytes(take(from)?) {
+                let name = text_of(from)?;
+                let value = some(from)?.to_vec();
+                extra.get_or_insert_default().insert(name, value);
+            }
+        }
         Some(Self {
             path,
             mode,
             user,
             group,
             changed: (seconds, rest),
-            what: match kind {
+            extra,
+            what: match kind & !MORE {
                 0 => Piece::Directory,
                 1 => Piece::File(a, b),
                 2 => Piece::Link(text),
@@ -223,6 +269,17 @@ impl Item {
             },
         })
     }
+}
+
+fn some<'a>(from: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let size = u32::from_le_bytes(take(from)?) as usize;
+    let (some, left) = from.split_at_checked(size)?;
+    *from = left;
+    Some(some)
+}
+
+fn text_of(from: &mut &[u8]) -> Option<String> {
+    Some(String::from_utf8_lossy(some(from)?).into_owned())
 }
 
 pub(crate) fn take<const N: usize>(from: &mut &[u8]) -> Option<[u8; N]> {
@@ -252,6 +309,7 @@ mod tests {
             user: 3,
             group: 4,
             changed: (-5, 6),
+            extra: None,
             what,
         };
         let all = [

@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use silobox_engine_linux::{Folder, Image, ImageKind, Layer, Program, Setup, Tag};
+use silobox_engine_linux::{Folder, Image, ImageKind, Layer, Notes, Program, Setup, Tag};
 use silobox_engine_windows::{catch_interrupts, interrupted};
 use silobox_oci::{Descriptor, Digest, Hashing, download};
 
@@ -139,6 +139,7 @@ struct Placing<'a> {
     what: What<'a>,
     mode: u32,
     changed: (i64, u32),
+    extra: Notes,
 }
 
 /// An absolute path for `path`, seen from `current`. It keeps a `/` at its end, which says that it
@@ -244,6 +245,7 @@ fn from_context<'a>(folder: &Path, plan: &Plan, adds: bool) -> Result<Vec<Placin
             // Of those that are made to put others in.
             mode: 0o755,
             changed: (0, 0),
+            extra: None,
         });
     }
     for file in &plan.files {
@@ -255,6 +257,7 @@ fn from_context<'a>(folder: &Path, plan: &Plan, adds: bool) -> Result<Vec<Placin
                 what: What::Link(fs::read_link(&path)?.to_string_lossy().into_owned()),
                 mode: 0o777,
                 changed: (0, 0),
+                extra: None,
             });
             continue;
         }
@@ -277,6 +280,7 @@ fn from_context<'a>(folder: &Path, plan: &Plan, adds: bool) -> Result<Vec<Placin
             },
             mode: mode_of(&info),
             changed,
+            extra: None,
         });
     }
     Ok(all)
@@ -348,6 +352,7 @@ fn from_image<'a>(image: &'a Image, sources: &[String]) -> Result<Vec<Placing<'a
                     what,
                     mode: tag.mode,
                     changed: tag.changed,
+                    extra: tag.extra,
                 });
             }
         }
@@ -385,6 +390,7 @@ fn place(
             owner: owner.unwrap_or_default(),
             mode: mode.unwrap_or(one.mode),
             changed: one.changed,
+            extra: one.extra,
         };
         match one.what {
             What::Directory => drop(layer.directory(&path, tag)?),
@@ -484,6 +490,7 @@ impl Builder<'_> {
                 owner: image.owner(&user)?,
                 mode: 0o755,
                 changed: (crate::record::now().cast_signed(), 0),
+                extra: None,
             };
             let mut layer = Layer::new(image, &pack)?;
             layer.directory(path, tag)?;
@@ -569,6 +576,7 @@ impl Builder<'_> {
                     to: name,
                     mode: 0o600,
                     changed: (0, 0),
+                    extra: None,
                     what: What::File(
                         fs::metadata(&path)?.len(),
                         Box::new(move || Ok(Box::new(File::open(path)?) as Box<dyn Read>)),
@@ -581,6 +589,7 @@ impl Builder<'_> {
                     to: text.name.clone(),
                     mode: 0o644,
                     changed: (0, 0),
+                    extra: None,
                     what: What::File(
                         bytes.len() as u64,
                         Box::new(

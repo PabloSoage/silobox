@@ -48,6 +48,7 @@ mod doors;
 mod echo;
 mod elf;
 mod errno;
+mod extras;
 #[cfg_attr(windows, path = "windows/facts.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/facts.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/facts.rs")]
@@ -102,6 +103,9 @@ mod narrow;
 #[cfg_attr(target_os = "linux", path = "linux/near.rs")]
 mod near;
 mod net;
+#[cfg(unix)]
+#[path = "unix/notes.rs"]
+mod notes;
 mod notify;
 #[cfg(target_os = "macos")]
 #[path = "mac/numbers.rs"]
@@ -174,9 +178,9 @@ pub use guard::{
     run, set_hosts, set_networks, set_usb, share_volumes, signal, stop, usage,
 };
 pub use silobox_common::{
-    Change, Extra, Folder, Image, ImageKind, Lan, Layer, MOUNTS, Mine, Near, ProcessInfo, Program,
-    Streams, Tag, Usage, UsbDevice, discard, is_settled, limit, pack, private_folder, recover,
-    rights, settle, unpack,
+    Change, Extra, Folder, Image, ImageKind, Lan, Layer, MOUNTS, Mine, Near, Notes, ProcessInfo,
+    Program, Streams, Tag, Usage, UsbDevice, discard, is_settled, limit, pack, private_folder,
+    recover, rights, settle, unpack,
 };
 
 #[cfg(target_os = "linux")]

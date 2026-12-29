@@ -163,6 +163,7 @@ fn item(path: String, what: Piece) -> Item {
         user: 0,
         group: 0,
         changed: (0, 0),
+        extra: None,
         what,
     }
 }

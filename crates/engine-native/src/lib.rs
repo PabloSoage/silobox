@@ -53,9 +53,9 @@ pub fn name_there(name: &str) -> String {
 }
 
 pub use silobox_common::{
-    Change, Extra, Folder, Image, ImageKind, Lan, Layer, MOUNTS, Mine, Near, ProcessInfo, Program,
-    Streams, Tag, Usage, UsbDevice, close, copy, discard, is_settled, limit, pack, private_folder,
-    recover, rights, settle, unpack,
+    Change, Extra, Folder, Image, ImageKind, Lan, Layer, MOUNTS, Mine, Near, Notes, ProcessInfo,
+    Program, Streams, Tag, Usage, UsbDevice, close, copy, discard, is_settled, limit, pack,
+    private_folder, recover, rights, settle, unpack,
 };
 
 /// First argument of the processes that start programs. Who uses this engine has to call

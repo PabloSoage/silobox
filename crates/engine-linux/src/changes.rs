@@ -150,6 +150,7 @@ impl Changes<'_> {
                 user: node.user,
                 group: node.group,
                 changed: node.changed,
+                extra: node.extra.clone(),
                 what,
             };
             let is_same = old.as_ref().is_some_and(|old| {
@@ -278,6 +279,7 @@ fn gone(below: Below) -> Vec<Item> {
                 user: 0,
                 group: 0,
                 changed: (0, 0),
+                extra: None,
                 what: Piece::Gone,
             });
         }

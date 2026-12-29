@@ -524,19 +524,7 @@ impl Call<'_> {
                     Ok(done)
                 })
             }
-            // Extended attributes: there are none.
-            188..=199 => {
-                let found = match number {
-                    190 | 193 | 196 | 199 => self.files.what(a[0]).map(drop),
-                    189 | 192 | 195 | 198 => self.find(files::HERE, a[0], false).map(drop),
-                    _ => self.find(files::HERE, a[0], true).map(drop),
-                };
-                found.and(match number {
-                    191..=193 => Err(Errno::NODATA),
-                    194..=196 => Ok(0),
-                    _ => Err(Errno::OPNOTSUPP),
-                })
-            }
+            188..=199 => self.extras(number, a),
             // memfd_create
             319 => {
                 let name = self.memory.long_text(a[0]);

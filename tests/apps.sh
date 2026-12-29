@@ -62,6 +62,25 @@ else
 fi
 "$s" ps -q | xargs -r "$s" rm -f >/dev/null; wait || true
 
+# A package for Debian, that needs another one, and does not say which of its programs is the one.
+if command -v dpkg-deb >/dev/null; then
+    mkdir -p deb/DEBIAN deb/usr/bin deb/usr/share/applications
+    printf 'Package: silobox-hello\nVersion: 1.0\nArchitecture: all\nDepends: x11-apps\nMaintainer: none\nDescription: hello\n' > deb/DEBIAN/control
+    printf '#!/bin/sh\necho "said: $1"\nexec xclock -name hello -title "Hello of Debian"\n' > deb/usr/bin/zz-hello
+    printf '#!/bin/sh\necho not this one\n' > deb/usr/bin/aa-other
+    chmod 755 deb/usr/bin/*
+    printf '[Desktop Entry]\nType=Application\nName=Hello\nExec=zz-hello "of the package" %%U\n' > deb/usr/share/applications/hello.desktop
+    dpkg-deb --root-owner-group -b deb silobox-hello_1.0_all.deb >/dev/null
+    for how in "" --screen; do
+        "$s" app $how silobox-hello_1.0_all.deb > log 2>&1 </dev/null &
+        if [ -z "$how" ]; then window "Hello of Debian"; else window '^silobox-hello_1.0_all$'; fi
+        if grep -q "said: of the package" log; then echo "ok    package $how"; else echo "FAIL  package"; tail -20 log; bad=1; fi
+        "$s" ps -q | xargs -r "$s" rm -f >/dev/null; wait || true
+    done
+else
+    echo "      without a package: there is no dpkg-deb"
+fi
+
 # Those of Debian also are for ARM, but do not have the last platform.
 tools=$(ls -d "${ANDROID_HOME:-/none}"/build-tools/* 2>/dev/null | sort -V | tail -1) || true
 if [ -n "$tools" ] && "$tools/aapt2" version >/dev/null 2>&1; then

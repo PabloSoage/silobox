@@ -402,6 +402,9 @@ impl Files {
         }
         if writes && flags & ONLY_PATH == 0 && matches!(tree.node(found).kind, Kind::File(_)) {
             tree.may_change(found)?;
+            if !made {
+                tree.no_more_rights(found)?;
+            }
             if flags & TRUNCATE != 0 && !made {
                 tree.cut(found, 0)?;
             }

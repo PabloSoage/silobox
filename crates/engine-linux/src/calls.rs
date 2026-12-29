@@ -655,6 +655,8 @@ fn device_number((major, minor): (u32, u32)) -> u64 {
 struct Facts {
     /// What it is in: 1, the container; from there on, its folders.
     mount: u64,
+    /// The number of that in `mountinfo`, and whether it is its first directory.
+    top: (u64, bool),
     number: u64,
     names: u64,
     mode: u32,
@@ -671,6 +673,7 @@ impl Facts {
         let node = tree.node(id);
         Self {
             mount: u64::from(tree.mount_of(id)) + 1,
+            top: crate::proc::top(tree, id),
             number: node.number,
             names: u64::from(node.names - node.held + tree.names_elsewhere(id)),
             mode: node.type_bits() | node.mode,
@@ -696,6 +699,7 @@ impl Facts {
     fn standard() -> Self {
         Self {
             mount: 1,
+            top: (100, false),
             number: 0,
             names: 1,
             mode: 0o010_600,
@@ -751,11 +755,15 @@ impl Facts {
             .0
     }
 
-    fn statx(&self) -> Vec<u8> {
+    fn statx(&self, wanted: u32) -> Vec<u8> {
+        /// To say in what it is mounted, that few want.
+        const MOUNT: u32 = 0x1000;
+        // Whether something is mounted there, or would be when somebody looks. The second is never so.
+        let (there, may) = (u64::from(self.top.1) << 13, 0x3000);
         let mut out = Structure::default()
-            .u32(0x7ff)
+            .u32(0x7ff | wanted & MOUNT)
             .u32(PAGE as u32)
-            .u64(0)
+            .u64(there)
             .u32(self.names as u32)
             .u32(self.user)
             .u32(self.group)
@@ -764,7 +772,7 @@ impl Facts {
             .u64(self.number)
             .u64(self.size)
             .u64(self.size.div_ceil(512))
-            .u64(0);
+            .u64(may);
         for time in [self.read, self.changed, self.changed, self.changed] {
             out = out.time(time);
         }
@@ -772,6 +780,7 @@ impl Facts {
             .u32(self.device.1)
             .u32(0)
             .u32(self.mount as u32)
+            .u64(self.top.0)
             .zeros(256)
             .0
     }
@@ -1059,6 +1068,7 @@ impl Call<'_> {
             }
         }
         self.tree.may_change(id)?;
+        self.tree.gives_nothing(id)?;
         let node = self.tree.node_mut(id);
         for (place, value) in [(&mut node.user, user), (&mut node.group, group)] {
             // All ones: leave it as it is.
@@ -1676,7 +1686,7 @@ impl Call<'_> {
             332 if a[2] & 0x6000 == 0x6000 || a[3] & 1 << 31 != 0 => Err(Errno::INVAL),
             332 => only(a[2], 0x7900)
                 .and_then(|()| self.facts(a[0], a[1], a[2]))
-                .and_then(|f| self.put(a[4], &f.statx())),
+                .and_then(|f| self.put(a[4], &f.statx(a[3] as u32))),
             7 | 271 => self.poll(a[0], a[1]),
             23 | 270 => self.select(a[0], [a[1], a[2], a[3]], true),
             213 if a[0] as i32 <= 0 => Err(Errno::INVAL),
@@ -1949,6 +1959,8 @@ impl Call<'_> {
             76 => {
                 let id = self.find(HERE, a[0], true)?;
                 self.tree.allow(id, WRITE)?;
+                self.tree.may_change(id)?;
+                self.tree.no_more_rights(id)?;
                 files::resize(self.tree, id, a[1]).map(|()| 0)
             }
             77 => self.files.resize(self.tree, a[0], a[1]).map(|()| 0),

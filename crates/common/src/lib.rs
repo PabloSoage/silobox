@@ -32,7 +32,7 @@ pub use file::{MAP_FROM, list, read_list};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use folder::{FILES, TAG, WORK, close, copy, flatten, lay, open_in, reopen};
 pub use image::{Change, Image, Kind as ImageKind, Layer, Tag, unpack};
-pub use item::{Device, Item, Piece};
+pub use item::{Device, Item, Notes, Piece, RIGHTS, is_known};
 pub use program::{Folder, Lan, Near, ProcessInfo, Program, Streams, Usage};
 pub use recover::{KEPT, MORE, recover};
 pub use store::{Pack, Part, Writer, discard, is_settled, settle};
@@ -75,7 +75,7 @@ pub fn pack(tar: impl Read, target: &Path) -> std::io::Result<()> {
     let mut archive = tar::Archive::new(tar);
     for entry in archive.entries()? {
         let mut entry = entry?;
-        if let Some(item) = Item::of(&entry)? {
+        if let Some(item) = Item::of(&mut entry)? {
             writer.put(item, &mut entry)?;
         }
     }

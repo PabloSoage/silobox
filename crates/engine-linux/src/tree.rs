@@ -18,7 +18,7 @@ use crate::terminal::Terminal;
 use crate::usb::Usb;
 use crate::users::{RUN, User, WRITE};
 pub use silobox_common::Device;
-use silobox_common::{Item, Piece};
+use silobox_common::{Item, Notes, Piece};
 
 /// A file, directory... by its place in the list. On Linux, its inode.
 pub type Id = usize;
@@ -73,6 +73,8 @@ pub struct Node {
     pub host: Option<Box<Host>>,
     /// What cannot be done with it any more, with the numbers of `F_ADD_SEALS`.
     pub seals: u32,
+    /// What it says besides, by name.
+    pub extra: Notes,
     /// Another number each time that somebody may have changed it.
     pub version: u64,
 }
@@ -94,6 +96,7 @@ impl Node {
             live: None,
             host: None,
             seals: 0,
+            extra: None,
             version: 0,
         }
     }
@@ -303,7 +306,7 @@ impl Tree {
                     && matches!(node.kind, Kind::Directory(..))
                 {
                     (node.mode, node.user, node.group) = (item.mode, item.user, item.group);
-                    node.changed = item.changed;
+                    (node.changed, node.extra) = (item.changed, item.extra);
                     return Ok(());
                 }
                 self.directory(directory)
@@ -320,6 +323,7 @@ impl Tree {
             user: item.user,
             group: item.group,
             changed: item.changed,
+            extra: item.extra,
             ..Node::new(kind, item.mode)
         };
         self.add(directory, name, node).map(drop)

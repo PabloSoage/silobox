@@ -1084,6 +1084,40 @@ const MOUNTS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The directory where something is, but for the first one.
+fn above_of(tree: &Tree, id: Id) -> Option<Id> {
+    let above = match tree.node(id).kind {
+        Kind::Directory(..) => tree.parent(id),
+        _ => tree.node(id).above,
+    };
+    (above != id).then_some(above)
+}
+
+/// The number of what something is mounted in, as `mountinfo` has it, and whether it is mounted there.
+pub fn top(tree: &Tree, id: Id) -> (u64, bool) {
+    if let folder @ 1.. = tree.mount_of(id) {
+        let above = above_of(tree, id).is_some_and(|a| tree.mount_of(a) == folder);
+        return (199 + u64::from(folder), !above);
+    }
+    // They are at most three directories down.
+    let (mut at, mut above) = ([ROOT; 4], Some(id));
+    for i in 0.. {
+        let Some(id) = above.filter(|&id| id != ROOT) else {
+            break;
+        };
+        at[i % 4] = id;
+        above = above_of(tree, id);
+    }
+    for (i, (_, path, _)) in MOUNTS.iter().enumerate().skip(1).rev() {
+        if let Ok(found) = tree.find(ROOT, path, false)
+            && at.contains(&found)
+        {
+            return (100 + i as u64, found == id);
+        }
+    }
+    (100, id == tree.root)
+}
+
 /// Whether something seems to be mounted at a path.
 pub fn is_mounted(at: &str) -> bool {
     MOUNTS.iter().any(|m| m.1 == at)

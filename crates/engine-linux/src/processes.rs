@@ -1197,6 +1197,9 @@ fn exec_in(
     }
     process.user.saved = process.user.effective;
     process.user.begin();
+    if more_rights {
+        process.user.take_from(program);
+    }
     if process.user.effective != process.user.real {
         // Who asks for it does not choose how a program with more rights is.
         process.user.likes &= !LIKES_LESS_CARE;
