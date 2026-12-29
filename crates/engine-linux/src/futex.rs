@@ -41,6 +41,24 @@ fn place(address: u64) -> usize {
     ((address >> 2 ^ address >> 10) % LISTS as u64) as usize
 }
 
+/// All the lists, for a process to be copied while nobody changes them. The copy has to empty them: those
+/// threads are not in it.
+#[cfg(target_os = "linux")]
+pub struct Lists([MutexGuard<'static, Vec<Waiter>>; LISTS]);
+
+#[cfg(target_os = "linux")]
+impl Lists {
+    /// Takes them, in the order in which others take two.
+    pub fn hold() -> Self {
+        Self(std::array::from_fn(list))
+    }
+
+    /// Leaves nobody in them.
+    pub fn clear(mut self) {
+        self.0.iter_mut().for_each(|l| l.clear());
+    }
+}
+
 fn list(place: usize) -> MutexGuard<'static, Vec<Waiter>> {
     WAITERS[place]
         .lock()

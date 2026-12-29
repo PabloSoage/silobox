@@ -105,6 +105,9 @@ mod numbers;
 mod outside;
 mod pack;
 mod packets;
+#[cfg(target_os = "linux")]
+#[path = "linux/patches.rs"]
+mod patches;
 #[cfg_attr(windows, path = "windows/pe.rs")]
 #[cfg_attr(unix, path = "unix/pe.rs")]
 mod pe;

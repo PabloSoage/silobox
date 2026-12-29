@@ -28,6 +28,9 @@ windows-sys = { version = "0.101.0", features = ["Wdk_Foundation", "Wdk_Storage_
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_System_Diagnostics_ToolHelp"] }
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+
 [target."cfg(unix)".dependencies]
 libc = "0.2.192"
 

@@ -10,6 +10,7 @@ use std::io::Error;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -598,8 +599,16 @@ pub fn watch(path: &str, mut f: impl FnMut(Vec<String>)) {
     let Some(mut tree) = Watched::new(path) else {
         return;
     };
-    while let Some(paths) = tree.next() {
+    let mut last: Option<Instant> = None;
+    loop {
+        // One change is told at once. Many are told together, most of them once: they are of the container
+        // itself, that would have to stop for each.
+        if last.is_some_and(|l| l.elapsed() < Duration::from_millis(20)) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let Some(paths) = tree.next() else { return };
         f(paths);
+        last = Some(Instant::now());
     }
 }
 

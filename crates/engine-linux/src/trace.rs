@@ -183,6 +183,8 @@ fn stop(state: &mut State, status: u32, info: Info, moment: Moment, call: u64) -
     let own = processes::thread();
     let bases = [crate::thread::own_pointer(), crate::thread::other_pointer()];
     kernel(|k| {
+        #[cfg(target_os = "linux")]
+        crate::patches::undo(k);
         let by = me(k, |p| {
             let place = state.words[PC];
             let shown = p.memory.shown_place(place);

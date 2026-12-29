@@ -12,7 +12,7 @@ use std::sync::Once;
 use crate::data::Pages;
 use crate::errno::Errno;
 use crate::rewrite::Codes;
-use crate::shared;
+use crate::{patches, shared};
 
 /// Size of a page.
 pub const PAGE: u64 = 4 << 10;
@@ -206,6 +206,8 @@ impl Changed {
 pub struct Memory {
     /// What there is in its code that is not of it.
     pub code: Changed,
+    /// The shorter ways for its calls.
+    pub added: patches::Added,
     /// By the address where they start. They do not overlap.
     regions: BTreeMap<u64, Region>,
     /// The files that are in memory, only to tell the program: where each starts and ends.
@@ -313,6 +315,7 @@ impl Memory {
             with_room: BTreeSet::new(),
             way_back: 0,
             code: Changed::default(),
+            added: patches::Added::default(),
         }
     }
 
@@ -394,6 +397,7 @@ impl Memory {
 
     /// Takes everything back, also what others have left in this process.
     pub fn clear(&mut self) -> Result<(), Errno> {
+        self.added.forget(&ALL);
         leave(&ALL)?;
         *self = self.empty();
         Ok(())
@@ -594,6 +598,7 @@ impl Memory {
 
     /// Takes `range` out of the regions, cutting those that are only partly in it.
     fn cut(&mut self, range: &Range<u64>) {
+        self.added.forget(range);
         let files: Vec<_> = self.files_in(range).map(|(part, _)| part).collect();
         for part in files {
             let Some((&start, &(end, file))) = self.files.range(..=part.start).next_back() else {
@@ -734,10 +739,42 @@ impl Memory {
         place
     }
 
-    /// Whether an address is in the code that this engine adds to the program: there is none.
-    #[expect(clippy::unused_self, reason = "as in Windows")]
-    pub fn is_detour(&self, _address: u64) -> bool {
-        false
+    /// Whether an address is in the code that this engine adds to the program.
+    pub fn is_detour(&self, address: u64) -> bool {
+        self.added.has(address)
+    }
+
+    /// Whether all of these addresses are of code that only this process has.
+    pub fn is_own_code(&self, range: Range<u64>) -> bool {
+        const RUNS: u32 = 5;
+        let is_own = |r: &Region| {
+            // What is of all is not to be changed.
+            r.kind != Contents::Shared && r.rights.0 & 7 == RUNS
+        };
+        let mut all = self.overlapping(&range);
+        self.is_all(&range).is_ok() && all.all(|(_, r)| is_own(r))
+    }
+
+    /// A page for code of this engine, not further than `far` from an address.
+    pub fn map_code_near(&mut self, address: u64, far: u64) -> Result<u64, Errno> {
+        let around = address.saturating_sub(far).max(ALL.start)..(address + far).min(ALL.end);
+        let around = around.start.next_multiple_of(PAGE)..around.end & !(PAGE - 1);
+        let at = self.find_in(&around, PAGE)?;
+        self.map(Some(at), PAGE, Rights(5))
+    }
+
+    /// Changes some code, which has to be of [this process](Memory::is_own_code). Others may be running
+    /// it.
+    #[expect(clippy::unused_self, reason = "they are its addresses")]
+    pub fn write_code(&mut self, at: u64, bytes: &[u8]) -> bool {
+        let end = (at + bytes.len() as u64).next_multiple_of(PAGE);
+        let pages = at & !(PAGE - 1)..end;
+        if set_rights(&pages, Rights(7)).is_err() {
+            return false;
+        }
+        // SAFETY: the pages are of the program, and can be written now.
+        unsafe { patches::write(at, bytes) };
+        set_rights(&pages, Rights(5)).is_ok()
     }
 
     /// Makes memory be zeros again, where it was so at first.

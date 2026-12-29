@@ -1814,12 +1814,13 @@ fn noticed(mount: usize, paths: &[String]) {
         }
         let_go(&whole);
         kernel(|k| {
+            // The container itself is changing it, and nobody can wait for the disk meanwhile.
+            if k.tree.folders.expects(&whole) {
+                return;
+            }
             // It may have changed again.
             let now = shared::privately(|| disk::look(&whole));
             let tree = &mut k.tree;
-            if tree.folders.expects(&whole) {
-                return;
-            }
             let Some((directory, name, id)) = place(tree, mount, path) else {
                 return;
             };

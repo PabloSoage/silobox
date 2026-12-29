@@ -456,11 +456,13 @@ impl Drop for Room {
 pub fn fork(then: extern "C" fn() -> !) -> Option<u32> {
     // So that no other thread is in the middle of something with it.
     let mut used = USED.lock().unwrap_or_else(PoisonError::into_inner);
+    let waiters = crate::futex::Lists::hold();
     // SAFETY: the new one only goes on in `then`, that expects nothing from other threads.
     let process = unsafe { libc::fork() };
     if process == 0 {
         used.fill(false);
         drop(used);
+        waiters.clear();
         crate::jail::let_others_look();
         be_alone(then);
     }
@@ -508,30 +510,45 @@ pub fn slot_numbers() -> [u64; 7] {
     [code().start, 0, 0, 0, 0, 0, 0]
 }
 
-/// The address of what belongs to this thread, as the program set it.
-pub fn own_pointer() -> u64 {
+/// The room whose stack this is, or 0.
+fn room() -> u64 {
     let here: u64;
     // SAFETY: only reads a register.
     unsafe { std::arch::asm!("mov {}, rsp", out(reg) here, options(nostack, nomem)) };
-    if !(ROOMS..ROOMS + ROOM * MOST).contains(&here) {
-        return 0;
+    if here.wrapping_sub(ROOMS) < ROOM * MOST {
+        here & !(ROOM - 1)
+    } else {
+        0
     }
-    // SAFETY: this runs in the stack of a room, whose block is of this thread.
-    unsafe { (*((here & !(ROOM - 1)) as *const Block)).pointer }
 }
 
-/// What `gs` has, which only programs use.
+/// The address of what belongs to this thread, as the program set it.
+pub fn own_pointer() -> u64 {
+    match room() {
+        0 => 0,
+        // SAFETY: this runs in the stack of a room, whose block is of this thread.
+        room => unsafe { (*(room as *const Block)).pointer },
+    }
+}
+
+/// Changes what `gs` has. While the program does not use it, it has the address of the [`Block`], for
+/// [`enter`].
 pub fn set_other_pointer(address: u64) {
-    // SAFETY: nothing here uses it.
+    let address = if address == 0 { room() } else { address };
+    // SAFETY: only `enter` uses it, and sees whether it is good.
     unsafe { std::arch::asm!("wrgsbase {}", in(reg) address, options(nostack, nomem)) };
 }
 
-/// The same.
+/// What `gs` has, as the program set it.
 pub fn other_pointer() -> u64 {
-    let out;
+    let out: u64;
     // SAFETY: only reads a register.
     unsafe { std::arch::asm!("rdgsbase {}", out(reg) out, options(nostack, nomem)) };
-    out
+    if out.wrapping_sub(ROOMS) < ROOM * MOST {
+        0
+    } else {
+        out
+    }
 }
 
 /// Where a handler of a program of 32 bits goes when it returns. They do not run here yet.
@@ -628,6 +645,122 @@ unsafe extern "C" fn arrive(_signal: i32, _info: *mut libc::siginfo_t, _context:
 /// Where the code of this program is, for [`arrive`].
 static CODE_START: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CODE_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Where in a room [`enter`] leaves the vector registers: after the samples, up to the stack.
+const VECTORS: u64 = 52 << 10;
+
+/// Leaves what Linux tells with the vector registers where [`enter`] will leave them, as the processor
+/// does not write it.
+fn prepare_vectors(room: u64) {
+    // SAFETY: only the thread of the room uses that memory, which has zeros and is large enough.
+    unsafe {
+        let all = std::slice::from_raw_parts_mut((room + VECTORS) as *mut u8, FIRST_VECTORS);
+        all[464..468].copy_from_slice(&0x4650_5853_u32.to_le_bytes());
+        all[468..472].copy_from_slice(&(whole() as u32).to_le_bytes());
+        all[472..480].copy_from_slice(&known().to_le_bytes());
+        all[480..484].copy_from_slice(&(whole() as u32).to_le_bytes());
+    }
+}
+
+/// Where the first and the last room start, for [`enter`].
+static FIRST_ROOM: u64 = ROOMS;
+static LAST_ROOM: u64 = ROOMS + ROOM * (MOST - 1);
+/// How this engine calculates.
+static CONTROL: u32 = 0x1f80;
+
+/// Where the [doors](crate::patches) that are in the code of programs lead: a system call, without any
+/// signal. Every register has what the program left there, but `rcx`, which has the address of the door,
+/// and `r11`, that calls change.
+#[unsafe(naked)]
+pub unsafe extern "C" fn enter() {
+    naked_asm!(
+        "rdgsbase r11",
+        "cmp r11, [rip + {first}]",
+        "jb 2f",
+        "cmp r11, [rip + {last}]",
+        "ja 2f",
+        "mov [r11 + {registers} + {rbx}], rbx",
+        "mov rbx, r11",
+        "lea r11, [rbx + {registers}]",
+        "mov [r11 + {rax}], rax",
+        "mov rcx, [rcx + {door_back}]",
+        "mov [r11 + {rcx}], rcx",
+        "mov [r11 + {rdx}], rdx",
+        "mov [r11 + {rsi}], rsi",
+        "mov [r11 + {rdi}], rdi",
+        "mov [r11 + {rbp}], rbp",
+        "mov [r11 + {rsp}], rsp",
+        "mov [r11 + {r8}], r8",
+        "mov [r11 + {r9}], r9",
+        "mov [r11 + {r10}], r10",
+        "mov [r11 + {r12}], r12",
+        "mov [r11 + {r13}], r13",
+        "mov [r11 + {r14}], r14",
+        "mov [r11 + {r15}], r15",
+        // The vector registers that the program uses now. The processor does not take away what the
+        // header had.
+        "lea rdi, [rbx + {vectors_at}]",
+        "mov [rbx + {vectors}], rdi",
+        "xor eax, eax",
+        "mov [rdi + 512], rax",
+        "mov [rdi + 520], rax",
+        "mov ecx, 1",
+        "xgetbv",
+        "xsave64 [rdi]",
+        "ldmxcsr [rip + {control}]",
+        "cld",
+        "rdfsbase rax",
+        "mov [rbx + {pointer}], rax",
+        "mov rax, [rbx + {host}]",
+        "wrfsbase rax",
+        "mov byte ptr [rbx + {selector}], {own}",
+        "lea rsp, [rbx + {top}]",
+        "xor ebp, ebp",
+        "mov rdi, rbx",
+        "call {serve}",
+        "jmp {back}",
+        // The program uses `gs`: as if there was no door.
+        "2:",
+        "add rcx, {slow}",
+        "jmp rcx",
+        first = sym FIRST_ROOM,
+        last = sym LAST_ROOM,
+        control = sym CONTROL,
+        door_back = const crate::patches::BACK,
+        slow = const crate::patches::SLOW,
+        vectors_at = const VECTORS,
+        vectors = const offset_of!(Block, vectors),
+        pointer = const offset_of!(Block, pointer),
+        host = const offset_of!(Block, host),
+        selector = const offset_of!(Block, selector),
+        own = const OWN,
+        top = const ROOM - 64,
+        serve = sym serve,
+        back = sym back,
+        registers = const offset_of!(Block, registers),
+        rax = const offset_of!(Registers, rax),
+        rbx = const offset_of!(Registers, rbx),
+        rcx = const offset_of!(Registers, rcx),
+        rdx = const offset_of!(Registers, rdx),
+        rsi = const offset_of!(Registers, rsi),
+        rdi = const offset_of!(Registers, rdi),
+        rbp = const offset_of!(Registers, rbp),
+        rsp = const offset_of!(Registers, rsp),
+        r8 = const offset_of!(Registers, r8),
+        r9 = const offset_of!(Registers, r9),
+        r10 = const offset_of!(Registers, r10),
+        r12 = const offset_of!(Registers, r12),
+        r13 = const offset_of!(Registers, r13),
+        r14 = const offset_of!(Registers, r14),
+        r15 = const offset_of!(Registers, r15),
+    )
+}
+
+/// Serves the call that a block has.
+unsafe extern "C" fn serve(block: *mut Block) {
+    // SAFETY: the block is of this thread, which only uses it here, and has the registers of a call.
+    unsafe { calls::serve(&mut *block) };
+}
 
 /// Goes on in the program with what its block says. It is in the stack of its room.
 #[unsafe(naked)]
@@ -800,7 +933,9 @@ pub fn run(mut registers: Registers, [pointer, other]: [u64; 2]) -> Result<(), S
     // SAFETY: the block outlives the program, whose code is there.
     unsafe {
         if processes::begin(place as u64, (*place).registers.rsp) {
-            set_other_pointer(other);
+            // On this stack it does not know the room.
+            set_other_pointer(if other == 0 { place as u64 } else { other });
+            prepare_vectors(place as u64);
             // The end itself is already of the next room.
             start(place, stack.end - 64);
         }
@@ -1184,6 +1319,7 @@ unsafe extern "C" fn deal(
             block.registers.set_answer((-38_i64).cast_unsigned());
             return;
         }
+        crate::patches::note(&block.registers);
         // SAFETY: the registers are the ones of a call.
         unsafe { calls::serve(block) };
         return;

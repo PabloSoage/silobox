@@ -1,12 +1,13 @@
 //! What [`shared`](super) takes from Linux: memory in files without a name, that the processes of a
 //! container have from their start, and words to wait on.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -128,14 +129,37 @@ pub fn wake(slot: usize) {
     }
 }
 
+/// For how long a thread looks before it sleeps, if the last time it was soon. It takes Linux longer to
+/// wake a thread than those who talk to each other take to answer.
+const LOOKS: Duration = Duration::from_micros(50);
+/// What is soon.
+const SOON: Duration = Duration::from_micros(200);
+
+thread_local! {
+    static WAS_SOON: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Waits for an event, for some time at most. It may come back before for no reason.
 pub fn wait_event(slot: usize, longest: Option<Duration>) {
     let event = &ground().events[slot];
     if event.swap(0, Ordering::SeqCst) != 0 {
         return;
     }
+    let start = Instant::now();
+    if WAS_SOON.get() {
+        let looks = longest.map_or(LOOKS, |l| l.min(LOOKS));
+        while start.elapsed() < looks {
+            for _ in 0..32 {
+                if event.load(Ordering::Relaxed) != 0 && event.swap(0, Ordering::SeqCst) != 0 {
+                    return;
+                }
+                std::hint::spin_loop();
+            }
+        }
+    }
     wait_word(event, 0, longest);
     event.swap(0, Ordering::SeqCst);
+    WAS_SOON.set(start.elapsed() < SOON);
 }
 
 /// Whether the thread of an event has to stop calculating.

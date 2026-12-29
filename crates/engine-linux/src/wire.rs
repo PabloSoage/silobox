@@ -212,6 +212,41 @@ pub fn receive_all<T: DeserializeOwned>(from: &mut impl Read) -> Done<T> {
     receive(from, LARGEST)
 }
 
+/// Looks for a while whether there is something in a pipe, if the last time it was soon: those who ask
+/// for one thing after another do not have to be woken each time.
+#[cfg(target_os = "linux")]
+pub fn look(from: &File) {
+    use std::cell::Cell;
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+    /// For how long. It is about what waking a thread takes.
+    const LOOKS: Duration = Duration::from_micros(60);
+    /// How many times to look again, every so many, after it was not soon.
+    const AGAIN: u32 = 16;
+    thread_local! {
+        static LATE: Cell<u32> = const { Cell::new(0) };
+    }
+    if !LATE.get().is_multiple_of(AGAIN) {
+        LATE.set(LATE.get() + 1);
+        return;
+    }
+    let mut one = libc::pollfd {
+        fd: from.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let start = Instant::now();
+    while start.elapsed() < LOOKS {
+        // SAFETY: only one, which is there.
+        if unsafe { libc::poll(&mut one, 1, 0) } != 0 {
+            LATE.set(0);
+            return;
+        }
+        std::hint::spin_loop();
+    }
+    LATE.set(1);
+}
+
 /// Two pipes: where to ask, and where the answers come from.
 struct Line {
     to: File,
@@ -228,6 +263,8 @@ impl Line {
 
     fn ask<T: DeserializeOwned>(&mut self, want: &Want) -> Done<T> {
         send(&mut self.to, want)?;
+        #[cfg(target_os = "linux")]
+        look(&self.from);
         receive_all(&mut self.from)
     }
 }

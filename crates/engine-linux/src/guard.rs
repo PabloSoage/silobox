@@ -221,7 +221,12 @@ impl Guard {
 
     /// Answers what comes through a line, until the other half ends.
     fn serve(self: &Arc<Self>, mut from: File, mut to: File) {
-        while let Ok(want) = wire::receive::<Want>(&mut from, wire::FROM_INNER) {
+        loop {
+            #[cfg(target_os = "linux")]
+            wire::look(&from);
+            let Ok(want) = wire::receive::<Want>(&mut from, wire::FROM_INNER) else {
+                break;
+            };
             macro_rules! answer {
                 ($what:expr) => {
                     wire::send(&mut to, &$what)
