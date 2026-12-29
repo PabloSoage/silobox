@@ -209,7 +209,9 @@ pub fn image_row(os: Os, stored: &Stored) -> Value {
 pub fn volume(home: &Home, name: &str) -> Result<Value, Failure> {
     let path = home.existing_volume(name)?;
     let settings = home.volume_settings(name)?;
-    let made = path.metadata()?.created()?;
+    let facts = path.metadata()?;
+    // Not all systems keep when something was made.
+    let made = facts.created().or_else(|_| facts.modified())?;
     let made = made.duration_since(std::time::UNIX_EPOCH);
     Ok(json!({
         "Name": name,
