@@ -62,6 +62,7 @@ out_there=$folder/outside; command -v cygpath >/dev/null && out_there=$(cygpath 
 "$(command -v python || command -v python3)" "$here/bad.py" "$here/in/bad.tar" "$out_there"
 if [ -s "$folder/in/bad.tar" ]; then
     try 'an archive' 'ADD bad.tar /got/'
+    "$s" build --no-cache -t bad - < "$folder/in/bad.tar" >/dev/null 2>&1
     [ ! -e "$folder/outside/new" ] && echo 'ok   an archive writes nothing outside' || { echo 'FAIL an archive writes nothing outside'; failed=1; }
 fi
 exit $failed

@@ -294,7 +294,8 @@ fn read(from: &Inside, name: &str, to: File) -> Result<(), Failure> {
     Ok(image.write_part(real, name, io::BufWriter::with_capacity(1 << 20, to))?)
 }
 
-fn receive(output: impl Read, to: &Path) -> Result<(), Failure> {
+/// Writes an archive in a folder, and nothing out of it.
+pub fn receive(output: impl Read, to: &Path) -> Result<(), Failure> {
     let mut archive = tar::Archive::new(io::BufReader::with_capacity(256 << 10, output));
     for entry in archive.entries()? {
         let mut entry = entry?;

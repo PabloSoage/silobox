@@ -22,6 +22,7 @@ mod describe;
 mod distro;
 mod dockerfile;
 mod events;
+mod given;
 mod gzip;
 mod hardware;
 mod home;
@@ -314,9 +315,11 @@ Usage: silobox exec [OPTIONS] CONTAINER COMMAND [ARGUMENT...]
 
 const BUILD_USAGE: &str = "\
 Usage: silobox build -t NAME [OPTIONS] FOLDER
+       silobox build -t NAME [OPTIONS] - < DOCKERFILE_OR_ARCHIVE
 
   -t NAME                 Name of the image
-  -f FILE                 The Dockerfile, if it is not FOLDER\\Dockerfile
+  -f FILE                 The Dockerfile, if it is not FOLDER\\Dockerfile, or
+                          - to read it from the input
   -q                      Print only the name of the image, unless it fails
   --build-arg NAME=VALUE  Set a variable declared with ARG; may be repeated
   --target STAGE          Build only up to this stage
@@ -743,10 +746,11 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             }
         }
         "build" => {
-            let build = parse_build(rest)?;
+            let mut build = parse_build(rest)?;
             let name = if build.quiet {
                 build_quietly(rest)?
             } else {
+                let _given = given::Given::take(&mut build, std::io::stdin())?;
                 Home::build_image(&build)?
             };
             print_line(&name);
@@ -912,7 +916,11 @@ fn build_quietly(rest: &[String]) -> Result<String, Failure> {
         .iter()
         .filter(|word| *word != "-q" && *word != "--quiet");
     let mut child = std::process::Command::new(std::env::current_exe()?);
-    let done = child.arg("build").args(rest).output()?;
+    let done = child
+        .arg("build")
+        .args(rest)
+        .stdin(std::process::Stdio::inherit())
+        .output()?;
     if !done.status.success() {
         use std::io::Write as _;
         std::io::stderr().write_all(&done.stdout)?;
