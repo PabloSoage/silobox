@@ -158,6 +158,12 @@ them, nor images for x86-64.
   they play is heard, and they cannot listen. Programs
   of macOS for Intel, without windows, are run on Linux and Windows by [Darling](https://www.darlinghq.org), as `silobox app ./jq-macos-amd64 . a.json`: each
   takes about 1 s to start.
+- **`screen`**: a container of `run --screen` has a screen that is there also when nobody looks, and `app -d` leaves a program running in
+  one. `silobox screen NAME` opens it in a window, `--web` in a browser of this computer (with an address that is good once), `--term` in the
+  terminal, with its points where it knows pictures (kitty, sixel) and otherwise with halves of letters, and `--shot FILE` saves what it
+  shows, for tests and scripts. `silobox screen ssh://USER@COMPUTER/NAME` opens that of another computer that has silobox. Closing it
+  leaves the program as it was. Linux images; programs draw without the card there. In the browser and in the terminal there is no
+  sound ([test](tests/screen.sh)).
 - **`ui`**: everything at a glance in the terminal, in the manner of [lazydocker](https://github.com/jesseduffield/lazydocker):
   projects, containers, images, volumes and networks, with logs, graphs of CPU and memory, programs and settings, and
   keys or the mouse to stop, start, open a shell, delete or free space. `watch` prints the same as JSON, a line each second.

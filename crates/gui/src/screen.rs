@@ -19,11 +19,9 @@ use eframe::egui::{
 };
 
 use crate::client::{self, Owned};
-use crate::rfb::{self, News, Part};
 use crate::sound::Sound;
+use silobox_panel::rfb::{self, News, Part};
 
-/// Goes to where the server of X listens for who looks, in its container, once it does.
-const LOOK: &str = "until [ -S /run/screen ]; do sleep 0.05; done; exec nc local:/run/screen";
 /// How long a size has to last for it to be asked for, so as not to do it all the time while
 /// somebody drags a side of the window.
 const CALM: Duration = Duration::from_millis(150);
@@ -205,7 +203,7 @@ impl Keys {
             // The server would press it by itself, but only for a moment, and Wine looks later. If
             // the keyboard does not need it for this one, the server knows.
             self.settle(Duration::ZERO, out);
-            if is_third(letter) && self.third.is_none() {
+            if rfb::is_third(letter) && self.third.is_none() {
                 self.third = Some(key);
                 out.extend(rfb::key(THIRD, true));
             }
@@ -214,7 +212,7 @@ impl Keys {
         }
         for letter in text.chars().filter(|c| !c.is_control()) {
             let is_down = self.third.is_some() || self.alone.is_some();
-            if is_third(letter) {
+            if rfb::is_third(letter) {
                 self.alone = Some(Instant::now());
                 if !is_down {
                     out.extend(rfb::key(THIRD, true));
@@ -327,11 +325,6 @@ impl Keys {
     }
 }
 
-/// Whether most keyboards of Europe and America have it as the third of a key.
-fn is_third(letter: char) -> bool {
-    "@#€[]{}|\\~¬".contains(letter)
-}
-
 /// The number that X has for a key.
 fn number(key: Key) -> Option<u32> {
     Some(match key {
@@ -386,7 +379,7 @@ fn follow(
         }
     });
     loop {
-        let news = reader.next()?;
+        let news = reader.news()?;
         match news {
             News::Whole => {
                 context.request_repaint();
@@ -414,7 +407,7 @@ fn follow(
 impl Screen {
     /// The one of the container `name`.
     pub fn new(name: String, context: &Context) -> io::Result<Self> {
-        let words = ["exec", "-i", &name, "sh", "-c", LOOK].map(String::from);
+        let words = ["screen", "--raw", &name].map(String::from);
         let mut child = client::silobox(&words)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -470,6 +463,13 @@ impl Screen {
     /// Whether there is no more, and why if it is for a mistake.
     pub fn ended(&self) -> Option<Option<String>> {
         lock(&self.picture).ended.clone()
+    }
+
+    /// Leaves no key down.
+    fn let_go(&mut self) {
+        let mut out = Vec::new();
+        self.keys.let_go(&mut out);
+        let _ = self.say.send(out);
     }
 
     /// Asks the program in front to close.
@@ -675,13 +675,16 @@ pub struct Alone {
     screen: Screen,
     /// When somebody asked for it to be closed.
     asked: Option<Instant>,
+    /// Whether the program goes on without this window.
+    only_looks: bool,
 }
 
 impl Alone {
-    pub fn new(screen: Screen) -> Self {
+    pub fn new(screen: Screen, only_looks: bool) -> Self {
         Self {
             screen,
             asked: None,
+            only_looks,
         }
     }
 }
@@ -701,7 +704,9 @@ impl eframe::App for Alone {
             }
             None => {}
         }
-        if is_closing {
+        if is_closing && self.only_looks {
+            self.screen.let_go();
+        } else if is_closing {
             if self.asked.is_some_and(|at| at.elapsed() < NOTE) {
                 // Without its screen the program ends too.
                 client::forget(&["rm", "-f", &self.screen.name].map(String::from));

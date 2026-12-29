@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>silobox screen</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #2e3440; }
+  canvas { display: block; outline: none; touch-action: none; transform-origin: 0 0; }
+  p { position: fixed; inset: auto 0 1rem; margin: 0 auto; width: fit-content; padding: .5rem 1rem; border-radius: .5rem;
+      font: 1rem system-ui, sans-serif; color: #eceff4; background: #3b4252; }
+  p:empty { display: none; }
+</style>
+<canvas id="screen" tabindex="0" aria-label="The screen of the container"></canvas>
+<p id="note" role="status"></p>
+<script src="/page.js"></script>

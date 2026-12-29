@@ -183,6 +183,7 @@ fn describe(home: &Home, record: &Record, attended: bool) -> Container {
         environment,
         created: record.created,
         usage: usage(home, record),
+        screen: settings.screen,
     }
 }
 

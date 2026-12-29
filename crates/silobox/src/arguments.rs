@@ -317,6 +317,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 reader.value()?;
                 reader.leave_out();
             }
+            "--screen" => settings.screen = true,
             "--no-host" => settings.extra.no_host = true,
             "--sandbox" => settings.extra.sandbox = true,
             "--isolation" => settings.extra.isolated = is_isolated(reader.value()?)?,
@@ -586,6 +587,14 @@ pub fn settle_extra(settings: &mut Settings) -> Result<(), UsageError> {
     }
     if extra.no_host && (extra.same_network || cfg!(target_os = "android")) {
         let why = "--no-host cannot be with the network of the computer, nor in Android";
+        return Err(UsageError(why.into()));
+    }
+    if settings.screen
+        && (extra.same_network
+            || !settings.network
+            || extra.sandbox && settings.networks.is_empty())
+    {
+        let why = "--screen needs a network of silobox: programs go to it through there";
         return Err(UsageError(why.into()));
     }
     if extra.audit.is_some() && cfg!(any(target_os = "linux", target_os = "android")) {

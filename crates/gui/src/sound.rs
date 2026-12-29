@@ -127,7 +127,7 @@ pub struct Sound {
 impl Sound {
     /// The one of the container `name`.
     pub fn new(name: &str) -> io::Result<Self> {
-        let mut child = client::silobox(&["exec", name, "sound"].map(String::from))
+        let mut child = client::silobox(&["screen", "--sound", name].map(String::from))
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;

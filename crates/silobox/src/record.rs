@@ -71,6 +71,9 @@ pub struct Settings {
     pub stop_signal: Option<String>,
     /// Seconds that it has to end by itself, if they are not the usual ones.
     pub stop_seconds: Option<u64>,
+    /// Whether it has a screen of its own, that is there also when nobody looks.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub screen: bool,
     /// What only Linux itself can do.
     #[serde(skip_serializing_if = "is_usual")]
     pub extra: Extra,

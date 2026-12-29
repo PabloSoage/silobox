@@ -160,6 +160,14 @@ jobs:
           $s rm -f shown
           # Something has been drawn, and not a flat color.
           test "$(identify -format %k window.png)" -gt 50
+      - name: Screens that nobody looks at
+        run: |
+          # Another computer, that is this one.
+          ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519
+          cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys; chmod go-w ~ ~/.ssh ~/.ssh/authorized_keys
+          sudo systemctl start ssh; ssh-keyscan -H localhost >> ~/.ssh/known_hosts 2>/dev/null
+          sudo ln -s "$PWD/target/release/silobox" /usr/local/bin/silobox
+          SSH=ssh://$USER@localhost bash tests/screen.sh target/release/silobox
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         if: always()
         with:

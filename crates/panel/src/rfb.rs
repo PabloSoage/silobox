@@ -32,9 +32,13 @@ const GIVES: u32 = 1 << 28;
 /// A part of the screen: its left, its top, its width and its height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Part {
+    /// Its x, in points.
     pub x: usize,
+    /// Its y, in points.
     pub y: usize,
+    /// Its width, in points.
     pub width: usize,
+    /// Its height, in points.
     pub height: usize,
 }
 
@@ -179,7 +183,7 @@ impl<R: Read> Reader<R> {
     }
 
     /// Waits for the next thing.
-    pub fn next(&mut self) -> io::Result<News> {
+    pub fn news(&mut self) -> io::Result<News> {
         loop {
             if self.is_update {
                 if self.left == 0 {
@@ -408,6 +412,11 @@ pub fn text(text: &str) -> Vec<u8> {
     out
 }
 
+/// Whether most keyboards of Europe and America have it as the third of a key.
+pub fn is_third(letter: char) -> bool {
+    "@#€[]{}|\\~¬".contains(letter)
+}
+
 /// The number that X has for a letter.
 pub fn letter(c: char) -> u32 {
     match u32::from(c) {
@@ -469,9 +478,9 @@ mod tests {
             News::Text("añ".into()),
         ];
         for one in wanted {
-            assert_eq!(reader.next().unwrap(), one);
+            assert_eq!(reader.news().unwrap(), one);
         }
-        assert_eq!(reader.next().unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        assert_eq!(reader.news().unwrap_err().kind(), ErrorKind::UnexpectedEof);
     }
 
     #[test]
@@ -488,12 +497,12 @@ mod tests {
             said.extend([0, 0, 0, 1]);
             said.extend(bad);
             let (mut reader, _) = greet(&*said, &mut Vec::new()).unwrap();
-            assert_eq!(reader.next().unwrap_err().kind(), ErrorKind::InvalidData);
+            assert_eq!(reader.news().unwrap_err().kind(), ErrorKind::InvalidData);
         }
         let mut said = hello(4, 3);
         said.extend([3, 0, 0, 0, 0x7f, 0, 0, 0]);
         let (mut reader, _) = greet(&*said, &mut Vec::new()).unwrap();
-        assert_eq!(reader.next().unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(reader.news().unwrap_err().kind(), ErrorKind::InvalidData);
         assert!(greet(&b"RFB 003.003\n"[..], &mut Vec::new()).is_err());
         assert!(greet(&b"RFB 003.008\n\x01\x02"[..], &mut Vec::new()).is_err());
     }
@@ -521,9 +530,9 @@ mod tests {
             News::Text("łódź\n漢字 😀\n".into()),
             News::Text(String::new()),
         ] {
-            assert_eq!(reader.next().unwrap(), one);
+            assert_eq!(reader.news().unwrap(), one);
         }
-        assert_eq!(reader.next().unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        assert_eq!(reader.news().unwrap_err().kind(), ErrorKind::UnexpectedEof);
         // Sizes that cannot be, and what is not as it says.
         for bad in [
             [3, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0],
@@ -531,13 +540,13 @@ mod tests {
         ] {
             let said = [hello(4, 3), bad.to_vec()].concat();
             let (mut reader, _) = greet(&*said, &mut Vec::new()).unwrap();
-            assert_eq!(reader.next().unwrap_err().kind(), ErrorKind::InvalidData);
+            assert_eq!(reader.news().unwrap_err().kind(), ErrorKind::InvalidData);
         }
         let mut message = about_text(GIVES | TEXT, b"no");
         message[0] = 3;
         let said = [hello(4, 3), message].concat();
         let (mut reader, _) = greet(&*said, &mut Vec::new()).unwrap();
-        assert!(reader.next().is_err());
+        assert!(reader.news().is_err());
     }
 
     #[test]

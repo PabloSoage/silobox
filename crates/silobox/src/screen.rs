@@ -1,8 +1,7 @@
 //! A screen for the programs of `silobox app`, where the computer has none that they know: a
 //! server of X in a container of its own, and the window of `silobox-gui` that shows it.
 
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
@@ -88,104 +87,127 @@ END
 RUN chmod 755 /bin/screen /bin/sound
 "#;
 
-/// One that is there until it is dropped.
-pub struct Screen {
-    /// What `run` needs for a program to be shown in it.
-    pub options: Vec<String>,
-    server: Child,
-    keys: [PathBuf; 2],
+/// The server of a screen, which is there until this is dropped, also if nobody looks at it.
+pub struct Server {
+    /// What a program needs in its environment to be shown in it.
+    pub environment: Vec<String>,
+    /// The files with its keys, and where they have to be: the first one, only to be read.
+    pub files: Vec<(PathBuf, String)>,
+    child: Child,
+    folder: PathBuf,
 }
 
-impl Screen {
-    /// Starts one, and its window with that title. The window is told how large its programs show
-    /// things, and they, how many points there are in an inch.
-    pub fn start(title: &str, scale: f32, dots: u32) -> Result<Self, Failure> {
-        let own = std::env::current_exe()?;
-        let number = std::process::id();
-        // The window of Android knows them by their name.
-        let name = format!("silobox-screen-{number}");
-        let mut server = Command::new(&own)
-            .args(["run", "--rm", "-i", "--platform", "linux", "--name", &name])
+impl Server {
+    /// Starts one in a container with this name, in this network if it is not the usual one.
+    pub fn start(name: &str, network: Option<&str>, dots: u32) -> Result<Self, Failure> {
+        let mut child = Command::new(std::env::current_exe()?);
+        child.args(["run", "--rm", "-i", "--platform", "linux", "--name", name]);
+        if let Some(network) = network {
+            child.args(["--network", network]);
+        }
+        let child = child
             .args([&image(), "screen", &keyboard()])
             .arg(dots.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
+        // From here on it ends by itself.
+        let mut server = Self {
+            environment: Vec::new(),
+            files: Vec::new(),
+            child,
+            folder: silobox_engine_linux::private_folder()?,
+        };
         let mut line = String::new();
-        if let Some(out) = server.stdout.take() {
+        if let Some(out) = server.child.stdout.take() {
             BufReader::new(out.take(4096)).read_line(&mut line)?;
         }
-        let folder = std::env::temp_dir();
-        let keys = ["", "sound-"].map(|kind| folder.join(format!("silobox-key-{kind}{number}")));
-        // From here on it ends by itself.
-        let mut screen = Self {
-            options: Vec::new(),
-            server,
-            keys,
-        };
         let (address, keys) = parse(&line).ok_or("the screen for its windows did not start")?;
-        // The library of PulseAudio does not take a key in a place that is only for reading.
-        let places = [
-            ("/run/xauthority", "XAUTHORITY", ":ro"),
-            ("/run/sound-key", "PULSE_COOKIE", ""),
-        ];
-        for ((file, key), (to, name, how)) in screen.keys.iter().zip(keys).zip(places) {
-            private(file)?.write_all(&key)?;
-            screen.options.extend([
-                "-v".into(),
-                format!("{}:{to}{how}", file.display()),
-                "-e".into(),
-                format!("{name}={to}"),
-            ]);
+        for (key, (file, to, name)) in keys.iter().zip([
+            ("key", "/run/xauthority", "XAUTHORITY"),
+            ("sound", "/run/sound-key", "PULSE_COOKIE"),
+        ]) {
+            // Nobody else gets into the folder, but the user of the container may be any.
+            let file = server.folder.join(file);
+            std::fs::write(&file, key)?;
+            #[cfg(unix)]
+            std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+            server.files.push((file, to.into()));
+            server.environment.push(format!("{name}={to}"));
         }
-        for place in [
-            format!("DISPLAY={address}:0"),
-            format!("PULSE_SERVER=tcp:{address}:4713"),
-        ] {
-            screen.options.extend(["-e".into(), place]);
+        server.environment.push(format!("DISPLAY={address}:0"));
+        let sound = format!("PULSE_SERVER=tcp:{address}:4713");
+        server.environment.push(sound);
+        // There is no card in it. Without one, GTK leaves empty what a window grows if it draws with OpenGL.
+        let how = ["LIBGL_ALWAYS_SOFTWARE=1", "GSK_RENDERER=cairo"];
+        server.environment.extend(how.map(String::from));
+        Ok(server)
+    }
+
+    /// The same as options of `run`.
+    pub fn options(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (file, to) in &self.files {
+            // The library of PulseAudio does not take a key in a place that is only for reading.
+            let how = if to.ends_with("xauthority") {
+                ":ro"
+            } else {
+                ""
+            };
+            out.extend(["-v".into(), format!("{}:{to}{how}", file.display())]);
         }
+        for one in &self.environment {
+            out.extend(["-e".into(), one.clone()]);
+        }
+        out
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // It waits for this.
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// One with its window, for the time that a program runs.
+pub struct Screen(pub Server);
+
+impl Screen {
+    /// Starts one, and its window with that title. The window is told how large its programs show
+    /// things, and they, how many points there are in an inch.
+    pub fn start(title: &str, scale: f32, dots: u32) -> Result<Self, Failure> {
+        // The window of Android knows them by their name.
+        let name = format!("silobox-screen-{}", std::process::id());
+        let screen = Self(Server::start(&name, None, dots)?);
         // The one of Android is already there, and looks for it.
         if cfg!(not(target_os = "android")) {
-            let program = format!("silobox-gui{}", std::env::consts::EXE_SUFFIX);
-            let program = own.with_file_name(program);
-            let window = Command::new(&program)
-                .args(["--screen", &name, title])
-                .env(silobox_host::SCALE, scale.to_string())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            window.map_err(|e| format!("{}, which shows its windows: {e}", program.display()))?;
+            window(&["--screen", &name, title], scale)?;
         }
         Ok(screen)
     }
 }
 
-impl Drop for Screen {
-    fn drop(&mut self) {
-        // It waits for this.
-        drop(self.server.stdin.take());
-        let _ = self.server.wait();
-        for key in &self.keys {
-            let _ = std::fs::remove_file(key);
-        }
-    }
+/// Opens the program with windows of silobox.
+pub fn window(arguments: &[&str], scale: f32) -> Result<(), Failure> {
+    let program = format!("silobox-gui{}", std::env::consts::EXE_SUFFIX);
+    let program = std::env::current_exe()?.with_file_name(program);
+    let window = Command::new(&program)
+        .args(arguments)
+        .env(silobox_host::SCALE, scale.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    window.map_err(|e| format!("{}, which shows its windows: {e}", program.display()))?;
+    Ok(())
 }
 
 /// How many points there are in an inch, as programs count them.
 pub fn dots(scale: f32) -> u32 {
     (scale * 96.0) as u32
-}
-
-/// A new file that others cannot read.
-fn private(path: &PathBuf) -> io::Result<File> {
-    let mut how = File::options();
-    how.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
-    // One that was left by another with the same number.
-    let _ = std::fs::remove_file(path);
-    how.open(path)
 }
 
 /// The keyboard of the computer, by its name in X. Some programs, as Wine, only know the letters

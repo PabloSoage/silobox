@@ -3649,7 +3649,6 @@ dependencies = [
  "eframe",
  "egui_kittest",
  "egui_plot",
- "flate2",
  "rustix 1.1.7",
  "serde_json",
  "silobox-host",
@@ -3707,6 +3706,7 @@ dependencies = [
 name = "silobox-panel"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "serde",
 ]
 

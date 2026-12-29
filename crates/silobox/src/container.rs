@@ -400,6 +400,9 @@ impl Home {
             if record.settings.extra.audit.is_some() {
                 return Err("--audit is only for Linux images".into());
             }
+            if record.settings.screen {
+                return Err("--screen is only for Linux images".into());
+            }
             if record.settings.extra.profile.is_some() {
                 return Err("--profile is only for Linux images".into());
             }

@@ -48,6 +48,8 @@ jobs:
           cp target/aarch64-unknown-linux-musl/release/silobox-debug ../../target/release/
       - name: Containers
         run: tests/mac.sh target/release/silobox
+      - name: Screens that nobody looks at
+        run: bash tests/screen.sh target/release/silobox
       - name: What a program does is told
         run: tests/audit.sh target/release/silobox
       - name: How long things take

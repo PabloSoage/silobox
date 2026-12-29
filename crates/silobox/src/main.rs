@@ -55,6 +55,7 @@ mod ui;
 mod unzip;
 mod update;
 mod usb;
+mod view;
 mod volumes;
 mod watch;
 
@@ -93,6 +94,8 @@ Containers:
   attach   See what a container writes, and write to it if it was made with -i;
            --no-stdin, only see. Ctrl+P Ctrl+Q leaves it if it has a terminal
   exec     Run one more command in a container
+  screen   See the screen of a container of `run --screen`, in a window, in a browser, in
+           the terminal or from another computer. See help screen
   stop     End containers; -t SECONDS, how long to wait before forcing (10)
   kill     End containers at once; -s SIGNAL, send that one instead (Linux)
   start    Start containers that have ended; -a, and see what one writes; -i, and
@@ -270,6 +273,8 @@ with the same exit code.
   --stop-signal NAME   The signal that asks its program to end (Linux)
   --profile FILE       When it ends, write there where its time went; see
                        help profile (Linux)
+  --screen             Give it a screen that is there also when nobody looks, for its programs
+                       with windows; `silobox screen` opens it (Linux)
   --audit FILE         Write there all that it does with the network, the devices
                        and the files of this computer; see help audit (Linux)
   --stop-timeout N     Seconds that it has then, instead of 10
@@ -475,6 +480,9 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             let run = whole_run(rest)?;
             let reference = run.request.image.parse()?;
             let home = Home::for_image(&reference, run.platform)?;
+            if run.request.settings.screen {
+                app::make(&screen::image(), screen::HOW, app::OWN, None)?;
+            }
             if !run.behind {
                 if run.request.settings.restart != record::Restart::No {
                     return Err(UsageError("--restart needs -d".into()).into());
@@ -495,6 +503,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             };
         }
         "linux" => return distro::linux(rest),
+        "screen" => return view::screen(rest),
         "exec" => {
             let exec = parse_exec(rest)?;
             return Home::having(&exec.container)?.0.exec(&exec);
@@ -909,6 +918,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             Some("run") => RUN_USAGE,
             Some("app") => app::USAGE,
             Some("linux") => distro::USAGE,
+            Some("screen") => view::USAGE,
             Some("exec") => EXEC_USAGE,
             Some("profile") => PROFILE_USAGE,
             Some("audit") => audit::USAGE,

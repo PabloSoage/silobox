@@ -4,7 +4,6 @@
 mod app;
 mod client;
 mod new;
-mod rfb;
 mod screen;
 mod sound;
 #[cfg(unix)]
@@ -23,14 +22,19 @@ pub fn run(options: eframe::NativeOptions) -> eframe::Result {
     )
 }
 
-/// Shows the screen of a container until one of the two ends.
-pub fn run_screen(container: String, options: eframe::NativeOptions) -> eframe::Result {
+/// Shows the screen of a container until one of the two ends. If it `only_looks`, the program goes on
+/// when the window is closed.
+pub fn run_screen(
+    container: String,
+    only_looks: bool,
+    options: eframe::NativeOptions,
+) -> eframe::Result {
     eframe::run_native(
         "silobox-screen",
         options,
         Box::new(|context| {
             let screen = screen::Screen::new(container, &context.egui_ctx)?;
-            Ok(Box::new(screen::Alone::new(screen)))
+            Ok(Box::new(screen::Alone::new(screen, only_looks)))
         }),
     )
 }

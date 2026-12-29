@@ -2,6 +2,8 @@
 //! what can be done from them. It knows nothing of how silobox works: what there is comes in a
 //! [`Snapshot`], and what is to be done goes out as the arguments of a `silobox` command.
 
+pub mod rfb;
+
 use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
@@ -64,6 +66,8 @@ pub struct Container {
     pub created: u64,
     /// What it uses, if it is running.
     pub usage: Option<Usage>,
+    /// Whether it has a screen of its own.
+    pub screen: bool,
 }
 
 /// What a container uses.
@@ -338,6 +342,9 @@ fn of_container(c: &Container) -> Vec<Action> {
         };
         all.push(action('E', "open a shell", shell).in_terminal());
         all.push(action('a', "attach", &["attach", id]).in_terminal());
+        if c.screen {
+            all.push(action('v', "open its screen", &["screen", id]));
+        }
         let question = format!("End {} at once, without letting it finish?", c.name);
         all.push(action('K', "kill", &["kill", id]).asks(question));
         let question = format!("{} is running. End it and delete it?", c.name);

@@ -34,9 +34,10 @@ and app-android: delete them to start again. Windows are shown in the X server o
 computer, or, if it has none, in a window of silobox.
 
       --image IMAGE    Use this one
+  -d                   Leave it running, with a screen that `silobox screen` opens
       --screen         Show its windows in one of silobox in any case. It cannot see the others
                        of the computer, nor what is written in them
-  -e, -v, -p, --gpus, --network
+  -e, -v, -p, --gpus, --network, --name
                        As in run
       --dry-run        Only print what it would run";
 
@@ -317,7 +318,7 @@ fn kind(path: &Path) -> io::Result<Option<Kind>> {
 }
 
 /// The images for the processor of this computer. Somebody may have one with the same name for another.
-const OWN: &str = if cfg!(target_arch = "aarch64") {
+pub const OWN: &str = if cfg!(target_arch = "aarch64") {
     "linux/arm64"
 } else {
     "linux/amd64"
@@ -496,7 +497,7 @@ fn forget_others(image: &str) {
 }
 
 /// Makes one of the images of here, if it is not there.
-fn make(image: &str, how: &str, platform: &str, package: Option<&Path>) -> Result<(), Failure> {
+pub fn make(image: &str, how: &str, platform: &str, package: Option<&Path>) -> Result<(), Failure> {
     let own = std::env::current_exe()?;
     let mut look = Command::new(&own);
     look.args(["inspect", image]);
@@ -583,7 +584,7 @@ pub struct Run {
 
 /// Puts it together, if anything has to run here.
 pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
-    const VALUES: [&str; 6] = ["--image", "-e", "-v", "-p", "--gpus", "--network"];
+    const VALUES: [&str; 7] = ["--image", "-e", "-v", "-p", "--gpus", "--network", "--name"];
     // What goes after the file is of the program.
     let mut at = 0;
     while let Some(option) = arguments.get(at).filter(|a| a.starts_with('-')) {
@@ -594,7 +595,7 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         };
     }
     let (options, rest) = arguments.split_at(at.min(arguments.len()));
-    let options = Options::parse(options, &["--dry-run", "--screen"], &VALUES)?;
+    let options = Options::parse(options, &["--dry-run", "--screen", "-d"], &VALUES)?;
     options.names(0..=0)?;
     let Some((file, given)) = rest.split_first() else {
         return Err(UsageError("app needs a file".into()).into());
@@ -661,10 +662,13 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     }
 
     let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
-    let mut run = vec![
-        "--rm".to_owned(),
-        if terminal { "-it" } else { "-i" }.into(),
-    ];
+    let is_behind = options.has("-d");
+    let how = match is_behind {
+        true => &["-d", "--rm", "--screen"][..],
+        false if terminal => &["--rm", "-it"],
+        false => &["--rm", "-i"],
+    };
+    let mut run: Vec<String> = how.iter().map(|w| w.to_string()).collect();
     let platform = narrow(kind).unwrap_or(OWN);
     run.extend(["--platform", platform, "-w"].map(String::from));
     run.push(here);
@@ -722,7 +726,9 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     };
     // In a Linux without a screen this could not show it either.
     let can_show = cfg!(not(target_os = "linux")) || !known.is_empty();
-    if options.has("--screen") || known.is_empty() && !has_display && needs_one() {
+    if is_behind {
+        // `run` gives it one.
+    } else if options.has("--screen") || known.is_empty() && !has_display && needs_one() {
         if !can_show {
             let why = "there is no screen: neither DISPLAY nor WAYLAND_DISPLAY say where";
             return Err(why.into());
@@ -739,7 +745,7 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
             run.extend([option.to_string(), value.clone()]);
         }
     }
-    let scale = own.as_ref().map(|_| silobox_host::scale());
+    let scale = (own.is_some() || is_behind).then(silobox_host::scale);
     if is_wine && image.is_none() {
         // If it is shown as usual, it says nothing.
         let dots = scale.filter(|s| *s > 1.0).map(screen::dots);
@@ -767,7 +773,7 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     if chosen.is_none() && !how.is_empty() {
         make(&usual, how, platform, None)?;
     }
-    let mut own = match own {
+    let own = match own {
         Some(title) => {
             let scale = scale.unwrap_or(1.0);
             let dots = if whole.is_some() {
@@ -779,12 +785,8 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         }
         None => None,
     };
-    if let Some(own) = &mut own {
-        run.splice(0..0, own.options.drain(..));
-        // There is no card in it. Without one, GTK leaves empty what a window grows if it draws with
-        // OpenGL.
-        let how = ["-e", "LIBGL_ALWAYS_SOFTWARE=1", "-e", "GSK_RENDERER=cairo"];
-        run.splice(0..0, how.map(String::from));
+    if let Some(own) = &own {
+        run.splice(0..0, own.0.options());
     }
     Ok(Some(Run {
         arguments: run,

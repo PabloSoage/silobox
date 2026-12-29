@@ -21,9 +21,10 @@ use crate::container::{Request, Session};
 use crate::control::{self, Command};
 use crate::home::{Home, Os, is_attended, narrow};
 use crate::manage::GRACE;
-use crate::networks::DEFAULT;
+use crate::networks::{DEFAULT, shown};
 use crate::quote;
 use crate::record::{Health, Record, Status, now};
+use crate::view;
 
 /// Where Linux looks for programs if the image does not say.
 pub const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -349,7 +350,7 @@ impl Session<'_> {
     /// Runs the program of the container to its end. Only once per process.
     pub fn turn_linux(&self) -> Result<Ended, Failure> {
         let record = self.record().clone();
-        let linux = record.linux.clone().ok_or("not a container of Linux")?;
+        let mut linux = record.linux.clone().ok_or("not a container of Linux")?;
         let settings = &record.settings;
         let terminal = record.process.emulate_console;
         let (last, next) = changes(&self.path);
@@ -389,7 +390,7 @@ impl Session<'_> {
             fill: self.home.is_of_volume(Path::new(&folder.host_path)),
             alone: alone && self.home.is_volume(Path::new(&folder.host_path)),
         });
-        let folders = folders.collect();
+        let mut folders: Vec<Folder> = folders.collect();
         if settings.extra.sandbox && settings.network && !inside {
             // It may have been opened since.
             return Err("--sandbox only goes with networks made with --internal".into());
@@ -407,6 +408,34 @@ impl Session<'_> {
                 return Err(
                     "--audit: the file is in a folder that the container can change".into(),
                 );
+            }
+        }
+        // It ends with this container.
+        let networks = settings.networks();
+        let screen = settings.screen.then(|| {
+            let network = networks.first().map(|key| shown(key));
+            let network = network.filter(|_| !settings.networks.is_empty());
+            let dots = crate::screen::dots(silobox_host::scale());
+            crate::screen::Server::start(&view::screen_of(&record.id), network, dots)
+        });
+        let screen = screen.transpose()?;
+        if let Some(screen) = &screen {
+            for (path, to) in &screen.files {
+                folders.push(Folder {
+                    path: path.clone(),
+                    target: to.clone(),
+                    read_only: to.ends_with("xauthority"),
+                    fill: false,
+                    alone: false,
+                });
+            }
+            for pair in &screen.environment {
+                // What it has been told is worth more.
+                let name = pair.split_once('=').map_or("", |p| p.0);
+                let is_there = |v: &String| v.split_once('=').is_some_and(|p| p.0 == name);
+                if !linux.environment.iter().any(is_there) {
+                    linux.environment.push(pair.clone());
+                }
             }
         }
         let mut extra = settings.extra.clone();
