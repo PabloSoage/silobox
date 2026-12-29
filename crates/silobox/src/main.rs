@@ -29,6 +29,7 @@ mod home;
 mod lan;
 mod linux;
 mod log;
+mod made_of;
 mod manage;
 mod more;
 mod networks;
