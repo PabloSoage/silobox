@@ -286,8 +286,13 @@ def away():
     except OSError:
         pass
     try:
-        device.read(0x81, 512, 30000)
-        check("reading what is not there", False)
+        # It may still have had something to say, but not for ever, and not nothing.
+        for _ in range(5):
+            last = bytes(device.read(0x81, 512, 30000))
+            print(f"read {len(last)} bytes: {last[:16]}")
+            if not last:
+                break
+        check("reading what is not there", False, last)
     except OSError as error:
         check("reading what is not there", error.errno in (errno.ENODEV, errno.EIO), error)
     message = hear(b"remove@")

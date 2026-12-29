@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: &paths ["crates/**", "Cargo.*", ".cargo/**", ".github/workflows/containers.yml"]
+    paths: &paths ["crates/**", "Cargo.*", ".cargo/**", "tests/networks-images.ps1", "tests/meet.rs", ".github/workflows/containers.yml"]
   pull_request:
     paths: *paths
 
@@ -169,6 +169,10 @@ jobs:
           sb volume rm closed
           Test-Text 'nothing left' '^$' (sb ps -a -q)
           exit $bad
+      - name: Networks closed to each other
+        run: |
+          rustc --edition 2024 -O -C target-feature=+crt-static -o target\meet.exe tests\meet.rs
+          tests\networks-images.ps1
       - name: Docker reads what silobox writes, and the other way round
         run: |
           $ErrorActionPreference = 'Stop'

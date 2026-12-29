@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::fs;
 use std::hash::BuildHasher;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use silobox_engine_linux::Near;
 use silobox_engine_windows::{
     Connection, Exit, ProcessSpec, Scratch, System, Terminal, catch_interrupts, interrupted,
     keep_console_private, mark,
@@ -25,6 +27,7 @@ use crate::closed;
 use crate::home::{Home, Os, is_name, lock_container, number};
 use crate::linux;
 use crate::log::Log;
+use crate::networks::Around;
 use crate::ports::{self, parse_ports};
 use crate::quote;
 use crate::record::{Health, Record, Restart, Settings, State, Status, now};
@@ -363,9 +366,6 @@ impl Home {
             }
         }
         if self.is_inside(&record.settings)? {
-            if self.os == Os::Windows {
-                return Err("internal networks are only for Linux images".into());
-            }
             if !std::mem::take(&mut record.settings.ports).is_empty() {
                 eprintln!("silobox: its networks are internal, so its ports are not published");
             }
@@ -565,6 +565,12 @@ impl<'a> Session<'a> {
         } else {
             None
         };
+        let inside = self.home.is_inside(settings)?;
+        let near = self.around()?.1;
+        // Before it runs, for it to never reach the others.
+        if let (Some(connection), Some(near)) = (&connection, &near) {
+            connection.fence(&addresses(near), inside)?;
+        }
         let mut resources = settings.resources.clone();
         let _handed = if resources.gpus {
             let handed = Handed::new(self.home, &resources.only_gpus)?;
@@ -604,9 +610,10 @@ impl<'a> Session<'a> {
             // Written down already, for the others of its group.
             self.record().state.address = Some(address.to_string());
         }
-        let hosts = self.hosts()?;
-        if !hosts.is_empty() {
-            write_hosts(&system, &hosts)?;
+        // Now with its own.
+        let known = (self.hosts()?, near);
+        if !known.0.is_empty() {
+            write_hosts(&system, &known.0)?;
         }
 
         let mut spec = record.process.clone();
@@ -634,8 +641,10 @@ impl<'a> Session<'a> {
             if let Some(health) = health {
                 scope.spawn(|| self.check_windows(&system, health, &over));
             }
-            if !settings.named_networks().is_empty() {
-                scope.spawn(|| self.follow_group(&system, hosts, &over));
+            if let Some(connection) = &connection
+                && known.1.is_some()
+            {
+                scope.spawn(|| self.follow_group(&system, connection, known, inside, &over));
             }
             let result = attend(
                 &mut process,
@@ -696,8 +705,15 @@ impl<'a> Session<'a> {
         Ok(self.around()?.0)
     }
 
-    /// Keeps the addresses of the group up to date in the container.
-    fn follow_group(&self, system: &System, mut known: Vec<(String, String)>, over: &AtomicBool) {
+    /// Keeps up to date in the container the addresses of those of its networks, and who may reach it.
+    fn follow_group(
+        &self,
+        system: &System,
+        connection: &Connection,
+        mut known: Around,
+        inside: bool,
+        over: &AtomicBool,
+    ) {
         // The records are files of this folder, and each change is another file.
         let changed = || fs::metadata(self.path.parent()?).ok()?.modified().ok();
         let mut last = None;
@@ -706,11 +722,19 @@ impl<'a> Session<'a> {
             if std::mem::replace(&mut last, now) == now {
                 continue;
             }
-            if let Ok(hosts) = self.hosts()
-                && hosts != known
-                && write_hosts(system, &hosts).is_ok()
-            {
-                known = hosts;
+            let Ok((hosts, Some(near))) = self.around() else {
+                last = None;
+                continue;
+            };
+            if known.1.as_ref() != Some(&near) {
+                if connection.fence(&addresses(&near), inside).is_ok() {
+                    known.1 = Some(near);
+                } else {
+                    last = None;
+                }
+            }
+            if hosts != known.0 && write_hosts(system, &hosts).is_ok() {
+                known.0 = hosts;
             }
         }
     }
@@ -834,6 +858,13 @@ fn open_to_closed(system: &System, settings: &Settings) -> Result<(), Failure> {
 
 /// Replaces the file of names of the container. Done from inside, because a path in it seen
 /// from outside could lead to the host's own files.
+/// The addresses of those that are near.
+fn addresses(near: &[Near]) -> Vec<Ipv4Addr> {
+    let mut all: Vec<_> = near.iter().map(|(ip, _)| *ip).collect();
+    all.dedup();
+    all
+}
+
 fn write_hosts(system: &System, hosts: &[(String, String)]) -> Result<(), Failure> {
     let lines: Vec<_> = hosts
         .iter()

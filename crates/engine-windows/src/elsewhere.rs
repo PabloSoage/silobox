@@ -143,6 +143,10 @@ impl Connection {
     pub fn new(_: u128, _: &[Port]) -> Result<Self, Error> {
         no()
     }
+    /// Closes it to those that are not of its networks.
+    pub fn fence(&self, _: &[Ipv4Addr], _: bool) -> Result<(), Error> {
+        match self.0 {}
+    }
     /// Leaves it to others.
     pub fn leave(self) {
         match self.0 {}

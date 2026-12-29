@@ -15,9 +15,9 @@ use windows_sys::Win32::Networking::WinSock::AF_INET;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::HostComputeNetwork::{
     HcnCloseEndpoint, HcnCloseNamespace, HcnCloseNetwork, HcnCreateEndpoint, HcnCreateNamespace,
-    HcnCreateNetwork, HcnDeleteEndpoint, HcnDeleteNamespace, HcnDeleteNetwork, HcnModifyNamespace,
-    HcnOpenEndpoint, HcnOpenNamespace, HcnOpenNetwork, HcnQueryEndpointProperties,
-    HcnQueryNamespaceProperties,
+    HcnCreateNetwork, HcnDeleteEndpoint, HcnDeleteNamespace, HcnDeleteNetwork, HcnModifyEndpoint,
+    HcnModifyNamespace, HcnOpenEndpoint, HcnOpenNamespace, HcnOpenNetwork,
+    HcnQueryEndpointProperties, HcnQueryNamespaceProperties,
 };
 use windows_sys::core::{GUID, PWSTR};
 
@@ -52,12 +52,11 @@ unsafe fn take_com_string(text: PWSTR) -> String {
     }
 }
 
-fn parse_address(endpoint: &str) -> Option<Ipv4Addr> {
+fn parse_address(endpoint: &str) -> Option<(Ipv4Addr, u8)> {
     let endpoint: serde_json::Value = serde_json::from_str(endpoint).ok()?;
-    endpoint["IpConfigurations"][0]["IpAddress"]
-        .as_str()?
-        .parse()
-        .ok()
+    let place = &endpoint["IpConfigurations"][0];
+    let length = place["PrefixLength"].as_u64()?.try_into().ok()?;
+    Some((place["IpAddress"].as_str()?.parse().ok()?, length))
 }
 
 /// Deletes silobox's network, if it is there. Containers must not be using it.
@@ -300,6 +299,38 @@ impl Connection {
 
     /// Its address in the network.
     pub fn address(&self) -> Result<Ipv4Addr, Error> {
+        Ok(self.place()?.0)
+    }
+
+    /// Only lets these others of the network reach it, and it them. If `inside`, it does not reach
+    /// anything else either: neither this computer nor what there is out of it.
+    pub fn fence(&self, near: &[Ipv4Addr], inside: bool) -> Result<(), Error> {
+        let (address, length) = self.place()?;
+        let subnet = Subnet { address, length };
+        let request = json!({
+            "ResourceType": "Policy",
+            // In the place of all those of this kind that there are.
+            "RequestType": "Update",
+            "Settings": {"Policies": fence(subnet, near, inside)},
+        });
+        let mut handle = null_mut();
+        // SAFETY: the identifier and the two pointers are valid.
+        call("HcnOpenEndpoint", |record| unsafe {
+            HcnOpenEndpoint(&self.id, &mut handle, record)
+        })
+        .map_err(|(_, e)| e)?;
+        // SAFETY: the endpoint is open, the text NUL-terminated and `record` valid.
+        let changed = call("HcnModifyEndpoint", |record| unsafe {
+            HcnModifyEndpoint(handle, wide(request.to_string()).as_ptr(), record)
+        });
+        // SAFETY: opened above, closed once.
+        unsafe { HcnCloseEndpoint(handle) };
+        mark("HcnModifyEndpoint");
+        changed.map_err(|(_, e)| e)
+    }
+
+    /// Its address, and how much of it is that of the network.
+    fn place(&self) -> Result<(Ipv4Addr, u8), Error> {
         let mut handle = null_mut();
         // SAFETY: the identifier and the two pointers are valid.
         call("HcnOpenEndpoint", |record| unsafe {
@@ -402,6 +433,50 @@ fn disconnect(id: &GUID) -> Result<(), Error> {
     Ok(())
 }
 
+/// The rules for who may be reached. The first ones, by their number, go before.
+fn fence(subnet: Subnet, near: &[Ipv4Addr], inside: bool) -> Vec<serde_json::Value> {
+    let mut rules = Vec::new();
+    let mut rule = |priority: u16, action: &str, whom: &str| {
+        for direction in ["In", "Out"] {
+            rules.push(json!({
+                "Type": "ACL",
+                "Settings": {
+                    "Action": action,
+                    "Direction": direction,
+                    "RemoteAddresses": whom,
+                    "RuleType": "Switch",
+                    "Priority": priority,
+                },
+            }));
+        }
+    };
+    if !near.is_empty() {
+        let near: Vec<_> = near.iter().map(|ip| format!("{ip}/32")).collect();
+        rule(100, "Allow", &near.join(","));
+    }
+    if !inside {
+        let bits = u32::MAX
+            .checked_shl(32 - u32::from(subnet.length))
+            .unwrap_or(0);
+        let first = subnet.address.to_bits() & bits;
+        // The way out, which is this computer.
+        rule(
+            200,
+            "Allow",
+            &format!("{}/32", Ipv4Addr::from_bits(first + 1)),
+        );
+        rule(
+            300,
+            "Block",
+            &format!("{}/{}", Ipv4Addr::from_bits(first), subnet.length),
+        );
+        rule(400, "Allow", "0.0.0.0/0");
+    }
+    // Also in the version 6, of which they only have the addresses that reach those beside them.
+    rule(500, "Block", "");
+    rules
+}
+
 /// The service fills in the address and the name servers, which are those of the host.
 fn endpoint(name: &str, ports: &[Port]) -> String {
     let policies: Vec<_> = ports
@@ -471,8 +546,52 @@ mod tests {
     #[test]
     fn the_address_is_read() {
         let text = r#"{"IpConfigurations":[{"IpAddress":"172.31.240.7","PrefixLength":20}]}"#;
-        assert_eq!(parse_address(text), Some(Ipv4Addr::new(172, 31, 240, 7)));
+        assert_eq!(
+            parse_address(text),
+            Some((Ipv4Addr::new(172, 31, 240, 7), 20))
+        );
         assert_eq!(parse_address("{}"), None);
+    }
+
+    #[test]
+    fn only_those_near_are_let_in() {
+        let place = Subnet {
+            address: Ipv4Addr::new(172, 31, 250, 28),
+            length: 20,
+        };
+        let all = |near: &[Ipv4Addr], inside| {
+            let rules = fence(place, near, inside);
+            let text =
+                |r: &serde_json::Value, key: &str| r["Settings"][key].as_str().map(String::from);
+            assert!(
+                rules
+                    .chunks(2)
+                    .all(|two| text(&two[0], "Direction") != text(&two[1], "Direction"))
+            );
+            let one = |r| {
+                format!(
+                    "{} {}",
+                    text(r, "Action").unwrap(),
+                    text(r, "RemoteAddresses").unwrap()
+                )
+            };
+            rules.iter().step_by(2).map(one).collect::<Vec<_>>()
+        };
+        let near = [
+            Ipv4Addr::new(172, 31, 240, 9),
+            Ipv4Addr::new(172, 31, 241, 1),
+        ];
+        let them = "Allow 172.31.240.9/32,172.31.241.1/32";
+        assert_eq!(all(&near, true), [them, "Block "]);
+        assert_eq!(all(&[], true), ["Block "]);
+        let open = [
+            "Allow 172.31.240.1/32",
+            "Block 172.31.240.0/20",
+            "Allow 0.0.0.0/0",
+            "Block ",
+        ];
+        assert_eq!(all(&[], false), open);
+        assert_eq!(all(&near, false)[1..], open);
     }
 
     #[test]
