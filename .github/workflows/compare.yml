@@ -114,10 +114,11 @@ jobs:
           t=$(uname -m)-unknown-linux-musl; rustup target add "$t"
           cargo build --release --locked -p silobox --target "$t"; cp "target/$t/release/silobox" .
           case $(uname -m) in
-            x86_64) a=amd64 sum=e1354c1906e464874c569f1403d9cca52d9e829abd10238344910a4b493e3586 ;;
-            *) a=arm64 sum=5e75192a94f15b11049907c62d4729a0eb0bf09fb32ac91294590288f8f0aab1 ;;
+            # The one for the libraries of this version of Ubuntu.
+            x86_64) a=-trixie+_amd64 sum=d860e47bad0fc271415d68fe8529ad9ab47cb01dc2c23c204aa646174f4a69de ;;
+            *) a=_arm64 sum=5e75192a94f15b11049907c62d4729a0eb0bf09fb32ac91294590288f8f0aab1 ;;
           esac
-          curl -fsSLo apptainer.deb "https://github.com/apptainer/apptainer/releases/download/v1.6.1/apptainer_1.6.1_$a.deb"
+          curl -fsSLo apptainer.deb "https://github.com/apptainer/apptainer/releases/download/v1.6.1/apptainer_1.6.1$a.deb"
           echo "$sum  apptainer.deb" | sha256sum -c; sudo apt-get install -qy ./apptainer.deb; apptainer --version
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - name: Where many people share many computers
@@ -127,6 +128,6 @@ jobs:
           for i in 1 2; do bash tests/hpc.sh ./silobox tests/apptainer.sh docker; done
       - name: The same as with Docker
         run: |
-          export XDG_RUNTIME_DIR=/run/user/$(id -u)
-          bash tests/speed.sh ./silobox tests/apptainer.sh
+          export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
+          bash tests/speed.sh ./silobox tests/apptainer.sh docker
           APPTAINER_MEMORY=1 bash tests/speed.sh tests/apptainer.sh

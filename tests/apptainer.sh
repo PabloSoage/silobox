@@ -32,5 +32,7 @@ run)
     exec "$program" -s exec "${options[@]}" "$(file "$image")" "$@" ;;
 exec) name=$1; shift; exec "$program" -s exec "instance://$name" "$@" ;;
 rm)
-    "$program" -s instance stop "${@: -1}"; chmod -R u+rwX "$at/${@: -1}.overlay" 2>/dev/null; rm -rf "$at/${@: -1}.overlay" ;;
+    "$program" -s instance stop "${@: -1}"
+    # Some of its folders cannot be read, nor by who made them.
+    find "$at/${@: -1}.overlay" -type d ! -perm -700 -exec chmod u+rwx {} \; 2>/dev/null; rm -rf "$at/${@: -1}.overlay" ;;
 esac
