@@ -217,37 +217,46 @@ fn program(rights: u64, tight: bool) -> Vec<libc::sock_filter> {
 pub fn apply(rights: u64, tight: bool) -> io::Result<Option<OwnedFd>> {
     let mut steps = program(rights, tight);
     if cfg!(target_arch = "x86_64")
-        && let Ok(line) = put_asking(&mut steps)
+        && let Ok(line) = put_asking(&mut steps, tight)
     {
         return Ok(Some(line));
     }
-    put(&mut steps, 0).map(|_| None)
+    put(&mut steps, 0, tight).map(|_| None)
 }
 
 /// The same, with nobody to ask.
 pub fn apply_alone(rights: u64, tight: bool) -> io::Result<()> {
-    put(&mut program(rights, tight), 0).map(drop)
+    put(&mut program(rights, tight), 0, tight).map(drop)
 }
 
 /// Adds a filter that asks, and returns where. Only one over a process can.
-pub fn put_asking(steps: &mut [libc::sock_filter]) -> io::Result<OwnedFd> {
+pub fn put_asking(steps: &mut [libc::sock_filter], tight: bool) -> io::Result<OwnedFd> {
     const ASKS: libc::c_long = 1 << 3;
     /// Only the death of who asks takes back what it has asked, and not any signal. Not in Linux before
     /// 5.19.
     const FIRMLY: libc::c_long = 1 << 5;
-    let line = put(steps, ASKS | FIRMLY).or_else(|_| put(steps, ASKS))?;
+    let line = put(steps, ASKS | FIRMLY, tight).or_else(|_| put(steps, ASKS, tight))?;
     // SAFETY: just made for this process.
     Ok(unsafe { OwnedFd::from_raw_fd(line as i32) })
 }
 
-fn put(steps: &mut [libc::sock_filter], how: libc::c_long) -> io::Result<i64> {
+/// Before 5.16, Linux also makes the processor guess less in a process with a filter, unless told not to,
+/// and then Python takes half as long again. Docker does not want that either. It is left when `tight`.
+fn put(steps: &mut [libc::sock_filter], how: libc::c_long, tight: bool) -> io::Result<i64> {
     const FILTER: libc::c_long = 1;
+    const GUESSES: libc::c_long = 1 << 2;
     let program = libc::sock_fprog {
         len: steps.len() as u16,
         filter: steps.as_mut_ptr(),
     };
-    // SAFETY: the program has the length that it says, and lives until the call ends.
-    sys::check(unsafe { libc::syscall(libc::SYS_seccomp, FILTER, how, &program) })
+    let put = |how: libc::c_long| {
+        // SAFETY: the program has the length that it says, and lives until the call ends.
+        sys::check(unsafe { libc::syscall(libc::SYS_seccomp, FILTER, how, &program) })
+    };
+    if !tight && let Ok(line) = put(how | GUESSES) {
+        return Ok(line);
+    }
+    put(how)
 }
 #[cfg(test)]
 mod tests {

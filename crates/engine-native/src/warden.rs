@@ -234,7 +234,7 @@ fn steps() -> Vec<libc::sock_filter> {
 pub fn close() -> io::Result<OwnedFd> {
     sys::process_control(libc::PR_SET_NO_NEW_PRIVS, 1)?;
     seccomp::apply_alone(0, true)?;
-    seccomp::put_asking(&mut steps()).map_err(|e| match e.raw_os_error() {
+    seccomp::put_asking(&mut steps(), true).map_err(|e| match e.raw_os_error() {
         Some(libc::EBUSY) => io::Error::other(
             "somebody already looks at what its processes ask Linux for, as WSL does, and only one can",
         ),

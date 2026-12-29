@@ -239,6 +239,12 @@ fn put(steps: &[sock_filter], how: u64) -> Result<()> {
         size: steps.len() as u16,
         steps: steps.as_ptr(),
     };
-    // SAFETY: takes numbers, and a program that is there until the call ends.
-    unsafe { own(__NR_seccomp, [1, how, &raw const program as u64, 0, 0]).map(drop) }
+    let put = |how| {
+        // SAFETY: takes numbers, and a program that is there until the call ends.
+        unsafe { own(__NR_seccomp, [1, how, &raw const program as u64, 0, 0]).map(drop) }
+    };
+    /// Before 5.16, Linux also makes the processor guess less in a process with a filter, unless told
+    /// not to, and then Python takes half as long again. This one is not for the safety of anybody.
+    const GUESSES: u64 = 1 << 2;
+    put(how | GUESSES).or_else(|_| put(how))
 }
