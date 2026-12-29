@@ -497,6 +497,8 @@ impl Session<'_> {
             });
             mark("process");
             over.store(true, Ordering::Relaxed);
+            // Whoever waits for something about the names sees at once that it is over.
+            control::ask_for_names();
             watcher.thread().unpark();
             if let Some(checker) = checker {
                 checker.thread().unpark();
