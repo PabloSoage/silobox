@@ -46,6 +46,7 @@ mod ui;
 mod unzip;
 mod update;
 mod usb;
+mod volumes;
 mod watch;
 
 use std::process::ExitCode;
@@ -136,7 +137,9 @@ Images and volumes:
            only what there is, asking nobody; --json
   rmi      Delete images; their files go with the next prune
   volume   ls, create [NAME], inspect NAME..., rm NAME..., or prune: those without
-           a name that no container has; with -a, also those with one
+           a name that no container has; with -a, also those with one. create takes
+           --label NAME=VALUE, and -o type=none -o o=bind -o device=FOLDER for its
+           files to be there; ls, --filter name=PART or label=NAME[=VALUE]
   network  ls, create [--internal] NAME, inspect NAME..., rm NAME..., prune, or
            connect or disconnect NAME CONTAINER: those of --network NAME
   prune    Delete the files that no image or container uses, and the network if

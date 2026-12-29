@@ -10,7 +10,7 @@ use crate::home::Home;
 use crate::manage::print_line;
 use crate::networks::{Definition, shown};
 use crate::template::Template;
-use crate::{Failure, describe, each};
+use crate::{Failure, describe, each, volumes};
 
 /// Does what follows `volume`.
 pub fn volume(rest: &[String]) -> Result<(), Failure> {
@@ -24,7 +24,25 @@ pub fn volume(rest: &[String]) -> Result<(), Failure> {
         });
     }
     let flags = ["-q", "--quiet", "-f", "--force", "-a", "--all"];
-    let options = Options::parse(rest, &flags, &[])?;
+    let values = ["-d", "--driver", "-o", "--opt", "--label", "--filter"];
+    let options = Options::parse(rest, &flags, &values)?;
+    let driver = options.value("-d").or(options.value("--driver"));
+    if let Some(driver) = driver.filter(|d| *d != "local") {
+        return Err(UsageError(format!("--driver {driver}: there is only `local`")).into());
+    }
+    let mut wanted = volumes::Definition::default();
+    if options.has_value(&["-o", "--opt"]) {
+        let all = options.all("-o").iter().chain(options.all("--opt"));
+        let pairs = all.map(|text| match text.split_once('=') {
+            Some((name, value)) => Ok((name.to_owned(), value.to_owned())),
+            None => Err(UsageError(format!("not NAME=VALUE: {text}"))),
+        });
+        wanted = volumes::Definition::with_options(&pairs.collect::<Result<_, _>>()?)?;
+    }
+    for text in options.all("--label") {
+        let (name, value) = text.split_once('=').unwrap_or((text, ""));
+        wanted.labels.insert(name.into(), value.into());
+    }
     let homes = Home::all()?;
     let owner = |name: &str| {
         let has = |home: &&Home| home.existing_volume(name).is_ok();
@@ -34,17 +52,19 @@ pub fn volume(rest: &[String]) -> Result<(), Failure> {
         [list] if list == "ls" || list == "list" => {
             for home in &homes {
                 for name in home.volumes()? {
-                    print_line(&name);
+                    if is_wanted(home, &name, options.all("--filter"))? {
+                        print_line(&name);
+                    }
                 }
             }
         }
         [create] if create == "create" => {
             let name = new_id();
-            homes[0].volume(&name)?;
+            homes[0].define_volume(&name, &wanted)?;
             print_line(&name);
         }
         [create, name] if create == "create" => {
-            homes[0].volume(name)?;
+            homes[0].define_volume(name, &wanted)?;
             print_line(name);
         }
         [remove, names @ ..] if (remove == "rm" || remove == "remove") && !names.is_empty() => {
@@ -62,6 +82,30 @@ pub fn volume(rest: &[String]) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+/// Whether a volume is as all the filters say: `name=PART` or `label=NAME[=VALUE]`.
+fn is_wanted(home: &Home, name: &str, filters: &[String]) -> Result<bool, Failure> {
+    for filter in filters {
+        let is_so = match filter.split_once('=') {
+            Some(("name", part)) => name.contains(part),
+            Some(("label", text)) => {
+                let labels = home.volume_settings(name)?.labels;
+                match text.split_once('=') {
+                    Some((label, value)) => labels.get(label).is_some_and(|v| v == value),
+                    None => labels.contains_key(text),
+                }
+            }
+            _ => {
+                let why = format!("volumes have no filter {filter}: only name= and label=");
+                return Err(UsageError(why).into());
+            }
+        };
+        if !is_so {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Does what follows `network`.

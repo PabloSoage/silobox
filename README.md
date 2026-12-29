@@ -130,7 +130,8 @@ them, nor images for x86-64.
 
 - **`build`**: Dockerfiles with stages, cache, `.dockerignore`, `ARG`, `SHELL` and `HEALTHCHECK`. For
   Linux images also `RUN --mount`, here-documents, `ONBUILD`, `ADD` of addresses and archives (gzip,
-  bzip2, xz and zstd), and `FROM scratch`.
+  bzip2, xz and zstd), and `FROM scratch`. The Dockerfile, or an archive
+  with all the files, can also come through the input: `silobox build -t NAME - < FILE`.
 - **`compose`**: services that find each other by name, dependencies with conditions, volumes,
   secrets, configs and builds. Tried with projects of
   [awesome-compose](https://github.com/docker/awesome-compose), such as WordPress, Gitea, Django, Spring, ASP.NET, MongoDB with Express, and Elasticsearch with Kibana. What a file asks for and silobox cannot do is refused, or reported and left out.
@@ -233,6 +234,9 @@ options. Some things differ from Docker:
   Volumes have no such problem.
 - **In `-v`, a bare name is a volume** and a folder needs a path: `-v data:C:\data`,
   `-v .\code:C:\src:ro`.
+- **`volume create`** takes `--label`, and `-o type=none -o o=bind -o device=FOLDER` for a volume whose files are in
+  another folder, also in `compose` (`driver_opts`). That folder outlives the volume, and it does not start with what the
+  image has there. Volumes of other kinds, as NFS, are refused: mount them in the computer and give their folder.
 - **Published ports** open on every address of the computer. For Linux images, `-p 127.0.0.1:8080:80`
   opens one only there.
 - **`--cpus` is approximate** below one processor: Windows may give less than what is asked.

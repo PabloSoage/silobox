@@ -191,6 +191,7 @@ bash "$(dirname "$0")/profile.sh" "$s" || bad=$((bad+1))
 check debuggers "" "$(part $s run -v "$(cd "$(dirname "$0")" && pwd):/tests:ro" alpine sh /tests/debug.sh | grep -v "^ok ")"
 check networks "" "$(part bash "$(dirname "$0")/networks.sh" "$s" | grep -v "^ok ")"
 check sandbox "" "$(part bash "$(dirname "$0")/sandbox.sh" "$s" | grep -v "^ok ")"
+check volumes "" "$(part bash "$(dirname "$0")/volumes.sh" "$s" | grep -v "^ok ")"
 check build-attacks "" "$(part bash "$(dirname "$0")/build-attacks.sh" "$s" | grep -v "^ok ")"
 check scan "" "$(part bash "$(dirname "$0")/scan.sh" "$s" | grep -v "^ok ")"
 check attacks "" "$(part bash "$(dirname "$0")/attacks.sh" "$s" | grep -vE "^ok |good, 0 bad$")"

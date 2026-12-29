@@ -190,6 +190,11 @@ impl Options {
         self.values.get(option).map_or(&[], Vec::as_slice)
     }
 
+    /// Whether any of these was given a value.
+    pub fn has_value(&self, options: &[&str]) -> bool {
+        options.iter().any(|o| self.values.contains_key(*o))
+    }
+
     /// The plain words, if there are as many as they should.
     pub fn names(&self, count: RangeInclusive<usize>) -> Result<&[String], UsageError> {
         if self.names.len() < *count.start() {

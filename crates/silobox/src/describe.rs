@@ -208,15 +208,16 @@ pub fn image_row(os: Os, stored: &Stored) -> Value {
 /// Everything about a volume.
 pub fn volume(home: &Home, name: &str) -> Result<Value, Failure> {
     let path = home.existing_volume(name)?;
+    let settings = home.volume_settings(name)?;
     let made = path.metadata()?.created()?;
     let made = made.duration_since(std::time::UNIX_EPOCH);
     Ok(json!({
         "Name": name,
         "Driver": "local",
-        "Mountpoint": path,
+        "Mountpoint": settings.device.as_ref().unwrap_or(&path),
         "CreatedAt": utc(made.map_or(0, |d| d.as_millis() as u64)),
-        "Labels": {},
-        "Options": {},
+        "Labels": settings.labels,
+        "Options": settings.options(),
         "Scope": "local",
     }))
 }

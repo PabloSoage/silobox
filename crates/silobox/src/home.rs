@@ -402,6 +402,7 @@ impl Home {
     /// The directory of the volume `name`, made if it is not there.
     pub fn volume(&self, name: &str) -> Result<PathBuf, Failure> {
         let path = self.volume_path(name)?;
+        let device = self.volume_settings(name)?.device;
         let is_new = !path.is_dir();
         match self.os {
             Os::Linux => fs::create_dir_all(&path)?,
@@ -410,7 +411,14 @@ impl Home {
         if is_new {
             self.tell("volume", "create", name, []);
         }
-        Ok(path)
+        match device {
+            Some(device) if !device.is_dir() => {
+                let why = format!("the volume {name} is in {}", device.display());
+                Err(format!("{why}, which is not there").into())
+            }
+            Some(device) => Ok(device),
+            None => Ok(path),
+        }
     }
 
     /// The volumes that only this container has, which nobody gave a name.
@@ -425,6 +433,11 @@ impl Home {
     /// Whether a folder is a volume.
     pub fn is_volume(&self, path: &Path) -> bool {
         path.parent() == Some(&self.root.join("volumes"))
+    }
+
+    /// Fails if a volume cannot be called so.
+    pub fn volume_name(&self, name: &str) -> Result<(), Failure> {
+        self.volume_path(name).map(|_| ())
     }
 
     fn volume_path(&self, name: &str) -> Result<PathBuf, Failure> {
@@ -448,13 +461,17 @@ impl Home {
     pub fn remove_volume(&self, name: &str) -> Result<(), Failure> {
         let _lock = self.lock()?;
         let path = self.existing_volume(name)?;
+        let device = self.volume_settings(name)?.device;
+        let place = device.as_ref().unwrap_or(&path);
         for record in self.records()? {
             let folders = &record.settings.resources.folders;
-            if !record.is_leaving() && folders.iter().any(|f| Path::new(&f.host_path) == path) {
+            if !record.is_leaving() && folders.iter().any(|f| Path::new(&f.host_path) == place) {
                 return Err(format!("{name} is used by {}", record.title()).into());
             }
         }
+        // That of one whose files are elsewhere is empty.
         insist(|| Ok(fs::remove_dir_all(&path)?))?;
+        self.forget_volume(name)?;
         self.tell("volume", "destroy", name, []);
         Ok(())
     }
