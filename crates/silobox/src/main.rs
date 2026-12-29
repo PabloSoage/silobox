@@ -40,6 +40,7 @@ mod pcap;
 mod ports;
 mod profile;
 mod quote;
+mod recipe;
 mod record;
 mod resources;
 mod rpm;

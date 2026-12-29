@@ -151,6 +151,9 @@ them, nor images for x86-64.
   Linux images also `RUN --mount`, here-documents, `ONBUILD`, `ADD` of addresses and archives (gzip,
   bzip2, xz and zstd), and `FROM scratch`. The Dockerfile, or an archive
   with all the files, can also come through the input: `silobox build -t NAME - < FILE`.
+  Definition files of Apptainer are built too, in every system: `silobox build -t tool tool.def`, and `save -o tool.sif` for the image.
+  They start from `docker`, `localimage` or `scratch`, with stages and `{{ values }}`. `%setup` and `%pre` are refused, because they would run in
+  your computer and out of any container ([test](tests/def.sh)).
 - **`compose`**: services that find each other by name, dependencies with conditions, volumes,
   secrets, configs and builds. Tried with projects of
   [awesome-compose](https://github.com/docker/awesome-compose), such as WordPress, Gitea, Django, Spring, ASP.NET, MongoDB with Express, and Elasticsearch with Kibana. What a file asks for and silobox cannot do is refused, or reported and left out.

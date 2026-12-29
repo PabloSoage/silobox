@@ -903,7 +903,13 @@ impl<W: Write + Seek> Maker<W> {
         };
         let (mut inodes, mut folders) = (Meta::default(), Meta::default());
         let mut places = HashMap::new();
-        for &at in order.iter().rev() {
+        // The folders at the end: something with several names can be in some that are far from each other.
+        let (inner, outer): (Vec<usize>, Vec<usize>) = order
+            .iter()
+            .rev()
+            .copied()
+            .partition(|n| self.nodes[*n].kind != 1);
+        for at in inner.into_iter().chain(outer) {
             let node = &self.nodes[at];
             let mut kind = node.kind;
             let mut body = Vec::new();
@@ -1143,6 +1149,35 @@ mod tests {
         assert_eq!(wanted.len(), got.len() + 1);
         for (path, item) in got {
             assert!(wanted[&path] == item, "{}", String::from_utf8_lossy(&path));
+        }
+    }
+
+    #[test]
+    fn a_file_can_be_in_folders_that_are_far() {
+        for names in [["a/x", "b/c/y", "z"], ["z", "b/c/y", "a/x"]] {
+            let mut tar = tar::Builder::new(Vec::new());
+            for (i, name) in names.iter().enumerate() {
+                let mut head = Header::new_gnu();
+                head.set_mode(0o644);
+                head.set_uid(0);
+                head.set_gid(0);
+                head.set_mtime(0);
+                if i == 0 {
+                    head.set_size(2);
+                    tar.append_data(&mut head, name, &b"hi"[..]).unwrap();
+                } else {
+                    head.set_entry_type(EntryType::Link);
+                    head.set_size(0);
+                    tar.append_link(&mut head, name, names[0]).unwrap();
+                }
+            }
+            let mut maker = Maker::new(Cursor::new(Vec::new())).unwrap();
+            maker.add_tar(&tar.into_inner().unwrap()[..]).unwrap();
+            let (made, size) = maker.finish().unwrap();
+            let mut squash = Squash::open(made, 0, size).unwrap();
+            for name in names {
+                assert_eq!(squash.read_file(name, 9).unwrap().unwrap(), b"hi");
+            }
         }
     }
 

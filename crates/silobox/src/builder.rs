@@ -30,6 +30,7 @@ use crate::gzip::Gzip;
 use crate::home::{Home, Made, Os, Wanted, lock_container, number};
 use crate::log::utc;
 use crate::quote;
+use crate::recipe::{self, is_recipe};
 use crate::record::now;
 
 /// Folder of the root where a step finds what silobox hands it. It is left out of the layer.
@@ -242,21 +243,29 @@ impl Home {
         build: &Build,
         f: impl FnOnce(Builder, usize) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        let context = std::path::absolute(&build.context)?;
+        let mut context = std::path::absolute(&build.context)?;
+        let mut file = build.file.clone();
+        // As they are given to Apptainer.
+        if file.is_none() && context.is_file() && context.extension().is_some_and(|e| e == "def") {
+            let above = context.parent().map(Path::to_owned);
+            file = Some(std::mem::replace(&mut context, above.unwrap_or_default()));
+        }
         if !context.is_dir() {
             return Err(format!("{}: not a folder", context.display()).into());
         }
-        let file = build
-            .file
-            .clone()
-            .unwrap_or_else(|| context.join("Dockerfile"));
+        let file = file.unwrap_or_else(|| context.join("Dockerfile"));
         let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let ignored = match fs::read_to_string(context.join(".dockerignore")) {
             Ok(text) => Ignored::parse(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ignored::default(),
             Err(e) => return Err(format!(".dockerignore: {e}").into()),
         };
-        let steps = parse(&text)?;
+        let steps = if is_recipe(&text) {
+            let folder = file.parent().unwrap_or(&context);
+            recipe::read(&text, &build.arguments, folder)?
+        } else {
+            parse(&text)?
+        };
         let escape = escape_of(&text);
         let home = Self::linux()?;
         let mut builder = Builder {
@@ -541,6 +550,12 @@ impl<'a> Builder<'a> {
                 // That of the base image was meant for its own program.
                 made.config.cmd = None;
             }
+            Instruction::Ready(recipe) if os == Os::Linux => {
+                let line = recipe.install(&made.config)?;
+                layer = Some(self.run_linux(stage, made, &line, &[], true, &known)?);
+                recipe.set(&mut made.config);
+            }
+            Instruction::Ready(_) => return Err("only for Linux images".into()),
             Instruction::StopSignal(signal) => made.config.stop_signal = Some(expand(signal)?),
             Instruction::Volume(list) => {
                 for path in list {

@@ -7,4 +7,6 @@ for r in $(seq 40); do
 done
 sleep 1
 for i in $(seq 60); do sleep 0.1 & done; wait
-echo "still running: $(ps -o stat,comm | grep -c '^R.*sh$')"
+# Not through a pipe: the shell that is going to be grep would be one of them.
+ps -o stat,comm > /tmp/left
+echo "still running: $(grep -c '^R.*sh$' /tmp/left)"

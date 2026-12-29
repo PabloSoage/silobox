@@ -47,9 +47,9 @@ const CHANGES: i32 = 4;
 
 /// The whole configuration, for silobox itself.
 const CONFIG: &str = "silobox-config.json";
-const OWN: &str = "/.singularity.d/";
-const EXEC: &str = "/.singularity.d/actions/exec";
-const RUN: &str = "/.singularity.d/runscript";
+pub const OWN: &str = "/.singularity.d/";
+pub const EXEC: &str = "/.singularity.d/actions/exec";
+pub const RUN: &str = "/.singularity.d/runscript";
 
 struct Part {
     kind: i32,
@@ -441,23 +441,9 @@ fn add_own<W: Write + Seek>(
     let mut add = |name: &str, mode: u16, text: &str| {
         to.add_file(&format!("{OWN}{name}"), mode, text.as_bytes())
     };
-    let all = "#!/bin/sh\nfor script in /.singularity.d/env/*.sh; do\n    \
-               [ -f \"$script\" ] && . \"$script\"\ndone\n";
-    add("actions/exec", 0o755, &format!("{all}exec \"$@\"\n"))?;
-    add("actions/run", 0o755, &format!("{all}exec {RUN} \"$@\"\n"))?;
-    add(
-        "actions/start",
-        0o755,
-        &format!("{all}exec /.singularity.d/startscript \"$@\"\n"),
-    )?;
-    let shell = "if [ -x /bin/bash ]; then exec /bin/bash --norc \"$@\"; fi\nexec /bin/sh \"$@\"\n";
-    add("actions/shell", 0o755, &format!("{all}{shell}"))?;
-    add("actions/test", 0o755, &format!("{all}exit 0\n"))?;
-    add("env/10-docker2singularity.sh", 0o755, &variables(config))?;
-    add("env/90-environment.sh", 0o755, "#!/bin/sh\n")?;
-    let script = script(config);
-    add("runscript", 0o755, &script)?;
-    add("startscript", 0o755, &script)?;
+    for (name, text) in scripts(config) {
+        add(&name, 0o755, &text)?;
+    }
     add("Singularity", 0o644, recipe)?;
     let labels = config.labels.clone().unwrap_or_default();
     add(
@@ -478,6 +464,33 @@ fn add_own<W: Write + Seek>(
         }
     }
     Ok(())
+}
+
+/// The scripts that Apptainer runs, for an image that is so. Their names are in [`OWN`].
+pub fn scripts(config: &RunConfig) -> Vec<(String, String)> {
+    let all = "#!/bin/sh\nfor script in /.singularity.d/env/*.sh; do\n    \
+               [ -f \"$script\" ] && . \"$script\"\ndone\n";
+    let shell = "if [ -x /bin/bash ]; then exec /bin/bash --norc \"$@\"; fi\nexec /bin/sh \"$@\"\n";
+    let script = script(config);
+    [
+        ("actions/exec", format!("{all}exec \"$@\"\n")),
+        ("actions/run", format!("{all}exec {RUN} \"$@\"\n")),
+        (
+            "actions/start",
+            format!("{all}exec /.singularity.d/startscript \"$@\"\n"),
+        ),
+        ("actions/shell", format!("{all}{shell}")),
+        (
+            "actions/test",
+            format!("{all}[ ! -x {OWN}test ] || exec {OWN}test \"$@\"\n"),
+        ),
+        ("env/10-docker2singularity.sh", variables(config)),
+        ("env/90-environment.sh", "#!/bin/sh\n".into()),
+        ("runscript", script.clone()),
+        ("startscript", script),
+    ]
+    .map(|(name, text)| (name.to_owned(), text))
+    .into()
 }
 
 /// The script that sets the variables of an image. Those that whoever runs it has given are left alone.
@@ -530,7 +543,7 @@ fn escape(text: &str) -> String {
 }
 
 /// A word for a shell, whatever it has.
-fn quote(word: &str) -> String {
+pub fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 

@@ -7,6 +7,7 @@ use silobox_oci::Healthcheck;
 use crate::Failure;
 use crate::arguments::parse_time;
 use crate::git::is_commit;
+use crate::recipe::Recipe;
 
 /// One instruction, with where it is.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +76,8 @@ pub enum Instruction {
     Volume(Vec<String>),
     /// An instruction for the images made from this one.
     OnBuild(String),
+    /// Leave the scripts and the variables of a definition file of Apptainer. No Dockerfile has it.
+    Ready(Box<Recipe>),
     /// Nothing that matters here.
     Ignored,
 }
