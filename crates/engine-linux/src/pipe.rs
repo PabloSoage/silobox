@@ -248,6 +248,21 @@ impl Pipe {
         size.min(left.max(TOGETHER))
     }
 
+    /// Whether all of these bytes go in without waiting, and nobody but who reads has to know.
+    pub fn has_room(&self, size: u64) -> bool {
+        let left = self.limit.saturating_sub(self.data.len()) as u64;
+        self.readers > 0 && size <= left && self.bridges == [None; 2]
+    }
+
+    /// Whether there are bytes, and nothing else, and nobody but who writes has to know that some
+    /// come out.
+    pub fn is_quick(&self) -> bool {
+        !self.data.is_empty()
+            && self.packets.is_none()
+            && self.rights.is_empty()
+            && self.bridges == [None; 2]
+    }
+
     /// The size of a pipe.
     pub fn limit(&self) -> usize {
         self.limit

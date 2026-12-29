@@ -2,7 +2,7 @@
 //! pages of a section, for them to be mapped and not copied.
 
 use std::cell::Cell;
-use std::ops::Deref;
+use std::ops::{Deref, Range};
 use std::rc::Rc;
 use std::sync::atomic::AtomicU32;
 
@@ -48,6 +48,11 @@ impl Store {
     /// The memory that it has taken, in bytes.
     pub fn used(&self) -> u64 {
         self.given * PAGE
+    }
+
+    /// Whether most of the addresses have never been used.
+    fn has_plenty(&self) -> bool {
+        u64::from(self.next) < STORE_SIZE as u64 / PAGE / 4
     }
 
     fn stamp(&mut self) -> u64 {
@@ -194,6 +199,11 @@ impl Pages {
 
     /// Makes sure that the first `size` bytes have memory, with zeros where there was nothing.
     pub fn prepare(&self, size: u64) -> Result<(), Errno> {
+        self.prepare_but(size, 0..0)
+    }
+
+    /// The same, but some bytes may have anything, because they are going to be written now.
+    fn prepare_but(&self, size: u64, but: Range<u64>) -> Result<(), Errno> {
         if self.is_fixed() {
             let fits = size <= self.room();
             return if fits { Ok(()) } else { Err(Errno::NOSPC) };
@@ -208,9 +218,15 @@ impl Pages {
         let (wanted, given) = (wanted as u32, self.given.get());
         let at = |page: u32| self.address().wrapping_add(page as usize * PAGE as usize);
         let dirty = self.clean.get()..given.min(wanted);
-        // SAFETY: all of it is in this piece, and has memory.
-        unsafe {
-            at(dirty.start).write_bytes(0, dirty.len() * PAGE as usize);
+        // Only whole pages are not cleaned.
+        let but = (but.start.div_ceil(PAGE) as u32, (but.end / PAGE) as u32);
+        let first = dirty.start..dirty.end.min(but.0.max(dirty.start));
+        let last = first.end.max(but.1.min(dirty.end))..dirty.end;
+        for dirty in [first, last] {
+            // SAFETY: all of it is in this piece, and has memory.
+            unsafe {
+                at(dirty.start).write_bytes(0, dirty.len() * PAGE as usize);
+            }
         }
         if wanted > given {
             // Some more, for files that grow little by little.
@@ -233,7 +249,7 @@ impl Pages {
     /// Pages with these bytes.
     pub fn with(bytes: &[u8]) -> Result<Rc<Self>, Errno> {
         let pages = Self::new(bytes.len() as u64)?;
-        pages.set_size(bytes.len() as u64)?;
+        pages.set_size_but(bytes.len() as u64, 0..bytes.len() as u64)?;
         pages.write(0, bytes);
         Ok(pages)
     }
@@ -249,7 +265,9 @@ impl Pages {
         Ok((pages, address))
     }
 
-    fn set_size(&self, size: u64) -> Result<(), Errno> {
+    /// Changes the size. What is new are zeros, but some bytes may have anything, because they are
+    /// going to be written now.
+    fn set_size_but(&self, size: u64, but: Range<u64>) -> Result<(), Errno> {
         self.stamp.set(shared::store().stamp());
         let old = self.size.get();
         if size < old {
@@ -267,7 +285,7 @@ impl Pages {
                     .write_bytes(0, (end - size) as usize);
             }
         } else {
-            self.prepare(size)?;
+            self.prepare_but(size, but)?;
         }
         self.size.set(size);
         Ok(())
@@ -442,7 +460,7 @@ impl Data {
 
     fn move_to_pages(&mut self, room: u64) -> Result<&Rc<Pages>, Errno> {
         let new = Pages::new(room.max(self.len() as u64))?;
-        new.set_size(self.len() as u64)?;
+        new.set_size_but(self.len() as u64, 0..self.len() as u64)?;
         new.write(0, self);
         *self = Self::Pages(new);
         match self {
@@ -453,21 +471,36 @@ impl Data {
 
     /// Changes the size. What is new are zeros.
     pub fn resize(&mut self, size: u64) -> Result<(), Errno> {
+        self.resize_but(size, 0..0)
+    }
+
+    /// The same, but some bytes may have anything, because they are going to be written now.
+    fn resize_but(&mut self, size: u64, but: Range<u64>) -> Result<(), Errno> {
+        /// From this size on, one that grows is likely to go on growing.
+        const LARGE: u64 = 4 << 20;
         self.own(size)?;
         match self {
             Self::Bytes(bytes) if size <= SMALL as u64 => {
                 bytes.resize(size as usize, 0);
                 return Ok(());
             }
-            Self::Pages(pages) if size <= pages.room() => return pages.set_size(size),
+            Self::Pages(pages) if size <= pages.room() => return pages.set_size_but(size, but),
             Self::Pages(pages) if pages.mapped.get() && Rc::strong_count(pages) > 1 => {
                 return Err(Errno::NOSPC);
             }
             Self::Away(_) => return Err(Errno::IO),
             _ => {}
         }
-        self.move_to_pages(size.saturating_mul(2).min(size.saturating_add(1 << 30)))?
-            .set_size(size)
+        // Each time that it does not fit, all of it has to be copied. Only addresses are taken, and
+        // while there are many, it is better to do it few times.
+        let times = if size >= LARGE && shared::store().has_plenty() {
+            16
+        } else {
+            2
+        };
+        let room = size.saturating_mul(times);
+        self.move_to_pages(room.min(size.saturating_add(1 << 30)))?
+            .set_size_but(size, but)
     }
 
     /// Writes from `at` on, and makes it larger if needed.
@@ -475,7 +508,7 @@ impl Data {
         self.own(u64::MAX)?;
         let end = at + bytes.len() as u64;
         if end > self.len() as u64 {
-            self.resize(end)?;
+            self.resize_but(end, at..end)?;
         }
         match self {
             Self::Bytes(all) => all[at as usize..end as usize].copy_from_slice(bytes),

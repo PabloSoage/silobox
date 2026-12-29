@@ -7,24 +7,37 @@
 use crate::Answer;
 use crate::errno::Errno;
 use crate::files::{LASTS, What};
+use crate::kernel::Key;
+use crate::memory::Memory;
+use crate::pipe::{Address, Common, Pipe, data, key};
 use crate::processes;
 use crate::shared::kernel;
 
 const READ: u64 = 0;
 const WRITE: u64 = 1;
 const SEEK: u64 = 8;
+const SEND: u64 = 44;
+const RECEIVE: u64 = 45;
+
+/// `MSG_DONTWAIT` and `MSG_NOSIGNAL`: here nobody waits, and nothing brings a signal.
+const NOTHING: u64 = 0x4040;
 
 /// Serves a call, if it is one of those.
 pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
-    if !matches!(number, READ | WRITE | SEEK) {
-        return None;
-    }
+    let number = match number {
+        READ | WRITE | SEEK => number,
+        // Without the address of anybody.
+        SEND if a[3] & !NOTHING == 0 && a[4] == 0 => SEND,
+        RECEIVE if a[3] & !NOTHING == 0 && a[4] == 0 => RECEIVE,
+        _ => return None,
+    };
     kernel(|k| {
         // Without it, it is silobox who does things.
         k.tree.group?;
         let process = k.processes.get_mut(&processes::current())?;
         let files = &mut process.files;
         let size = a[2];
+        let mut socket = None;
         {
             let open = files.open_file(a[0]).ok()?;
             let open = open.borrow();
@@ -32,6 +45,11 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
                 return None;
             }
             match &open.what {
+                What::Socket(s) if number != SEEK => {
+                    let writes = matches!(number, WRITE | SEND);
+                    socket = Some((writes, s.borrow().quick(writes, size)?.clone()));
+                }
+                _ if matches!(number, SEND | RECEIVE) => return None,
                 What::Node(_) => {}
                 What::Reader(pipe) if number == READ => {
                     let pipe = pipe.borrow();
@@ -50,6 +68,13 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
             }
         }
         let answer = match number {
+            _ if let Some((writes, pipe)) = socket => exchange(
+                &mut process.memory,
+                &mut files.wakes,
+                writes,
+                &pipe,
+                (a[1], size),
+            ),
             READ => {
                 let buffer = process.memory.write(a[1], size);
                 buffer.and_then(|buffer| files.read(&k.tree, a[0], buffer, None))
@@ -72,4 +97,25 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
         }
         Some(answer)
     })
+}
+
+/// Writes in what goes from a socket, or reads from what comes.
+fn exchange(
+    memory: &mut Memory,
+    wakes: &mut Vec<Key>,
+    writes: bool,
+    pipe: &Common<Pipe>,
+    (at, size): (u64, u64),
+) -> Answer {
+    if writes {
+        let bytes = memory.read(at, size)?;
+        pipe.borrow_mut().give(bytes, Address::None, Vec::new())?;
+        wakes.push(data(pipe));
+        return Ok(size);
+    }
+    let taken = pipe.borrow_mut().take(memory.write(at, size)?, false)?;
+    if taken.was_full {
+        wakes.push(key(pipe));
+    }
+    Ok(taken.size as u64)
 }

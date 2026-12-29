@@ -892,6 +892,28 @@ impl Socket {
         reset
     }
 
+    /// Where this many bytes can be written or read now, if there is nothing else to look at: it is
+    /// a connection where nobody looks at what goes, and nothing has gone wrong.
+    pub fn quick(&self, writes: bool, size: u64) -> Option<&Common<Pipe>> {
+        let input = self.input.as_ref()?;
+        let is_usual = self.is_stream()
+            && matches!(self.state, State::Connected)
+            && matches!(self.family, INET | INET6 | UNIX)
+            && self.tap.is_none()
+            && self.echo.is_none()
+            && self.error.is_none()
+            && !shared::taps().any();
+        if !is_usual || size == 0 {
+            return None;
+        }
+        if writes {
+            let output = self.output.as_ref()?;
+            let fits = !self.write_shut && output.borrow().has_room(size);
+            return (fits && !input.borrow().reset).then_some(output);
+        }
+        (!self.read_shut && input.borrow().is_quick()).then_some(input)
+    }
+
     fn is_stream(&self) -> bool {
         self.kind == STREAM
     }
