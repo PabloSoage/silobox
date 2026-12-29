@@ -195,7 +195,6 @@ pub fn discard(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pack;
 
     #[test]
     fn a_tar_becomes_a_pack() {
@@ -215,7 +214,14 @@ mod tests {
         add("d/.wh.old", b"");
         let tar = tar.into_inner().unwrap();
         let path = std::env::temp_dir().join(format!("silobox-pack-{}", std::process::id()));
-        pack(&tar[..], &path).unwrap();
+        let mut writer = Writer::create(&path).unwrap();
+        for entry in tar::Archive::new(&tar[..]).entries().unwrap() {
+            let mut entry = entry.unwrap();
+            if let Some(item) = Item::of(&entry).unwrap() {
+                writer.put(item, &mut entry).unwrap();
+            }
+        }
+        writer.finish().unwrap();
         let all = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let mut list = &all[u64::from_le_bytes(all[16..24].try_into().unwrap()) as usize..];
