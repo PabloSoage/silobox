@@ -269,25 +269,43 @@ running `cmd /c exit 0` and getting the prompt back takes 0.6 s without network 
 (2.4 GB to download) takes about two minutes.
 
 On Linux, next to Docker in the same machine of GitHub (Ubuntu 26.04 on an AMD EPYC 9V45, medians of 20 for the first three, of 5
-for the rest, and one turn of ending, Redis and `iperf3`). Where both are the kernel of Linux at work, they do the same. The last column is
-`--isolation kernel`, that is slower where a program makes others or uses folders of the computer:
+for the rest, and one turn of ending, Redis and `iperf3`). Where both are the kernel of Linux at work, they do the same:
 
-| | silobox | Docker | silobox, isolated |
+| | silobox | Docker |
+|---|---:|---:|
+| Run a program and delete the container, with network | 31 ms | 179 ms |
+| The same, without network | 24 ms | 119 ms |
+| Another program in a container that is up (`exec`) | 4 ms | 35 ms |
+| End a container that does not heed | 156 ms | 253 ms |
+| 1 M reads and 1 M writes of a byte (`dd`) | 0.66 s | 0.65 s |
+| 500 programs | 0.11 s | 0.10 s |
+| 500 `fork` | 0.06 s | 0.06 s |
+| 200 pipelines of three | 0.10 s | 0.09 s |
+| 2,000 files: write, read and delete | 0.15 s | 0.16 s |
+| The same in a folder of the computer | 0.11 s | 0.12 s |
+| Redis, `SET` / `GET` a second | 102,000 / 101,000 | 104,000 / 102,000 |
+| Redis, 16 at a time | 1.14 M / 1.41 M | 1.08 M / 1.31 M |
+| `iperf3` to a published port | 45 Gbit/s | 41 Gbit/s |
+| Only calculating | 1.07 s | 1.04 s |
+
+With `--isolation kernel` the programs do not reach the kernel, which Docker alone does not offer. gVisor does, without a virtual
+machine either. This is next to it, as Docker runs it (release 20261229, with its usual settings), in another machine of GitHub
+(AMD EPYC 9V74) and with the same medians ([test](.github/workflows/compare.yml)):
+
+| | silobox, isolated | gVisor | Docker, not isolated |
 |---|---:|---:|---:|
-| Run a program and delete the container, with network | 31 ms | 179 ms | 25 ms |
-| The same, without network | 24 ms | 119 ms | 25 ms |
-| Another program in a container that is up (`exec`) | 4 ms | 35 ms | 3 ms |
-| End a container that does not heed | 156 ms | 253 ms | 104 ms |
-| 1 M reads and 1 M writes of a byte (`dd`) | 0.66 s | 0.65 s | 0.93 s |
-| 500 programs | 0.11 s | 0.10 s | 0.10 s |
-| 500 `fork` | 0.06 s | 0.06 s | 0.13 s |
-| 200 pipelines of three | 0.10 s | 0.09 s | 0.26 s |
-| 2,000 files: write, read and delete | 0.15 s | 0.16 s | 0.04 s |
-| The same in a folder of the computer | 0.11 s | 0.12 s | 0.26 s |
-| Redis, `SET` / `GET` a second | 102,000 / 101,000 | 104,000 / 102,000 | 213,000 / 207,000 |
-| Redis, 16 at a time | 1.14 M / 1.41 M | 1.08 M / 1.31 M | 1.34 M / 1.71 M |
-| `iperf3` to a published port | 45 Gbit/s | 41 Gbit/s | 50 Gbit/s |
-| Only calculating | 1.07 s | 1.04 s | 1.04 s |
+| Run a program and delete the container, with network | 28 ms | 274 ms | 261 ms |
+| Another program in a container that is up (`exec`) | 3 ms | 29 ms | 43 ms |
+| 1 M reads and 1 M writes of a byte (`dd`) | 0.50 s | 7.46 s | 1.13 s |
+| 500 programs | 0.13 s | 0.57 s | 0.12 s |
+| 500 `fork` | 0.13 s | 0.69 s | 0.06 s |
+| 200 pipelines of three | 0.24 s | 1.10 s | 0.10 s |
+| 2,000 files: write, read and delete | 0.03 s | 0.16 s | 0.16 s |
+| The same in a folder of the computer | 0.31 s | 0.37 s | 0.13 s |
+| Redis, `SET` / `GET` a second | 197,000 / 208,000 | 32,000 / 33,000 | 87,000 / 88,000 |
+| Redis, 16 at a time | 1.10 M / 1.47 M | 0.46 M / 0.51 M | 0.92 M / 1.15 M |
+| `iperf3` to a published port | 26 Gbit/s | 26 Gbit/s | 34 Gbit/s |
+| Only calculating | 1.43 s | 1.43 s | 1.43 s |
 
 On Windows, next to Docker Desktop 4.96.1 with WSL 2 in the same laptop (i7-10870H, in a power plan
 that keeps it slow, so only compare one column with the other; medians of 4 or 5 turns, one of each at

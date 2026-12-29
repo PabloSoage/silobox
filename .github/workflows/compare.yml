@@ -1,5 +1,5 @@
-# Times the same Alpine programs on this engine and on Elfo (https://github.com/erycson/Elfo),
-# one after the other on the same machine. Started by hand.
+# Times the same Alpine programs on this engine and on Elfo (https://github.com/erycson/Elfo), and
+# `--isolation kernel` and gVisor, one after the other on the same machine. Started by hand.
 name: Compare
 on:
   workflow_dispatch:
@@ -62,3 +62,36 @@ jobs:
             "| $name | $($a -join ' / ') | $($b -join ' / ') |"
           }
           exit 0
+
+  isolated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Get both
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          sudo apt-get update -q; sudo apt-get install -qy uidmap passt musl-tools iperf3
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0; sudo loginctl enable-linger "$USER"
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked -p silobox --target x86_64-unknown-linux-musl
+          mkdir others; cd others
+          url=https://storage.googleapis.com/gvisor/releases/release/latest/x86_64
+          curl -fsSLO $url/gvisor.tar.zstd; curl -fsSLO $url/gvisor.tar.zstd.sha512; sha512sum -c gvisor.tar.zstd.sha512
+          sudo tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin; runsc --version
+          sudo /usr/local/bin/runsc install; sudo systemctl restart docker
+          cat > isolated <<'END'
+          #!/bin/bash
+          s=$(dirname "$0")/../target/x86_64-unknown-linux-musl/release/silobox
+          case "$1" in run|create) w=$1; shift; exec "$s" "$w" --isolation kernel "$@" ;; esac; exec "$s" "$@"
+          END
+          cat > gvisor <<'END'
+          #!/bin/bash
+          case "$1" in run|create) w=$1; shift; exec docker "$w" --runtime runsc "$@" ;; esac; exec docker "$@"
+          END
+          chmod +x isolated gvisor
+      - name: Compare
+        run: |
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          tests/speed.sh "$PWD/others/isolated" "$PWD/others/gvisor" docker
