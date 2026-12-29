@@ -55,6 +55,9 @@ pub struct Found {
     pub from: From,
     /// Its kind and permissions.
     pub mode: u32,
+    /// If it is nowhere, whether its folder is in what the container changes, and nothing says there
+    /// that it has gone: it can be made without looking at anything else.
+    pub is_new: bool,
 }
 
 /// What the kernel says of a path, without going through it if it is a link.
@@ -64,6 +67,15 @@ pub fn look(real: &Path) -> Result<stat> {
     let to = &raw mut out as u64;
     // SAFETY: the path ends in a zero, and there is room.
     unsafe { own(__NR_newfstatat, [AT, real.at(), to, NOFOLLOW, 0])? };
+    Ok(out)
+}
+
+/// The same of a file that is open.
+fn look_in(file: usize) -> Result<stat> {
+    // SAFETY: all of it can be zero.
+    let mut out: stat = unsafe { core::mem::zeroed() };
+    // SAFETY: there is room.
+    unsafe { own(__NR_fstat, [file as u64, &raw mut out as u64, 0, 0, 0])? };
     Ok(out)
 }
 
@@ -117,15 +129,23 @@ fn join(folder: &[u8], inside: &[u8], real: &mut Path) -> Result<()> {
     real.add(inside)
 }
 
+/// That something was in the image and has gone. For the program it is as if it had never been.
+const HIDDEN: i32 = 4094;
+
 /// Finds what is at a path that has no links before its last part.
 fn find(inside: &Path, real: &mut Path) -> Result<(From, stat)> {
+    find_or_hidden(inside, real).map_err(|e| if e == HIDDEN { ENOENT as i32 } else { e })
+}
+
+/// The same, but it can also be [`HIDDEN`].
+fn find_or_hidden(inside: &Path, real: &mut Path) -> Result<(From, stat)> {
     if let Some((place, rest)) = place_of(inside.text()) {
         join(place.outside, rest, real)?;
         return Ok((From::Outside(place.is_fixed), look(real)?));
     }
     join(state().upper, inside.text(), real)?;
     match look(real) {
-        Ok(found) if is_gone(real, &found) => return Err(ENOENT as i32),
+        Ok(found) if is_gone(real, &found) => return Err(HIDDEN),
         Ok(found) => return Ok((From::Upper, found)),
         Err(e) if e == ENOENT as i32 => {}
         Err(e) => return Err(e),
@@ -190,11 +210,15 @@ pub fn resolve(at: i32, path: &Path, followed: bool) -> Result<Found> {
         real: Path::new(),
         from: From::Upper,
         mode: FOLDER,
+        is_new: false,
     };
+    // Whether the folder where it is is known to be in what the container changes, as the root is.
+    let mut is_upper = path.text()[0] == b'/';
     let mut links = 0;
     let mut start = 0;
-    // Whether what it is at has been looked up.
+    // Whether what it is at has been looked up, and by `find`.
     let mut is_known = false;
+    let mut is_found = false;
     loop {
         let text = left.text();
         while text.get(start) == Some(&b'/') {
@@ -219,7 +243,7 @@ pub fn resolve(at: i32, path: &Path, followed: bool) -> Result<Found> {
             b"." => continue,
             b".." => {
                 inside.up();
-                is_known = false;
+                (is_known, is_found, is_upper) = (false, false, false);
                 out.from = From::Upper;
                 continue;
             }
@@ -227,7 +251,7 @@ pub fn resolve(at: i32, path: &Path, followed: bool) -> Result<Found> {
         }
         inside.add(b"/")?;
         inside.add(part)?;
-        is_known = true;
+        (is_known, is_found) = (true, false);
         let goes_on = !is_last || followed;
         if let Some((place, rest)) = place_of(inside.text()).filter(|p| p.0.is_system) {
             if goes_on && is_program(place, rest) {
@@ -241,14 +265,17 @@ pub fn resolve(at: i32, path: &Path, followed: bool) -> Result<Found> {
             (out.from, out.mode) = (From::Outside(place.is_fixed), FOLDER);
             continue;
         }
-        let found = match find(&inside, &mut out.real) {
-            Err(e) if e == ENOENT as i32 => {
+        let found = match find_or_hidden(&inside, &mut out.real) {
+            Err(e) if e == ENOENT as i32 || e == HIDDEN => {
                 out.from = From::Nowhere;
+                out.is_new = is_upper && e != HIDDEN && place_of(inside.text()).is_none();
                 continue;
             }
             found => found?,
         };
         (out.from, out.mode) = (found.0, found.1.st_mode);
+        is_upper = out.from == From::Upper;
+        is_found = true;
         if is(out.mode, LINK) && goes_on {
             links += 1;
             if links > 40 {
@@ -260,12 +287,14 @@ pub fn resolve(at: i32, path: &Path, followed: bool) -> Result<Found> {
             to.add(&left.text()[start..])?;
             if to.text().first() == Some(&b'/') {
                 inside.cut(0);
+                is_upper = true;
             } else {
                 inside.up();
+                is_upper = false;
             }
             left = to;
             start = 0;
-            is_known = false;
+            (is_known, is_found) = (false, false);
         }
     }
     let asks_folder = matches!(path.text().last(), Some(b'/'));
@@ -294,8 +323,10 @@ pub fn resolve(at: i32, path: &Path, followed: bool) -> Result<Found> {
             Err(_) => {}
         }
     } else {
-        let (from, found) = find(&inside, &mut out.real)?;
-        (out.from, out.mode) = (from, found.st_mode);
+        if !is_found {
+            let (from, found) = find(&inside, &mut out.real)?;
+            (out.from, out.mode) = (from, found.st_mode);
+        }
         if asks_folder && !is(out.mode, FOLDER) {
             return Err(ENOTDIR as i32);
         }
@@ -532,9 +563,12 @@ impl Found {
     }
 
     /// Leaves something new to its user, with the permissions that were asked for. This process can
-    /// always use it, whatever they say and `umask` takes away.
-    pub fn give(&self, asked: u32) -> Result<()> {
-        let found = look(&self.real)?;
+    /// always use it, whatever they say and `umask` takes away. `file` is it, if it is open.
+    pub fn give(&self, asked: u32, file: Option<usize>) -> Result<()> {
+        let found = match file {
+            Some(file) => look_in(file)?,
+            None => look(&self.real)?,
+        };
         let least = match found.st_mode & S_IFMT {
             FOLDER => 0o700,
             S_IFREG => 0o600,
@@ -560,6 +594,10 @@ impl Found {
         match self.from {
             From::Nowhere => {}
             _ => return Err(EEXIST as i32),
+        }
+        if self.is_new {
+            // This is where it would be.
+            return Ok(());
         }
         if let Some((place, rest)) = place_of(self.inside.text()) {
             if place.is_fixed {

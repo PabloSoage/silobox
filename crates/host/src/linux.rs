@@ -15,6 +15,8 @@ pub fn runtime() -> io::Result<PathBuf> {
     let folder = match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(base) if user != 0 && Path::new(&base).is_dir() => Path::new(&base).join("silobox"),
         _ if user == 0 => "/run/silobox".into(),
+        // Android has nowhere for all.
+        _ if cfg!(target_os = "android") => std::env::temp_dir().join(format!("silobox-{user}")),
         _ => format!("/tmp/silobox-{user}").into(),
     };
     match fs::DirBuilder::new().mode(0o700).create(&folder) {

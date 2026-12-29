@@ -472,7 +472,7 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
             found.make_room()?;
             own(number, [AT, found.real.at(), a[2] | 0o700, 0, 0])?;
             found.cover()?;
-            found.give(a[2] as u32).map(|()| 0)
+            found.give(a[2] as u32, None).map(|()| 0)
         }
         __NR_mknodat => {
             let mut found = find(a[0], a[1], nofollow)?;
@@ -483,7 +483,7 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
                 return Err(EPERM as i32);
             }
             own(number, [AT, found.real.at(), a[2] | 0o600, a[3], 0])?;
-            found.give(a[2] as u32).map(|()| 0)
+            found.give(a[2] as u32, None).map(|()| 0)
         }
         __NR_symlinkat => {
             let mut found = find(a[1], a[2], nofollow)?;
@@ -995,7 +995,7 @@ fn open(a: [u64; 6], frame: &Frame) -> Result {
                     [AT, found.real.at(), how.into(), a[3] | 0o600, 0],
                 )?
             };
-            found.give(a[3] as u32)?;
+            found.give(a[3] as u32, Some(file))?;
             Ok(file)
         }
         _ if is_alone => Err(EEXIST as i32),

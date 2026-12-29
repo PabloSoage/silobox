@@ -85,7 +85,12 @@ impl Group {
                  see silobox doctor"
             );
         }
-        let asked = start_unit(outer_user(), &unit, &properties);
+        let asked = start_unit(outer_user(), &unit, &properties, || !has_ended(process));
+        if asked.is_err() && has_ended(process) {
+            // It may have been too late to put it there, and nobody would take it away.
+            let _ = stop_unit(outer_user(), &unit);
+            return Err("the container has ended".into());
+        }
         if asked.is_ok() {
             // It answers before it is done.
             let until = Instant::now() + Duration::from_secs(5);
@@ -99,7 +104,6 @@ impl Group {
                     });
                 }
                 if has_ended(process) {
-                    // It may have been too late to put it there, and nobody would take it away.
                     let _ = stop_unit(outer_user(), &unit);
                     return Err("the container has ended".into());
                 }

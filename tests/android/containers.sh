@@ -36,8 +36,10 @@ echo '#include <stdio.h>
 int main(){printf("built %d %d",getuid(),geteuid());puts("");}' > $work/b/a.c
 time $s build --no-cache -t pt-build $work/b >$work/log 2>&1 || tail -15 $work/log
 check built "built 1000 0" "$($s run --rm pt-build)"
-# Only the one of alpine, that is all of its image: the others are already together.
-check layers "1" "$(ls ${XDG_DATA_HOME:-$HOME/.local/share}/silobox/layers | grep -c 'pack$')"
+# Only the one of alpine, that is all of its image: the others are already together. Where a file can
+# have two names, all of them stay, as they take nothing more.
+layers=1; echo > $work/one; ln $work/one $work/two 2>/dev/null && layers=5
+check layers $layers "$(ls ${XDG_DATA_HOME:-$HOME/.local/share}/silobox/layers | grep -c 'pack$')"
 check python "4950 3" "$($s run --rm pt-build python3 -c 'import subprocess,threading;print(sum(range(100)),len(subprocess.run(["echo","ok"],capture_output=True).stdout))')"
 check debian "Debian*" "$($s run --rm debian:stable-slim sh -c '. /etc/os-release; echo $NAME' 2>/dev/null)"
 $s run --rm debian:stable-slim sh -c 'apt-get update && apt-get install -y --no-install-recommends file && file /bin/sh' >$work/log 2>&1; r=$?
@@ -56,7 +58,7 @@ check windows "*of-windows*files*5" "$(cd $work/e; $s app a.bat f.txt 2>&1 </dev
 if [ -f hello.apk ]; then
     ($s app hello.apk; echo "ended with $?") >$work/apk 2>&1 </dev/null &
     i=0; while [ $i -lt 400 ] && ! grep -aqE 'hello .*: started|^ended with' $work/apk; do sleep 1; i=$((i+1)); done
-    check apk "*: started*" "$(grep -a hello $work/apk)"; [ $bad = 0 ] || tail -20 $work/apk
+    check apk "*: started*" "$(tr '\0' ' ' < $work/apk | grep -a hello)"; [ $bad = 0 ] || tail -20 $work/apk
     for c in $($s ps -q); do $s rm -f $c >/dev/null; done; wait
 fi
 # Closed by what sees each call before Linux does.
@@ -67,6 +69,10 @@ if [ -f escape.c ]; then
 fi
 # What some versions of Android do not have for applications: it is not there, and that is all.
 check close-range "*ok" "$(timeout 20 $s run --rm pt-build python3 -c 'import ctypes;ctypes.CDLL(None).syscall(436,50,60,4);ctypes.CDLL(None).syscall(436,50,60,0);print("ok")' 2>&1)"
+# Programs for ARM of 32 bits, that many telephones cannot run any more.
+if [ "$(uname -m)" = aarch64 ]; then
+    check narrow "armv[78]l 32 6765" "$($s run --rm --platform linux/arm/v7 alpine sh -c 'a=0; b=1; for i in $(seq 20); do c=$((a+b)); a=$b; b=$c; done; echo $(uname -m) $(getconf LONG_BIT) $a' 2>/dev/null)"
+fi
 # What Android does not let applications see.
 check hidden "cpu *Linux version*" "$($s run --rm alpine sh -c 'cat /proc/stat /proc/loadavg /proc/version' 2>&1)"
 check tools "*load average*" "$($s run --rm alpine uptime 2>&1)"

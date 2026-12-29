@@ -3,9 +3,10 @@
 # run.sh APK [SCRIPT]. It needs adb and only one device, or the one of ANDROID_SERIAL.
 set -eo pipefail
 here=$(dirname "$0"); script=${2:-$here/containers.sh}
-# An emulator that has just started takes a while to have a network.
+# An emulator that has just started takes a while to have a network. It is enough to know the address,
+# as in some places nobody answers.
 for _ in $(seq 60); do
-    adb shell ping -c 1 -W 2 registry-1.docker.io >/dev/null 2>&1 && break
+    adb shell ping -c 1 -W 2 registry-1.docker.io 2>&1 | grep -q "^PING" && break
     sleep 2
 done
 adb uninstall dev.silobox >/dev/null 2>&1 || true

@@ -213,9 +213,29 @@ mod needed {
 
     #[unsafe(no_mangle)]
     unsafe extern "C" fn memset(to: *mut u8, value: i32, size: usize) -> *mut u8 {
-        for i in 0..size {
-            // SAFETY: who calls this says so.
-            unsafe { to.add(i).write_volatile(value as u8) };
+        // SAFETY: who calls this says so. Processors do this quickly.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::asm!("rep stosb", inout("rcx") size => _, inout("rdi") to => _,
+                in("al") value as u8, options(nostack, preserves_flags));
+        }
+        // SAFETY: the same. As text of the processor, or it would be turned into a call to this.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!(
+                "2: cmp {n}, #16",
+                "b.lo 3f",
+                "stp {v}, {v}, [{to}], #16",
+                "sub {n}, {n}, #16",
+                "b 2b",
+                "3: cbz {n}, 4f",
+                "strb {v:w}, [{to}], #1",
+                "sub {n}, {n}, #1",
+                "b 3b",
+                "4:",
+                n = inout(reg) size => _, to = inout(reg) to => _,
+                v = in(reg) u64::from(value as u8) * 0x0101_0101_0101_0101, options(nostack),
+            );
         }
         to
     }
