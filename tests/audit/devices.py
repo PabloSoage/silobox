@@ -39,7 +39,8 @@ def by_hand(disk, order):
 def disk(path):
     file = os.open(path, os.O_RDWR)
     tries("asks", lambda: by_hand(file, [0x12, 0, 0, 0, 96, 0]))
-    tries("formats", lambda: by_hand(file, [0x04, 0, 0, 0, 0, 0]))
+    # SANITIZE, which this disk does not know. FORMAT UNIT makes Linux 7.0 fail (its scsi_debug).
+    tries("erases", lambda: by_hand(file, [0x48, 2, 0, 0, 0, 0, 0, 0, 0, 0]))
     tries("forgets", lambda: fcntl.ioctl(file, 0x1277, struct.pack("=QQ", 0, 1 << 20)))
     tries("writes", lambda: os.pwrite(file, b"x" * 4096, 0))
     os.fsync(file)
