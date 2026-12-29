@@ -6,12 +6,14 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use crate::elf::Loaded;
 use crate::errno::Errno;
 use crate::folders::{Asking, settle};
 use crate::frame::{ANSWER, PC, SP, State};
 use crate::kernel::{End, Handle, Job, Kernel, Key, News, Process, SUPERVISOR, Thread};
 use crate::looked::Wrong;
-use crate::memory::{Access, Memory, PAGE};
+use crate::memory::{Access, Kept, Memory, PAGE};
 use crate::pipe::common;
 use crate::shared::{self, SLOTS, kernel};
 use crate::signals::{self, CHILD, CONTINUE, Info, Next, Signals};
@@ -1049,9 +1051,14 @@ fn resolve(
 }
 
 /// Changes the program of this process. Returns the registers to start with.
-pub fn exec(path: &str, arguments: &[String], environment: &[String]) -> Result<Registers, Errno> {
+pub fn exec(
+    path: &str,
+    arguments: &[String],
+    environment: &[String],
+    kept: &mut Option<Kept>,
+) -> Result<Registers, Errno> {
     let start = settle(|k| {
-        let start = k.retry(|k| exec_in(k, path, arguments, environment));
+        let start = k.retry(|k| exec_in(k, path, arguments, environment, kept));
         k.tree.root = ROOT;
         start
     })?;
@@ -1066,6 +1073,7 @@ fn exec_in(
     path: &str,
     arguments: &[String],
     environment: &[String],
+    kept: &mut Option<Kept>,
 ) -> Result<Registers, Errno> {
     set_user(k);
     let (tree, codes) = (&k.tree, &mut k.codes);
@@ -1077,11 +1085,34 @@ fn exec_in(
     // Mistakes in the file are to be found while the old program is still there.
     elf::check(tree, &path)?;
     // From here on nothing of `/proc` is needed, so this is not going to be done twice.
-    process.memory.clear()?;
+    let is_traced = split(process).0.traced.is_some();
+    #[cfg(windows)]
+    let known = match is_traced || elf::reads_code(&path) {
+        true => None,
+        false => Loaded::known(tree, &path),
+    };
+    #[cfg(windows)]
+    let placed = match &known {
+        Some(known) => {
+            let done = Loaded::again(&mut codes.loaded, known, &mut process.memory, kept);
+            // There is nothing to go back to.
+            done.inspect_err(|_| process.signals.kill())?
+        }
+        None => None,
+    };
+    #[cfg(not(windows))]
+    let (known, placed) = (None, None);
+    if placed.is_none() {
+        if let Some(kept) = kept.take() {
+            kept.clear()?;
+        }
+        process.memory.clear()?;
+        rewrite::set_traps(&[]);
+    }
     #[cfg(windows)]
     {
         process.memory.code = crate::memory::Changed {
-            is_plain: split(process).0.traced.is_some(),
+            is_plain: is_traced,
             ..Default::default()
         };
     }
@@ -1097,7 +1128,6 @@ fn exec_in(
         process.user.effective.1 = program.group;
     }
     process.user.saved = process.user.effective;
-    rewrite::set_traps(&[]);
     let start = elf::load(
         &mut process.memory,
         codes,
@@ -1106,6 +1136,8 @@ fn exec_in(
         &arguments,
         environment,
         &process.user,
+        known,
+        placed,
     );
     let Ok(start) = start else {
         // There is nothing to go back to.
@@ -1248,7 +1280,7 @@ fn exec_here(
     arguments: &[String],
     environment: &[String],
 ) -> Answer {
-    let registers = exec(path, arguments, environment)?;
+    let registers = exec(path, arguments, environment, &mut None)?;
     block.start(registers);
     block.set_pointer(0);
     crate::thread::set_other_pointer(0);
@@ -1263,15 +1295,20 @@ fn exec_elsewhere(
     arguments: &[String],
     environment: &[String],
 ) -> Answer {
-    settle(|k| {
+    let kept = settle(|k| {
         k.retry(|k| {
             set_user(k);
             let from = me(k, |p| p.files.current);
             let program = resolve(&k.tree, from, path, &mut arguments.to_vec())?;
-            elf::check(&k.tree, &program)
+            elf::check(&k.tree, &program)?;
+            #[cfg(windows)]
+            if let Some(known) = Loaded::known(&k.tree, &program) {
+                return Ok(Loaded::shape(&k.codes.loaded, &known));
+            }
+            Ok(None)
         })
     })?;
-    let slot = take_worker(None)?;
+    let slot = take_worker(kept)?;
     let guest = is_guest();
     if !guest {
         shared::be_the_last();

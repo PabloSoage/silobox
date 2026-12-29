@@ -327,6 +327,9 @@ pub struct Memory {
     later: bool,
     /// Exceptions of this program do not fit in its stacks, though Windows could write them there.
     has_short_stacks: bool,
+    /// What [`Memory::shape`] said when it was made. If it still says it when the program ends, there
+    /// may be another one like it soon.
+    pub born: Option<u64>,
     /// The last piece of it that was given, as asking Windows again is slower than most calls.
     now: Cell<(u64, u64)>,
 }
@@ -619,11 +622,6 @@ impl Snapshot {
             parts,
             contents,
         })
-    }
-
-    /// What tells which processes that have kept something are good for it.
-    pub fn shape(&self) -> Option<u64> {
-        self.shape
     }
 
     /// Puts it in this process, that has what is kept, or nothing.
@@ -1186,6 +1184,7 @@ impl Memory {
             code: Changed::default(),
             later: false,
             has_short_stacks: false,
+            born: None,
             now: Cell::default(),
         }
     }
@@ -1395,8 +1394,35 @@ impl Memory {
             || self.watched.contains(&(range.end - PAGE)) && is_under(range.end)
     }
 
-    /// The same without stacks that tell when they overflow.
-    pub fn without_watched(mut self) -> Self {
+    /// Makes it as that of another program, that has a snapshot. This process has what is kept, or
+    /// else what this one had.
+    pub fn become_as(
+        &mut self,
+        other: &Self,
+        snapshot: &Snapshot,
+        kept: Option<Kept>,
+    ) -> Result<(), Errno> {
+        let mut old = std::mem::replace(self, other.clone());
+        let kept = match kept {
+            Some(kept) => Some(kept),
+            None if old.shape() == snapshot.shape => match Kept::new(old) {
+                Ok(kept) => Some(kept),
+                Err(mut old) => {
+                    old.clear()?;
+                    None
+                }
+            },
+            None => {
+                old.clear()?;
+                None
+            }
+        };
+        snapshot.load(kept)
+    }
+
+    /// The same for a child, that is born now, without stacks that tell when they overflow.
+    pub fn for_new(mut self, shape: Option<u64>) -> Self {
+        self.born = shape;
         self.watched.clear();
         self
     }
@@ -1480,6 +1506,11 @@ impl Memory {
             }
         }
         Some(hasher.finish())
+    }
+
+    /// Whether it has the same pieces as when it was made.
+    pub fn is_as_born(&self) -> bool {
+        self.born.is_some() && self.shape() == self.born
     }
 
     /// Whether it has addresses that a new process of Windows does not have ready.

@@ -178,6 +178,9 @@ pub struct Codes {
     parts: Option<(Vec<Range<u64>>, u64)>,
     /// That file.
     file: Data,
+    /// The last programs that have been put in memory.
+    #[cfg(windows)]
+    pub loaded: Vec<crate::elf::Loaded>,
     /// What is known of the code that runs in another place.
     #[cfg(target_os = "macos")]
     pub known: crate::low::Known,

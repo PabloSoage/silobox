@@ -78,8 +78,7 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
             (job, k.slots[slot].has_to_clear)
         });
         let is_late = until.is_some_and(|until| until <= Instant::now());
-        let starts = matches!(job, Some((_, Job::Exec { .. })));
-        if starts || job.is_none() && (has_to_clear || is_late) {
+        if job.is_none() && (has_to_clear || is_late) {
             until = None;
             if let Some(kept) = kept.take() {
                 kept.clear().map_err(|_| CANNOT_CLEAR)?;
@@ -92,7 +91,6 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
             }
             continue;
         };
-        let mut shape = None;
         processes::set_current(number);
         kernel(|k| {
             if let Some(process) = k.processes.get_mut(&number) {
@@ -104,7 +102,7 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
                 path,
                 arguments,
                 environment,
-            } => match processes::exec(&path, &arguments, &environment) {
+            } => match processes::exec(&path, &arguments, &environment, &mut kept) {
                 Ok(registers) => thread::run(registers, [0; 2])?,
                 Err(error) => {
                     let (code, why) = match error {
@@ -132,7 +130,6 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
                 number: place,
             } => {
                 if let Some(snapshot) = memory {
-                    shape = snapshot.shape();
                     let loaded = snapshot.load(kept.take());
                     // What it has is shared.
                     kernel(|_| drop(snapshot));
@@ -170,10 +167,10 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
             memory
         });
         if let Some(memory) = left {
-            // One that is as when it began: its parent may well make another.
-            let mut memory = match memory.shape() {
-                Some(its) if shape == Some(its) => Kept::new(memory).map(|new| kept = Some(new)),
-                _ => Err(memory),
+            // One that is as when it began: there may well be another soon.
+            let mut memory = match memory.is_as_born() {
+                true => Kept::new(memory).map(|new| kept = Some(new)),
+                false => Err(memory),
             };
             if let Err(memory) = &mut memory {
                 memory.clear().map_err(|_| CANNOT_CLEAR)?;

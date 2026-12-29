@@ -294,7 +294,7 @@ fn try_to_make(block: &Block) -> Result<Made, (Errno, bool)> {
                 Err(_) => Vec::new(),
             };
             // The stacks tell there when they overflow only from when a thread uses them.
-            let memory = memory.map(Memory::without_watched);
+            let memory = memory.map(|m| m.for_new(shape));
             // The quick way: the child puts everything in its place while this one goes on.
             let snapshot = Snapshot::new(parts, shape).map(Box::new);
             (snapshot, memory, others)

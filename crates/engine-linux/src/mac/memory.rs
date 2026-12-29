@@ -561,6 +561,11 @@ impl Memory {
         Vec::new()
     }
 
+    /// Whether it is worth keeping when its program ends: never.
+    pub fn is_as_born(&self) -> bool {
+        false
+    }
+
     /// Whether the process has to be [watched](crate::deep).
     pub fn is_deep(&self) -> bool {
         false

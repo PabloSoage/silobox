@@ -7,8 +7,12 @@ use crate::data::Data;
 use crate::errno::Errno;
 use crate::facts;
 use crate::files::random;
+#[cfg(windows)]
+use crate::memory::{Kept, Snapshot};
 use crate::memory::{Mapped, Memory, PAGE, Rights, UNDER_STACK};
-use crate::rewrite::Codes;
+#[cfg(windows)]
+use crate::rewrite;
+use crate::rewrite::{Codes, Origin};
 use crate::tree::{Kind, ROOT, Tree};
 use crate::users::User;
 use crate::vdso;
@@ -512,7 +516,142 @@ pub fn reads_code(path: &str) -> bool {
     })
 }
 
-/// Loads a program and what it needs to start.
+/// Where a program that has been put in memory is.
+#[derive(Clone, Copy)]
+pub struct Placed {
+    /// How far it is from the addresses that it says.
+    base: u64,
+    interpreter: u64,
+    /// Where it starts to run.
+    entry: u64,
+    /// Where its stack ends, below.
+    bottom: u64,
+    door: Option<[u64; 2]>,
+}
+
+/// What tells a program and its interpreter from any others.
+pub type Known = [Option<Origin>; 2];
+
+/// A program that has just been put in memory. Doing it again is as making a child of it.
+#[cfg(windows)]
+pub struct Loaded {
+    known: Known,
+    placed: Placed,
+    memory: Memory,
+    snapshot: Snapshot,
+    traps: Vec<(u64, u64)>,
+}
+
+#[cfg(windows)]
+impl Loaded {
+    /// How many of them are kept.
+    const MOST: usize = 16;
+
+    /// What tells a program from others. `None` if it is one that has to be loaded each time.
+    pub fn known(tree: &Tree, path: &str) -> Option<Known> {
+        let origin = |path: &str| {
+            let file = contents(tree, path).ok()?.0;
+            let elf = read(file).ok().filter(|elf| !elf.is_narrow)?;
+            let pages = file.pages()?;
+            Some((
+                elf.interpreter,
+                (pages.offset(), pages.size() as usize, pages.stamp()?),
+            ))
+        };
+        let (interpreter, own) = origin(path)?;
+        let other = match interpreter {
+            Some(path) => Some(origin(&path)?.1),
+            None => None,
+        };
+        Some([Some(own), other])
+    }
+
+    /// What [`Memory::shape`] says of one of them.
+    pub fn shape(all: &[Self], known: &Known) -> Option<u64> {
+        all.iter().find(|l| l.known == *known)?.memory.born
+    }
+
+    /// Puts one of them in memory, instead of what there is.
+    pub fn again(
+        all: &mut Vec<Self>,
+        known: &Known,
+        memory: &mut Memory,
+        kept: &mut Option<Kept>,
+    ) -> Result<Option<Placed>, Errno> {
+        let Some(at) = all.iter().position(|l| l.known == *known) else {
+            return Ok(None);
+        };
+        // The last ones are those that have been used last.
+        all[at..].rotate_left(1);
+        let Some(loaded) = all.last() else {
+            return Ok(None);
+        };
+        memory.become_as(&loaded.memory, &loaded.snapshot, kept.take())?;
+        rewrite::set_traps(&loaded.traps);
+        Ok(Some(loaded.placed))
+    }
+
+    /// Takes note of one that has just been put there.
+    fn keep(all: &mut Vec<Self>, known: Known, memory: &mut Memory, placed: Placed) {
+        memory.born = memory.shape();
+        if memory.born.is_none() {
+            return;
+        }
+        let parts = memory.parts(placed.bottom + STACK);
+        let Ok(snapshot) = Snapshot::new(parts, memory.born) else {
+            return;
+        };
+        if all.len() == Self::MOST {
+            all.remove(0);
+        }
+        all.push(Self {
+            known,
+            placed,
+            memory: memory.clone(),
+            snapshot,
+            traps: rewrite::traps(),
+        });
+    }
+}
+
+/// Puts a program in memory, with its interpreter and room for its stack.
+fn put(
+    memory: &mut Memory,
+    codes: &mut Codes,
+    tree: &Tree,
+    file: (&Data, Mapped),
+    elf: &Elf,
+) -> Result<Placed, Errno> {
+    let door = match elf.is_narrow {
+        true => Some(memory.be_narrow(elf.is_go)?),
+        false => None,
+    };
+    let base = place(memory, codes, file, elf, true)?;
+    let mut entry = base.wrapping_add(elf.entry);
+    let mut interpreter = 0;
+    if let Some(path) = &elf.interpreter {
+        let file = contents(tree, path)?;
+        let its = read(file.0)?;
+        interpreter = place(memory, codes, file, &its, false)?;
+        entry = interpreter.wrapping_add(its.entry);
+    }
+    // What is below, as in Linux, is of nobody.
+    let below = memory.map(None, UNDER_STACK + STACK, Rights::WRITE)?;
+    let bottom = below + UNDER_STACK;
+    memory.protect(below..bottom, Rights::NONE, codes)?;
+    memory.set_stack(bottom..bottom + STACK);
+    Ok(Placed {
+        base,
+        interpreter,
+        entry,
+        bottom,
+        door,
+    })
+}
+
+/// Loads a program and what it needs to start. `known` is for the next time, and `placed` if it has
+/// already been put in memory.
+#[allow(clippy::too_many_arguments, reason = "all of them are of the program")]
 pub fn load(
     memory: &mut Memory,
     codes: &mut Codes,
@@ -521,29 +660,32 @@ pub fn load(
     arguments: &[String],
     environment: &[String],
     user: &User,
+    known: Option<Known>,
+    placed: Option<Placed>,
 ) -> Result<Start, Errno> {
     let file = contents(tree, path)?;
     let elf = read(file.0)?;
-    let door = match elf.is_narrow {
-        true => Some(memory.be_narrow(elf.is_go)?),
-        false => None,
+    let placed = match placed {
+        Some(placed) => placed,
+        None => {
+            let placed = put(memory, codes, tree, file, &elf)?;
+            #[cfg(windows)]
+            if let Some(known) = known {
+                Loaded::keep(&mut codes.loaded, known, memory, placed);
+            }
+            #[cfg(not(windows))]
+            let _ = known;
+            placed
+        }
     };
-    let base = place(memory, codes, file, &elf, true)?;
+    let Placed {
+        base,
+        interpreter: interpreter_base,
+        entry,
+        bottom,
+        door,
+    } = placed;
     let own_entry = base.wrapping_add(elf.entry);
-    let mut entry = own_entry;
-    let mut interpreter_base = 0;
-    if let Some(path) = &elf.interpreter {
-        let file = contents(tree, path)?;
-        let interpreter = read(file.0)?;
-        interpreter_base = place(memory, codes, file, &interpreter, false)?;
-        entry = interpreter_base.wrapping_add(interpreter.entry);
-    }
-
-    // What is below, as in Linux, is of nobody.
-    let below = memory.map(None, UNDER_STACK + STACK, Rights::WRITE)?;
-    let bottom = below + UNDER_STACK;
-    memory.protect(below..bottom, Rights::NONE, codes)?;
-    memory.set_stack(bottom..bottom + STACK);
     // The end is left free: Windows reads a bit past the stack when there is an exception.
     let mut top = bottom + STACK - 256;
     let mut push = |bytes: &[u8]| -> Result<u64, Errno> {
