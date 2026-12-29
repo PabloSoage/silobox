@@ -70,9 +70,11 @@ rm ~/.ssh/id_silobox_test
 
 echo "--- the network"
 cat > net.py <<'END'
-import os, socket, threading
+import ctypes, os, socket, threading
 server = socket.create_server(("127.0.0.1", 0))
 threading.Thread(target=lambda: server.accept()[0].recv(9), daemon=True).start()
+# With another name it is still the same program.
+ctypes.CDLL(None).prctl(15, b"other")
 one = socket.create_connection(server.getsockname()); one.sendall(b"GET /secret HTTP/1.0\r\n\r\n")
 two = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); two.sendto(b"hello", ("127.0.0.1", 9999))
 try: socket.getaddrinfo("silobox-test.example", 80)
