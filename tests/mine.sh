@@ -10,6 +10,8 @@ me=$(id -un) user=$(id -u) group=$(id -g)
 mkdir -p "$HOME/a b"; echo mine > "$HOME/a b/f"; cd "$HOME/a b"
 run() { $s run --rm "$@" 2>&1; }
 for _ in 1 2 3; do $s pull alpine >/dev/null 2>&1 && break; sleep 5; done
+# The first time it also unpacks it, and says so.
+$s run --rm alpine true >/dev/null 2>&1
 check 'who' "$me $user $group" "$(run --mine alpine sh -c 'echo $(id -un) $(id -u) $(id -g)')"
 check 'where' "$HOME/a b" "$(run --mine alpine pwd)"
 check 'files' "mine $me" "$(run --mine alpine sh -c 'echo $(cat f) $(stat -c %U f)')"
