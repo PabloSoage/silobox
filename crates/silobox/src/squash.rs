@@ -358,6 +358,24 @@ impl<F: Read + Seek> Squash<F> {
         Ok(self.find(path)?.is_some())
     }
 
+    /// The names of what is not in any folder.
+    pub fn names(&mut self) -> io::Result<Vec<String>> {
+        let What::Folder(place, size) = self.inode(self.root)?.what else {
+            return Err(bad("its first folder"));
+        };
+        let list = self.list(place, size)?;
+        let names = list.into_iter().map(|(name, _)| String::from_utf8(name));
+        Ok(names.filter_map(Result::ok).collect())
+    }
+
+    /// Reads the file at a path, if it is one.
+    pub fn open_file(&mut self, path: &str) -> io::Result<Option<impl Read>> {
+        let Some(What::File(start, size, end, at, sizes)) = self.find(path)?.map(|i| i.what) else {
+            return Ok(None);
+        };
+        Ok(Some(Contents::new(self, start, size, end, at, sizes)))
+    }
+
     /// What the file at a path has, if it is one and it is not larger than `most`.
     pub fn read_file(&mut self, path: &str, most: u64) -> io::Result<Option<Vec<u8>>> {
         let inode = self.find(path)?;

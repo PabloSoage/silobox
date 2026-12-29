@@ -1,5 +1,6 @@
 //! Container images: references, registries and the local blob store.
 
+mod crypt;
 mod flaws;
 mod pgp;
 mod reference;
@@ -9,6 +10,7 @@ pub mod seal;
 mod signature;
 mod store;
 
+pub use crypt::{gocryptfs, key_in_message, luks};
 pub use flaws::{Flaw, Package, Severity, known};
 pub use reference::Reference;
 pub use registry::{Platform, Registry, download};

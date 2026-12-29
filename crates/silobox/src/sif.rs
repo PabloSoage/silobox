@@ -13,7 +13,9 @@ use std::thread;
 use serde::Deserialize;
 use serde_json::Value;
 use silobox_engine_linux::Image;
-use silobox_oci::{Digest, Hashing, Key, Reference, RunConfig, signed_text};
+use silobox_oci::{
+    Digest, Hashing, Key, Reference, RunConfig, gocryptfs, key_in_message, luks, signed_text,
+};
 
 use crate::Failure;
 use crate::build_linux::Temporary;
@@ -40,8 +42,12 @@ const DOCUMENT: u64 = 8 << 20;
 const FILES: i32 = 0x4004;
 const SIGNATURE: i32 = 0x4005;
 const JSON: i32 = 0x4006;
+/// The key of the files, for who has another one.
+const MESSAGE: i32 = 0x4008;
 const SQUASH: i32 = 1;
-const ENCRYPTED: i32 = 5;
+/// Encrypted by root, and by anybody else.
+const LUKS: i32 = 5;
+const GOCRYPTFS: i32 = 6;
 /// The files that a container starts with.
 const MAIN: i32 = 2;
 /// What a container has changed.
@@ -188,6 +194,57 @@ pub fn load_file(path: &Path) -> Result<String, Failure> {
     Ok(reference.to_string())
 }
 
+/// What Apptainer reads of its variables, with either of its names.
+fn setting(name: &str) -> Option<String> {
+    let of = |who| std::env::var(format!("{who}_ENCRYPTION_{name}")).ok();
+    of("APPTAINER")
+        .or_else(|| of("SINGULARITY"))
+        .filter(|v| !v.is_empty())
+}
+
+/// Writes the squashfs of a file whose files are encrypted.
+fn decrypt(file: &mut File, main: &Part, parts: &[Part], to: &File) -> Result<(), Failure> {
+    let private = match setting("PEM_DATA") {
+        Some(text) => Some(text),
+        None => match setting("PEM_PATH") {
+            Some(path) => Some(fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?),
+            None => None,
+        },
+    };
+    let is_message = |p: &&Part| p.kind == MESSAGE && p.about == main.number && p.size <= DOCUMENT;
+    let key = match (private, parts.iter().find(is_message)) {
+        (Some(private), Some(part)) => {
+            let mut message = String::new();
+            file.seek(SeekFrom::Start(part.offset))?;
+            (&mut *file).take(part.size).read_to_string(&mut message)?;
+            key_in_message(&private, &message)?
+        }
+        (None, Some(_)) => {
+            let why = "it is encrypted: set APPTAINER_ENCRYPTION_PEM_PATH to the file with the private key";
+            return Err(why.into());
+        }
+        (_, None) => {
+            let why = "it is encrypted: set APPTAINER_ENCRYPTION_PASSPHRASE to its password";
+            setting("PASSPHRASE").ok_or(why)?.into_bytes()
+        }
+    };
+    let mut to = io::BufWriter::with_capacity(1 << 20, to);
+    if main.system == LUKS {
+        luks(&mut *file, main.offset, &key, &mut to)?;
+    } else {
+        const SETTINGS: &str = "gocryptfs.conf";
+        let mut outer = Squash::open(&mut *file, main.offset, main.size)?;
+        let settings = outer.read_file(SETTINGS, DOCUMENT)?;
+        let settings = settings.ok_or("what tells how it is encrypted is missing")?;
+        let names = outer.names()?;
+        let name = names.iter().find(|n| *n != SETTINGS);
+        let name = name.ok_or("it has no files")?;
+        let from = outer.open_file(name)?.ok_or("it has no files")?;
+        gocryptfs(&settings, from, &key, &mut to)?;
+    }
+    Ok(to.flush()?)
+}
+
 /// What a signature says that it has seen.
 #[derive(Deserialize)]
 struct Seen {
@@ -306,10 +363,7 @@ pub fn load(path: &Path, reference: &Reference) -> Result<(), Failure> {
     }
     let main = parts.iter().find(|p| p.kind == FILES && p.purpose == MAIN);
     let main = main.ok_or_else(|| format!("{shown} has no files"))?;
-    if main.system == ENCRYPTED {
-        return Err(format!("{shown} is encrypted, which is not supported").into());
-    }
-    if main.system != SQUASH {
+    if !matches!(main.system, SQUASH | LUKS | GOCRYPTFS) {
         return Err(format!("{shown}: its files are not in a squashfs").into());
     }
     if parts.iter().any(|p| p.kind == SIGNATURE) {
@@ -344,7 +398,17 @@ pub fn load(path: &Path, reference: &Reference) -> Result<(), Failure> {
             given = serde_json::from_value::<RunConfig>(document).ok();
         }
     }
-    let mut squash = Squash::open(file, main.offset, main.size)?;
+    let mut squash = if main.system == SQUASH {
+        Squash::open(file, main.offset, main.size)?
+    } else {
+        eprintln!(
+            "silobox: {shown} is encrypted, but what it has is kept here as it is, for you only"
+        );
+        let plain = folder.0.join("plain");
+        let to = File::create(&plain)?;
+        decrypt(&mut file, main, &parts, &to).map_err(|e| format!("{shown}: {e}"))?;
+        Squash::open(File::open(&plain)?, 0, to.metadata()?.len())?
+    };
     let config = match whole {
         Some(config) => config,
         None => configure(&mut squash, given.unwrap_or_default())?,

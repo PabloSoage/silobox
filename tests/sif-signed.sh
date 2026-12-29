@@ -66,5 +66,19 @@ if [ -n "$a" ]; then
     $a key export --armor "$folder/who.asc" >/dev/null 2>&1 <<< 0
     cp "$folder/plain.sif" "$folder/theirs.sif"; $a sign "$folder/theirs.sif" >/dev/null 2>&1 <<< 0
     check 'signed by Apptainer with OpenPGP' "$at/theirs.sif" "$(tell who.asc theirs.sif)"
+    $s trust rm .sif >/dev/null
+    # Encrypted by root, with LUKS, and by anybody else, with gocryptfs; with a password and with a key.
+    openssl genrsa -traditional -out "$at/rsa.pem" 3072 2>/dev/null; openssl rsa -in "$at/rsa.pem" -RSAPublicKey_out -out "$at/rsa.pub" 2>/dev/null
+    for who in '' sudo; do
+        rm -f "$folder"/e-*.sif
+        $who env APPTAINER_ENCRYPTION_PASSPHRASE='a pass' $a build --encrypt "$at/e-pass.sif" "$at/plain.sif" >"$folder/log" 2>&1 || tail -n 3 "$folder/log"
+        $who $a build --pem-path="$at/rsa.pub" "$at/e-key.sif" "$at/plain.sif" >"$folder/log" 2>&1 || tail -n 3 "$folder/log"
+        check "encrypted with a password, by ${who:-anybody}" 'it runs' "$(APPTAINER_ENCRYPTION_PASSPHRASE='a pass' run e-pass.sif)"
+        check "with a key" 'it runs' "$(APPTAINER_ENCRYPTION_PEM_PATH=$at/rsa.pem run e-key.sif)"
+        $s rmi -f $($s images | awk '$1 ~ /sif.e-/ {print $1":"$2}') >/dev/null 2>&1
+        check 'with another password' '*not encrypted with that key*' "$(APPTAINER_ENCRYPTION_PASSPHRASE='a pas' run e-pass.sif)"
+        check 'without one' '*set APPTAINER_ENCRYPTION_PASSPHRASE*' "$(run e-pass.sif)"
+        check 'nor with a key' '*set APPTAINER_ENCRYPTION_PEM_PATH*' "$(run e-key.sif)"
+    done
 fi
 echo "$good good, $bad bad"; [ $bad = 0 ]
