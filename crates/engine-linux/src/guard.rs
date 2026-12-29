@@ -91,16 +91,16 @@ fn copy(from: &mut dyn Read, to: &mut dyn Write) {
 pub struct Setup {
     steps: Vec<Step>,
     layers: Vec<PathBuf>,
-    /// Made only for this container.
+    /// Folders made only for this container.
     own: Vec<PathBuf>,
 }
 
 impl Setup {
     /// The files in a tar, over the ones there are.
     pub fn add_tar(&mut self, tar: impl Read) -> std::io::Result<()> {
-        let name = format!("silobox-{}-{}", std::process::id(), self.own.len());
-        let path = std::env::temp_dir().join(name);
-        self.own.push(path.clone());
+        let folder = silobox_common::private_folder()?;
+        let path = folder.join("files");
+        self.own.push(folder);
         silobox_common::pack(tar, &path)?;
         self.add_changes(&path).map_err(std::io::Error::other)
     }
@@ -149,7 +149,7 @@ impl Setup {
 impl Drop for Setup {
     fn drop(&mut self) {
         for path in &self.own {
-            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_dir_all(path);
         }
     }
 }
