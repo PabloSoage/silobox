@@ -262,6 +262,11 @@ fn stop(socket: RawFd) {
     }
 }
 
+fn is_taken(error: &std::io::Error) -> bool {
+    let kinds = [ErrorKind::AddrInUse, ErrorKind::PermissionDenied];
+    kinds.contains(&error.kind())
+}
+
 /// Listens at an address of this computer for a program that does, or stops if none does any more.
 fn open_here(all: &mut HashMap<SocketAddr, Vec<RawFd>>, at: SocketAddr) {
     let listens = kernel(|k| k.net.who_listens(at).is_some());
@@ -279,7 +284,7 @@ fn open_here(all: &mut HashMap<SocketAddr, Vec<RawFd>>, at: SocketAddr) {
         for at in wanted {
             match publish(at, at.port()) {
                 Ok(socket) => sockets.push(socket),
-                Err(e) => done &= !sockets.is_empty() && e.kind() != ErrorKind::AddrInUse,
+                Err(e) => done &= !sockets.is_empty() && !is_taken(&e),
             }
         }
         if !done {

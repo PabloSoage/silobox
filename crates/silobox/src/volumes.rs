@@ -17,7 +17,7 @@ use crate::home::Home;
 pub struct Definition {
     pub labels: BTreeMap<String, String>,
     /// The folder where its files are, if silobox does not keep them. It is not deleted with the
-    /// volume, and it does not start with what the image has there.
+    /// volume.
     pub device: Option<PathBuf>,
 }
 

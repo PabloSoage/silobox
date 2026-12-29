@@ -245,7 +245,7 @@ options. Some things differ from Docker:
   but for `/tmp` and its volumes; it has no network, or only internal ones; no capabilities, devices nor way to get more
   rights; and 512 processes at most. `x-sandbox: true` in a Compose file. It is not a virtual machine: the kernel is still
   shared ([test](tests/sandbox.sh), [ways out that are tried](tests/escape.c)). With Windows images it is the same, but that they
-  have no networks at all, and get folders of the computer only with `:ro` ([test](.github/workflows/containers.yml)). Parts of it go alone too: `--read-only`, `--pids-limit` and
+  get folders of the computer only with `:ro` ([test](.github/workflows/containers.yml)). Parts of it go alone too: `--read-only`, `--pids-limit` and
   `--security-opt no-new-privileges`, with Linux images. So does `--init`.
 - **`--mine`** is the other end, for programs you do trust and want close: they run as you, in the folder where you are, with
   your own folder and, on Linux, the network of the computer and the variables of Slurm and MPI. It is what Apptainer does by

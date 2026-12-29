@@ -334,6 +334,16 @@ impl Net {
         self.find(true, (self.own(), port).into(), None).is_some()
     }
 
+    /// Whether there are connections with the outside at this port of the container.
+    #[cfg(windows)]
+    pub fn is_talking(&self, port: u16) -> bool {
+        let all = self.outside.values().filter_map(|o| o.socket.upgrade());
+        all.into_iter().any(|socket| {
+            let socket = socket.borrow();
+            socket.is_stream() && matches!(&socket.local, Address::Net(at) if at.port() == port)
+        })
+    }
+
     /// Who listens at exactly this address.
     pub fn who_listens(&self, at: SocketAddr) -> Option<Common<Socket>> {
         let mut all = self.bound.iter().filter(|b| b.0 && b.1 == at);

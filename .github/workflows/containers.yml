@@ -188,6 +188,13 @@ jobs:
           sb rm -f closed
           Test-Text 'a folder that can be written' ':ro' (sb run --rm --sandbox -v "$pwd\shared:C:\s" $image cmd /c ver 2>&1)
           Test-Text 'a network' '--internal' (sb run --rm --sandbox --network nat $image cmd /c ver 2>&1)
+          sb network create --internal shut | Out-Null
+          sb run -d --name closed --sandbox --network shut $image cmd /c 'ping -t 127.0.0.1 >nul' | Out-Null
+          $near = 'ping -4 -n 3 -w 1000 closed & ping -n 1 -w 500 1.1.1.1 >nul && echo OUT & curl.exe -s -o nul -m 5 https://1.1.1.1/ && echo OUT & echo end'
+          $text = sb run --rm --sandbox --network shut $image cmd /c $near 2>&1
+          Test-Text 'an internal network' 'TTL=' $text
+          Test-Text 'which has no way out' '^(?!.*OUT).*end$' $text
+          sb rm -f closed; sb network rm shut
           Test-Text 'input' 'a b' ('b', 'a' | sb run --rm -i --sandbox $image sort)
           sb volume rm closed
           Test-Text 'nothing left' '^$' (sb ps -a -q)

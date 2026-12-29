@@ -299,7 +299,7 @@ print(seen > 25, good)
     sb run -d --name test-two --network host alpine sh -c "nc -w 5 127.0.0.1 $port < /etc/hostname; nc -l -p $port 2>&1 | head -1; echo hello | nc -l -s 127.0.0.1 -p 48217" | Out-Null
     $client = $here.AcceptTcpClientAsync(); $came = $client.Wait(10000); if ($came) { $client.Result.Close() }
     Test 'the network of the computer: out' '^True$' $came
-    Test 'the network of the computer: in' '^hello$' (Wait-For 'hello' { try { $c = [Net.Sockets.TcpClient]::new('127.0.0.1', 48217); [IO.StreamReader]::new($c.GetStream()).ReadLine() } catch {} })
+    Test 'the network of the computer: in' '^hello$' $(foreach ($i in 1..10) { try { $c = [Net.Sockets.TcpClient]::new('127.0.0.1', 48217); [IO.StreamReader]::new($c.GetStream()).ReadLine(); break } catch {} })
     Test 'the network of the computer: taken' 'in use' "$(sb logs test-two)"
     $here.Stop(); sb rm -f test-two | Out-Null
     # All its processes are killed at once, as when the computer loses its power.
