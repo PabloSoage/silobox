@@ -631,8 +631,14 @@ pub fn explain(state: &mut State, mut info: Info) -> Wrong {
     let at = state.words[PC];
     match (info.signal, info.code) {
         (TRAP, STEPPED) => {
+            #[cfg(target_os = "linux")]
+            let mut goes_on = false;
             let (is_detour, steps) = kernel(|k| {
                 me(k, |p| {
+                    #[cfg(target_os = "linux")]
+                    if let Some(found) = trace::watches::look(p, at) {
+                        (info.value, goes_on) = (found, true);
+                    }
                     let is_detour = p.memory.is_detour(at);
                     let thread = processes::split(p).0;
                     if info.value & 15 != 0
@@ -648,6 +654,8 @@ pub fn explain(state: &mut State, mut info: Info) -> Wrong {
             if is_break {
                 info.code = 4;
             } else if is_detour || !steps {
+                #[cfg(target_os = "linux")]
+                let steps = steps || goes_on;
                 set_step(state, steps);
                 return Wrong::Nothing;
             }

@@ -261,6 +261,8 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
             Ok(0)
         }
         56..=58 | 435 => processes::fork(block, number, a),
+        // ptrace, what waits for files by itself, and the memory of others.
+        101 | 206..=210 | 310 | 311 if kernel(|k| k.is_tight) => Err(Errno::PERM),
         59 | 322 => processes::exec_call(block, number, a),
         // set_robust_list
         273 => {

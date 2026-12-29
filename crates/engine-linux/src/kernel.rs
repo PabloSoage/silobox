@@ -271,6 +271,8 @@ pub struct Soon;
 pub struct Kernel {
     /// The threads that have ended, for those who looked at them.
     pub gone: Vec<Gone>,
+    /// Whether it is closed as much as it can be: without what few programs use and has had faults.
+    pub is_tight: bool,
     /// Whether nobody has to wait for those that lose their parent, as when there is another program
     /// first.
     pub reaps: bool,

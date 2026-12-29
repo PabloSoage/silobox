@@ -1993,11 +1993,22 @@ fn fill(id: Id, path: &str) -> Result<(), Errno> {
     Ok(())
 }
 
+/// Why something cannot be put at a path.
+pub fn closed(path: &str) -> String {
+    format!("{path}: nothing can be over what the system tells")
+}
+
 /// Puts the folders in the container, before it starts.
 pub fn mount(folders: &[Folder]) -> Result<(), String> {
     let mut folders: Vec<_> = folders.iter().collect();
     // The ones that are inside others have to come later.
     folders.sort_by_key(|f| f.target.split('/').filter(|p| !p.is_empty()).count());
+    for folder in &folders {
+        let is_open = settle(|k| k.tree.is_open_place(&folder.target));
+        if !is_open.map_err(|e| format!("{}: {e:?}", folder.target))? {
+            return Err(closed(&folder.target));
+        }
+    }
     // And they get what the image has there, which the others may hide.
     let mut filled = BTreeMap::new();
     for (i, folder) in folders.iter().enumerate().filter(|(_, f)| f.fill) {

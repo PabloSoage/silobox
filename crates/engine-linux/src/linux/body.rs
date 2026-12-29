@@ -32,9 +32,9 @@ pub fn interrupt((_, process): (usize, u32), known: &Thread, _may: impl Fn(u64) 
     false
 }
 
-/// The debug registers of the processor are only for who looks at a process from outside.
+/// Nothing has to be done in the processor: see [`watches`](crate::trace::watches).
 pub fn set_debug(_process: (usize, u32), _thread: usize, all: &[u64; 8]) -> bool {
-    all[7] == 0
+    crate::trace::watches::are_good(all)
 }
 
 /// A process whose memory is read or written. Nothing if it is this one.

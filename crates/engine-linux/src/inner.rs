@@ -73,6 +73,7 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         k.net.near = program.near.as_deref().map(ends);
         k.net.address = program.address;
         k.reaps = program.extra.first;
+        k.is_tight = program.extra.sandbox;
         k.tree.shared_size = program.extra.shared;
         shared::taps().own = Some(k.net.own());
         k.graphics = program.graphics;
@@ -100,6 +101,9 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
                 .map_err(|e| format!("{name}: {e:?}"))?;
         }
         for path in &program.empty {
+            if k.tree.is_open_place(path) != Ok(true) {
+                return Err(folders::closed(path));
+            }
             let made = k.tree.make_empty(path);
             made.map_err(|e| format!("{path} cannot be made: {e:?}"))?;
         }

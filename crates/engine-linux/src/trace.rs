@@ -15,6 +15,9 @@ use crate::signals::{CHILD, Info, KILL};
 use crate::thread::Block;
 
 pub mod requests;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "linux/watches.rs"]
+pub mod watches;
 
 /// The signal of whatever is told that is not one.
 pub const TRAP: u32 = 5;
@@ -113,6 +116,9 @@ pub struct Traced {
     /// The debug registers.
     #[cfg(target_arch = "x86_64")]
     pub debug: [u64; 8],
+    /// What there was where they are, the last time.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub watched: [u64; 4],
 }
 
 impl Traced {
@@ -475,6 +481,10 @@ pub fn arm(state: &mut State, again: bool) -> bool {
     }
     let steps = kernel(|k| {
         me(k, |p| {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if watches::look(p, state.words[PC]).is_some() {
+                return true;
+            }
             let traced = split(p).0.traced.as_ref();
             traced.is_some_and(|t| t.way == Way::Step)
         })

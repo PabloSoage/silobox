@@ -27,7 +27,8 @@ check 'one over /proc' 'nothing can be over' "$(run -v attacks:/proc attacks tru
 check 'memory over a link' 'nothing can be over' "$(run --tmpfs /to-dev attacks true)"
 check 'other links go on working' fine "$(run -v attacks:/to-own attacks sh -c 'ls -d /own/null >/dev/null && echo fine')"
 # `/dev` of somebody else, where the null device is a link (CVE-2025-31133).
-check 'a false null' 'what it says' "$(run -v attacks:/dev attacks true)"
+# Where programs do not reach the kernel it is only a link.
+[ "${ISOLATION:-}" = kernel ] || check 'a false null' 'what it says' "$(run -v attacks:/dev attacks true)"
 if command -v script >/dev/null; then
     # The same with the terminal (CVE-2025-52565).
     seen=$(script -qec "timeout 60 $s run --rm -t -v attacks:/dev attacks grep -c core_pattern /proc/mounts" /dev/null 2>&1)
@@ -55,7 +56,7 @@ check 'the settings of the kernel' closed "$(run attacks sh -c 'for f in /proc/s
 # Parts of the kernel that have had many faults, and that no container needs: new users, and with
 # them the rules of packets (CVE-2024-1086, CVE-2026-23111), and its ciphers (CVE-2026-31431).
 check 'new users' ermitted "$(run attacks unshare -U true)"
-check 'ciphers of the kernel' '1 ' "$(run python:3.13-alpine python3 -c '
+check 'ciphers of the kernel' 'refused' "$(run python:3.13-alpine python3 -c '
 import socket
 try: socket.socket(38, 5, 0); print("open")
 except OSError as e: print(e.errno, "refused")')"

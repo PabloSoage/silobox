@@ -408,6 +408,33 @@ impl Tree {
         Ok(id)
     }
 
+    /// Whether something may be put over a path. What the system tells is not to be hidden, and even less
+    /// because a link of the image leads there.
+    pub fn is_open_place(&self, path: &str) -> Result<bool, Errno> {
+        let mut asked = String::from("/");
+        for part in parts(path) {
+            if asked.len() > 1 {
+                asked.push('/');
+            }
+            asked += part;
+            let there = match self.find(ROOT, &asked, true) {
+                Ok(id) => self.path_of(id),
+                Err(Errno::NOENT) => return Ok(true),
+                // Only `/proc` is made each time.
+                Err(Errno::REFRESH) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            let is_as_asked = there == asked;
+            let is_in = |top: &str| there == top || there.starts_with(&format!("{top}/"));
+            if there == "/proc" && asked.len() == path.trim_end_matches('/').len()
+                || !is_as_asked && (is_in("/proc") || is_in("/sys") || there == "/dev")
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Has a directory at this path with nothing in it, where anybody can write.
     pub fn make_empty(&mut self, path: &str) -> Result<(), Errno> {
         let id = self.make_path(path)?;
