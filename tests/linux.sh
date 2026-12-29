@@ -178,14 +178,23 @@ read bad good < "$work/n"
 # Programs of Windows.
 mkdir "$work/e"; printf 'type %%1\r\ncd\r\nexit 5\r\n' > "$work/e/a.bat"; echo of-windows > "$work/e/f.txt"
 check windows "*of-windows*files*5" "$(cd "$work/e"; $s app a.bat f.txt 2>&1 </dev/null; echo $?)"
+# What a command writes. If it takes more than ten minutes, also what was running then.
+part() {
+    "$@" >"$work/part" 2>&1 & local one=$!
+    for _ in $(seq 600); do kill -0 $one 2>/dev/null || break; sleep 1; done
+    if kill -0 $one 2>/dev/null; then
+        echo "TOO LONG: $*"; cat "$work/part"; ps -eo pid,ppid,etime,wchan:24,args | tail -n 70; kill $one
+    fi
+    wait $one 2>/dev/null; cat "$work/part"
+}
 bash "$(dirname "$0")/profile.sh" "$s" || bad=$((bad+1))
-check debuggers "" "$($s run -v "$(cd "$(dirname "$0")" && pwd):/tests:ro" alpine sh /tests/debug.sh 2>&1 | grep -v "^ok ")"
-check networks "" "$(bash "$(dirname "$0")/networks.sh" "$s" 2>&1 | grep -v "^ok ")"
-check sandbox "" "$(bash "$(dirname "$0")/sandbox.sh" "$s" 2>&1 | grep -v "^ok ")"
-check build-attacks "" "$(bash "$(dirname "$0")/build-attacks.sh" "$s" 2>&1 | grep -v "^ok ")"
-check scan "" "$(bash "$(dirname "$0")/scan.sh" "$s" 2>&1 | grep -v "^ok ")"
-check attacks "" "$(bash "$(dirname "$0")/attacks.sh" "$s" 2>&1 | grep -vE "^ok |good, 0 bad$")"
-check debugger "" "$(bash "$(dirname "$0")/debugger.sh" "$s" 2>&1 | grep -vE "^ok |^debugger: 0 failed")"
+check debuggers "" "$(part $s run -v "$(cd "$(dirname "$0")" && pwd):/tests:ro" alpine sh /tests/debug.sh | grep -v "^ok ")"
+check networks "" "$(part bash "$(dirname "$0")/networks.sh" "$s" | grep -v "^ok ")"
+check sandbox "" "$(part bash "$(dirname "$0")/sandbox.sh" "$s" | grep -v "^ok ")"
+check build-attacks "" "$(part bash "$(dirname "$0")/build-attacks.sh" "$s" | grep -v "^ok ")"
+check scan "" "$(part bash "$(dirname "$0")/scan.sh" "$s" | grep -v "^ok ")"
+check attacks "" "$(part bash "$(dirname "$0")/attacks.sh" "$s" | grep -vE "^ok |good, 0 bad$")"
+check debugger "" "$(part bash "$(dirname "$0")/debugger.sh" "$s" | grep -vE "^ok |^debugger: 0 failed")"
 clean
 # Nothing is left.
 check left "" "$(pgrep -af 'pasta.*ns/net' | grep -v pgrep)"
