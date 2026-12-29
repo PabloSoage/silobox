@@ -175,8 +175,8 @@ pub use guard::{
 };
 pub use silobox_common::{
     Change, Extra, Folder, Image, ImageKind, Lan, Layer, MOUNTS, Mine, Near, ProcessInfo, Program,
-    Streams, Tag, Usage, UsbDevice, discard, is_settled, limit, pack, private_folder, rights,
-    settle, unpack,
+    Streams, Tag, Usage, UsbDevice, discard, is_settled, limit, pack, private_folder, recover,
+    rights, settle, unpack,
 };
 
 #[cfg(target_os = "linux")]

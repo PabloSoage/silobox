@@ -12,6 +12,7 @@ mod image;
 pub mod iokit;
 mod item;
 mod program;
+mod recover;
 mod text;
 mod usb;
 
@@ -33,6 +34,7 @@ pub use folder::{FILES, TAG, WORK, close, copy, flatten, lay, open_in, reopen};
 pub use image::{Change, Image, Kind as ImageKind, Layer, Tag, unpack};
 pub use item::{Device, Item, Piece};
 pub use program::{Folder, Lan, Near, ProcessInfo, Program, Streams, Usage};
+pub use recover::{KEPT, MORE, recover};
 pub use store::{Pack, Part, Writer, discard, is_settled, settle};
 pub use text::{decode, encode};
 pub use usb::{UsbDevice, UsbNews, UsbPart, UsbReports, UsbWanted, UsbWay, split};

@@ -135,7 +135,12 @@ pub fn run(
 ) -> Result<i32, String> {
     let bad = |e: io::Error| format!("the files of the container: {e}");
     let own = silobox_common::private_folder().map_err(bad)?;
-    let (before, after) = (own.join("before"), own.join("after"));
+    // If it is killed, what it was saving is found next to where it would have been.
+    let after = match &program.save {
+        Some(save) => save.with_extension(silobox_common::KEPT),
+        None => own.join("after"),
+    };
+    let before = own.join("before");
     let _ = CHANGES.set(after.clone());
     let mut own_program = program.clone();
     let unit = format!("{}-{}", std::process::id(), files.name);
@@ -199,6 +204,7 @@ pub fn run(
                 silobox_common::discard(save).map_err(bad)?;
             }
             fs::rename(&partial, save).map_err(bad)?;
+            fs::remove_file(&after).map_err(bad)?;
             if let Some(old) = changes.filter(|c| c != save) {
                 silobox_common::discard(old).map_err(bad)?;
             }

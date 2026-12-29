@@ -14,7 +14,7 @@ check() { # name, wanted, got
     [[ "${without:-}" == *" $1 "* ]] && return
     if [[ "$3" == $2 ]]; then good=$((good+1)); else bad=$((bad+1)); echo "FAIL $1: wanted [$2], got [$3]"; fi
 }
-clean() { $s rm -f nt1 nt2 nt3 nt4 >/dev/null 2>&1; $s rmi nt-image nt-build >/dev/null 2>&1; }
+clean() { $s rm -f nt1 nt2 nt3 nt4 nt5 >/dev/null 2>&1; $s rmi nt-image nt-build >/dev/null 2>&1; }
 clean
 $s pull alpine >/dev/null 2>&1
 check code 7 "$($s run alpine sh -c 'exit 7'; echo $?)"
@@ -132,6 +132,10 @@ check export "new" "$($s export nt1 | tar -xO new)"
 $s stop nt1 >/dev/null; check stop 3 "$($s wait nt1)"
 check logs "hi bye" "$($s logs nt1 | tr '\n' ' ' | sed 's/ $//')"
 $s rmi nt-image >/dev/null; $s commit nt1 nt-image >/dev/null; check commit-ended "new" "$($s run nt-image cat /new)"
+# All its processes are killed at once, as when the computer loses its power.
+id=$($s run -d --name nt5 alpine sh -c 'if [ -e /kept ]; then cat /kept /new /etc/motd; exit; fi; echo one > /kept; sleep 7; echo two > /new; rm /etc/motd; sleep 1000')
+sleep 16; pkill -9 -f "supervise linux $id"; sleep 1
+check killed "one two 1" "$({ $s start -a nt5 2>/dev/null; $s diff nt5 | grep -c 'D /etc/motd'; } | xargs)"; $s rm -f nt5 >/dev/null
 $s start nt1; check start "new" "$($s exec nt1 cat /new)"
 $s kill nt1; $s rm nt1; check gone "" "$($s ps -a --format '{{.Names}}' | grep nt1)"
 # Without a handler it ends at once.

@@ -77,6 +77,11 @@ impl Store {
         u64::from(self.next[usize::from(is_large)]) < STORE_SIZE as u64 / PAGE / 4
     }
 
+    /// The last number that has been given to some contents.
+    pub fn last_stamp(&self) -> u64 {
+        self.stamps
+    }
+
     fn stamp(&mut self) -> u64 {
         self.stamps += 1;
         self.stamps
@@ -470,6 +475,14 @@ impl Data {
             return Self::Fixed(at, size as u32);
         }
         Pages::fixed(bytes).map_or(Self::Fixed(at, size as u32), Self::Pages)
+    }
+
+    /// The pages, whatever they are for.
+    pub fn whole(&self) -> Option<&Rc<Pages>> {
+        match self {
+            Self::Pages(pages) => Some(pages),
+            _ => None,
+        }
     }
 
     /// The pages, if they are a file of Windows.

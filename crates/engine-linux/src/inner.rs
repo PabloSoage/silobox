@@ -16,7 +16,7 @@ use crate::jail;
 use crate::kernel::{Key, SUPERVISOR, Slot};
 use crate::shared::{self, EVENTS, SLOTS, kernel};
 use crate::tree::{Kind, Node, Tree};
-use crate::wire::{self, Command, Order, Reply, Start, Want};
+use crate::wire::{self, Command, Order, Reply, Save, Start, Want};
 use crate::{
     Near, Program, audit, bridge, changes, folders, gpu, memory, net, pack, plug, processes,
     sampler, serial, thread, timers, vulkan, wires,
@@ -158,6 +158,9 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
     let first = host::launch(program, streams(start.streams), low)?;
     std::thread::spawn(move || obey(orders));
     let _ = wire::send(answers, &Reply::Started(first.number));
+    if program.save.is_some() && !program.extra.read_only {
+        std::thread::spawn(changes::follow);
+    }
     #[cfg(unix)]
     crate::limits::look_after(program);
     loop {
@@ -176,7 +179,7 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
             folders::finish();
             pack::save_codes();
             if program.save.is_some() {
-                changes::save(false).map_err(|e| format!("the changes cannot be kept: {e}"))?;
+                changes::save(Save::All).map_err(|e| format!("the changes cannot be kept: {e}"))?;
             }
             audit::finish();
             return Ok(end.code());
@@ -264,7 +267,7 @@ fn obey(mut orders: File) {
             Order::Copy => {
                 if let Some(mut answers) = answers {
                     std::thread::spawn(move || {
-                        let done = changes::save(true).map_err(|e| e.to_string());
+                        let done = changes::save(Save::Copy).map_err(|e| e.to_string());
                         let reply = done.map_or_else(Reply::Failed, |()| Reply::Done);
                         let _ = wire::send(&mut answers, &reply);
                     });

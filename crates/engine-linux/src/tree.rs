@@ -73,6 +73,8 @@ pub struct Node {
     pub host: Option<Box<Host>>,
     /// What cannot be done with it any more, with the numbers of `F_ADD_SEALS`.
     pub seals: u32,
+    /// Another number each time that somebody may have changed it.
+    pub version: u64,
 }
 
 impl Node {
@@ -92,6 +94,7 @@ impl Node {
             live: None,
             host: None,
             seals: 0,
+            version: 0,
         }
     }
 
@@ -150,6 +153,8 @@ pub struct Tree {
     free: Vec<Id>,
     /// The last number given to a node.
     last: u64,
+    /// The last version given to one.
+    version: u64,
     /// Who makes the current call, unless it may do everything.
     pub user: Option<User>,
     /// The directories that started empty, as those of `tmpfs`.
@@ -200,6 +205,7 @@ impl Default for Tree {
             nodes: vec![root],
             free: Vec::new(),
             last: 1,
+            version: 0,
             user: None,
             empties: Vec::new(),
             shared_size: None,
@@ -551,7 +557,15 @@ impl Tree {
 
     /// A node, to change it.
     pub fn node_mut(&mut self, id: Id) -> &mut Node {
-        &mut self.nodes[id]
+        self.version += 1;
+        let node = &mut self.nodes[id];
+        node.version = self.version;
+        node
+    }
+
+    /// Another number each time that something may have changed, but for what is in large files.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// The entries of a directory.
@@ -686,6 +700,8 @@ impl Tree {
     fn put_node(&mut self, mut node: Node) -> Id {
         self.last += 1;
         node.number = self.last;
+        self.version += 1;
+        node.version = self.version;
         if let Some(id) = self.free.pop() {
             self.nodes[id] = node;
             return id;
@@ -718,6 +734,7 @@ impl Tree {
     }
 
     fn entries_mut(&mut self, id: Id) -> Result<&mut BTreeMap<String, Id>, Errno> {
+        self.version += 1;
         let node = &mut self.nodes[id];
         if node.live.is_some() {
             return Err(Errno::PERM);

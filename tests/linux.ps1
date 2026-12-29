@@ -293,6 +293,13 @@ print(seen > 25, good)
     sb kill test-two | Out-Null
     Test 'killed' '^test-two$' (sb ps -a --filter status=exited | Select-String 'exited \(137\).* (test-two)$' | ForEach-Object { $_.Matches[0].Groups[1].Value })
     sb rm test-two | Out-Null
+    # All its processes are killed at once, as when the computer loses its power.
+    $id = sb run -d --name test-one alpine sh -c 'if [ -e /kept ]; then cat /kept /new /etc/motd; exit; fi; echo one > /kept; sleep 7; echo two > /new; rm /etc/motd; sleep 1000'
+    Start-Sleep 16
+    Get-CimInstance Win32_Process -Filter "Name='silobox.exe'" | Where-Object CommandLine -Match "supervise linux $id" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+    Start-Sleep 1
+    Test 'what it had changed when it was killed' '^one two .*No such file' ((sb start -a test-one) -join ' ')
+    sb rm -f test-one | Out-Null
 
     # Names of the same file, and a volume that a second container begins to use.
     $two = 'cd /v; mkdir c; echo one > c/x; ln c/x b/y; ln c/x z; mv z c/w; echo two >> b/y; rm c/x; stat -c %h c/w'

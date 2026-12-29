@@ -264,9 +264,10 @@ options. Some things differ from Docker:
 - **On macOS**, the same as on Windows holds for Linux images. Limits of memory are looked at every few
   milliseconds, so a program can go over for an instant. Programs that are not position-independent, such as the ones of Go and
   the official Node.js, are translated as they run: calculating in them can go slower, and those of Alpine do not need it.
-- **What a Linux container changes in its files** is saved when it ends. If its `silobox` process is
-  killed, those changes are lost. Those of volumes and folders are not, but for the last ones that no program had
-  asked to have in the disk (`fsync`), as when a Linux computer loses its power.
+- **What a Linux container changes in its files** is saved when it ends and, on Windows, macOS and with `--isolation kernel`, also every few seconds
+  while it runs (from 5 up to a minute or more, if there is much to write). So if all of silobox is killed, or the computer loses its power, only what was
+  changed since the last time is lost. Of volumes and folders, only the last things that no program had
+  asked to have in the disk (`fsync`), as in Linux.
 - **Windows images must match your Windows.** They share the kernel, so silobox picks the variant for your
   version, and an image for a newer Windows does not run.
 - **Shared folders and users.** Images such as Nano Server run as `ContainerUser`, who cannot open

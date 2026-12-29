@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use silobox_common::UsbWay;
+use silobox_common::{MORE, UsbWay};
 use silobox_profile::Profile;
 
 use crate::audit::Book;
@@ -34,7 +34,9 @@ use crate::outside::{Held, echo, hold_place, name_servers};
 use crate::pack::{self, codes_of};
 use crate::serial;
 use crate::shared::{self, SLOTS};
-use crate::wire::{self, Command, Echoed, HANDLE, Order, Raw, Reply, Section, Start, Step, Want};
+use crate::wire::{
+    self, Command, Echoed, HANDLE, Order, Raw, Reply, Save, Section, Start, Step, Want,
+};
 use crate::{
     Folder, Near, ProcessInfo, Program, Streams, Usage, UsbDevice, WORKER, again, gpu, limits,
     memory, thread,
@@ -304,8 +306,8 @@ impl Guard {
                     self.known_done(layer, well);
                     answer!(Ok::<_, Errno>(()))
                 }
-                Want::Changes(copy) => answer!(self.changes(copy)),
-                Want::ChangesDone(copy) => answer!(self.changes_done(copy)),
+                Want::Changes(what) => answer!(self.changes(what)),
+                Want::ChangesDone(what) => answer!(self.changes_done(what)),
             };
             if sent.is_err() {
                 return;
@@ -469,23 +471,36 @@ impl Guard {
         }
     }
 
-    fn partial(&self, copy: bool) -> Result<(PathBuf, PathBuf), Errno> {
-        let path = if copy {
-            hold(&self.copy).clone()
-        } else {
-            self.save.clone()
+    /// Where to leave what is saved, and where to write it until it is whole.
+    fn partial(&self, what: Save) -> Result<(PathBuf, PathBuf), Errno> {
+        let path = match what {
+            Save::Copy => hold(&self.copy).clone(),
+            Save::All => self.save.clone(),
+            Save::More => self.save.as_ref().map(|p| p.with_extension(MORE)),
         };
         let path = path.ok_or(Errno::INVAL)?;
-        let partial = path.with_extension("new");
-        Ok((path, partial))
+        let mut partial = path.clone().into_os_string();
+        partial.push(".new");
+        Ok((path, partial.into()))
     }
 
-    fn changes(&self, copy: bool) -> Result<usize, Errno> {
-        self.give(&File::create(self.partial(copy)?.1)?)
+    fn changes(&self, what: Save) -> Result<usize, Errno> {
+        self.give(&File::create(self.partial(what)?.1)?)
     }
 
-    fn changes_done(&self, copy: bool) -> Result<(), Errno> {
-        let (path, partial) = self.partial(copy)?;
+    fn changes_done(&self, what: Save) -> Result<(), Errno> {
+        let (path, partial) = self.partial(what)?;
+        if what != Save::Copy {
+            // For what has a name to be whole even if the computer loses its power.
+            File::options().write(true).open(&partial)?.sync_all()?;
+        }
+        if what == Save::All {
+            // It was about the old one.
+            let more = path.with_extension(MORE);
+            if more.exists() {
+                std::fs::remove_file(more)?;
+            }
+        }
         Ok(std::fs::rename(partial, path)?)
     }
 }

@@ -80,10 +80,21 @@ pub enum Want {
     Known(usize),
     /// It is written, or it could not be.
     KnownDone(usize, bool),
-    /// A file for what the container has changed, to go on from there or as a copy.
-    Changes(bool),
+    /// A file for what the container has changed.
+    Changes(Save),
     /// It is written.
-    ChangesDone(bool),
+    ChangesDone(Save),
+}
+
+/// What is saved of what a container has changed.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Save {
+    /// All of it, to go on from there.
+    All,
+    /// What is different from the last time that all was saved.
+    More,
+    /// All of it, for somebody who has asked.
+    Copy,
 }
 
 /// The answer to an echo.
