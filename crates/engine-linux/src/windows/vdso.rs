@@ -6,10 +6,7 @@
 
 use std::arch::global_asm;
 
-use windows_sys::Win32::Foundation::FILETIME;
-use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
-
-use crate::{facts, memory, thread};
+use crate::{day, facts, memory, thread};
 
 // A library with what programs look at to find a function: its parts, its list of names, and where
 // each one is. The addresses are counted from its start.
@@ -379,8 +376,8 @@ struct Time {
 unsafe extern "sysv64" fn clock_for_narrow(clock: i32) -> Time {
     let [seconds, rest] = match clock {
         0 | 5 | 11 => {
-            let (seconds, rest) = of_day();
-            [seconds, rest * 100]
+            let (seconds, rest) = day::of_day();
+            [seconds, rest.into()]
         }
         1 | 4 | 6 | 7 => {
             let (seconds, rest) = facts::running();
@@ -396,23 +393,12 @@ pub fn start() -> Option<u64> {
     Some(silobox_vdso as *const () as u64)
 }
 
-/// The time of day, in seconds and in parts of 100 ns.
-fn of_day() -> (i64, i64) {
-    /// From 1601, where Windows starts to count, to 1970.
-    const BEFORE: i64 = 11_644_473_600;
-    let mut time = FILETIME::default();
-    // SAFETY: writes on a structure.
-    unsafe { GetSystemTimePreciseAsFileTime(&mut time) };
-    let all = i64::from(time.dwHighDateTime) << 32 | i64::from(time.dwLowDateTime);
-    (all / 10_000_000 - BEFORE, all % 10_000_000)
-}
-
 /// `clock_gettime`. For the other clocks it is a call.
 unsafe extern "sysv64" fn clock(clock: i32, place: *mut [i64; 2]) -> i64 {
     let time = match clock {
         0 | 5 | 11 => {
-            let (seconds, rest) = of_day();
-            [seconds, rest * 100]
+            let (seconds, rest) = day::of_day();
+            [seconds, rest.into()]
         }
         1 | 4 | 6 | 7 => {
             let (seconds, rest) = facts::running();
@@ -431,8 +417,8 @@ unsafe extern "sysv64" fn day(place: *mut [i64; 2], zone: *mut u64) -> i64 {
     // SAFETY: as above.
     unsafe {
         if !place.is_null() {
-            let (seconds, rest) = of_day();
-            place.write_unaligned([seconds, rest / 10]);
+            let (seconds, rest) = day::of_day();
+            place.write_unaligned([seconds, i64::from(rest) / 1000]);
         }
         if !zone.is_null() {
             zone.write_unaligned(0);
@@ -443,7 +429,7 @@ unsafe extern "sysv64" fn day(place: *mut [i64; 2], zone: *mut u64) -> i64 {
 
 /// `time`.
 unsafe extern "sysv64" fn seconds(place: *mut i64) -> i64 {
-    let (seconds, _) = of_day();
+    let (seconds, _) = day::of_day();
     if !place.is_null() {
         // SAFETY: as above.
         unsafe { place.write_unaligned(seconds) };

@@ -32,6 +32,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::{EVENTS, READY, SIZE, STEP, begin, is_first, mistake, privately, shared};
 use crate::data::{FILES, LARGE_FROM, STORE_SIZE};
+use crate::day::Note;
 use crate::kernel::SUPERVISOR;
 
 /// Where the state is.
@@ -58,11 +59,21 @@ pub struct Ground {
     /// The layers of the image: their sections, where they are after [`STORE`] and their size.
     layers: [(HANDLE, usize, usize); LAYERS],
     layers_used: usize,
+    /// The time of day.
+    day: Note,
 }
 
 fn ground() -> *mut Ground {
     // SAFETY: only calculates an address.
     unsafe { &raw mut (*shared()).ground }
+}
+
+/// What the container has noted of the time of day. In a process that is of none, nothing.
+pub fn day() -> Option<&'static Note> {
+    // SAFETY: it is there from then on, and what changes in it are atomics.
+    READY
+        .load(Ordering::Acquire)
+        .then(|| unsafe { &(*ground()).day })
 }
 
 /// Gives memory to a part of the state.
@@ -560,6 +571,7 @@ pub fn start(handles: &Handles) -> Result<(), String> {
             states: [const { AtomicU32::new(QUIET) }; EVENTS],
             layers: [(null_mut(), 0, 0); LAYERS],
             layers_used: 0,
+            day: Note::new(),
         });
     }
     Ok(())

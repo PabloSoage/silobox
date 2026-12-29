@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+#[cfg(not(windows))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::data::Data;
@@ -108,6 +109,11 @@ impl Node {
 }
 
 /// The time, in seconds and nanoseconds.
+#[cfg(windows)]
+pub use crate::day::of_day as now;
+
+/// The time, in seconds and nanoseconds.
+#[cfg(not(windows))]
 pub fn now() -> (i64, u32) {
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)

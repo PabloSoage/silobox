@@ -1904,6 +1904,13 @@ impl Memory {
         if end >= TOP {
             return false;
         }
+        // It is almost always in only one.
+        if let Some((_, region)) = self.regions.range(..=address).next_back()
+            && end <= region.end
+            && address < region.end
+        {
+            return region.rights.0 & 7 != 0 && (!write || region.rights.0 & 2 != 0);
+        }
         let mut next = address;
         for (start, region) in self.overlapping(&(address..end.max(address + 1))) {
             // On this processor what can be written or run can also be read.

@@ -256,7 +256,7 @@ many milliseconds each step takes.
 
 Programs run on the kernel and the CPU of the computer, with nothing in between. On a Ryzen 9
 9950X3D, `silobox run --rm alpine true` gives the prompt back in 0.07 s, with network (median of 40), and Redis
-answers 220,000 `SET` a second to `redis-benchmark` in its container. Starting Nano Server,
+answers more than 350,000 `SET` a second to `redis-benchmark` in its container. Starting Nano Server,
 running `cmd /c exit 0` and getting the prompt back takes 0.6 s without network and 0.7 s with it
 (medians of 5). The first start of an image also unpacks it, which for Server Core
 (2.4 GB to download) takes about two minutes.
@@ -270,6 +270,25 @@ On Linux, next to Docker in the same machine of GitHub (Ubuntu 24.04, medians of
 | `exec` | 14 ms | 50 ms |
 | `iperf3` to a published port | 42 Gbit/s | 33 Gbit/s |
 | 20,000 small files | 1.51 s | 1.53 s |
+
+On Windows, next to Docker Desktop 4.96.1 with WSL 2 in the same laptop (i7-10870H, in a power plan
+that keeps it slow, so only compare one column with the other; medians of 4 or 5 turns, one of each at
+a time):
+
+| | silobox | Docker Desktop |
+|---|---:|---:|
+| Run a program and delete the container | 0.57 s | 1.48 s |
+| 5 M reads and 5 M writes of a byte (`dd`) | 6.5 s | 8.0 s |
+| 2,000 programs | 3.0 s | 4.9 s |
+| 2,000 `fork` | 0.96 s | 2.5 s |
+| 1,000 pipelines of three | 2.9 s | 3.7 s |
+| 2,000 files: write, read and delete | 0.20 s | 0.53 s |
+| The same in a folder of Windows | 7.5 s | 72 s |
+| 256 MB: write, read and delete | 0.54 s | 0.59 s |
+| The same in a folder of Windows | 0.73 s | 21 s |
+| Redis, `SET` / `GET` a second | 33,000 / 31,000 | 24,000 / 24,000 |
+| Redis, 16 at a time | 193,000 / 241,000 | 186,000 / 231,000 |
+| Only calculating | 17.4 s | 17.6 s |
 
 [`tests/speed.sh`](tests/speed.sh) measures it at every change.
 
