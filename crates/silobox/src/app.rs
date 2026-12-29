@@ -20,6 +20,7 @@ Run a program of another system, with its folder, the current one, and those of 
 files that it is given
 
 Usage: silobox app [OPTION...] FILE [ARGUMENT...]
+       silobox app --installed
 
 Those of Windows (.exe, .msi, .bat) run with Wine, on Linux and Android. The first time it is
 put in an image. Those of Linux run in Debian, or in the image that you say; a package
@@ -33,6 +34,8 @@ What programs install and their settings stay in the volumes app-windows, app-li
 and app-android: delete them to start again. Windows are shown in the X server or the Wayland of the
 computer, or, if it has none, in a window of silobox.
 
+      --installed      List what programs of Windows have put in their menu. Each one can be
+                       started with what is printed, as `silobox app 'C:\\...'`
       --image IMAGE    Use this one
   -d                   Leave it running, with a screen that `silobox screen` opens
       --screen         Show its windows in one of silobox in any case. It cannot see the others
@@ -582,6 +585,20 @@ pub struct Run {
     pub screen: Option<Screen>,
 }
 
+/// What newer versions of Linux have for Wine.
+const NTSYNC: &str = "/dev/ntsync";
+
+/// Prints what is in the menu of Windows, as Windows calls it.
+const LIST_WINE: &str = r#"cd "$WINEPREFIX/drive_c" && find . -iname '*.lnk' -path '*Start Menu*' | sort | sed 's/^\./C:/; s:/:\\:g'"#;
+
+const OPEN_LINK: &str = r#"wine cmd /c "$@"; wineserver -w"#;
+
+/// Whether it is something that has been installed in the disk of Wine.
+fn is_installed(file: &str) -> bool {
+    let start = file.get(..3).map(str::to_ascii_lowercase);
+    cfg!(not(windows)) && start.is_some_and(|s| s == r"c:\" || s == "c:/")
+}
+
 /// Puts it together, if anything has to run here.
 pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     const VALUES: [&str; 7] = ["--image", "-e", "-v", "-p", "--gpus", "--network", "--name"];
@@ -595,13 +612,37 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         };
     }
     let (options, rest) = arguments.split_at(at.min(arguments.len()));
-    let options = Options::parse(options, &["--dry-run", "--screen", "-d"], &VALUES)?;
+    let options = Options::parse(
+        options,
+        &["--dry-run", "--screen", "-d", "--installed"],
+        &VALUES,
+    )?;
     options.names(0..=0)?;
+    if options.has("--installed") {
+        if cfg!(windows) {
+            return Err("--installed is for what Wine has, and here it is not used".into());
+        }
+        let image = tagged(WINE, WITH_WINE);
+        let platform = narrow(Kind::Windows(0)).unwrap_or(OWN);
+        make(&image, WITH_WINE, platform, None)?;
+        let words = ["--rm", "--platform", platform, "--network", "none"];
+        let what = ["-v", "app-windows:/root", &image, "sh", "-c", LIST_WINE];
+        return Ok(Some(Run {
+            arguments: words.into_iter().chain(what).map(String::from).collect(),
+            screen: None,
+        }));
+    }
     let Some((file, given)) = rest.split_first() else {
         return Err(UsageError("app needs a file".into()).into());
     };
-    let path = whole(file).ok_or_else(|| format!("{file}: it is not there"))?;
-    let kind = kind(&path)?.ok_or_else(|| format!("{file}: it is not a program"))?;
+    let is_installed = is_installed(file);
+    let (path, kind) = if is_installed {
+        (PathBuf::from(file.replace('\\', "/")), Kind::Windows(0))
+    } else {
+        let path = whole(file).ok_or_else(|| format!("{file}: it is not there"))?;
+        let kind = kind(&path)?.ok_or_else(|| format!("{file}: it is not a program"))?;
+        (path, kind)
+    };
     if matches!(kind, Kind::Windows(_)) && cfg!(windows) {
         return Err(format!("{file} is of this system: run it by itself").into());
     }
@@ -624,7 +665,10 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         "/files"
     };
     let mut folders = Folders(Vec::new(), root);
-    let program = folders.file(&path).ok_or("it is not a file")?;
+    let program = match is_installed {
+        true => String::new(),
+        false => folders.file(&path).ok_or("it is not a file")?,
+    };
     let here = whole(".").ok_or("the current folder is not there")?;
     let here = folders.add(&here);
     // The whole disk of Wine is the container.
@@ -641,6 +685,9 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     let mut command: Vec<String> = match &*extension.to_string_lossy() {
         "msi" if is_wine => ["wine", "msiexec", "/i"].map(String::from).into(),
         "bat" | "cmd" if is_wine => ["wine", "cmd", "/c"].map(String::from).into(),
+        // What is in a menu tells the program, with its folder and what it is given. Wine does not wait for
+        // it, and its `start` does not know them.
+        "lnk" if is_wine => ["sh", "-c", OPEN_LINK, "sh"].map(String::from).into(),
         _ if is_wine => vec!["wine".into()],
         _ if is_android => ["dbus-run-session", "android-translation-layer"]
             .map(String::from)
@@ -651,6 +698,8 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     };
     if package.is_some() {
         command.push("silobox-start".into());
+    } else if is_installed {
+        command.push(file.replace('/', r"\"));
     } else {
         command.push(named(program));
     }
@@ -709,6 +758,10 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         // They would need to mount themselves.
         run.extend(["-e", "APPIMAGE_EXTRACT_AND_RUN=1"].map(String::from));
     }
+    if is_wine && cfg!(target_os = "linux") && File::open(NTSYNC).is_ok() {
+        // With it threads of Windows wait for each other in the kernel, and not by asking another program.
+        run.extend(["--device", NTSYNC].map(String::from));
+    }
     if let Some(language) = silobox_host::language()
         && (is_wine || is_android)
     {
@@ -722,7 +775,7 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     let needs_one = || match &own_image {
         // It takes a while, so only if there is nowhere else to show them.
         Some((name, _)) => !is_dry && says_windows(name, platform),
-        None => is_android || is_wine && has_windows(&path),
+        None => is_android || is_wine && (is_installed || has_windows(&path)),
     };
     // In a Linux without a screen this could not show it either.
     let can_show = cfg!(not(target_os = "linux")) || !known.is_empty();

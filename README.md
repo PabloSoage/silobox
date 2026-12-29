@@ -149,7 +149,8 @@ them, nor images for x86-64.
   versions; `silobox-gui` does once a day, unless `SILOBOX_NO_UPDATE_CHECK` is set. In Android it only tells.
 - **`app`**: a program of another system, by itself: `silobox app setup.exe` on Linux and Android, with Wine, or
   `silobox app ./tool` for one of Linux on Windows. It sees its folder, the current one and those of the files that it is given, and keeps
-  its settings in a volume. It has to be for the processor of the computer. A package (`.deb`, `.rpm`, `.AppImage`) is installed the
+  its settings in a volume. It has to be for the processor of the computer. What
+  an installer of Windows leaves is listed by `silobox app --installed`, and started with its path, `C:\...`. A package (`.deb`, `.rpm`, `.AppImage`) is installed the
   first time in an image of its own, and then its program is started. Applications of
   Android (`.apk`) are run on Linux, Windows and Android by [Android Translation Layer](https://gitlab.com/android_translation_layer/android_translation_layer), which
   is young: simple ones work, and most of those of the shops ask for something that it does not have yet. Windows are shown
