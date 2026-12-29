@@ -11,7 +11,7 @@ use crate::calls::Structure;
 mod spent;
 
 #[cfg(target_os = "linux")]
-pub use spent::of_other;
+pub use spent::of as of_process;
 #[cfg(target_os = "macos")]
 pub use spent::{ask, ticks};
 pub use spent::{of_this, of_thread};

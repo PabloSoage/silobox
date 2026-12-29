@@ -670,8 +670,7 @@ impl Watched {
         let mut rest = &bytes[..size];
         let (mut out, mut lost) = (Vec::new(), false);
         while let Some((header, after)) = rest.split_at_checked(HEADER) {
-            let word =
-                |i: usize| u32::from_ne_bytes(std::array::from_fn(|n| header[i * 4 + n]));
+            let word = |i: usize| u32::from_ne_bytes(std::array::from_fn(|n| header[i * 4 + n]));
             let (number, what, length) = (word(0).cast_signed(), word(1), word(3) as usize);
             let (name, next) = after.split_at_checked(length)?;
             rest = next;

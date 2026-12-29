@@ -26,6 +26,8 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
     };
     // First of all, for all of them to get the same.
     thread::take_slots()?;
+    #[cfg(target_os = "linux")]
+    jail::wait_for_guard()?;
     if arguments.first().is_some_and(|a| a == inner::NAME) {
         return inner::run(number(1)?);
     }

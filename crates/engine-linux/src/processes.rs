@@ -22,8 +22,7 @@ use crate::timers::Timers;
 use crate::trace::{self, Moment, Seen};
 use crate::tree::{Kind, ROOT, Tree};
 use crate::usage::{Spent, Usage};
-use crate::users::RUN;
-use crate::users::User;
+use crate::users::{RUN, User, right};
 use crate::{Answer, elf, files, filters, futex, proc, rewrite, thread, usage};
 
 #[cfg_attr(windows, path = "windows/body.rs")]
@@ -222,7 +221,7 @@ const NEW_NUMBERS: u64 = 0x2000_0000;
 
 /// Whether this process may ask for them.
 fn may_have_spaces(k: &mut Kernel) -> bool {
-    k.tree.may_mount && me(k, |p| p.user.effective.0 == 0)
+    me(k, |p| p.user.has(right::ALL))
 }
 
 /// Says which process this one runs from now on.
@@ -390,10 +389,10 @@ fn copy_between(writes: bool, a: [u64; 6]) -> Answer {
         if sizes.is_none_or(|n| n > i64::MAX as u64) {
             return Err(Errno::INVAL);
         }
-        let user = me(k, |p| p.user.effective.0);
+        let (user, may) = me(k, |p| (p.user.effective.0, p.user.has(right::LOOK)));
         let other = k.processes.get(&number).filter(|p| p.ended.is_none());
         let other = other.ok_or(Errno::SRCH)?;
-        if user != 0 && user != other.user.real.0 {
+        if user != other.user.real.0 && !may {
             return Err(Errno::PERM);
         }
         let slot = other.slot;
@@ -1166,7 +1165,6 @@ fn exec_in(
         };
     }
     split(process).0.locks = None;
-    (process.user.able, process.user.keeps) = (false, false);
     process.user.is_closed = false;
     let program = tree.node(tree.find(ROOT, &path, true)?);
     let more_rights = !split(process).0.rules.no_more_rights;
@@ -1177,6 +1175,7 @@ fn exec_in(
         process.user.effective.1 = program.group;
     }
     process.user.saved = process.user.effective;
+    process.user.begin();
     let start = elf::load(
         &mut process.memory,
         codes,
@@ -1229,12 +1228,9 @@ pub fn set_user(k: &mut Kernel) {
     let user = k.processes.get(&current()).map(|p| &p.user);
     let files = user.map_or((0, 0), User::for_files);
     k.tree.group = Some(files.1);
-    let user = user.filter(|_| files.0 != 0);
+    let user = user.and_then(User::about_files);
     if user.is_some() || k.tree.user.is_some() {
-        k.tree.user = user.map(|u| User {
-            effective: files,
-            ..u.clone()
-        });
+        k.tree.user = user;
     }
     let root = k.processes.get(&current()).map(|p| p.files.root);
     k.tree.root = root.unwrap_or(ROOT);
@@ -1966,13 +1962,7 @@ pub enum Then {
     /// The process has ended.
     End,
     /// It makes this call.
-    Call(
-        #[cfg_attr(
-            unix,
-            expect(dead_code, reason = "its registers also say which one")
-        )]
-        u64,
-    ),
+    Call(#[cfg_attr(unix, expect(dead_code, reason = "its registers also say which one"))] u64),
 }
 
 /// Makes a thread go to the handler of a signal.

@@ -32,7 +32,6 @@ const KINDS: [(Kind, &str); 3] = [
 ];
 
 /// A directory that only this user has, for a while.
-#[cfg(target_os = "macos")]
 fn private() -> Option<PathBuf> {
     let mut bytes = [0_u8; 1024];
     // SAFETY: it says how much room there is.
@@ -42,12 +41,6 @@ fn private() -> Option<PathBuf> {
     };
     let path = bytes.get(..size.saturating_sub(1))?;
     (!path.is_empty()).then(|| Path::new(std::ffi::OsStr::from_bytes(path)).into())
-}
-
-/// A directory that only this user has, for a while.
-#[cfg(not(target_os = "macos"))]
-fn private() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
 }
 
 /// The directory of all.
@@ -94,10 +87,7 @@ pub fn store(whose: u8, port: u16, kind: Kind) -> Result<(libc::sockaddr_un, u32
         return Err(ErrorKind::InvalidInput.into());
     }
     let size = size_of_val(&out);
-    #[cfg(target_os = "macos")]
-    {
-        out.sun_len = size as u8;
-    }
+    out.sun_len = size as u8;
     out.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (to, &from) in out.sun_path.iter_mut().zip(path) {
         *to = from.cast_signed();
@@ -150,6 +140,22 @@ pub fn bind(socket: i32, whose: u8, port: u16, kind: Kind) -> Result<u16, Error>
 pub fn forget(whose: u8, port: u16, kind: Kind) {
     if let Ok(path) = path(whose, port, kind) {
         let _ = fs::remove_file(path);
+    }
+}
+
+/// Whether the other end of a connection is of this same user: nobody else sees the directory.
+pub fn is_own(_socket: i32) -> bool {
+    true
+}
+
+/// Takes a packet, and from where it comes.
+pub fn receive(socket: i32, bytes: &mut [u8], from: &mut libc::sockaddr_storage) -> isize {
+    let mut length = size_of_val(from) as u32;
+    // SAFETY: each one says how much room there is.
+    unsafe {
+        let place = (&raw mut *from).cast();
+        let to = bytes.as_mut_ptr().cast();
+        libc::recvfrom(socket, to, bytes.len(), 0, place, &mut length)
     }
 }
 

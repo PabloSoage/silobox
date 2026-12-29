@@ -878,7 +878,7 @@ fn look(rate: u32, time: Option<Duration>, session: &Session) -> Result<Profile,
 pub fn usage() -> Usage {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if crate::isolated::is_on() {
-        return engine::usage();
+        return crate::isolated::usage();
     }
     let Ok(running) = running() else {
         return Usage::default();
@@ -1150,8 +1150,8 @@ pub fn run(
                     started(&Started {
                         number: FIRST,
                         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                    other: None,
-                    process: Err(code),
+                        other: None,
+                        process: Err(code),
                         carriers: Vec::new(),
                     });
                     Ok(code)

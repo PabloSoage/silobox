@@ -6,6 +6,7 @@ use crate::calls::Call;
 use crate::errno::Errno;
 use crate::files::HERE;
 use crate::tree::{Id, Kind, Node, ROOT, Tree};
+use crate::users::right;
 
 /// Something that is seen in the place of a directory.
 #[derive(Debug)]
@@ -138,7 +139,7 @@ impl Tree {
 impl Call<'_> {
     /// Whether this process may mount.
     pub fn may_mount(&self) -> Result<(), Errno> {
-        match self.tree.may_mount && self.user.effective.0 == 0 {
+        match self.user.has(right::ALL) {
             true => Ok(()),
             false => Err(Errno::PERM),
         }

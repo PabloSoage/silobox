@@ -28,7 +28,7 @@ use crate::terminal;
 use crate::thread::Block;
 use crate::tree::{Device, Id, Kind, Limits, Node, ROOT, Tree, now};
 use crate::usage::Usage;
-use crate::users::{RUN, User, WRITE};
+use crate::users::{RUN, User, WRITE, right};
 use crate::{Answer, frame, gpu, notify, quick, signals, trace, vulkan};
 
 /// The last thing that Linux may let a program do without being root.
@@ -1039,7 +1039,7 @@ impl Call<'_> {
             let may = node.user == caller.effective.0
                 && same(user, node.user)
                 && (same(group, node.group) || own_group(group));
-            if !may {
+            if !may && !caller.has(right::OWNERS) {
                 return Err(Errno::PERM);
             }
         }
@@ -1585,7 +1585,7 @@ impl Call<'_> {
             if now > most {
                 return Err(Errno::INVAL);
             }
-            if most > before[1] && self.user.effective.0 != 0
+            if most > before[1] && !self.user.has(right::MORE)
                 || which == files::OPEN && most > files::MOST_OPEN
             {
                 return Err(Errno::PERM);
@@ -1765,7 +1765,13 @@ impl Call<'_> {
                 }
                 // PR_CAPBSET_READ, PR_CAPBSET_DROP. Programs ask until there are no more.
                 23 | 24 if a[1] > LAST_CAPABILITY => Err(Errno::INVAL),
-                23 => Ok(1),
+                23 => Ok(self.user.most >> a[1] & 1),
+                // CAP_SETPCAP
+                24 if !self.user.has(8) => Err(Errno::PERM),
+                24 => {
+                    self.user.most &= !(1 << a[1]);
+                    Ok(0)
+                }
                 // PR_CAP_AMBIENT: none, and only PR_CAP_AMBIENT_CLEAR_ALL has no number.
                 47 if a[1] != 4 && a[2] > LAST_CAPABILITY => Err(Errno::INVAL),
                 47 if !(1..=4).contains(&a[1]) || a[3] | a[4] != 0 => Err(Errno::INVAL),
@@ -1773,7 +1779,7 @@ impl Call<'_> {
                 // PR_CAP_AMBIENT_RAISE: only of those that go to other programs, and none does.
                 47 if a[1] == 2 => Err(Errno::PERM),
                 41 if a[2] | a[3] | a[4] != 0 => Err(Errno::INVAL),
-                24 | 41 | 47 => Ok(0),
+                41 | 47 => Ok(0),
                 // PR_SET_PDEATHSIG, PR_GET_PDEATHSIG
                 1 if a[1] > 64 => Err(Errno::INVAL),
                 1 => {
@@ -1949,7 +1955,7 @@ impl Call<'_> {
                 let id = self.find(HERE, a[0], true)?;
                 self.tree.entries(id)?;
                 self.tree.allow(id, RUN)?;
-                if self.user.effective.0 != 0 {
+                if !self.user.has(right::ROOTS) {
                     return Err(Errno::PERM);
                 }
                 self.files.root = id;
@@ -2001,7 +2007,7 @@ impl Call<'_> {
                     0o140_000 => Kind::Socket,
                     0o170_000 => return Err(Errno::INVAL),
                     // Only the ones that every container has.
-                    0o020_000 if self.user.effective.0 == 0 => {
+                    0o020_000 if self.user.has(right::DEVICES) => {
                         let device = crate::tree::Device::of(major, minor);
                         Kind::Device(device.ok_or(Errno::PERM)?)
                     }

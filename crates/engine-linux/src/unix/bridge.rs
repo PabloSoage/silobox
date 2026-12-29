@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::mem::ManuallyDrop;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::time::Duration;
 
 use crate::echo;
@@ -175,7 +175,7 @@ fn connect_near(socket: RawFd, whose: u8, port: u16) -> Result<(), i32> {
     let error = last();
     near::forget(own, mine, Kind::Connection);
     match (result, error) {
-        (0, _) => Ok(()),
+        (0, _) if near::is_own(socket) => Ok(()),
         _ if !near::is_there(whose) => Err(libc::EHOSTUNREACH),
         _ => Err(libc::ECONNREFUSED),
     }
@@ -259,8 +259,16 @@ fn open(all: &mut HashMap<u16, RawFd>, port: u16) {
             }
         }
     } else if !listens && let Some(socket) = all.remove(&port) {
-        // SAFETY: the thread that has it ends with this, and does not close it.
-        unsafe { libc::close(socket) };
+        // The thread that has it ends with this. In Linux it is the one that closes it, as it would
+        // go on waiting.
+        // SAFETY: takes no pointers.
+        unsafe {
+            if cfg!(target_os = "macos") {
+                libc::close(socket);
+            } else {
+                libc::shutdown(socket, libc::SHUT_RDWR);
+            }
+        }
         if let Some(own) = near::of(own.into()) {
             near::forget(own, port, Kind::Stream);
         }
@@ -574,11 +582,15 @@ fn receive(c: &mut Connection, id: u32, buffer: &mut Vec<u8>) {
     // SAFETY: zeros are right for a structure of numbers.
     let mut from: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut length = size_of_val(&from) as u32;
-    // SAFETY: each one says how much room there is.
-    let got = unsafe {
-        let place = (&raw mut from).cast();
-        let to = buffer.as_mut_ptr().cast();
-        libc::recvfrom(c.socket, to, buffer.len(), 0, place, &mut length)
+    let got = if c.packets && c.near {
+        near::receive(c.socket, buffer, &mut from)
+    } else {
+        // SAFETY: each one says how much room there is.
+        unsafe {
+            let place = (&raw mut from).cast();
+            let to = buffer.as_mut_ptr().cast();
+            libc::recvfrom(c.socket, to, buffer.len(), 0, place, &mut length)
+        }
     };
     let Ok(size) = usize::try_from(got) else {
         match last() {
@@ -641,7 +653,9 @@ pub fn publish_packets(at: SocketAddr, to: u16) -> std::io::Result<()> {
     let own = at;
     let at = SocketAddr::from((ip, at.port()));
     // Only to know now if somebody has it. The container takes it when it wants it.
-    std::net::UdpSocket::bind(own)?;
+    if !own.is_ipv6() || cfg!(target_os = "macos") {
+        std::net::UdpSocket::bind(own)?;
+    }
     kernel(|k| k.net.published.push((to, at)));
     Ok(())
 }
@@ -702,9 +716,15 @@ fn publish_near(own: Ipv4Addr, port: u16) -> std::io::Result<RawFd> {
                 match last() {
                     libc::ECONNABORTED | libc::EINTR => continue,
                     libc::EMFILE | libc::ENFILE => std::thread::sleep(PAUSE),
-                    _ => return,
+                    _ => {
+                        if !cfg!(target_os = "macos") {
+                            // SAFETY: nobody else closes it.
+                            unsafe { libc::close(socket) };
+                        }
+                        return;
+                    }
                 }
-            } else if !give(port, load(&from), connection) {
+            } else if !near::is_own(connection) || !give(port, load(&from), connection) {
                 // SAFETY: nobody else has it.
                 unsafe { libc::close(connection) };
             }
@@ -716,10 +736,39 @@ fn publish_near(own: Ipv4Addr, port: u16) -> std::io::Result<RawFd> {
 /// To let others go when there is no room for more.
 const PAUSE: Duration = Duration::from_millis(50);
 
+/// Listens at an address. One of the sixth version leaves those of the fourth for others.
+fn listen(at: SocketAddr) -> std::io::Result<TcpListener> {
+    if !at.is_ipv6() {
+        return TcpListener::bind(at);
+    }
+    // SAFETY: the structures have the sizes that are said, and nobody else has the new socket.
+    unsafe {
+        let socket = libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0);
+        if socket < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let listener = TcpListener::from_raw_fd(socket);
+        libc::fcntl(socket, libc::F_SETFD, libc::FD_CLOEXEC);
+        for (level, name) in [
+            (libc::IPPROTO_IPV6, libc::IPV6_V6ONLY),
+            (libc::SOL_SOCKET, libc::SO_REUSEADDR),
+        ] {
+            let on = 1_i32;
+            libc::setsockopt(socket, level, name, (&raw const on).cast(), 4);
+        }
+        let (address, size) = store(at, true);
+        let place = (&raw const address).cast();
+        if libc::bind(socket, place, size) != 0 || libc::listen(socket, 128) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(listener)
+    }
+}
+
 /// Takes the connections to an address of this computer to a port of the container, until the
 /// socket that it returns is closed.
 pub fn publish(at: SocketAddr, port: u16) -> std::io::Result<RawFd> {
-    let listener = ManuallyDrop::new(TcpListener::bind(at)?);
+    let listener = ManuallyDrop::new(listen(at)?);
     let socket = listener.as_raw_fd();
     std::thread::spawn(move || {
         for connection in listener.incoming() {

@@ -149,7 +149,6 @@ pub enum Code {
     Ready,
 }
 
-
 impl Snapshot {
     /// Nothing.
     #[allow(clippy::unnecessary_wraps, reason = "in other systems it can fail")]
@@ -338,8 +337,7 @@ impl Memory {
         let is_good = range.start < range.end
             && range.start.is_multiple_of(PAGE)
             && range.end.is_multiple_of(PAGE);
-        is_good
-            && is_in(range, &ALL)
+        is_good && is_in(range, &ALL)
     }
 
     /// Whether an address is where programs are.
@@ -1025,10 +1023,7 @@ impl Memory {
                 continue;
             }
             set_rights(&part, rights)?;
-            self.note(
-                &part,
-                Region { rights, ..region },
-            );
+            self.note(&part, Region { rights, ..region });
         }
         Ok(())
     }

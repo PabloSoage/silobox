@@ -22,6 +22,7 @@ use crate::poll::{CLOSED, ERROR, IN, OUT, READ_CLOSED, Ready, Waits};
 use crate::shared;
 use crate::tree::{Kind, Node};
 use crate::usb::News;
+use crate::users::right;
 
 const UNIX: u16 = 1;
 /// The fourth version of the protocol of the network, and the sixth.
@@ -1265,7 +1266,7 @@ impl Call<'_> {
             if !matches!(base, 2 | 3) {
                 return Err(Errno::SOCKTNOSUPPORT);
             }
-            if self.user.effective.0 != 0 {
+            if !self.user.has(right::PACKETS) {
                 return Err(Errno::PERM);
             }
             let mut socket = Socket::new(family, PACKETS, protocol as u32, process);
@@ -1277,7 +1278,7 @@ impl Call<'_> {
             return Ok(socket);
         }
         if family == INET && protocol == 1 && matches!(base, 2 | 3) {
-            if base == 3 && (self.user.effective.0 != 0 || self.net.is_narrow) {
+            if base == 3 && (!self.user.has(right::PACKETS) || self.net.is_narrow) {
                 return Err(Errno::PERM);
             }
             let mut socket = Socket::new(family, PACKETS, 1, process);

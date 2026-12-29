@@ -24,7 +24,10 @@ impl Call<'_> {
             // overlayfs
             0x794c_7630
         };
-        let blocks = 1_u64 << 28;
+        let blocks = match self.tree.shared_size {
+            Some(size) if kind == 0x0102_1994 => size.div_ceil(PAGE),
+            _ => 1_u64 << 28,
+        };
         let out = Structure::default().u64(kind).u64(PAGE).u64(blocks);
         let out = out
             .u64(blocks / 2)

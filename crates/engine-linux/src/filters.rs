@@ -15,6 +15,7 @@ use crate::processes::{self, Then, me, split, thread};
 use crate::shared::kernel;
 use crate::signals::Info;
 use crate::thread::Block;
+use crate::users::right;
 
 /// Whether some thread of this process of Windows may have filters. Almost none has, and then
 /// calls cost nothing more.
@@ -317,7 +318,7 @@ fn add(p: &mut Process, at: u64, flags: u64) -> Answer {
         return Err(Errno::INVAL);
     }
     let filter = read(&p.memory, at)?;
-    let is_root = p.user.effective.0 == 0;
+    let is_root = p.user.has(right::ALL);
     let mine = split(p).0;
     if !mine.rules.no_more_rights && !is_root {
         return Err(Errno::ACCES);

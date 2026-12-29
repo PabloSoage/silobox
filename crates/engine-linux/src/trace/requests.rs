@@ -17,6 +17,7 @@ use crate::processes::body::Other;
 use crate::processes::{self, me};
 use crate::shared::{self, kernel};
 use crate::signals::Info;
+use crate::users::right;
 
 /// The thread that this process looks at, with its process.
 pub fn find(k: &mut Kernel, number: u32) -> Result<(u32, &mut Thread), Errno> {
@@ -267,7 +268,7 @@ fn attach(number: u32, is_seized: bool, options: u32) -> Answer {
             other.user.effective.0,
             other.user.saved.0,
         ];
-        if user != 0 && ids.iter().any(|&u| u != user) {
+        if ids.iter().any(|&u| u != user) && !me(k, |p| p.user.has(right::LOOK)) {
             return Err(Errno::PERM);
         }
         let other = k.processes.get_mut(&process).ok_or(Errno::SRCH)?;

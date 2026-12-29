@@ -1,9 +1,17 @@
 #!/bin/bash
 # Containers of Linux images in Linux: everything that silobox does, for real.
 # Usage: linux.sh SILOBOX
+# With ISOLATION=kernel, with the engine that does not let programs reach the kernel. What is only of the
+# kernel is then not tried.
 s=$(realpath "$1"); bad=0; good=0
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+if [ "${ISOLATION:-}" = kernel ]; then
+    without=" filtered device same-network-exec same-network "
+    printf '#!/bin/sh\ncase "$1" in run|create) what=$1; shift; exec "%s" "$what" --isolation kernel "$@" ;; esac\nexec "%s" "$@"\n' "$s" "$s" > "$work/silobox"
+    chmod +x "$work/silobox"; s=$work/silobox
+fi
 check() { # name, wanted, got
+    [[ "${without:-}" == *" $1 "* ]] && return
     if [[ "$3" == $2 ]]; then good=$((good+1)); else bad=$((bad+1)); echo "FAIL $1: wanted [$2], got [$3]"; fi
 }
 clean() { $s rm -f nt1 nt2 nt3 nt4 >/dev/null 2>&1; $s rmi nt-image nt-build >/dev/null 2>&1; }

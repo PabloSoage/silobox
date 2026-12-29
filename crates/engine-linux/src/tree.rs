@@ -152,6 +152,10 @@ pub struct Tree {
     last: u64,
     /// Who makes the current call, unless it may do everything.
     pub user: Option<User>,
+    /// The directories that started empty, as those of `tmpfs`.
+    pub empties: Vec<String>,
+    /// The size of `/dev/shm`, if somebody said it.
+    pub shared_size: Option<u64>,
     /// The group of what it makes, if it may do everything. Without a call, as each thing says.
     pub group: Option<u32>,
     /// Where paths start for it.
@@ -175,9 +179,8 @@ pub struct Tree {
     pub ports: Ports,
     /// Who watches what.
     pub watches: Watches,
-    /// What programs have mounted, and whether root may do it.
+    /// What programs have mounted.
     pub mounted: Vec<Mounted>,
-    pub may_mount: bool,
     /// If programs cannot change the files that were there, the last number of those, and the ones that
     /// they can.
     closed: Option<(u64, BTreeSet<Id>)>,
@@ -198,6 +201,8 @@ impl Default for Tree {
             free: Vec::new(),
             last: 1,
             user: None,
+            empties: Vec::new(),
+            shared_size: None,
             group: None,
             root: ROOT,
             wanted: Cell::new(None),
@@ -212,7 +217,6 @@ impl Default for Tree {
             terminals: Vec::new(),
             pts: None,
             mounted: Vec::new(),
-            may_mount: false,
             closed: None,
             below: BTreeMap::new(),
             spaces: Vec::new(),
@@ -409,6 +413,7 @@ impl Tree {
         let id = self.make_path(path)?;
         self.empty(id);
         self.node_mut(id).mode = 0o1777;
+        self.empties.push(path.to_owned());
         Ok(())
     }
 
@@ -435,10 +440,18 @@ impl Tree {
 
     /// Whether the program that makes the current call cannot change this, whoever it is.
     pub fn is_closed(&self, id: Id) -> bool {
+        let node = &self.nodes[id];
+        if self.group.is_some()
+            && node.mode & 0o222 == 0
+            && node.host.is_none()
+            && matches!(node.kind, Kind::File(_))
+            && self.path_of(id).starts_with("/proc/sys")
+        {
+            return true;
+        }
         let Some((last, open)) = &self.closed else {
             return false;
         };
-        let node = &self.nodes[id];
         self.group.is_some()
             && node.number <= *last
             && node.host.is_none()

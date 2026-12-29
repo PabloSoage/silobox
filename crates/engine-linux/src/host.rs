@@ -162,7 +162,16 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
     let failed = |e: Errno| format!("cannot start: {e:?}");
     let is_first = k.last == 0;
     let (account, directory) = k.tree.with_all_rights(|tree| -> Result<_, String> {
-        let account = tree.account(&program.user)?;
+        let mut account = tree.account(&program.user)?;
+        for group in &program.extra.groups {
+            let number = match group.parse() {
+                Ok(number) => number,
+                Err(_) => tree.account(&format!("0:{group}"))?.user.1,
+            };
+            if !account.groups.contains(&number) {
+                account.groups.push(number);
+            }
+        }
         let directory = match tree.find(ROOT, &program.directory, true) {
             _ if program.directory.is_empty() => ROOT,
             Err(Errno::NOENT) if is_first => tree.make_path(&program.directory).map_err(failed)?,
@@ -173,6 +182,11 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
     let number = k.number();
     let mut files = Files::new();
     files.place = (number, number);
+    for &(kind, now, most) in &program.extra.limits {
+        if let Some(limit) = files.limits.get_mut(kind as usize) {
+            *limit = [now, most];
+        }
+    }
     let mut terminal = None;
     let ends = if let Some(size) = program.terminal {
         let t = k.tree.add_terminal(false).map_err(failed)?;
@@ -215,13 +229,7 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
         files,
         signals: Signals::default(),
         // Made here, for its memory to be the one that all see.
-        user: User {
-            groups: Rc::new(account.groups),
-            real: account.user,
-            effective: account.user,
-            saved: account.user,
-            ..User::default()
-        },
+        user: User::new(account.user, account.groups, program.extra.rights()),
         info: Rc::new(Info {
             started: proc::ticks(),
             ..Info::default()

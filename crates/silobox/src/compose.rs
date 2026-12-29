@@ -19,9 +19,9 @@ use silobox_oci::{Digest, Healthcheck, Reference};
 
 use crate::Failure;
 use crate::arguments::{
-    Options, UsageError, add_extra, add_variable, add_variables, is_isolated, is_known, parse_cards,
-    parse_empty, parse_folder, parse_host, parse_memory, parse_own_address, parse_platform,
-    parse_processors, parse_restart, parse_seconds, parse_time, settle_extra,
+    Options, UsageError, add_extra, add_variable, add_variables, is_isolated, is_known,
+    parse_cards, parse_empty, parse_folder, parse_host, parse_memory, parse_own_address,
+    parse_platform, parse_processors, parse_restart, parse_seconds, parse_time, settle_extra,
 };
 use crate::attach::raw;
 use crate::builder::Build;
@@ -1207,13 +1207,7 @@ fn read_service(
     request.terminal = is_on(fields.take("tty"));
     let platform = fields.text("platform")?;
     let platform = platform.map(|p| parse_platform(&p)).transpose()?;
-    fields.finish(&[
-        "expose",
-        "init",
-        "links",
-        "networks",
-        "pull_policy",
-    ]);
+    fields.finish(&["expose", "init", "links", "networks", "pull_policy"]);
     Ok(Service {
         request,
         build,

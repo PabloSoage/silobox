@@ -196,6 +196,9 @@ const FIXED: &[(&str, &str)] = &[
     ("sys/kernel/ostype", "Linux\n"),
     ("sys/kernel/osrelease", "6.6.0\n"),
     ("sys/kernel/version", "#1 SMP silobox\n"),
+    ("sys/kernel/panic", "0\n"),
+    ("keys", ""),
+    ("sysrq-trigger", ""),
     ("sys/kernel/pid_max", "4194304\n"),
     ("sys/kernel/threads-max", "4096\n"),
     ("sys/kernel/ngroups_max", "65536\n"),
@@ -304,6 +307,29 @@ impl Tree {
         Err(Errno::INVAL)
     }
 
+    /// Has one of the settings of `/proc/sys` say something else, or be there.
+    pub fn put_setting(&mut self, name: &str, value: &str) -> Result<(), Errno> {
+        let path = format!("proc/sys/{}", name.replace('.', "/"));
+        let text = format!("{value}\n");
+        let kind = Kind::File(text.into_bytes().into());
+        let mut at = ROOT;
+        let mut left = path.split('/').peekable();
+        while let Some(part) = left.next() {
+            // Nobody has asked for them yet, so what is live is as it was made.
+            let found = self.entries_as_they_are(at).and_then(|e| e.get(part));
+            at = match found {
+                Some(&id) => id,
+                None if left.peek().is_none() => {
+                    return self.add(at, part, Node::new(kind, 0o444)).map(drop);
+                }
+                None => self.add(at, part, Node::new(self.directory(at), 0o755))?,
+            };
+        }
+        let node = self.node_mut(at);
+        (node.kind, node.live) = (kind, None);
+        Ok(())
+    }
+
     /// Adds `/proc`, and the little of `/sys` that programs ask for.
     pub fn add_proc(&mut self) -> Result<(), String> {
         let bad = |e: Errno| format!("/proc cannot be made: {e:?}");
@@ -340,7 +366,7 @@ impl Tree {
             }
             self.add(root, "mounts", link("self/mounts".into(), None))?;
             self.node_mut(root).live = Some(Live::Root);
-            let last = std::thread::available_parallelism().map_or(1, |n| n.get()) - 1;
+            let last = processors() - 1;
             for path in ["online", "possible", "present"] {
                 let text = if last == 0 {
                     "0\n".to_owned()
@@ -676,11 +702,7 @@ impl Kernel {
                 };
                 let allowed = process.threads.get(&thread).and_then(|t| t.processors);
                 let allowed = allowed.unwrap_or(u64::MAX >> (64 - processors().clamp(1, 64)));
-                let capabilities = if user.effective.0 == 0 {
-                    "000001ffffffffff"
-                } else {
-                    "0000000000000000"
-                };
+                let (rights, permitted, bound) = (user.rights, user.allowed, user.most);
                 let (u, g) = (&user.real.0, &user.real.1);
                 let (eu, eg) = (&user.effective.0, &user.effective.1);
                 let (su, sg) = (&user.saved.0, &user.saved.1);
@@ -694,8 +716,8 @@ impl Kernel {
                      VmSwap:\t       0 kB\nThreads:\t{}\nSigQ:\t0/4096\n\
                      SigPnd:\t{own:016x}\nShdPnd:\t{shared:016x}\n\
                      SigBlk:\t{blocked:016x}\nSigIgn:\t{ignored:016x}\nSigCgt:\t{caught:016x}\n\
-                     CapInh:\t0000000000000000\nCapPrm:\t{capabilities}\nCapEff:\t{capabilities}\n\
-                     CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\n\
+                     CapInh:\t0000000000000000\nCapPrm:\t{permitted:016x}\nCapEff:\t{rights:016x}\n\
+                     CapBnd:\t{bound:016x}\nCapAmb:\t0000000000000000\nNoNewPrivs:\t{}\n\
                      Seccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed_list:\t{}\nvoluntary_ctxt_switches:\t0\n\
                      nonvoluntary_ctxt_switches:\t0",
                     process.files.mask,
@@ -823,6 +845,9 @@ impl Kernel {
             Topic::Mounts => {
                 for (kind, at, options) in MOUNTS {
                     let _ = writeln!(out, "{kind} {at} {kind} {options} 0 0");
+                }
+                for at in &self.tree.empties {
+                    let _ = writeln!(out, "tmpfs {at} tmpfs rw,relatime 0 0");
                 }
                 for (at, writes) in self.tree.folders.all() {
                     let how = if writes { "rw" } else { "ro" };
@@ -1097,6 +1122,10 @@ fn name_of(what: &What) -> String {
 
 /// How many processors there are.
 pub fn processors() -> usize {
+    // Linux would take the limit of the container from it.
+    #[cfg(target_os = "linux")]
+    return crate::facts::processors();
+    #[cfg(not(target_os = "linux"))]
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 

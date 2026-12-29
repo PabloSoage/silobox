@@ -12,5 +12,7 @@ pub fn start() -> Option<u64> {
 /// tells what it has.
 pub fn wide() -> &'static [u8] {
     // SAFETY: Linux gives all of it to each process, and it does not change.
-    start().map_or(&[], |s| unsafe { std::slice::from_raw_parts(s as *const u8, 4096) })
+    start().map_or(&[], |s| unsafe {
+        std::slice::from_raw_parts(s as *const u8, 4096)
+    })
 }

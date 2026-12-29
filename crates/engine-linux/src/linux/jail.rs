@@ -83,6 +83,7 @@ impl Jail {
         match &self.errors {
             Some(errors) => {
                 command.stderr(errors.try_clone().map_err(failed)?);
+                command.envs(crate::near::key().map(|k| (crate::near::VARIABLE, k)));
             }
             None => {
                 // What the user has there is not for programs.
@@ -109,6 +110,21 @@ impl Jail {
                 const SAME_PLACE: libc::c_ulong = 0x4_0000;
                 let mut good = libc::setpgid(0, group.cast_signed()) == 0;
                 good &= libc::personality(SAME_PLACE) != -1;
+                for file in [libc::RLIMIT_CORE] {
+                    // Nothing of the container goes to the computer when a process ends in a wrong way.
+                    let none = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    good &= libc::setrlimit(file, &none) == 0;
+                }
+                if !leads {
+                    // If there is not enough memory, they end before who looks after them.
+                    let path = c"/proc/self/oom_score_adj".as_ptr();
+                    let file = libc::open(path, libc::O_WRONLY | libc::O_CLOEXEC);
+                    libc::write(file, c"500".as_ptr().cast(), 3);
+                    libc::close(file);
+                }
                 for &file in &given {
                     good &= libc::fcntl(file, libc::F_SETFD, 0) != -1;
                 }
@@ -122,11 +138,16 @@ impl Jail {
         if leads {
             limits::GROUP.store(child.id(), Ordering::Relaxed);
         }
-        Ok(Prisoner {
+        let new = Prisoner {
             child: Mutex::new(child),
             leads,
             channel: own,
-        })
+        };
+        limits::keep(new.hold().id())?;
+        // It waits for this.
+        // SAFETY: there is one byte.
+        unsafe { libc::write(new.as_raw_fd(), [1_u8].as_ptr().cast(), 1) };
+        Ok(new)
     }
 }
 
@@ -198,6 +219,20 @@ impl Drop for Prisoner {
     }
 }
 
+/// Waits until the guard has put this process where it is limited.
+pub fn wait_for_guard() -> Result<(), String> {
+    let channel = std::env::var(CHANNEL)
+        .ok()
+        .and_then(|c| c.parse::<i32>().ok());
+    let mut byte = 0_u8;
+    // SAFETY: there is room for one byte.
+    let size = channel.map(|c| unsafe { libc::read(c, (&raw mut byte).cast(), 1) });
+    if size == Some(1) {
+        return Ok(());
+    }
+    Err("this has to be started by silobox".into())
+}
+
 /// What all of them need: their memory, their threads, the time, and to wait for each other.
 const COMMON: &[libc::c_long] = &[
     libc::SYS_mmap,
@@ -213,9 +248,11 @@ const COMMON: &[libc::c_long] = &[
     libc::SYS_membarrier,
     libc::SYS_gettid,
     libc::SYS_getpid,
+    libc::SYS_getuid,
     libc::SYS_tgkill,
     libc::SYS_tkill,
     libc::SYS_kill,
+    libc::SYS_rt_sigqueueinfo,
     libc::SYS_exit,
     libc::SYS_exit_group,
     libc::SYS_rt_sigaction,
@@ -234,6 +271,8 @@ const COMMON: &[libc::c_long] = &[
     libc::SYS_sysinfo,
     libc::SYS_getrandom,
     libc::SYS_pidfd_open,
+    // Linux itself makes it, to go on with a wait after a stop.
+    libc::SYS_restart_syscall,
     libc::SYS_poll,
     libc::SYS_ppoll,
     libc::SYS_process_vm_readv,
@@ -318,15 +357,19 @@ fn rules(all: &[&[libc::c_long]]) -> Vec<libc::sock_filter> {
         out.push(step(EQUAL, number as u32, 0, 4));
         out.push(step(LOAD, FIRST, 0, 0));
         // The other two have no argument, and make nothing new.
-        let which = if number == libc::SYS_clone { NAMESPACES } else { 0 };
+        let which = if number == libc::SYS_clone {
+            NAMESPACES
+        } else {
+            0
+        };
         out.push(step(ANY_BIT, which, 0, 1));
         out.push(step(ANSWER, REFUSED, 0, 0));
         out.push(step(ANSWER, ALLOWED, 0, 0));
     }
-    out.push(step(EQUAL, libc::SYS_prctl as u32, 0, 6));
+    out.push(step(EQUAL, libc::SYS_prctl as u32, 0, 8));
     out.push(step(LOAD, FIRST, 0, 0));
-    // To catch the calls of programs, to give a name to a thread and to memory, and what filters ask.
-    for what in [59, libc::PR_SET_NAME as u32] {
+    // To catch the calls of programs, to let the others of the container read this, to give a name to a thread and to memory, and what filters ask.
+    for what in [59, libc::PR_SET_NAME as u32, libc::PR_SET_PTRACER as u32] {
         out.push(step(EQUAL, what, 0, 1));
         out.push(step(ANSWER, ALLOWED, 0, 0));
     }
@@ -394,10 +437,16 @@ fn failed() -> String {
     format!("the rights cannot be left: {error}")
 }
 
+/// Has the others of the container be able to read the memory of this process, also where Linux only
+/// lets those above. Each process has to say it, as those that it makes do not have it.
+pub fn let_others_look() {
+    // SAFETY: takes no pointers.
+    unsafe { libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY, 0, 0, 0) };
+}
+
 /// For those that run programs.
 pub fn lock_programs() -> Result<(), String> {
-    // SAFETY: takes no pointers. The others of the container may read its memory.
-    unsafe { libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY, 0, 0, 0) };
+    let_others_look();
     if !leave_rights() {
         return Err(failed());
     }

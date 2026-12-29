@@ -79,9 +79,14 @@ impl Workers {
             shared::privately(|| lost.map(|(&number, _)| number).collect())
         });
         for number in lost {
-            eprintln!("silobox: process {number} was lost {}", shared::told());
+            let told = shared::told();
+            // If it said nothing, Linux ended it, as there was no more memory for the container.
+            let signal = if told.is_empty() { 9 } else { 11 };
+            if signal != 9 {
+                eprintln!("silobox: process {number} was lost {told}");
+            }
             kernel(|k| {
-                k.end(number, End::Signal(11));
+                k.end(number, End::Signal(signal));
                 let events = std::mem::take(&mut k.slots[slot].events);
                 k.events.extend(events);
             });

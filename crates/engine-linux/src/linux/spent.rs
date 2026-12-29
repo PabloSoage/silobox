@@ -31,8 +31,9 @@ fn ask(who: i32) -> libc::rusage {
 
 fn both(who: i32) -> Spent {
     let info = ask(who);
-    let time =
-        |t: libc::timeval| Duration::new(t.tv_sec as u64, 0) + Duration::from_micros(t.tv_usec as u64);
+    let time = |t: libc::timeval| {
+        Duration::new(t.tv_sec as u64, 0) + Duration::from_micros(t.tv_usec as u64)
+    };
     Spent {
         user: time(info.ru_utime),
         system: time(info.ru_stime),
@@ -50,11 +51,6 @@ pub fn of_this(thread: usize) -> Spent {
         user: time(clock(thread as u32, true)),
         system: Duration::ZERO,
     }
-}
-
-/// What a thread of another process has used, by its number.
-pub fn of_other(thread: usize) -> Duration {
-    time(clock(thread as u32, true))
 }
 
 /// What a process has used. Of the others, all in one.

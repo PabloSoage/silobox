@@ -19,7 +19,26 @@ pub const NARROW_FILTERS: u32 = 0x4000_0003;
 /// What the processor can do, as Linux tells it to every program: `AT_HWCAP` and `AT_HWCAP2`.
 pub fn abilities() -> [u64; 2] {
     // SAFETY: takes no pointers.
-    unsafe { [libc::getauxval(libc::AT_HWCAP), libc::getauxval(libc::AT_HWCAP2)] }
+    unsafe {
+        [
+            libc::getauxval(libc::AT_HWCAP),
+            libc::getauxval(libc::AT_HWCAP2),
+        ]
+    }
+}
+
+/// How many processors this process can use.
+pub fn processors() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        // SAFETY: there is room for it.
+        let count = unsafe {
+            let mut all: libc::cpu_set_t = std::mem::zeroed();
+            libc::sched_getaffinity(0, size_of_val(&all), &mut all);
+            libc::CPU_COUNT(&all)
+        };
+        usize::try_from(count).unwrap_or(1).max(1)
+    })
 }
 
 /// The time since the start, in seconds and nanoseconds.
@@ -68,7 +87,9 @@ pub fn random(buffer: &mut [u8]) -> bool {
 /// Hundredths of a second that the processors have been idle, in the kernel and in programs.
 pub fn times() -> (u64, u64, u64) {
     let mut bytes = [0; 512];
-    let size = TIMES.get().and_then(|f| f.as_ref()?.read_at(&mut bytes, 0).ok());
+    let size = TIMES
+        .get()
+        .and_then(|f| f.as_ref()?.read_at(&mut bytes, 0).ok());
     let text = String::from_utf8_lossy(&bytes[..size.unwrap_or(0)]);
     let first = text.lines().next().unwrap_or_default();
     let all: Vec<u64> = first

@@ -83,7 +83,10 @@ pub fn look(
     let began = Instant::now();
     let goes_on = || !session.is_over() && time.is_none_or(|t| began.elapsed() < t);
     let mut it = Looker {
-        collector: Collector::new(rate),
+        collector: Collector::new(
+            rate,
+            std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+        ),
         roots,
         first,
         began,

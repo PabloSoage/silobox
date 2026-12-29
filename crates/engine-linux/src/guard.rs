@@ -839,6 +839,8 @@ pub fn run(
     if end.is_ok() {
         first.wait();
     }
+    #[cfg(target_os = "linux")]
+    limits::end();
     // It has nothing else to do, and this is faster than waiting for it.
     guard.inner.kill();
     // Nor may any of the others stay, not even one that was only starting.

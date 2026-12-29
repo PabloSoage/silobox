@@ -72,7 +72,8 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         k.net.inside = program.inside;
         k.net.near = program.near.as_deref().map(ends);
         k.net.address = program.address;
-        k.tree.may_mount = program.extra.rights() & silobox_common::MOUNTS != 0;
+        k.reaps = program.extra.first;
+        k.tree.shared_size = program.extra.shared;
         shared::taps().own = Some(k.net.own());
         k.graphics = program.graphics;
         k.cards.clone_from(&program.cards);
@@ -87,6 +88,16 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
                     "there is no driver of a graphics card that Linux programs can use".into(),
                 );
             }
+        }
+        if !program.extra.names.is_empty() {
+            let all = program.extra.names.iter();
+            let text: String = all.map(|n| format!("nameserver {n}\n")).collect();
+            k.tree.put_file("etc", "resolv.conf", text.as_bytes())?;
+        }
+        for (name, value) in &program.extra.settings {
+            k.tree
+                .put_setting(name, value)
+                .map_err(|e| format!("{name}: {e:?}"))?;
         }
         for path in &program.empty {
             let made = k.tree.make_empty(path);
@@ -338,18 +349,26 @@ fn add_limits(tree: &mut Tree, program: &Program) -> Result<(), Errno> {
     let directory = tree.make_path("sys/fs/cgroup")?;
     let memory = program.memory.map_or("max".into(), |m| m.to_string());
     let processor = program.processor.map_or("max 100000".into(), |rate| {
-        let all = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+        let all = crate::proc::processors() as u64;
         // The rate is not that exact.
         let part = (u64::from(rate) * all * 10).next_multiple_of(500) / 1000 * 1000;
         format!("{} 100000", part.max(1000))
     });
+    let swap = match (program.memory, program.extra.swap) {
+        // The other systems do not give it any.
+        _ if !cfg!(target_os = "linux") => "0".into(),
+        (None, _) | (_, Some(u64::MAX)) => "max".into(),
+        (Some(memory), swap) => swap.unwrap_or(memory).to_string(),
+    };
+    let processes = program.extra.processes;
+    let processes = processes.map_or("max".into(), |p| p.to_string());
     for (name, text) in [
         ("cgroup.controllers", "cpu memory".to_owned()),
         ("memory.max", memory),
         ("memory.high", "max".into()),
-        ("memory.swap.max", "0".into()),
+        ("memory.swap.max", swap),
         ("cpu.max", processor),
-        ("pids.max", "max".into()),
+        ("pids.max", processes),
     ] {
         let node = Node::new(Kind::File((text + "\n").into_bytes().into()), 0o444);
         tree.add(directory, name, node)?;

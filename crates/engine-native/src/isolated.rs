@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use engine::Streams;
-use silobox_common::{Pack, Piece, Program, Writer, packed};
+use silobox_common::{Pack, Piece, Program, Usage, Writer, packed};
+
+use crate::groups::Group;
 
 pub use engine::worker;
 
@@ -20,6 +22,9 @@ const PACKED: &str = "flat";
 
 /// Where the changes go until the container ends.
 static CHANGES: OnceLock<PathBuf> = OnceLock::new();
+
+/// Where its processes are limited.
+static GROUP: OnceLock<Result<Group, String>> = OnceLock::new();
 
 /// Whether the container of this process is one of these.
 pub fn is_on() -> bool {
@@ -80,6 +85,46 @@ pub struct Files<'a> {
     pub hosts: &'a [(String, String)],
 }
 
+/// The number that the sockets between the containers of this user have, which nobody else knows.
+fn network() -> io::Result<String> {
+    let folder = silobox_host::runtime()?;
+    let path = folder.join("network");
+    match fs::read_to_string(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        read => return read,
+    }
+    let mut bytes = [0_u8; 16];
+    io::Read::read_exact(&mut File::open("/dev/urandom")?, &mut bytes)?;
+    let text: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    // If another container does it at once, the first one is good for both.
+    let partial = folder.join(format!("network-{}", std::process::id()));
+    fs::write(&partial, text)?;
+    let made = fs::hard_link(&partial, &path);
+    let _ = fs::remove_file(&partial);
+    match made {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+        _ => fs::read_to_string(&path),
+    }
+}
+
+/// Has this process, and those that it makes from now on, use only some processors.
+fn use_processors(which: &[u32]) -> io::Result<()> {
+    if which.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: the set is right, and all the numbers fit in it.
+    unsafe {
+        let mut all: libc::cpu_set_t = std::mem::zeroed();
+        for &one in which {
+            libc::CPU_SET(one as usize, &mut all);
+        }
+        if libc::sched_setaffinity(0, size_of_val(&all), &all) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Runs a program and the ones that it starts, and returns its exit code. What it changes is left where
 /// the program says.
 pub fn run(
@@ -93,6 +138,39 @@ pub fn run(
     let (before, after) = (own.join("before"), own.join("after"));
     let _ = CHANGES.set(after.clone());
     let mut own_program = program.clone();
+    let unit = format!("{}-{}", std::process::id(), files.name);
+    let mut limits = program.clone();
+    if let Some(most) = &mut limits.extra.processes {
+        // The engine counts those of the container. These are the ones of the system, which are more.
+        *most = most.saturating_mul(2).saturating_add(256);
+    }
+    if program.address.is_some() {
+        engine::set_network(network().map_err(bad)?);
+    }
+    use_processors(&program.extra.processors).map_err(bad)?;
+    let is_limited = program.memory.is_some()
+        || program.processor.is_some()
+        || program.extra.processes.is_some();
+    engine::keep_with(move |process| {
+        let process = process.cast_signed();
+        let mut is_new = false;
+        let group = GROUP.get_or_init(|| {
+            is_new = true;
+            Group::new(process, &unit, &limits)
+        });
+        match group {
+            Ok(group) if !is_new => group.add(process).map_err(|e| e.to_string()),
+            Err(why) if is_limited => Err(why.clone()),
+            _ => Ok(()),
+        }
+    });
+    engine::end_with(|| {
+        if let Some(Ok(group)) = GROUP.get()
+            && group.was_full()
+        {
+            eprintln!("silobox: the container used more memory than it could");
+        }
+    });
     own_program.save = program.save.as_ref().map(|_| after.clone());
     let code = (|| {
         let changes = files.changes.filter(|c| c.exists());
@@ -114,7 +192,16 @@ pub fn run(
         if let Some(save) = &program.save
             && after.exists()
         {
-            unpack(&after, save).map_err(bad)?;
+            // Half of it is never to be taken for all.
+            let partial = save.with_extension("partial");
+            unpack(&after, &partial).map_err(bad)?;
+            if save.exists() {
+                silobox_common::discard(save).map_err(bad)?;
+            }
+            fs::rename(&partial, save).map_err(bad)?;
+            if let Some(old) = changes.filter(|c| c != save) {
+                silobox_common::discard(old).map_err(bad)?;
+            }
         }
         Ok(code)
     })();
@@ -122,12 +209,23 @@ pub fn run(
     code
 }
 
+/// What the container has used.
+pub fn usage() -> Usage {
+    let mut usage = engine::usage();
+    if let Some(Ok(group)) = GROUP.get()
+        && let Ok(known) = group.usage()
+    {
+        (usage.processor, usage.memory) = known;
+    }
+    usage
+}
+
 /// Leaves at `path` what the container has changed until now.
 pub fn copy_changes(path: &Path) -> Result<(), String> {
     let folder = silobox_common::private_folder().map_err(|e| e.to_string())?;
     let file = folder.join("changes");
-    let done = engine::copy_changes(&file)
-        .and_then(|()| unpack(&file, path).map_err(|e| e.to_string()));
+    let done =
+        engine::copy_changes(&file).and_then(|()| unpack(&file, path).map_err(|e| e.to_string()));
     let _ = fs::remove_dir_all(folder);
     done
 }

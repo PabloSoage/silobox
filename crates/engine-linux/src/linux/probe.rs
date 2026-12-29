@@ -1,6 +1,8 @@
-//! Looks at the threads of the container from outside. Only their registers at the last call are seen:
-//! Linux tells the others to nobody that has no right to look at the process.
+//! Looks at the threads of the container from outside. Linux tells their registers to
+//! nobody that has no right to look at the process, so each leaves a sample when it is asked to, and
+//! what is seen here is where it was the time before.
 
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 
 use silobox_profile::{Registers, call_name};
@@ -8,7 +10,7 @@ use silobox_profile::{Registers, call_name};
 use super::View;
 use crate::kernel::{Process, Slot, Thread};
 use crate::processes::body::Other;
-use crate::thread;
+use crate::thread::{self, Sample};
 
 /// Where a thread is.
 #[derive(Clone, PartialEq, Eq)]
@@ -48,10 +50,41 @@ pub fn clock_code() -> Option<Range<u64>> {
     None
 }
 
+/// The most of a stack that is taken.
+const MOST: usize = 64 << 10;
+
 /// A thread that is looked at.
 pub struct Probe {
     process: Other,
     known: Known,
+    /// What the process had used when the thread was last asked.
+    asked: Cell<u64>,
+    /// The last sample that was seen with its stack, and what it had used then.
+    seen: Cell<Option<Sample>>,
+    stack: RefCell<Vec<u8>>,
+    last: Cell<Option<u64>>,
+    used: Cell<u64>,
+}
+
+/// What has no pointers nor holes, for its bytes to be written from outside.
+fn read(process: &Other, block: u64) -> Option<Sample> {
+    let mut words = [0_u64; size_of::<Sample>() / 8];
+    let mut bytes = [0; size_of::<Sample>()];
+    process.read(thread::sample_of(block), &mut bytes).ok()?;
+    for (word, bytes) in words.iter_mut().zip(bytes.chunks_exact(8)) {
+        *word = u64::from_le_bytes(bytes.try_into().unwrap_or_default());
+    }
+    let [first, used, at, stack, frame, called, size] = words;
+    Some(Sample {
+        count: first as u32,
+        is_inside: (first >> 32) as u32,
+        used,
+        at,
+        stack,
+        frame,
+        called,
+        size,
+    })
 }
 
 impl Probe {
@@ -60,35 +93,73 @@ impl Probe {
         (known.block != 0).then(|| Self {
             process,
             known: known.clone(),
+            asked: Cell::new(0),
+            seen: Cell::new(None),
+            stack: RefCell::default(),
+            last: Cell::new(None),
+            used: Cell::new(0),
         })
     }
 
-    /// The time that the thread has run, in microseconds.
+    /// The time that the thread has run since the first sample, in microseconds. Asks for the next one.
     pub fn used(&self) -> u64 {
-        crate::usage::of_other(self.known.handle).as_micros() as u64
+        /// What it takes to leave the samples is not of the program.
+        const LITTLE: u64 = 50;
+        if self.take() {
+            let used = self.seen.get().map_or(0, |s| s.used);
+            let more = used.saturating_sub(self.last.replace(Some(used)).unwrap_or(used));
+            if more > LITTLE / 2 {
+                self.used.set(self.used.get() + more);
+            }
+        }
+        let all = crate::usage::of_process(self.known.process)
+            .all()
+            .as_micros() as u64;
+        if all.saturating_sub(self.asked.get()) > LITTLE {
+            self.asked.set(all);
+            thread::ask_to_look(self.known.process, self.known.handle);
+        }
+        self.used.get()
     }
 
-    fn word(&self, at: u64) -> u64 {
-        let mut word = [0; 8];
-        let _ = self.process.read(at, &mut word);
-        u64::from_le_bytes(word)
+    /// Takes the last sample, if it is another one.
+    fn take(&self) -> bool {
+        let Some(sample) = read(&self.process, self.known.block) else {
+            return false;
+        };
+        if sample.count % 2 != 0 || self.seen.get().map_or(0, |s| s.count) == sample.count {
+            return false;
+        }
+        let mut stack = self.stack.borrow_mut();
+        stack.resize((sample.size as usize).min(MOST), 0);
+        let from = thread::sample_of(self.known.block) + size_of::<Sample>() as u64;
+        if self.process.read(from, &mut stack).is_err() {
+            stack.clear();
+        }
+        // If it was leaving another one, this is of neither.
+        let after = read(&self.process, self.known.block);
+        let is_whole = after.is_some_and(|a| a.count == sample.count);
+        if is_whole {
+            self.seen.set(Some(sample));
+        }
+        is_whole
     }
 
-    /// Sees where the thread is and copies its stack. `room` tells how much there is from an address of
-    /// the program on.
-    pub fn look(&self, stack: &mut [u8], room: impl Fn(u64) -> u64) -> Option<View> {
-        let [at, end, frame, number] = thread::places().map(|p| self.word(self.known.block + p as u64));
-        let most = stack.len().min(room(end) as usize);
-        let is_read = self.process.read(end, &mut stack[..most]).is_ok();
+    /// Where the thread was in the last sample, and its stack.
+    pub fn look(&self, stack: &mut [u8], _room: impl Fn(u64) -> u64) -> Option<View> {
+        let sample = self.seen.get()?;
+        let copied = self.stack.borrow();
+        let size = stack.len().min(copied.len());
+        stack[..size].copy_from_slice(&copied[..size]);
         Some(View {
             registers: Registers {
-                at,
-                stack: end,
-                frame,
+                at: sample.at,
+                stack: sample.stack,
+                frame: sample.frame,
                 link: 0,
             },
-            size: if is_read { most } else { 0 },
-            inside: Some(call_name(number)),
+            size,
+            inside: (sample.is_inside != 0).then(|| call_name(sample.called)),
         })
     }
 

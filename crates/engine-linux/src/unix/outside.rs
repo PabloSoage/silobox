@@ -1,10 +1,15 @@
 //! What the guard asks macOS about the network.
 
-use std::io::ErrorKind;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::os::fd::FromRawFd;
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::{Duration, Instant};
+use std::net::Ipv4Addr;
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::{
+    io::ErrorKind,
+    net::{SocketAddr, UdpSocket},
+    os::fd::FromRawFd,
+    sync::atomic::{AtomicU16, Ordering},
+    time::Instant,
+};
 
 use crate::errno::Errno;
 use crate::near;
@@ -30,6 +35,7 @@ pub fn name_servers() -> Vec<String> {
     all.collect()
 }
 
+#[cfg(target_os = "macos")]
 /// The sum that messages have, for whoever gets them to know that they are right.
 fn sum(bytes: &[u8]) -> u16 {
     let words = bytes
@@ -52,6 +58,14 @@ pub fn echo(to: Ipv4Addr, hops: u8, data: &[u8]) -> Result<Echoed, Errno> {
             hops: 64,
         });
     }
+    #[cfg(target_os = "linux")]
+    return crate::ping::echo(to, hops, data, PATIENCE);
+    #[cfg(target_os = "macos")]
+    ask(to, hops, data)
+}
+
+#[cfg(target_os = "macos")]
+fn ask(to: Ipv4Addr, hops: u8, data: &[u8]) -> Result<Echoed, Errno> {
     static LAST: AtomicU16 = AtomicU16::new(0);
     // Only the ones of this program are told from others by it.
     let mark = [

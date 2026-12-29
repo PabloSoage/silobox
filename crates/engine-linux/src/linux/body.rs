@@ -59,9 +59,11 @@ impl Other {
             iov_len: size,
         };
         let (here, there) = (part(bytes.0, bytes.1), part(at as usize, bytes.1));
+        /// The last arguments go in the stack, whole.
+        const ONE: u64 = 1;
         // SAFETY: whoever calls this has that memory here, and of the other end Linux knows what
         // there is.
-        let done = unsafe { libc::syscall(how, process, &here, 1, &there, 1, 0) };
+        let done = unsafe { libc::syscall(how, process, &here, ONE, &there, ONE, 0_u64) };
         match usize::try_from(done) {
             Ok(done) if done == bytes.1 => Ok(()),
             _ => Err(Errno::FAULT),
@@ -85,8 +87,11 @@ impl Other {
         if self.write(at, bytes).is_ok() {
             return Ok(());
         }
-        if self.0.is_some_and(|p| p != std::process::id()) {
-            return Err(Errno::IO);
+        if let Some(process) = self.0.filter(|&p| p != std::process::id()) {
+            return match thread::write_there(process, at, bytes) {
+                true => Ok(()),
+                false => Err(Errno::IO),
+            };
         }
         let page = at & !(memory::PAGE - 1);
         let size = (at + bytes.len() as u64 - page).next_multiple_of(memory::PAGE) as usize;

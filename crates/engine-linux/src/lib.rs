@@ -92,7 +92,8 @@ mod mounts;
 #[path = "windows/narrow.rs"]
 mod narrow;
 #[cfg(unix)]
-#[path = "unix/near.rs"]
+#[cfg_attr(target_os = "macos", path = "unix/near.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/near.rs")]
 mod near;
 mod net;
 mod notify;
@@ -107,6 +108,9 @@ mod packets;
 #[cfg_attr(windows, path = "windows/pe.rs")]
 #[cfg_attr(unix, path = "unix/pe.rs")]
 mod pe;
+#[cfg(target_os = "linux")]
+#[path = "linux/ping.rs"]
+mod ping;
 mod pipe;
 mod plug;
 mod poll;
@@ -163,6 +167,10 @@ pub use silobox_common::{
     settle, unpack,
 };
 
+#[cfg(target_os = "linux")]
+pub use limits::{end_with, keep_with};
+#[cfg(target_os = "linux")]
+pub use near::set_key as set_network;
 pub use worker::worker;
 
 use crate::errno::Errno;

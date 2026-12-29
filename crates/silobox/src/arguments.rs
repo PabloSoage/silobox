@@ -587,15 +587,14 @@ pub fn settle_extra(settings: &mut Settings) -> Result<(), UsageError> {
         return Err(UsageError(why.into()));
     }
     if extra.isolated && cfg!(any(target_os = "linux", target_os = "android")) {
-        let opens = extra.privileged
-            || extra.same_network
+        let opens = extra.same_network
             || !extra.devices.is_empty()
             || !extra.usb.is_empty()
             || !extra.hardware.is_empty()
             || settings.resources.gpus;
         if opens {
             let why = "--isolation kernel does not go with what is of the kernel: devices, graphics cards, \
-                       --privileged, or the network of the computer";
+                       or the network of the computer";
             return Err(UsageError(why.into()));
         }
     }

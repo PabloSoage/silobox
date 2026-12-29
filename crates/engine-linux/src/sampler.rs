@@ -199,7 +199,7 @@ struct Looker {
 /// Looks until it is time to end, and tells what it has seen.
 fn look(rate: u32, time: Option<Duration>, session: &Session) -> Result<Profile, String> {
     let mut it = Looker {
-        collector: Collector::new(rate),
+        collector: Collector::new(rate, crate::proc::processors()),
         known: HashMap::new(),
         probes: HashMap::new(),
         used: HashMap::new(),

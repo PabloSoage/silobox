@@ -422,10 +422,8 @@ impl Room {
 
 /// Puts memory in a room.
 fn make_room(at: u64) -> Result<(), String> {
-    let kind = libc::MAP_PRIVATE
-        | libc::MAP_ANONYMOUS
-        | libc::MAP_FIXED_NOREPLACE
-        | libc::MAP_NORESERVE;
+    let kind =
+        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE | libc::MAP_NORESERVE;
     let rights = libc::PROT_READ | libc::PROT_WRITE;
     let wall = (at + size_of::<Block>() as u64).next_multiple_of(memory::PAGE);
     // SAFETY: only where there is nothing, and nobody else knows it yet.
@@ -463,6 +461,7 @@ pub fn fork(then: extern "C" fn() -> !) -> Option<u32> {
     if process == 0 {
         used.fill(false);
         drop(used);
+        crate::jail::let_others_look();
         be_alone(then);
     }
     u32::try_from(process).ok()
@@ -559,9 +558,8 @@ fn code() -> Range<u64> {
             // An address in the file is from there, or whole.
             let first = all.iter().find(|p| p.p_type == libc::PT_LOAD);
             let start = start - first.map_or(0, |p| p.p_vaddr);
-            let runs = |p: &&libc::Elf64_Phdr| {
-                p.p_type == libc::PT_LOAD && p.p_flags & libc::PF_X != 0
-            };
+            let runs =
+                |p: &&libc::Elf64_Phdr| p.p_type == libc::PT_LOAD && p.p_flags & libc::PF_X != 0;
             let found = all.iter().find(runs);
             found.map_or(0..0, |p| start + p.p_vaddr..start + p.p_vaddr + p.p_memsz)
         }
@@ -820,6 +818,243 @@ pub fn run(mut registers: Registers, [pointer, other]: [u64; 2]) -> Result<(), S
 
 /// Stops a thread, for it to see its signals.
 const STOP: i32 = libc::SIGUSR2;
+/// Has a thread leave a [`Sample`] of itself.
+const LOOK: i32 = libc::SIGUSR1;
+/// Where in a room the samples are: after the wall, where the stack never gets.
+const SAMPLE: u64 = 16 << 10;
+/// The most of the stack of the program that a sample has.
+const SAMPLED: u64 = 32 << 10;
+
+/// Where a thread was the last time that [`ask_to_look`] was called. Linux only tells the registers of
+/// a thread to itself.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Sample {
+    /// How many there have been. While it is written it is odd.
+    pub count: u32,
+    /// Whether the thread was in this engine, and then this is where it made the call.
+    pub is_inside: u32,
+    /// What the thread has used, in microseconds.
+    pub used: u64,
+    /// Where it was, its stack and its frame.
+    pub at: u64,
+    pub stack: u64,
+    pub frame: u64,
+    /// The number of its last call.
+    pub called: u64,
+    /// How much of the stack there is after this.
+    pub size: u64,
+}
+
+/// Where the sample of the thread with this block is.
+pub fn sample_of(block: u64) -> u64 {
+    block + SAMPLE
+}
+
+/// Has a thread of another process leave a sample.
+pub fn ask_to_look(process: u32, thread: usize) {
+    // SAFETY: takes no pointers. If the thread has ended, it fails.
+    unsafe { libc::syscall(libc::SYS_tgkill, process, thread, LOOK) };
+}
+
+/// A system call without anything of the library: the thread may have `fs` as the program wants it.
+unsafe fn call(number: i64, a: [u64; 6]) -> i64 {
+    let answer;
+    // SAFETY: whoever calls it knows what it does.
+    unsafe {
+        std::arch::asm!(
+            "syscall",
+            inlateout("rax") number => answer,
+            in("rdi") a[0],
+            in("rsi") a[1],
+            in("rdx") a[2],
+            in("r10") a[3],
+            in("r8") a[4],
+            in("r9") a[5],
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    answer
+}
+
+/// What a process asks another to write in its own memory, where its program cannot write.
+#[repr(C)]
+struct Written {
+    at: u64,
+    size: u64,
+    /// 0 until it is done, and then whether it went well: 1 or 2.
+    done: std::sync::atomic::AtomicU64,
+    bytes: [u8; memory::PAGE as usize],
+}
+
+/// Has a process write in its own memory, all of it in one page. Returns whether it did.
+pub fn write_there(process: u32, at: u64, bytes: &[u8]) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+    if bytes.len() as u64 > memory::PAGE - at % memory::PAGE {
+        let (first, rest) = bytes.split_at((memory::PAGE - at % memory::PAGE) as usize);
+        return write_there(process, at, first)
+            && write_there(process, at + first.len() as u64, rest);
+    }
+    let mut asked = Box::new(Written {
+        at,
+        size: bytes.len() as u64,
+        done: AtomicU64::new(0),
+        bytes: [0; memory::PAGE as usize],
+    });
+    asked.bytes[..bytes.len()].copy_from_slice(bytes);
+    // As `sigqueue` leaves it: the number, the kind, who sends it and what goes with it.
+    let mut info = [0_u32; 32];
+    let place = &raw const *asked as u64;
+    info[0] = LOOK.cast_unsigned();
+    info[2] = libc::SI_QUEUE.cast_unsigned();
+    info[4] = std::process::id();
+    (info[6], info[7]) = (place as u32, (place >> 32) as u32);
+    // SAFETY: Linux copies the structure, which has the size of one of those.
+    let sent = unsafe { libc::syscall(libc::SYS_rt_sigqueueinfo, process, LOOK, info.as_ptr()) };
+    let until = std::time::Instant::now() + PATIENCE;
+    while sent == 0 && asked.done.load(Ordering::Acquire) == 0 {
+        if shared::is_over(process) {
+            return false;
+        }
+        if std::time::Instant::now() > until {
+            // It could still write there.
+            Box::leak(asked);
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    asked.done.load(Ordering::Acquire) == 1
+}
+
+/// Writes what another process of the container has asked for.
+unsafe fn write_here(other: u64, place: u64) {
+    use std::mem::MaybeUninit;
+    const ALL: u64 = (libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) as u64;
+    const USUAL: u64 = (libc::PROT_READ | libc::PROT_EXEC) as u64;
+    let mut asked = MaybeUninit::<Written>::uninit();
+    let size = size_of::<Written>() as u64;
+    // SAFETY: what is copied has all its bytes, and the page is of the program. Nothing here uses
+    // what belongs to the thread.
+    unsafe {
+        let to = [asked.as_mut_ptr() as u64, size];
+        let from = [place, size];
+        let read = [
+            other,
+            (&raw const to) as u64,
+            1,
+            (&raw const from) as u64,
+            1,
+            0,
+        ];
+        if call(libc::SYS_process_vm_readv, read) != size.cast_signed() {
+            return;
+        }
+        let asked = &*asked.as_ptr();
+        let page = asked.at & !(memory::PAGE - 1);
+        let set = |rights| call(libc::SYS_mprotect, [page, memory::PAGE, rights, 0, 0, 0]);
+        let mut done = 2_u64;
+        if asked.size <= memory::PAGE && set(ALL) == 0 {
+            for i in 0..asked.size {
+                let byte = asked.bytes.as_ptr().add(i as usize).read();
+                ((asked.at + i) as *mut u8).write_volatile(byte);
+            }
+            done = if set(USUAL) == 0 { 1 } else { 2 };
+        }
+        let from = [(&raw const done) as u64, 8];
+        let to = [place + offset_of!(Written, done) as u64, 8];
+        let written = [
+            other,
+            (&raw const from) as u64,
+            1,
+            (&raw const to) as u64,
+            1,
+            0,
+        ];
+        call(libc::SYS_process_vm_writev, written);
+    }
+}
+
+/// Leaves a sample of this thread. It can come at any moment, also in the program: nothing here can
+/// use what belongs to the thread.
+unsafe extern "C" fn leave_sample(_signal: i32, info: *mut libc::siginfo_t, context: *mut c_void) {
+    use std::sync::atomic::{AtomicU32, Ordering, fence};
+    // SAFETY: Linux gives it, with who sends it and what goes with it if it is of this kind. Only this
+    // engine can send signals here.
+    unsafe {
+        if (*info).si_code == libc::SI_QUEUE {
+            let words = info.cast::<u32>();
+            let place = info.cast::<u64>().add(3).read();
+            write_here(words.add(4).read().into(), place);
+            return;
+        }
+    }
+    let here = (&raw const context) as u64;
+    if here.wrapping_sub(ROOMS) >= ROOM * MOST {
+        return;
+    }
+    let block = here & !(ROOM - 1);
+    // SAFETY: the stack is of a room, whose block is of this thread, and the sample is only written
+    // here. Linux gives a right context, and copies only what there is of the stack.
+    unsafe {
+        let words = &(*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs;
+        let of = |which: i32| words[which as usize].cast_unsigned();
+        let block = block as *const Block;
+        let place = sample_of(block as u64) as *mut Sample;
+        let start = CODE_START.load(Ordering::Relaxed);
+        let at = of(libc::REG_RIP);
+        let is_inside = (&raw const (*block).selector).read_volatile() == OWN
+            || at.wrapping_sub(start) < CODE_SIZE.load(Ordering::Relaxed);
+        let mut time = [0_u64; 2];
+        let clock = libc::CLOCK_THREAD_CPUTIME_ID as u64;
+        call(
+            libc::SYS_clock_gettime,
+            [clock, (&raw mut time) as u64, 0, 0, 0, 0],
+        );
+        let registers = &raw const (*block).registers;
+        let (at, stack, frame) = if is_inside {
+            (
+                (&raw const (*registers).rcx).read_volatile(),
+                (&raw const (*registers).rsp).read_volatile(),
+                (&raw const (*registers).rbp).read_volatile(),
+            )
+        } else {
+            (at, of(libc::REG_RSP), of(libc::REG_RBP))
+        };
+        let count = AtomicU32::from_ptr(&raw mut (*place).count);
+        let last = count.load(Ordering::Relaxed) & !1;
+        count.store(last | 1, Ordering::Relaxed);
+        fence(Ordering::Release);
+        (*place).is_inside = is_inside.into();
+        (*place).used = time[0] * 1_000_000 + time[1] / 1000;
+        ((*place).at, (*place).stack, (*place).frame) = (at, stack, frame);
+        (*place).called = (&raw const (*block).called).read_volatile();
+        // Page by page, as there may not be so much.
+        let to = place as u64 + size_of::<Sample>() as u64;
+        let own = call(libc::SYS_getpid, [0; 6]) as u64;
+        let first = memory::PAGE - stack % memory::PAGE;
+        let from: [[u64; 2]; 9] = std::array::from_fn(|i| match i {
+            0 => [stack, first],
+            i => [stack + first + (i as u64 - 1) * memory::PAGE, memory::PAGE],
+        });
+        let to = [to, SAMPLED];
+        let size = call(
+            libc::SYS_process_vm_readv,
+            [
+                own,
+                (&raw const to) as u64,
+                1,
+                (&raw const from) as u64,
+                9,
+                0,
+            ],
+        );
+        (*place).size = u64::try_from(size).unwrap_or(0);
+        count.store(last + 2, Ordering::Release);
+    }
+}
 
 /// Gets this process ready to run programs.
 pub fn prepare() -> Result<(), String> {
@@ -842,7 +1077,13 @@ pub fn prepare() -> Result<(), String> {
         libc::SIGTRAP,
         libc::SIGFPE,
         STOP,
+        LOOK,
     ] {
+        let handler = if signal == LOOK {
+            leave_sample
+        } else {
+            handler
+        };
         // SAFETY: the structure is right, and the handler stays for as long as the process.
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
@@ -882,7 +1123,12 @@ pub fn interrupt(process: u32, thread: usize) {
 /// Where Linux keeps the vector registers for the handler of a signal: after the others.
 fn vectors_of(context: &libc::ucontext_t) -> *const u8 {
     // SAFETY: the pointer is there in every Linux, though not all libraries name it.
-    unsafe { (&raw const context.uc_mcontext).cast::<*const u8>().add(23).read() }
+    unsafe {
+        (&raw const context.uc_mcontext)
+            .cast::<*const u8>()
+            .add(23)
+            .read()
+    }
 }
 
 /// The registers that Linux keeps for the handler of a signal, in the order of a [`State`].
@@ -970,16 +1216,20 @@ unsafe extern "C" fn deal(
 /// What comes to a thread that is not in a program.
 unsafe extern "C" fn elsewhere(
     signal: i32,
-    _info: *mut libc::siginfo_t,
+    info: *mut libc::siginfo_t,
     context: *mut libc::ucontext_t,
 ) {
     if signal == STOP {
         return;
     }
+    // Which call the filter did not let it make.
+    let call = (signal == libc::SIGSYS)
+        // SAFETY: that signal has it after the address.
+        .then(|| unsafe { info.cast::<u32>().add(6).read() });
     // SAFETY: Linux gives a right pointer.
     let words = words(unsafe { &*context });
     let what = format!(
-        "signal {signal} at {:x} from {:x}",
+        "signal {signal} at {:x} from {:x}, call {call:?}",
         words[PC].wrapping_sub(code().start),
         words[SP],
     );

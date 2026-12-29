@@ -29,10 +29,13 @@ pub struct User {
     pub files: (Option<u32>, Option<u32>),
     /// More groups.
     pub groups: Rc<Vec<u32>>,
-    /// It can still change who it is, though it is not root any more: what `PR_SET_KEEPCAPS` is
-    /// for.
-    pub able: bool,
-    /// Whether that is going to be so.
+    /// What it can do besides, one bit for each: what Linux calls effective capabilities.
+    pub rights: u64,
+    /// What it could take of that: the permitted ones.
+    pub allowed: u64,
+    /// The most that any program that it runs may have: the bounding ones.
+    pub most: u64,
+    /// Whether it still could when it is not root any more: `PR_SET_KEEPCAPS`.
     pub keeps: bool,
     /// Whether it has asked for others not to see its memory.
     pub is_closed: bool,
@@ -50,13 +53,74 @@ pub struct User {
     pub adopts: bool,
 }
 
-/// CAP_SETGID and CAP_SETUID.
-const CHANGES_WHO: u32 = 1 << 6 | 1 << 7;
+/// The rights that somebody asks for here, by the number that they have in Linux.
+pub mod right {
+    /// To give files to others.
+    pub const OWNERS: u32 = 0;
+    /// To use files whatever their mode is.
+    pub const FILES: u32 = 1;
+    /// To change those of others as if they were its own.
+    pub const OTHERS: u32 = 3;
+    /// To send signals to anybody.
+    pub const SIGNALS: u32 = 5;
+    /// To be of any group.
+    pub const GROUPS: u32 = 6;
+    /// To be anyone.
+    pub const USERS: u32 = 7;
+    /// To see what goes by the network.
+    pub const PACKETS: u32 = 13;
+    /// To change what `/` is.
+    pub const ROOTS: u32 = 18;
+    /// To look at the programs of others.
+    pub const LOOK: u32 = 19;
+    /// Almost anything.
+    pub const ALL: u32 = 21;
+    /// To have more than its limits.
+    pub const MORE: u32 = 24;
+    /// To make devices.
+    pub const DEVICES: u32 = 27;
+}
+
+/// Those that are about files.
+const ABOUT_FILES: u64 = 1 << right::OWNERS | 1 << right::FILES | 1 << right::OTHERS;
 
 impl User {
-    /// Whether it can be anyone.
-    fn changes_who(&self) -> bool {
-        self.effective.0 == 0 || self.able
+    /// Somebody that a program starts as, who may have as much as this.
+    pub fn new((user, group): Pair, groups: Vec<u32>, most: u64) -> Self {
+        let mut new = Self {
+            groups: Rc::new(groups),
+            real: (user, group),
+            effective: (user, group),
+            saved: (user, group),
+            most,
+            ..Self::default()
+        };
+        new.begin();
+        new
+    }
+
+    /// Gives it what a new program has.
+    pub fn begin(&mut self) {
+        let is_root = self.effective.0 == 0;
+        self.allowed = if is_root { self.most } else { 0 };
+        self.rights = self.allowed;
+        self.keeps = false;
+    }
+
+    /// Whether it can do something.
+    pub fn has(&self, right: u32) -> bool {
+        self.rights >> right & 1 == 1
+    }
+
+    /// Who it is for the files. Nothing if it can do everything with them.
+    pub fn about_files(&self) -> Option<Self> {
+        let who = self.for_files();
+        let mut own = self.clone();
+        own.effective = who;
+        if who.0 != 0 && self.effective.0 == 0 {
+            own.rights &= !ABOUT_FILES;
+        }
+        (own.rights & ABOUT_FILES != ABOUT_FILES).then_some(own)
     }
 
     /// Who it is for the files.
@@ -80,13 +144,13 @@ impl User {
     /// Whether it may send a signal to one that runs as `other`.
     pub fn may_signal(&self, other: &Self) -> bool {
         let mine = [self.real.0, self.effective.0];
-        self.effective.0 == 0 || mine.contains(&other.real.0) || mine.contains(&other.saved.0)
+        self.has(right::SIGNALS) || mine.contains(&other.real.0) || mine.contains(&other.saved.0)
     }
 
     /// Whether it may do something with a node.
     pub fn may(&self, node: &Node, rights: u32) -> bool {
         let (user, group) = self.effective;
-        if user == 0 {
+        if self.has(right::FILES) {
             let is_file = matches!(node.kind, Kind::File(_));
             return rights & RUN == 0 || !is_file || node.mode & 0o111 != 0;
         }
@@ -133,7 +197,9 @@ impl Tree {
     /// Fails if it is not the owner, or root.
     pub fn allow_owner(&self, id: Id) -> Result<(), Errno> {
         match &self.user {
-            Some(user) if user.effective.0 != self.node(id).user => Err(Errno::PERM),
+            Some(user) if user.effective.0 != self.node(id).user && !user.has(right::OTHERS) => {
+                Err(Errno::PERM)
+            }
             _ => Ok(()),
         }
     }
@@ -146,7 +212,8 @@ impl Tree {
             Some(user)
                 if above.mode & 0o1000 != 0
                     && user.effective.0 != above.user
-                    && user.effective.0 != self.node(id).user =>
+                    && user.effective.0 != self.node(id).user
+                    && !user.has(right::OTHERS) =>
             {
                 Err(Errno::PERM)
             }
@@ -167,16 +234,21 @@ impl Call<'_> {
             107 => Ok(u.effective.0.into()),
             108 => Ok(u.effective.1.into()),
             // setuid, setgid
-            105 if u.changes_who() => self.set(true, [x, x, x]),
+            105 if u.has(right::USERS) => self.set(true, [x, x, x]),
             105 => self.set(true, [SAME, x, SAME]),
-            106 if u.changes_who() => self.set(false, [x, x, x]),
+            106 if u.has(right::GROUPS) => self.set(false, [x, x, x]),
             106 => self.set(false, [SAME, x, SAME]),
             // setreuid, setregid
             113 | 114 => {
                 let pick = |p: Pair| if number == 113 { p.0 } else { p.1 };
                 let (real, effective) = (pick(u.real), pick(u.effective));
                 // It can be the one that it was, but not go for good to the saved one.
-                if x != SAME && !u.changes_who() && x != real && x != effective {
+                let may = u.has(if number == 113 {
+                    right::USERS
+                } else {
+                    right::GROUPS
+                });
+                if x != SAME && !may && x != real && x != effective {
                     return Some(Err(Errno::PERM));
                 }
                 let changes = x != SAME || y != SAME && y != real;
@@ -207,7 +279,7 @@ impl Call<'_> {
                 let bytes: Vec<u8> = groups.iter().flat_map(|g| g.to_le_bytes()).collect();
                 self.memory.put(a[1], &bytes).map(|()| count as u64)
             }
-            116 if !u.changes_who() => Err(Errno::PERM),
+            116 if !u.has(right::GROUPS) => Err(Errno::PERM),
             116 if a[0] as u32 > 65_536 => Err(Errno::INVAL),
             116 => self.memory.read(a[1], a[0] * 4).map(|bytes| {
                 let groups = bytes.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b));
@@ -219,7 +291,12 @@ impl Call<'_> {
                 let (user, group) = u.for_files();
                 let pick = |p: Pair| if number == 122 { p.0 } else { p.1 };
                 let known = [u.real, u.effective, u.saved, (user, group)].map(pick);
-                if x != SAME && (u.changes_who() || known.contains(&x)) {
+                let may = u.has(if number == 122 {
+                    right::USERS
+                } else {
+                    right::GROUPS
+                });
+                if x != SAME && (may || known.contains(&x)) {
                     match number {
                         122 => self.user.files.0 = Some(x),
                         _ => self.user.files.1 = Some(x),
@@ -229,7 +306,7 @@ impl Call<'_> {
             }
             // capget, capset
             125 => {
-                let can = u.changes_who();
+                let (rights, allowed) = (u.rights, u.allowed);
                 let sets = match self.sets(a[0]) {
                     // To ask which one there is.
                     Err(Errno::INVAL) if a[1] == 0 => return Some(Ok(0)),
@@ -239,10 +316,9 @@ impl Call<'_> {
                 if a[1] == 0 {
                     return Some(Ok(0));
                 }
-                let all = if can { u32::MAX } else { 0 };
-                let high = if can { 0x1ff } else { 0 };
-                let out = Structure::default().u32(all).u32(all).u32(0);
-                let out = out.u32(high).u32(high).u32(0);
+                let out = Structure::default().u32(rights as u32).u32(allowed as u32);
+                let out = out.u32(0).u32((rights >> 32) as u32);
+                let out = out.u32((allowed >> 32) as u32).u32(0);
                 self.memory.put(a[1], &out.0[..sets * 12]).map(|()| 0)
             }
             126 => {
@@ -254,18 +330,20 @@ impl Call<'_> {
                 if whose.is_ok_and(|w| w != 0 && w != crate::processes::current()) {
                     return Some(Err(Errno::PERM));
                 }
-                // The first word of the two sets: what it can do now. Programs that kept it take
-                // it away from them here.
                 let words = self.memory.read(a[1], sets as u64 * 12).map(<[u8]>::to_vec);
                 words.and_then(|bytes| {
                     let words = bytes.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b));
                     let words: Vec<_> = words.collect();
+                    let whole = |i: usize| {
+                        let high = words.get(3 + i).copied().unwrap_or(0);
+                        u64::from(words[i]) | u64::from(high) << 32
+                    };
+                    let (rights, allowed) = (whole(0), whole(1));
                     // It cannot use what it does not have.
-                    let gains = !self.user.changes_who() && words.chunks(3).any(|set| set[1] != 0);
-                    if gains || words.chunks(3).any(|set| set[0] & !set[1] != 0) {
+                    if allowed & !self.user.allowed != 0 || rights & !allowed != 0 {
                         return Err(Errno::PERM);
                     }
-                    self.user.able &= words[0] & CHANGES_WHO == CHANGES_WHO;
+                    (self.user.rights, self.user.allowed) = (rights, allowed);
                     Ok(0)
                 })
             }
@@ -299,7 +377,8 @@ impl Call<'_> {
         let pick = |p: Pair| if users { p.0 } else { p.1 };
         let old = [pick(user.real), pick(user.effective), pick(user.saved)];
         let allowed = |&n: &u32| n == u32::MAX || old.contains(&n);
-        if !user.changes_who() && !new.iter().all(allowed) {
+        let right = if users { right::USERS } else { right::GROUPS };
+        if !user.has(right) && !new.iter().all(allowed) {
             return Err(Errno::PERM);
         }
         let was_root = old.contains(&0) && users;
@@ -314,8 +393,16 @@ impl Call<'_> {
                 *(if users { &mut place.0 } else { &mut place.1 }) = value;
             }
         }
-        if was_root && user.real.0 != 0 && user.effective.0 != 0 && user.saved.0 != 0 {
-            user.able = user.keeps;
+        if users {
+            let is_root = [user.real.0, user.effective.0, user.saved.0].contains(&0);
+            if was_root && !is_root && !user.keeps {
+                user.allowed = 0;
+            }
+            match (old[1], user.effective.0) {
+                (0, 1..) => user.rights = 0,
+                (1.., 0) => user.rights = user.allowed,
+                _ => user.rights &= user.allowed,
+            }
         }
         Ok(0)
     }

@@ -451,6 +451,8 @@ pub fn start_call(block: &mut Block, mut state: State) -> bool {
     block.restore(&state);
     #[cfg(target_arch = "x86_64")]
     block.registers.ask_again(call);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    block.go_back();
     #[cfg(target_os = "macos")]
     {
         block.registers.set_number(call);

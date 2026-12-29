@@ -112,11 +112,11 @@ pub struct Collector {
 }
 
 impl Collector {
-    /// To take so many samples per second.
-    pub fn new(rate: u32) -> Self {
+    /// To take so many samples per second, in a computer with these processors.
+    pub fn new(rate: u32, processors: usize) -> Self {
         let mut it = Self::default();
         it.profile.rate = rate;
-        it.profile.processors = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+        it.profile.processors = processors as u32;
         it
     }
 
@@ -437,7 +437,7 @@ mod tests {
 
     /// A process whose code has no file: only frames that are linked tell who called.
     fn collector(is_narrow: bool) -> Collector {
-        let mut it = Collector::new(100);
+        let mut it = Collector::new(100, 1);
         let map = |range, place| Map { range, place };
         let maps = vec![
             map(0x1000..0x2000, Place::Written),

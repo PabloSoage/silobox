@@ -271,6 +271,10 @@ pub struct Soon;
 pub struct Kernel {
     /// The threads that have ended, for those who looked at them.
     pub gone: Vec<Gone>,
+    /// Whether nobody has to wait for those that lose their parent, as when there is another program
+    /// first.
+    pub reaps: bool,
+
     /// The most threads that there can be.
     pub most: Option<u64>,
     /// The files.
@@ -592,6 +596,12 @@ impl Kernel {
                 if process.ended.is_some() {
                     orphans.push(child);
                 }
+            }
+        }
+        if self.reaps && heir == 1 {
+            // Nobody else is going to ask for them.
+            for child in orphans.drain(..) {
+                self.processes.remove(&child);
             }
         }
         if !orphans.is_empty() {
