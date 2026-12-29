@@ -17,8 +17,9 @@ const REGISTERS: usize = 40;
 const VECTORS: usize = REGISTERS + 23 * 8;
 const MARK: usize = REGISTERS + 24 * 8;
 const BLOCKED: usize = 296;
-/// The largest set of vector registers.
-pub const MOST_VECTORS: u64 = 2696;
+/// The largest set of vector registers: that of the Intel processors that have keys for the memory, whose
+/// place is the last one, and the mark that Linux puts at the end.
+pub const MOST_VECTORS: u64 = 2696 + 4;
 /// Marks a call to be made again, in a field of the frame that Linux does not use.
 const AGAIN: u64 = 0x7369_6c6f_626f_7801;
 

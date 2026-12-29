@@ -1385,9 +1385,8 @@ mod tests {
     #[test]
     fn what_is_kept_fits_in_the_frame_of_a_signal() {
         assert_eq!(known() & MATRICES, 0);
-        assert!(whole() as u64 <= crate::frame::MOST_VECTORS);
-        let all = whole_vectors(&[]);
-        let size = kept_vectors(all, false).len();
+        let size = kept_vectors(whole_vectors(&[]), false).len();
         assert_eq!(size, whole() + 4);
+        assert!(size as u64 <= crate::frame::MOST_VECTORS, "{size}");
     }
 }
