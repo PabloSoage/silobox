@@ -115,6 +115,7 @@ jobs:
       - name: Containers
         run: tests/linux.sh target/release/silobox
       - name: Containers that do not reach the kernel
+        timeout-minutes: 20
         if: runner.arch == 'X64'
         run: |
           target=x86_64-unknown-linux-musl
