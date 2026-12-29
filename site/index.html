@@ -77,9 +77,29 @@
         </tbody>
       </table></div>
     </details>
+    <details><summary>On Windows, next to Docker Desktop</summary>
+      <p>Docker Desktop 4.96.1 with WSL 2, on the same laptop (i7-10870H, in a power plan that keeps it slow: only compare one column with the other). Medians of 4 or 5 turns, one of each at a time.</p>
+      <div class="scroll"><table>
+        <thead><tr><th>Windows 11</th><th>silobox</th><th>Docker Desktop</th></tr></thead>
+        <tbody>
+          <tr><td>Run a program and delete the container</td><td>0.57 s</td><td>1.48 s</td></tr>
+          <tr><td>5 M reads and 5 M writes of a byte (<code>dd</code>)</td><td>6.5 s</td><td>8.0 s</td></tr>
+          <tr><td>2,000 programs</td><td>3.0 s</td><td>4.9 s</td></tr>
+          <tr><td>2,000 <code>fork</code></td><td>0.96 s</td><td>2.5 s</td></tr>
+          <tr><td>1,000 pipelines of three</td><td>2.9 s</td><td>3.7 s</td></tr>
+          <tr><td>2,000 files: write, read and delete</td><td>0.20 s</td><td>0.53 s</td></tr>
+          <tr><td>The same in a folder of Windows</td><td>7.5 s</td><td>72 s</td></tr>
+          <tr><td>256 MB: write, read and delete</td><td>0.54 s</td><td>0.59 s</td></tr>
+          <tr><td>The same in a folder of Windows</td><td>0.73 s</td><td>21 s</td></tr>
+          <tr><td>Redis, <code>SET</code> / <code>GET</code> a second</td><td>33,000 / 31,000</td><td>24,000 / 24,000</td></tr>
+          <tr><td>Redis, 16 at a time</td><td>193,000 / 241,000</td><td>186,000 / 231,000</td></tr>
+          <tr><td>Only calculating</td><td>17.4 s</td><td>17.6 s</td></tr>
+        </tbody>
+      </table></div>
+    </details>
     <dl class="figures">
       <div><dt>0.07 s</dt><dd>to run a Linux program on Windows and have the prompt back, with network. Median of 40 on a Ryzen 9 9950X3D.</dd></div>
-      <div><dt>220,000</dt><dd><code>SET</code> a second from Redis in its container, on that same computer with Windows.</dd></div>
+      <div><dt>350,000</dt><dd><code>SET</code> a second from Redis in its container, on that same computer with Windows.</dd></div>
       <div><dt>No service</dt><dd>Nothing has to be up beforehand. silobox is a program that you run, and each container has its own.</dd></div>
     </dl>
   </section>
