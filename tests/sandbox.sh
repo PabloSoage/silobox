@@ -41,7 +41,9 @@ check "sandbox: network" "alone" "$(run --sandbox alpine sh -c 'nc -w 2 1.1.1.1 
 check "sandbox: mount" "*ermi*" "$(run --sandbox alpine mount -t tmpfs none /tmp)"
 check "sandbox: open network" "*--internal*" "$(run --sandbox --network nat alpine true)"
 check "sandbox: ports" "*no ports*" "$(run --sandbox -p 8080:80 alpine true)"
-check "sandbox: usb" "*does not go with*" "$(run --sandbox --usb all alpine true)"
+if [ "$(uname)" = Linux ]; then
+    check "sandbox: usb" "*does not go with*" "$(run --sandbox --usb all alpine true)"
+fi
 check "sandbox: signals" "143" "$(run --sandbox alpine sh -c 'exec 2>/dev/null; sleep 9 & kill $!; wait $!; echo $?')"
 check "sandbox: pipes with a name" "through" "$(run --sandbox alpine sh -c 'mkfifo /tmp/p; echo through > /tmp/p & cat /tmp/p')"
 check "sandbox: sockets that are files" "hello" "$(run --sandbox python:3.13-alpine python3 -c '

@@ -96,8 +96,6 @@ jobs:
           sudo apt-get install -qy uidmap passt musl-tools iperf3 xvfb xdotool imagemagick xclip x11-xserver-utils libxkbcommon-x11-0 libgl1-mesa-dri libegl1
           # Ubuntu does not let programs without a profile have namespaces of their own.
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
-          export XDG_DATA_HOME="$RUNNER_TEMP/spaces"
-          bash tests/mine.sh target/release/silobox && bash tests/sif.sh target/release/silobox
           sudo loginctl enable-linger "$USER"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
           grep "$USER" /etc/subuid /etc/subgid
@@ -194,7 +192,9 @@ jobs:
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=1
           export XDG_DATA_HOME="$RUNNER_TEMP/plain"
           bash tests/plain.sh target/release/silobox
+          export SILOBOX_PLAIN=1
           bash tests/mine.sh target/release/silobox && bash tests/sif.sh target/release/silobox
+          unset SILOBOX_PLAIN
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
           export XDG_DATA_HOME="$RUNNER_TEMP/spaces"
           bash tests/mine.sh target/release/silobox && bash tests/sif.sh target/release/silobox

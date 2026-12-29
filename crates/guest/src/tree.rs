@@ -119,6 +119,23 @@ fn place_of(inside: &[u8]) -> Option<(&'static Place, &[u8])> {
     found.max_by_key(|(p, _)| p.inside.len())
 }
 
+/// Whether something is in a place of outside, by where it is.
+pub fn is_outside(real: &Path) -> bool {
+    let mut place = Path::new();
+    let at = if is_open(real) {
+        // SAFETY: the path ends in a zero, and there is room.
+        let read =
+            place.fill(|at, size| unsafe { own(__NR_readlinkat, [AT, real.at(), at, size, 0]) });
+        if read.is_err() {
+            return false;
+        }
+        &place
+    } else {
+        real
+    };
+    crate::state::places().any(|p| under(at.text(), p.outside).is_some())
+}
+
 /// Whether something is a device of USB.
 pub fn is_usb(found: &Found) -> bool {
     is(found.mode, REGULAR) && place_of(found.inside.text()).is_some_and(|(p, _)| p.is_usb)

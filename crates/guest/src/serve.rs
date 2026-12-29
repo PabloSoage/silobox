@@ -1149,9 +1149,11 @@ fn tag_of(real: &Path) -> Result<tree::Tag> {
     Ok([found.st_uid, found.st_gid, found.st_mode, 0])
 }
 
-/// Fails if something is of neither the user nor for root to change.
+/// Fails if something is of neither the user nor for root to change. What is out of the container has no
+/// mark of who made it: it can be anybody's who can get there.
 fn is_its(real: &Path) -> crate::raw::Result<()> {
-    if user(1) == 0 || tag_of(real)?[0] == user(1) {
+    if user(1) == 0 || tag_of(real)?[0] == user(1) || tag(real).is_none() && tree::is_outside(real)
+    {
         Ok(())
     } else {
         Err(EPERM as i32)
