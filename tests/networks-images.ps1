@@ -48,7 +48,7 @@ try {
     }
     Test 'by its name' '^4$' (sb exec wnet-3 curl.exe -s --http0.9 -m 5 http://wnet-4/)
     Test 'others have no name' '^6$' (sb exec wnet-1 cmd /c 'curl.exe -s -m 5 http://wnet-2/ & call echo %^errorlevel%')
-    $way = 'curl.exe -s -o nul -m 8 https://1.1.1.1/ && echo out& curl.exe -s -o nul -m 8 https://example.com/ && echo out& echo end'
+    $way = 'curl.exe -s -o nul -m 8 https://1.1.1.1/ && echo out& curl.exe -s -o nul -m 8 https://mcr.microsoft.com/ && echo out& echo end'
     Test 'one of a network has a way out' '^out out end$' (sb exec wnet-1 cmd /c $way)
     Test 'an internal one does not' '^end$' (sb exec wnet-3 cmd /c $way)
     Test 'what is in another one too does' '^out out end$' (sb exec wnet-4 cmd /c $way)

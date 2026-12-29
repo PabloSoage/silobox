@@ -308,7 +308,7 @@ impl Connection {
     pub fn fence(&self, near: Option<&[Ipv4Addr]>, inside: bool) -> Result<(), Error> {
         let (address, length) = self.place()?;
         let subnet = Subnet { address, length };
-        let rules = near.map_or_else(Vec::new, |near| fence(subnet, near, inside));
+        let rules = fence(subnet, near, inside);
         let request = json!({
             "ResourceType": "Policy",
             // In the place of all those of this kind that there are.
@@ -435,8 +435,10 @@ fn disconnect(id: &GUID) -> Result<(), Error> {
     Ok(())
 }
 
-/// The rules for who may be reached. The first ones, by their number, go before.
-fn fence(subnet: Subnet, near: &[Ipv4Addr], inside: bool) -> Vec<serde_json::Value> {
+/// The rules for who may be reached. These are the ones that change in a container that is running;
+/// as soon as there is any, what none allows is denied, also in the version 6. Without any in the
+/// request those that there were would stay.
+fn fence(subnet: Subnet, near: Option<&[Ipv4Addr]>, inside: bool) -> Vec<serde_json::Value> {
     let mut rules = Vec::new();
     let mut rule = |priority: u16, action: &str, whom: &str| {
         for direction in ["In", "Out"] {
@@ -446,36 +448,33 @@ fn fence(subnet: Subnet, near: &[Ipv4Addr], inside: bool) -> Vec<serde_json::Val
                     "Action": action,
                     "Direction": direction,
                     "RemoteAddresses": whom,
-                    "RuleType": "Switch",
+                    "RuleType": "Host",
                     "Priority": priority,
                 },
             }));
         }
     };
-    if !near.is_empty() {
-        let near: Vec<_> = near.iter().map(|ip| format!("{ip}/32")).collect();
-        rule(100, "Allow", &near.join(","));
-    }
+    let Some(near) = near else {
+        rule(100, "Allow", "");
+        return rules;
+    };
+    let bits = u32::MAX
+        .checked_shl(32 - u32::from(subnet.length))
+        .unwrap_or(0);
+    let first = subnet.address.to_bits() & bits;
+    let mut them: Vec<_> = near.iter().map(|ip| format!("{ip}/32")).collect();
     if !inside {
-        let bits = u32::MAX
-            .checked_shl(32 - u32::from(subnet.length))
-            .unwrap_or(0);
-        let first = subnet.address.to_bits() & bits;
         // The way out, which is this computer.
-        rule(
-            200,
-            "Allow",
-            &format!("{}/32", Ipv4Addr::from_bits(first + 1)),
-        );
-        rule(
-            300,
-            "Block",
-            &format!("{}/{}", Ipv4Addr::from_bits(first), subnet.length),
-        );
-        rule(400, "Allow", "0.0.0.0/0");
+        them.push(format!("{}/32", Ipv4Addr::from_bits(first + 1)));
     }
-    // Also in the version 6, of which they only have the addresses that reach those beside them.
-    rule(500, "Block", "");
+    if !them.is_empty() {
+        rule(100, "Allow", &them.join(","));
+    }
+    let all = format!("{}/{}", Ipv4Addr::from_bits(first), subnet.length);
+    rule(500, "Block", &all);
+    if !inside {
+        rule(1000, "Allow", "0.0.0.0/0");
+    }
     rules
 }
 
@@ -561,39 +560,29 @@ mod tests {
             address: Ipv4Addr::new(172, 31, 250, 28),
             length: 20,
         };
-        let all = |near: &[Ipv4Addr], inside| {
+        let all = |near: Option<&[Ipv4Addr]>, inside| {
             let rules = fence(place, near, inside);
             let text =
-                |r: &serde_json::Value, key: &str| r["Settings"][key].as_str().map(String::from);
-            assert!(
-                rules
-                    .chunks(2)
-                    .all(|two| text(&two[0], "Direction") != text(&two[1], "Direction"))
-            );
-            let one = |r| {
-                format!(
-                    "{} {}",
-                    text(r, "Action").unwrap(),
-                    text(r, "RemoteAddresses").unwrap()
-                )
-            };
+                |r: &serde_json::Value, key: &str| r["Settings"][key].as_str().unwrap().to_owned();
+            let twice = |two: &[_]| text(&two[0], "Direction") != text(&two[1], "Direction");
+            assert!(rules.chunks(2).all(twice));
+            let one = |r| format!("{} {}", text(r, "Action"), text(r, "RemoteAddresses"));
             rules.iter().step_by(2).map(one).collect::<Vec<_>>()
         };
         let near = [
             Ipv4Addr::new(172, 31, 240, 9),
             Ipv4Addr::new(172, 31, 241, 1),
         ];
+        let net = "Block 172.31.240.0/20";
         let them = "Allow 172.31.240.9/32,172.31.241.1/32";
-        assert_eq!(all(&near, true), [them, "Block "]);
-        assert_eq!(all(&[], true), ["Block "]);
-        let open = [
-            "Allow 172.31.240.1/32",
-            "Block 172.31.240.0/20",
-            "Allow 0.0.0.0/0",
-            "Block ",
-        ];
-        assert_eq!(all(&[], false), open);
-        assert_eq!(all(&near, false)[1..], open);
+        assert_eq!(all(Some(&near), true), [them, net]);
+        assert_eq!(all(Some(&[]), true), [net]);
+        let gate = "Allow 172.31.240.1/32";
+        let out = "Allow 0.0.0.0/0";
+        assert_eq!(all(Some(&[]), false), [gate, net, out]);
+        let both = format!("{them},172.31.240.1/32");
+        assert_eq!(all(Some(&near), false), [&both, net, out]);
+        assert_eq!(all(None, false), ["Allow "]);
     }
 
     #[test]

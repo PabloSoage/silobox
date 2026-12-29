@@ -58,10 +58,10 @@ them, nor images for x86-64.
   look inside and keep the result; with Windows images, the last two once it has ended. In Linux ones `attach` also
   writes, and there are `pause`, `export`, `import` and `--tmpfs`. `inspect` gives the JSON that Docker does, and `--format` takes the same templates.
 - **Network**: published ports, TCP and UDP, also ranges and any free one (`-P`, `port`), or no network at all.
-  Linux containers with the same `--network NAME` find each other by theirs, and no others can reach them. One can be in
+  Containers with the same `--network NAME` find each other by theirs, and no others can reach them. One can be in
   several, and enter or leave while it runs (`network connect`, `disconnect`). Those of `network create --internal` reach
   nothing else: neither the internet nor this computer. In Compose files, `networks:` does the same
-  ([Linux and macOS](tests/networks.sh), [Windows](tests/networks.ps1)). With Windows images a network only gives names.
+  ([Linux and macOS](tests/networks.sh), [Windows](tests/networks.ps1), [Windows images](tests/networks-images.ps1)).
   As root in Linux, `network create -d macvlan -o parent=eth0.20 --subnet 192.168.20.0/24 NAME` puts containers in the network of a card, or
   in a VLAN of it, each as one more computer; `ipvlan` too ([test](tests/lan.sh)).
   In Linux containers `ping` works too.
