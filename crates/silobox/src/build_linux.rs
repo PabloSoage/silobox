@@ -491,12 +491,24 @@ impl Builder<'_> {
             let is_address = |s: &&String| copy.adds && s.contains("://");
             for url in copy.sources.iter().filter(is_address) {
                 let name = url.split(['?', '#']).next().unwrap_or(url);
-                let name = name.rsplit('/').next().filter(|n| !n.is_empty());
+                if name.ends_with(".git") || !url.starts_with("http") {
+                    let why =
+                        "repositories of git are not known; `RUN git clone` in a stage does it";
+                    return Err(format!("ADD {url}: {why}").into());
+                }
+                let name = name.rsplit('/').next();
+                let name = name.filter(|n| !["", ".", ".."].contains(n) && !n.contains('\\'));
                 let name = name.ok_or_else(|| format!("{url}: it has no name of a file"))?;
                 let path = folder.0.join(format!("download-{}", downloads.len()));
                 let mut hash = Hashing::new(File::create(&path)?);
                 std::io::copy(&mut download(url)?, &mut hash)?;
-                on.push(format!("{name} {}", hash.finish().1));
+                let digest = hash.finish().1;
+                if copy.sum.as_ref().is_some_and(|sum| digest.hex() != sum) {
+                    return Err(
+                        format!("{url} has come as {digest}, and that is not --checksum").into(),
+                    );
+                }
+                on.push(format!("{name} {digest}"));
                 downloads.push((name.to_owned(), path));
             }
             let files: Vec<_> = copy
@@ -505,6 +517,9 @@ impl Builder<'_> {
                 .filter(|s| !is_address(s))
                 .cloned()
                 .collect();
+            if copy.sum.is_some() && (!files.is_empty() || downloads.len() != 1) {
+                return Err("ADD --checksum is of only one address".into());
+            }
             if !files.is_empty() {
                 found = plan(&self.context, &files, PLANNED, &self.ignored)?;
                 on.push(self.fingerprint(&found)?);

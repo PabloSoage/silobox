@@ -65,4 +65,20 @@ if [ -s "$folder/in/bad.tar" ]; then
     "$s" build --no-cache -t bad - < "$folder/in/bad.tar" >/dev/null 2>&1
     [ ! -e "$folder/outside/new" ] && echo 'ok   an archive writes nothing outside' || { echo 'FAIL an archive writes nothing outside'; failed=1; }
 fi
+# What is downloaded: its name, and its sum.
+port=$((20000 + RANDOM % 9000)); mkdir "$folder/web"; echo fine > "$folder/web/x"
+"$(command -v python || command -v python3)" -m http.server "$port" --bind 127.0.0.1 --directory "$here/web" >/dev/null 2>&1 & web=$!
+sleep 2; at=http://127.0.0.1:$port; sum=$(sha256sum "$folder/web/x" | cut -c1-64)
+refused() { # name, what it has to say, line
+    printf 'FROM alpine\n%b\n' "$3" > "$folder/in/Dockerfile"
+    local got; got=$("$s" build -q -t bad "$here/in" 2>&1) && got="built"
+    case $got in *$2*) echo "ok   $1" ;; *) echo "FAIL $1: [$got]"; failed=1 ;; esac
+}
+refused 'a download' built "ADD --checksum=sha256:$sum $at/x /got/"
+refused 'with another sum' 'not --checksum' "ADD --checksum=sha256:${sum//[0-9]/a} $at/x /got/"
+refused 'a sum of files' 'only one address' "ADD --checksum=sha256:$sum good /got/"
+refused 'a name that goes up' 'no name of a file' "ADD $at/x/.. /got/"
+refused 'a repository' 'repositories of git' "ADD $at/x.git /got/"
+refused 'the disk as an address' 'repositories of git' "ADD file://$here/secret /got/"
+kill $web 2>/dev/null
 exit $failed

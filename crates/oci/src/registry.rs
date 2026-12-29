@@ -94,6 +94,8 @@ type SignIn = Box<dyn Fn(&str) -> Option<(String, String)> + Send + Sync>;
 /// Client for the registry protocol.
 pub struct Registry {
     agent: ureq::Agent,
+    /// For those of this computer, that may do without encryption.
+    near: ureq::Agent,
     sign_in: SignIn,
     /// What to send as `Authorization` for each repository.
     tokens: Mutex<HashMap<String, String>>,
@@ -111,15 +113,26 @@ struct Call<'a> {
 
 type Response = ureq::http::Response<ureq::Body>;
 
-/// Downloads a file from any address.
-pub fn download(url: &str) -> Result<impl std::io::Read, Error> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+/// Who asks. If it `is_closed`, nothing goes without encryption, not even if the server sends it to
+/// another place.
+fn agent(is_closed: bool) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        // A 401 carries the address to ask for a token, so it is not an error.
         .http_status_as_error(false)
+        .https_only(is_closed)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_per_read(Some(SILENCE))
+        .timeout_per_write(Some(SILENCE))
         .build()
-        .into();
-    let response = agent.get(url).call().map_err(Box::new)?;
+        .into()
+}
+
+/// Downloads a file from any address. One that starts with encryption stays with it.
+pub fn download(url: &str) -> Result<impl std::io::Read, Error> {
+    let is_closed = url
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https:"));
+    let response = agent(is_closed).get(url).call().map_err(Box::new)?;
     Ok(succeed(response, url)?.into_body().into_reader())
 }
 
@@ -127,14 +140,8 @@ impl Registry {
     /// A client that asks `sign_in` for the name and password of a registry.
     pub fn new(sign_in: impl Fn(&str) -> Option<(String, String)> + Send + Sync + 'static) -> Self {
         Self {
-            agent: ureq::Agent::config_builder()
-                // A 401 carries the address to ask for a token, so it is not an error.
-                .http_status_as_error(false)
-                .timeout_connect(Some(Duration::from_secs(15)))
-                .timeout_per_read(Some(SILENCE))
-                .timeout_per_write(Some(SILENCE))
-                .build()
-                .into(),
+            agent: agent(true),
+            near: agent(false),
             sign_in: Box::new(sign_in),
             tokens: Mutex::default(),
         }
@@ -447,6 +454,10 @@ impl Registry {
         // Some registries take blobs elsewhere, and what they give to sign in is not for there.
         let ours = call.url.starts_with(&format!("{host}/"));
         let key = format!("{host} {} {}", call.scope, call.actions);
+        let agent = match host.starts_with("https:") {
+            true => &self.agent,
+            false => &self.near,
+        };
         let mut request = |token: Option<&String>| -> Result<Response, Error> {
             let mut request = ureq::http::Request::builder()
                 .method(call.method.clone())
@@ -459,8 +470,8 @@ impl Registry {
             }
             let invalid = |e| Error::Protocol(format!("{}: {e}", call.url));
             let response = match &mut body {
-                None => self.agent.run(request.body(()).map_err(invalid)?),
-                Some((from, size)) => self.agent.run(
+                None => agent.run(request.body(()).map_err(invalid)?),
+                Some((from, size)) => agent.run(
                     request
                         .header("Content-Length", *size)
                         .body(ureq::SendBody::from_reader(from))
@@ -747,6 +758,17 @@ mod tests {
                 },
             }
         }
+    }
+
+    #[test]
+    fn encryption_is_not_lost_on_the_way() {
+        let listener = std::net::TcpListener::bind("localhost:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://localhost:{port}/");
+        // As it would be when a server sends there.
+        let error = agent(true).get(&url).call().unwrap_err();
+        assert!(matches!(error, ureq::Error::RequireHttpsOnly(_)), "{error}");
+        assert!(Registry::new(|_| None).agent.config().https_only());
     }
 
     #[test]

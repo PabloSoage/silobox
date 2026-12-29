@@ -95,6 +95,8 @@ pub struct Copy {
     pub mode: Option<String>,
     /// Whether it is `ADD`, that unpacks archives and downloads.
     pub adds: bool,
+    /// The SHA-256 of what `ADD` downloads.
+    pub sum: Option<String>,
 }
 
 /// A here-document.
@@ -313,6 +315,13 @@ fn instruction(text: &str, escape: char, texts: Vec<Text>) -> Result<Instruction
             if words.is_empty() {
                 return Err(format!("{name} needs a source and a target").into());
             }
+            let sum = options.get("checksum").map(|sum| {
+                let hex = sum.strip_prefix("sha256:").filter(|_| name == "ADD");
+                let hex = hex.filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+                hex.map(str::to_ascii_lowercase)
+                    .ok_or_else(|| format!("{name} --checksum={sum}: only sha256:HEX, and in ADD"))
+            });
+            let sum = sum.transpose()?;
             words.retain(|w| marks(&format!("COPY {w}")).is_empty() || texts.is_empty());
             Instruction::Copy(Copy {
                 from: options.get("from").cloned(),
@@ -322,6 +331,7 @@ fn instruction(text: &str, escape: char, texts: Vec<Text>) -> Result<Instruction
                 owner: options.get("chown").cloned(),
                 mode: options.get("chmod").cloned(),
                 adds: name == "ADD",
+                sum,
             })
         }
         "WORKDIR" => Instruction::Workdir(one(rest, escape)?),
@@ -359,7 +369,7 @@ fn instruction(text: &str, escape: char, texts: Vec<Text>) -> Result<Instruction
 }
 
 /// Options of `COPY` and `ADD`. Layers are never linked to others here, so `--link` is nothing.
-const COPY: [&str; 4] = ["from", "chown", "chmod", "link"];
+const COPY: [&str; 5] = ["from", "chown", "chmod", "link", "checksum"];
 
 /// The JSON form if it is one, and otherwise text for the shell, as Docker does.
 fn line(text: &str) -> Line {
