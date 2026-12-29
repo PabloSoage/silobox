@@ -212,6 +212,8 @@ impl Options {
 pub struct Run {
     /// Leave it running.
     pub behind: bool,
+    /// Whether it is one more program of who runs it.
+    pub mine: bool,
     /// The kind of image, if it was said.
     pub platform: Option<Wanted>,
     /// What to run.
@@ -234,12 +236,14 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
     let mut reader = Reader::new(arguments);
     let mut request = Request::default();
     let (mut behind, mut delete, mut platform) = (false, false, None);
+    let mut mine = false;
     let mut health = Healthcheck::default();
     while let Some(option) = reader.next()? {
         let settings = &mut request.settings;
         match option.as_str() {
             "-d" | "--detach" => behind = true,
             "--rm" => delete = true,
+            "--mine" => mine = true,
             "--platform" => platform = Some(parse_platform(reader.value()?)?),
             "-i" | "--interactive" => request.interactive = true,
             "-t" | "--tty" => request.terminal = true,
@@ -405,6 +409,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
     request.keep = behind && !delete;
     Ok(Run {
         behind,
+        mine,
         platform,
         request,
     })

@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 pub use account::{Account, MOST, Pair, account};
 pub use below::{Below, below, direct, remove};
-pub use extra::{Extra, MOUNTS, limit, rights};
+pub use extra::{Extra, MOUNTS, Mine, limit, rights};
 pub use file::{MAP_FROM, list, read_list};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use folder::{FILES, TAG, WORK, close, copy, flatten, lay, open_in, reopen};

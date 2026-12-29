@@ -14,7 +14,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use silobox_common::{FILES, Near, ProcessInfo, Program, Streams, Usage, UsbDevice, UsbNews, WORK};
+use silobox_common::{
+    FILES, Mine, Near, ProcessInfo, Program, Streams, Usage, UsbDevice, UsbNews, WORK,
+};
 use silobox_profile::{Profile, Session};
 
 use crate::groups::Group;
@@ -542,6 +544,56 @@ pub fn signal(number: u32, signal: u32) {
     } else if let Some(process) = hold(&running.programs).get(&number) {
         let _ = sys::send_signal(process, signal);
     }
+}
+
+/// The lists of users and groups of the image, with who runs the container in them.
+fn own_users(mine: &Mine, roots: &[PathBuf]) -> [(&'static str, String); 2] {
+    let read = |name: &str| {
+        let how = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK;
+        let found = roots.iter().find_map(|root| {
+            let folder = crate::files::open(root).ok()?;
+            silobox_common::open_in(&folder, Path::new(name), how).ok()
+        });
+        let file = found.map(fs::File::from);
+        let file = file.filter(|f| f.metadata().is_ok_and(|m| m.is_file()));
+        let mut text = String::new();
+        if let Some(file) = file {
+            let _ = io::Read::take(file, silobox_common::MOST).read_to_string(&mut text);
+        }
+        text
+    };
+    let Mine {
+        user,
+        group,
+        name,
+        home,
+    } = mine;
+    let with = |file: &str, number: u32, line: String| {
+        // Whoever had its name or its number would be found first.
+        let number = number.to_string();
+        let text = read(file);
+        let others = text.lines().filter(|l| {
+            let mut parts = l.split(':');
+            parts.next() != Some(name) && parts.nth(1) != Some(&number)
+        });
+        others
+            .chain([&*line])
+            .fold(String::new(), |all, l| all + l + "\n")
+    };
+    [
+        (
+            "passwd",
+            with(
+                "etc/passwd",
+                *user,
+                format!("{name}:x:{user}:{group}::{home}:/bin/sh"),
+            ),
+        ),
+        (
+            "group",
+            with("etc/group", *group, format!("{name}:x:{group}:")),
+        ),
+    ]
 }
 
 /// The text of `/etc/hosts`.
@@ -1079,6 +1131,15 @@ pub fn run(
     } else {
         setup.layers.iter().rev().cloned().collect()
     };
+    if let Some(mine) = &program.extra.mine {
+        let is_whole = is_plain || is_bare;
+        let root = |l: &PathBuf| if is_whole { l.clone() } else { l.join(FILES) };
+        let roots: Vec<_> = layers.iter().map(root).collect();
+        for (name, text) in own_users(mine, &roots) {
+            fs::write(own.join(name), text).map_err(bad)?;
+            mounts.push((own.join(name), format!("etc/{name}")));
+        }
+    }
     let start = Start {
         program: program.clone(),
         name: setup.name.clone(),

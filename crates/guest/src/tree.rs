@@ -16,7 +16,7 @@ use linux_raw_sys::general::*;
 
 use crate::path::{Path, under};
 use crate::raw::{Result, own};
-use crate::state::{Place, groups, number, state, user};
+use crate::state::{Place, groups, number, seen, state, user};
 
 /// Where the link that says that something is not there any more goes.
 const GONE: &[u8] = b".silobox-gone";
@@ -592,7 +592,8 @@ fn allows(real: &Path, mode: u32, what: u32, who: u32, group: u32) -> Result<()>
     if who == 0 || what == 0 {
         return Ok(());
     }
-    let [user, its, mode, _] = tag(real).unwrap_or([0, 0, mode, 0]);
+    let [own, its] = seen();
+    let [user, its, mode, _] = tag(real).unwrap_or([own, its, mode, 0]);
     let all = if who == user {
         mode >> 6
     } else if group == its || groups().any(|g| g == its) {
@@ -615,9 +616,14 @@ pub fn dress(
     device: Option<&mut u64>,
     tag: Option<Tag>,
 ) {
-    for (who, own) in [&mut *user, &mut *group].into_iter().zip(&SELF) {
+    let all = SELF.iter().zip(seen());
+    for (who, (own, seen)) in [&mut *user, &mut *group].into_iter().zip(all) {
         let own = own.load(Ordering::Relaxed);
-        *who = if *who == own || *who == 0 { 0 } else { 65534 };
+        *who = match *who {
+            who if who == own => seen,
+            0 => 0,
+            _ => 65534,
+        };
     }
     if let Some([u, g, m, d]) = tag {
         (*user, *group) = (u, g);
@@ -766,11 +772,11 @@ impl Found {
             // SAFETY: the path ends in a zero.
             unsafe { own(__NR_fchmodat, [AT, self.real.at(), whole, 0, 0])? };
         }
-        let is_own = user(1) == 0 || place_of(self.inside.text()).is_some();
+        let is_own = [0, seen()[0]].contains(&user(1)) || place_of(self.inside.text()).is_some();
         if is_own && mode & least == least {
             return Ok(());
         }
-        let (user, group) = if is_own { (0, 0) } else { (user(1), user(4)) };
+        let [user, group] = if is_own { seen() } else { [user(1), user(4)] };
         set_tag(&self.real, &[user, group, mode, 0])
     }
 

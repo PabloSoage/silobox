@@ -70,6 +70,7 @@ figcaption { margin-top: .6rem; color: var(--soft); font-size: .95rem; }
 .picks button[aria-pressed=true] { color: #101514; background: var(--grain); }
 #screen { margin: 0; padding: 1.3rem 1.5rem; height: 25rem; overflow: auto; line-height: 1.55; }
 #screen b { color: var(--grain); font-weight: 400; }
+#screen i { color: #93a8a2; font-style: normal; white-space: pre-wrap; }
 
 .chart { background: var(--sheet); border: 1px solid var(--line); padding: 1.4rem 1.6rem; max-width: 56rem; }
 .legend { display: flex; gap: 1.5rem; margin: 0 0 1rem; }

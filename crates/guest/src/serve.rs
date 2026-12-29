@@ -538,16 +538,30 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
         __NR_fchmodat | __NR_fchmodat2 => {
             let flags = if number == __NR_fchmodat { 0 } else { a[3] };
             let mut found = find(a[0], a[1], flags)?;
+            if found.from != From::Nowhere {
+                is_its(&found.real)?;
+            }
             found.raise(true)?;
             set_mode(&found.real, a[2] as u32)
         }
-        __NR_fchmod => set_mode(&open_path(a[0])?, a[1] as u32),
+        __NR_fchmod => {
+            let real = open_path(a[0])?;
+            is_its(&real)?;
+            set_mode(&real, a[1] as u32)
+        }
         __NR_fchownat => {
             let mut found = find(a[0], a[1], a[4])?;
+            if found.from != From::Nowhere {
+                may_give(&found.real, a[2] as u32, a[3] as u32)?;
+            }
             found.raise(true)?;
             set_owner(&found.real, a[2] as u32, a[3] as u32)
         }
-        __NR_fchown => set_owner(&open_path(a[0])?, a[1] as u32, a[2] as u32),
+        __NR_fchown => {
+            let real = open_path(a[0])?;
+            may_give(&real, a[1] as u32, a[2] as u32)?;
+            set_owner(&real, a[1] as u32, a[2] as u32)
+        }
         __NR_truncate => {
             let mut found = find(AT, a[0], 0)?;
             found.raise(true)?;
@@ -1133,6 +1147,28 @@ fn tag_of(real: &Path) -> Result<tree::Tag> {
         None,
     );
     Ok([found.st_uid, found.st_gid, found.st_mode, 0])
+}
+
+/// Fails if something is of neither the user nor for root to change.
+fn is_its(real: &Path) -> crate::raw::Result<()> {
+    if user(1) == 0 || tag_of(real)?[0] == user(1) {
+        Ok(())
+    } else {
+        Err(EPERM as i32)
+    }
+}
+
+/// Fails if the user cannot give something away: only root can, and others only change its group, to one of
+/// theirs.
+fn may_give(real: &Path, to: u32, group: u32) -> crate::raw::Result<()> {
+    is_its(real)?;
+    let is_good = to == u32::MAX || to == user(1);
+    let is_in = group == u32::MAX || group == user(4) || crate::state::groups().any(|g| g == group);
+    if user(1) == 0 || is_good && is_in {
+        Ok(())
+    } else {
+        Err(EPERM as i32)
+    }
 }
 
 fn set_mode(real: &Path, mode: u32) -> Result {

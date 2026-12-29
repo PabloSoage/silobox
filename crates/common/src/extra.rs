@@ -94,6 +94,19 @@ pub fn limit(name: &str) -> Option<u32> {
     Some(place as u32)
 }
 
+/// Who runs a container that is one more program of theirs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Mine {
+    /// Their number.
+    pub user: u32,
+    /// The one of their group.
+    pub group: u32,
+    /// How they are called.
+    pub name: String,
+    /// Their folder.
+    pub home: String,
+}
+
 /// What a container has apart from the usual.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -147,6 +160,8 @@ pub struct Extra {
     pub no_host: bool,
     /// Where to tell, when it ends, what its programs did with their time.
     pub profile: Option<PathBuf>,
+    /// Who its programs are, if they are who runs it and not a root of its own.
+    pub mine: Option<Mine>,
 }
 
 impl Extra {

@@ -389,10 +389,11 @@ fn become_program(
 ) -> Result<(), Failure> {
     let who = account(&read("/etc/passwd"), &read("/etc/group"), &program.user);
     let Account {
-        user,
+        mut user,
         mut groups,
         home,
     } = who.map_err(|e| (e, None))?;
+    let mine = program.extra.mine.as_ref();
     let mut environment = program.environment.clone();
     if !environment.iter().any(|v| v.starts_with("HOME=")) {
         environment.push(format!("HOME={home}"));
@@ -430,12 +431,12 @@ fn become_program(
         let found = account("", &read("/etc/group"), &format!("0:{name}"));
         groups.push(found.map_err(|e| (e, None))?.user.1);
     }
+    let map = fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
     // The files of devices are often of a group, as `gpio`, that who runs silobox is in. Without being
     // root it is not known here, and once left there is no way back to it: it stays instead of those
     // of the image.
-    let has_users = |map: String| map.split_whitespace().eq(["0", "0", "4294967295"]);
-    let is_real = fs::read_to_string("/proc/self/uid_map").map_or(true, has_users);
-    let keeps = !extra.devices.is_empty() && extra.groups.is_empty() && !is_real;
+    let is_real = map.is_empty() || map.split_whitespace().eq(["0", "0", "4294967295"]);
+    let keeps = mine.is_some() || !extra.devices.is_empty() && extra.groups.is_empty() && !is_real;
     let set = if keeps {
         Ok(())
     } else {
@@ -446,6 +447,12 @@ fn become_program(
         // to be in. Images such as Alpine have root in several. Those asked for do count.
         Err(e) if extra.groups.is_empty() && e.raw_os_error() == Some(libc::EPERM) => {}
         other => other.map_err(about("its groups"))?,
+    }
+    // The root of here is who runs it, but where that is the one of the computer, so another name is enough.
+    let mine = mine.filter(|m| m.user != 0);
+    if let Some(mine) = mine {
+        sys::be_somebody(mine.user, mine.group).map_err(about("your user"))?;
+        user = (mine.user, mine.group);
     }
     if extra.settled {
         sys::process_control(libc::PR_SET_NO_NEW_PRIVS, 1).map_err(about("rights"))?;
@@ -459,7 +466,8 @@ fn become_program(
         }
     }
     sys::become_user(user.0, user.1).map_err(about(format!("user {}:{}", user.0, user.1)))?;
-    if user.0 == 0 {
+    if user.0 == 0 || mine.is_some() {
+        let rights = if mine.is_some() { 0 } else { rights };
         sys::keep_rights(rights).map_err(about("rights"))?;
     }
     if is_first {

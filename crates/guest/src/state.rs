@@ -122,6 +122,14 @@ static STATE: Cell = Cell(UnsafeCell::new(State {
     common: [b""; 6],
 }));
 
+/// The user and the group that the files of this process are of, for the program: root, or who it is.
+pub static SEEN: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// The user that they are of.
+pub fn seen() -> [u32; 2] {
+    [0, 1].map(|i| SEEN[i].load(Ordering::Relaxed))
+}
+
 /// `uid`, `euid`, `suid`, `gid`, `egid` and `sgid`, as the program believes, and after them how many
 /// more groups it is in, and which ones.
 pub static USERS: [AtomicU32; 7 + GROUPS] = [const { AtomicU32::new(0) }; 7 + GROUPS];
@@ -192,7 +200,15 @@ pub unsafe fn read(text: &'static [u8]) -> Result<()> {
     (state.upper, state.lower, state.name) = (upper, lower, name);
     (state.program, state.folder) = (program, folder);
     state.translator = translator;
-    state.network = network(net).ok_or(EINVAL as i32)?;
+    let mut how = net;
+    if let Some(seen) = net.strip_prefix(b"m") {
+        let end = seen.iter().position(|b| *b == b';').ok_or(EINVAL as i32)?;
+        for (place, text) in SEEN.iter().zip(seen[..end].split(|b| *b == b':')) {
+            place.store(number(text).ok_or(EINVAL as i32)?, Ordering::Relaxed);
+        }
+        how = &seen[end + 1..];
+    }
+    state.network = network(how).ok_or(EINVAL as i32)?;
     state.common = [upper, lower, name, places, net, translator];
     Ok(())
 }

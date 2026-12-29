@@ -347,6 +347,14 @@ pub fn stay_here() -> Result {
     Ok(())
 }
 
+/// Gives other numbers to the root of here and its group, that are then the only ones that there are.
+pub fn be_somebody(user: u32, group: u32) -> Result {
+    unshare(libc::CLONE_NEWUSER)?;
+    std::fs::write("/proc/self/setgroups", "deny")?;
+    std::fs::write("/proc/self/uid_map", format!("{user} 0 1\n"))?;
+    std::fs::write("/proc/self/gid_map", format!("{group} 0 1\n"))
+}
+
 /// Becomes this user and this group for everything.
 pub fn become_user(user: u32, group: u32) -> Result {
     // SAFETY: take numbers. The call of Linux and not of the library, which would tell the other

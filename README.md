@@ -238,6 +238,9 @@ options. Some things differ from Docker:
   shared ([test](tests/sandbox.sh), [ways out that are tried](tests/escape.c)). With Windows images it is the same, but that they
   have no networks at all, and get folders of the computer only with `:ro` ([test](.github/workflows/containers.yml)). Parts of it go alone too: `--read-only`, `--pids-limit` and
   `--security-opt no-new-privileges`, with Linux images. So does `--init`.
+- **`--mine`** is the other end, for programs you do trust and want close: they run as you, in the folder where you are, with
+  your own folder and, on Linux, the network of the computer and the variables of Slurm and MPI. It is what Apptainer does by
+  itself: `silobox run --mine tool.sif` ([test](tests/mine.sh)).
 - **`--isolation kernel`**, on Linux with an x86-64 processor, goes further: the programs of the container do not reach
   the kernel. Their system calls are served by silobox, with the engine that runs Linux images where there is no Linux, in
   processes that can hardly do anything. There is still no virtual machine. It takes no devices, graphics cards, programs of

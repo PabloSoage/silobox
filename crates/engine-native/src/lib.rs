@@ -53,7 +53,7 @@ pub fn name_there(name: &str) -> String {
 }
 
 pub use silobox_common::{
-    Change, Extra, Folder, Image, ImageKind, Lan, Layer, MOUNTS, Near, ProcessInfo, Program,
+    Change, Extra, Folder, Image, ImageKind, Lan, Layer, MOUNTS, Mine, Near, ProcessInfo, Program,
     Streams, Tag, Usage, UsbDevice, close, copy, discard, is_settled, limit, pack, private_folder,
     rights, settle, unpack,
 };

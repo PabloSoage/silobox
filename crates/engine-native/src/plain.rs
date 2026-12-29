@@ -329,7 +329,7 @@ impl View {
             upper: changes.join(FILES),
             name: start.name.clone(),
             places: Vec::new(),
-            network: network(program),
+            network: seen(program) + &network(program),
             guest: start
                 .guest
                 .as_ref()
@@ -504,7 +504,10 @@ impl View {
         let who = account(
             &self.read("etc/passwd"),
             &self.read("etc/group"),
-            &program.user,
+            &program.extra.mine.as_ref().map_or_else(
+                || program.user.clone(),
+                |mine| format!("{}:{}", mine.user, mine.group),
+            ),
         )?;
         let (user, group) = who.user;
         let name = program.arguments.first().ok_or("nothing to run")?;
@@ -649,6 +652,12 @@ fn join(one: &TcpStream, other: &TcpStream) -> io::Result<()> {
         carry(other, one);
     });
     Ok(())
+}
+
+/// Who the files of this user are of, if it is not root.
+fn seen(program: &Program) -> String {
+    let mine = program.extra.mine.as_ref();
+    mine.map_or_else(String::new, |m| format!("m{}:{};", m.user, m.group))
 }
 
 /// How it is in the network, for `silobox-guest`.

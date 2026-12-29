@@ -32,6 +32,7 @@ mod linux;
 mod log;
 mod made_of;
 mod manage;
+mod mine;
 mod more;
 mod networks;
 mod pcap;
@@ -197,6 +198,9 @@ with the same exit code.
   --env-file FILE      Set the variables in a file, one per line
   -u USER              Run as this user, such as ContainerAdministrator
   -w PATH              Directory to start in
+  --mine               As one more program of yours: with your user, your folder, the
+                       one where you are and, in Linux, the network of this computer.
+                       As Apptainer does; it is not for what you do not trust
   --entrypoint PROGRAM Replace the program of the image
   -h, --hostname NAME  Name of the computer inside
   --add-host NAME:IP   Add a name to its hosts file
@@ -394,6 +398,18 @@ fn main() -> ExitCode {
     })
 }
 
+/// What `run` and `create` are asked for, with what has to be looked for in this computer.
+fn whole_run(rest: &[String]) -> Result<arguments::Run, Failure> {
+    let mut run = parse_run(rest)?;
+    if run.mine {
+        mine::apply(&mut run.request)?;
+    }
+    if let Some(name) = sif::as_image(&run.request.image)? {
+        run.request.image = name;
+    }
+    Ok(run)
+}
+
 fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
     match command {
         // As Docker calls them too.
@@ -430,10 +446,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             return dispatch(what, rest);
         }
         "create" => {
-            let mut run = parse_run(rest)?;
-            if let Some(name) = sif::as_image(&run.request.image)? {
-                run.request.image = name;
-            }
+            let run = whole_run(rest)?;
             if run.behind {
                 return Err(UsageError("create has no -d".into()).into());
             }
@@ -441,10 +454,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             print_line(&home.create(&run.request)?);
         }
         "run" => {
-            let mut run = parse_run(rest)?;
-            if let Some(name) = sif::as_image(&run.request.image)? {
-                run.request.image = name;
-            }
+            let run = whole_run(rest)?;
             let reference = run.request.image.parse()?;
             let home = Home::for_image(&reference, run.platform)?;
             if !run.behind {

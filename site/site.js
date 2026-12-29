@@ -56,7 +56,7 @@ const here = navigator.userAgent;
 const first = /Mac|iPhone|iPad/.test(here) ? 'mac' : /Linux|Android/.test(here) ? 'linux' : 'windows';
 buttons.find((b) => b.dataset.system === first).click();
 
-// Copied from the real thing. A line that starts with `$` is what is written.
+// Copied from the real thing. A line that starts with `$` is what is written, and one with `#` explains it.
 const talks = [
   ['Run a server', `$ silobox run -d --name web -p 8080:80 nginx:alpine
 fa56c1e0af61717d4c1e9a2ab99a06ec
@@ -93,12 +93,19 @@ $ silobox run -d --name db --network lab redis:alpine
 c65001808832ca583ff0946c62020a8c
 $ silobox run --rm --network lab redis:alpine redis-cli -h db ping
 PONG
+# From inside lab, db answers. From outside, as it should be, it does not even exist:
 $ silobox run --rm alpine ping -c 1 -W 1 db
 ping: bad address 'db'`],
-  ['Close it', `$ silobox run --rm --sandbox alpine sh -c 'rm /etc/passwd; ping -c 1 -W 1 1.1.1.1; mount -t tmpfs none /tmp'
+  ['Close it', `# What a hostile program would try. In a sandbox, every one has to fail, and does.
+# To delete a file of the system:
+$ silobox run --rm --sandbox alpine rm /etc/passwd
 rm: can't remove '/etc/passwd': Read-only file system
+# To reach the internet:
+$ silobox run --rm --sandbox alpine ping -c 1 -W 1 1.1.1.1
 PING 1.1.1.1 (1.1.1.1): 56 data bytes
 ping: sendto: Network unreachable
+# To mount other files over its own:
+$ silobox run --rm --sandbox alpine mount -t tmpfs none /tmp
 mount: permission denied (are you root?)`],
   ['Use an FPGA card', `$ silobox hardware
 KIND  NAME                    WHAT IT IS               FILES                                      CONTAINERS
@@ -123,6 +130,10 @@ const talk = async (text) => {
   screen.replaceChildren();
   for (const line of text.split('\n')) {
     const written = /^(\$) (.*)/.exec(line);
+    if (line.startsWith('# ')) {
+      screen.append(make('i', line), '\n');
+      continue;
+    }
     if (!written) {
       screen.append(`${line}\n`);
       continue;

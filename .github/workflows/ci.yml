@@ -186,6 +186,7 @@ jobs:
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=1
           export XDG_DATA_HOME="$RUNNER_TEMP/plain"
           bash tests/plain.sh target/release/silobox
+          bash tests/mine.sh target/release/silobox && bash tests/sif.sh target/release/silobox
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - name: Containers of root
         run: sudo env -u XDG_RUNTIME_DIR PATH="$PATH" bash tests/linux.sh target/release/silobox
