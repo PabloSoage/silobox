@@ -33,6 +33,10 @@ last version gets corrections.
   for each network. On Windows and macOS silobox does, in the process that serves the calls of the container, so somebody who took over that
   process could get around it; on macOS an internal one is also denied the internet by the system. It does not hold for the networks of
   Windows images, without namespaces (an internal one does not start there), nor for ports that are published on purpose.
+- A network of a card (`network create -d macvlan` or `ipvlan`, only for root in Linux) puts a container in that network as if it were another
+  computer: all that is there can come to all its ports. The number of a VLAN is put by the computer, so a container cannot send
+  anything to others. A small process, with the rights of root, makes those interfaces and does nothing else; without such
+  networks it is not there.
 - There is no service listening: silobox runs with the rights of who starts it, and only opens the ports asked for with `-p`.
 
 ## What is done about it

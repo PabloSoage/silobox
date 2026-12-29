@@ -17,6 +17,7 @@ use crate::Failure;
 use crate::container::Session;
 use crate::control;
 use crate::home::{Home, Os, is_attended, is_name, lock_container};
+use crate::lan::{self, Card};
 use crate::record::{Record, Settings};
 
 /// How the names of networks start, for nobody to take them for that of a project of compose.
@@ -59,11 +60,14 @@ impl Settings {
 }
 
 /// What is written down of a network.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Definition {
     /// Whether it has no way out: neither to the internet nor to this computer.
     pub internal: bool,
+    /// If it is the network of a card of this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card: Option<Card>,
 }
 
 /// What somebody wants of a container that is running.
@@ -108,14 +112,14 @@ impl Home {
     }
 
     /// Writes down what a network is. Who is in one that changes has to have ended.
-    pub fn define_network(&self, name: &str, wanted: Definition) -> Result<(), Failure> {
+    pub fn define_network(&self, name: &str, wanted: &Definition) -> Result<(), Failure> {
         let path = self.definition_path(name)?;
         let _lock = self.lock()?;
         let now = self.network(name)?;
-        if now == Some(wanted) {
+        if now.as_ref() == Some(wanted) {
             return Ok(());
         }
-        if now.unwrap_or_default() != wanted {
+        if now.clone().unwrap_or_default() != *wanted {
             let key = key(name);
             let mut all = self.records()?.into_iter();
             let uses = |r: &Record| {
@@ -129,7 +133,7 @@ impl Home {
             }
         }
         let partial = path.with_extension("partial");
-        fs::write(&partial, serde_json::to_vec(&wanted)?)?;
+        fs::write(&partial, serde_json::to_vec(wanted)?)?;
         fs::rename(&partial, &path)?;
         if now.is_none() {
             self.tell("network", "create", name, []);
@@ -153,6 +157,10 @@ impl Home {
         let Ok(path) = self.definition_path(name) else {
             return Err(format!("{name} is always there").into());
         };
+        #[cfg(target_os = "linux")]
+        if let Some(card) = self.network(name)?.and_then(|n| n.card) {
+            silobox_engine_linux::forget_vlan(&card.lan)?;
+        }
         match fs::remove_file(path) {
             Ok(()) => {
                 self.tell("network", "destroy", name, []);
@@ -161,6 +169,25 @@ impl Home {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// The card whose network a container is in, if it is in one. It is then the only one that it has.
+    pub fn card_of(&self, settings: &Settings) -> Result<Option<Card>, Failure> {
+        let networks = settings.networks();
+        for key in &networks {
+            let Some(card) = self.network(shown(key))?.and_then(|n| n.card) else {
+                continue;
+            };
+            let name = shown(key);
+            if networks.len() > 1 {
+                return Err(format!("{name} is of a card, and does not go with others").into());
+            }
+            if let Some(why) = lan::refusal() {
+                return Err(why.into());
+            }
+            return Ok(Some(card));
+        }
+        Ok(None)
     }
 
     /// Whether a container has no way out, as all its networks are internal.
@@ -225,6 +252,7 @@ impl Home {
             return Err(format!("{} has no network of its own", record.title()).into());
         }
         let was_inside = self.is_inside(&settings)?;
+        let had_card = self.card_of(&settings)?;
         for name in change(&mut settings.networks)? {
             if !settings.aliases.contains(&name) {
                 settings.aliases.push(name);
@@ -232,6 +260,10 @@ impl Home {
         }
         if settings.extra.sandbox && !self.is_inside(&settings)? {
             let why = "--sandbox only goes with networks made with --internal";
+            return Err(format!("{}: {why}", record.title()).into());
+        }
+        if self.card_of(&settings)? != had_card {
+            let why = "the network of a card is only given when a container is made";
             return Err(format!("{}: {why}", record.title()).into());
         }
         let path = self.container(&record.id);

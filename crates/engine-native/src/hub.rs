@@ -46,13 +46,18 @@ fn known(file: &mut File) -> Option<(i32, String)> {
     (users_of(number).ok()? == users).then_some((number.parse().ok()?, users.to_owned()))
 }
 
-/// Goes in, making it if it is not there.
-pub fn enter() -> Result<(), String> {
-    let bad = |e: io::Error| format!("the containers of this user cannot be reached: {e}");
-    let folder = silobox_host::runtime().map_err(bad)?;
+/// The file that says who it is. Who uses it has it locked.
+pub fn file() -> io::Result<File> {
     let mut options = File::options();
     options.read(true).write(true).create(true).truncate(false);
-    let mut file = options.open(folder.join(NAME)).map_err(bad)?;
+    options.open(silobox_host::runtime()?.join(NAME))
+}
+
+/// Goes in, making it if it is not there. With `cards`, first somebody stays outside for them.
+pub fn enter(cards: bool) -> Result<(), String> {
+    let bad = |e: io::Error| format!("the containers of this user cannot be reached: {e}");
+    let folder = silobox_host::runtime().map_err(bad)?;
+    let mut file = file().map_err(bad)?;
     sys::lock_shared(&file, libc::LOCK_SH).map_err(bad)?;
     let (number, users) = match known(&mut file) {
         Some(found) => found,
@@ -72,6 +77,9 @@ pub fn enter() -> Result<(), String> {
     let _ = STAY.set(file);
     // Those that another silobox starts are already in.
     if users_of("self").map_err(bad)? != users {
+        if cards && silobox_host::is_root() {
+            crate::cards::start()?;
+        }
         go_in(number).map_err(bad)?;
     }
     Ok(())

@@ -408,15 +408,10 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
     })
 }
 
-/// An address for a container: one of those that they have.
+/// An address for a container. Whether it can have it depends on its network.
 pub fn parse_own_address(text: &str) -> Result<Ipv4Addr, UsageError> {
-    match text.parse::<Ipv4Addr>().map(|ip| (ip, ip.octets())) {
-        // This computer, and who knows the names, have the first ones.
-        Ok((ip, [172, 30, 0, 3..=254])) => Ok(ip),
-        _ => Err(UsageError(format!(
-            "{text}: containers have the addresses from 172.30.0.3 to 172.30.0.254"
-        ))),
-    }
+    let bad = |_| UsageError(format!("{text}: not an address for a container"));
+    text.parse::<Ipv4Addr>().map_err(bad)
 }
 
 /// Whether every engine does something with this option, called without its dashes.

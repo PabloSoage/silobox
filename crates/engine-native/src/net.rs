@@ -15,7 +15,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use silobox_common::{Near, Program};
+use silobox_common::{Lan, Near, Program};
 
 use crate::sys;
 
@@ -137,6 +137,11 @@ const KIND: u16 = 1;
 const DATA: u16 = 2;
 const PEER: u16 = 1;
 const NETWORK: u16 = 28;
+/// The interface that it is over, and what people write of it.
+const OVER: u16 = 5;
+const ALIAS: u16 = 20;
+/// What those that silobox has made say.
+const OURS: &str = "silobox";
 
 /// The name of the bridge of a network. Linux only takes 15 letters.
 fn bridge_of(network: &str) -> String {
@@ -377,6 +382,82 @@ fn plug(process: i32, network: &File, name: &str, cable: usize) -> io::Result<()
     })
 }
 
+/// The usual name of the interface of a VLAN.
+pub fn vlan_name(parent: &str, vlan: u16) -> String {
+    format!("{parent}.{vlan}")
+}
+
+/// The interface where the containers of the network of a card go: the card, or one over it that puts
+/// the number of the VLAN in each packet. That one is of the computer and not of the container, which
+/// so cannot send anything to another VLAN.
+fn card(lan: &Lan) -> io::Result<u32> {
+    if lan.parent.contains('/') {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let parent = number_of(&lan.parent)?;
+    let Some(vlan) = lan.vlan else {
+        return Ok(parent);
+    };
+    let name = vlan_name(&lan.parent, vlan);
+    if number_of(&name).is_err() {
+        let made = Message::link(CREATE, 0, true)
+            .put(NAME, format!("{name}\0").as_bytes())
+            .put(OVER, &parent.to_ne_bytes())
+            .nest(ABOUT, |m| {
+                m.put(KIND, b"vlan")
+                    .nest(DATA, |m| m.put(1, &vlan.to_ne_bytes()))
+            })
+            .send();
+        match made {
+            // Another container of the network was faster.
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) => {}
+            // Linux does not take it while it makes one.
+            Ok(()) => Message::link(0, number_of(&name)?, true)
+                .put(ALIAS, OURS.as_bytes())
+                .send()?,
+        }
+    }
+    number_of(&name)
+}
+
+/// Takes away the interface of a VLAN, if it was silobox who made it.
+pub fn forget_vlan(lan: &Lan) -> io::Result<()> {
+    let Some(vlan) = lan.vlan else { return Ok(()) };
+    let name = vlan_name(&lan.parent, vlan);
+    let note = fs::read_to_string(format!("/sys/class/net/{name}/ifalias"));
+    if note.is_ok_and(|n| n.trim() == OURS) {
+        Message::about(DELETE_LINK, 0, number_of(&name)?, false).send()?;
+    }
+    Ok(())
+}
+
+/// Puts a container in the network of a card, with an interface of its own over it.
+pub fn join(network: &File, lan: &Lan, address: Ipv4Addr) -> io::Result<()> {
+    let over = card(lan)?;
+    // How they talk among them: through the card, without going out.
+    let (kind, how): (&[u8], &[u8]) = match lan.shares_address {
+        true => (b"ipvlan", &0_u16.to_ne_bytes()),
+        false => (b"macvlan", &4_u32.to_ne_bytes()),
+    };
+    Message::link(CREATE, 0, false)
+        .put(NAME, b"eth0\0")
+        .put(OVER, &over.to_ne_bytes())
+        .put(NETWORK, &network.as_raw_fd().to_ne_bytes())
+        .nest(ABOUT, |m| m.put(KIND, kind).nest(DATA, |m| m.put(1, how)))
+        .send()?;
+    within(network, || {
+        Message::link(0, 1, true).send()?;
+        let interface = number_of("eth0")?;
+        Message::link(0, interface, true).send()?;
+        add_address(interface, address, lan.bits)?;
+        match lan.gateway {
+            Some(gateway) => add_route(interface, None, Some(gateway)),
+            None => Ok(()),
+        }
+    })
+}
+
 /// Connects the container whose first process is this one. `folder` is for a file of `pasta`.
 pub fn connect(
     process: i32,
@@ -394,6 +475,11 @@ pub fn connect(
     let path = format!("/proc/{process}/ns/net");
     let network = File::open(&path).map_err(bad("not there"))?;
     let own = || Message::link(0, 1, true).send();
+    if let (Some(lan), Some(address)) = (&program.lan, program.address) {
+        crate::cards::connect(process, lan, address)
+            .map_err(bad(&format!("the card {}", lan.parent)))?;
+        return Ok((Connection::none(), cables));
+    }
     let near = program.near.as_deref().unwrap_or_default();
     if program.alone || program.inside {
         within(&network, own).map_err(bad("lo"))?;
@@ -594,6 +680,16 @@ pub fn names(program: &Program) -> String {
     let mut out = String::new();
     for address in &extra.names {
         out += &format!("nameserver {address}\n");
+    }
+    if out.is_empty() && program.lan.is_some() {
+        // Those of the computer, if they can be found from another one.
+        let more = fs::read_to_string("/run/systemd/resolve/resolv.conf").unwrap_or_default();
+        let all = own.lines().chain(more.lines());
+        let good = all.filter(|l| l.starts_with("nameserver ") && !l.contains(" 127."));
+        out = good.map(|l| format!("{l}\n")).collect();
+        if out.is_empty() {
+            out = "nameserver 8.8.8.8\nnameserver 8.8.4.4\n".into();
+        }
     }
     if out.is_empty() {
         out = format!("nameserver {NAMES}\n");

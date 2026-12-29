@@ -227,10 +227,12 @@ pub fn network(homes: &[Home], name: &str) -> Result<Value, Failure> {
     let mut containers = json!({});
     let mut is_there = matches!(name, DEFAULT | "none");
     let mut is_internal = false;
+    let mut card = None;
     for home in homes {
         if let Some(definition) = home.network(name)? {
             is_there = true;
             is_internal |= definition.internal;
+            card = card.or(definition.card);
         }
         for record in home.records()? {
             let is_in = match name {
@@ -252,13 +254,29 @@ pub fn network(homes: &[Home], name: &str) -> Result<Value, Failure> {
     if !is_there {
         return Err(format!("no such network: {name}").into());
     }
-    Ok(json!({
+    let mut all = json!({
         "Name": name,
         "Driver": if name == "none" { "null" } else { "nat" },
         "Scope": "local",
         "Internal": is_internal,
         "Containers": containers,
-    }))
+    });
+    if let Some(card) = card {
+        let lan = card.lan;
+        let vlan = lan.vlan.map_or(String::new(), |v| format!(".{v}"));
+        all["Driver"] = json!(if lan.shares_address {
+            "ipvlan"
+        } else {
+            "macvlan"
+        });
+        all["Options"] = json!({"parent": format!("{}{vlan}", lan.parent)});
+        all["IPAM"] = json!({"Config": [{
+            "Subnet": format!("{}/{}", card.subnet, lan.bits),
+            "IPRange": format!("{}/{}", card.range.0, card.range.1),
+            "Gateway": lan.gateway,
+        }]});
+    }
+    Ok(all)
 }
 
 /// Everything about an image.

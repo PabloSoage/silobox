@@ -26,6 +26,7 @@ mod given;
 mod gzip;
 mod hardware;
 mod home;
+mod lan;
 mod linux;
 mod log;
 mod manage;
@@ -146,7 +147,9 @@ Images and volumes:
            --label NAME=VALUE, and -o type=none -o o=bind -o device=FOLDER for its
            files to be there; ls, --filter name=PART or label=NAME[=VALUE]
   network  ls, create [--internal] NAME, inspect NAME..., rm NAME..., prune, or
-           connect or disconnect NAME CONTAINER: those of --network NAME
+           connect or disconnect NAME CONTAINER: those of --network NAME. For root in
+           Linux, create -d macvlan, or ipvlan, -o parent=CARD[.VLAN] --subnet A/BITS
+           [--gateway A] [--ip-range A/BITS] NAME is the network of a card
   prune    Delete the files that no image or container uses, and the network if
            there are no containers. First, with --containers, those that have
            ended; with --volumes, the same as volume prune; with -a, the images
@@ -361,7 +364,7 @@ Services find each other by name. What the file asks for and silobox cannot do i
 refused, or reported and left out.";
 
 fn main() -> ExitCode {
-    if let Err(error) = silobox_engine_linux::prepare() {
+    if let Err(error) = silobox_engine_linux::prepare(lan::is_used()) {
         eprintln!("silobox: {error}");
         return ExitCode::from(125);
     }

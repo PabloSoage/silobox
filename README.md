@@ -59,6 +59,8 @@ them, nor images for x86-64.
   several, and enter or leave while it runs (`network connect`, `disconnect`). Those of `network create --internal` reach
   nothing else: neither the internet nor this computer. In Compose files, `networks:` does the same
   ([Linux and macOS](tests/networks.sh), [Windows](tests/networks.ps1)). With Windows images a network only gives names.
+  As root in Linux, `network create -d macvlan -o parent=eth0.20 --subnet 192.168.20.0/24 NAME` puts containers in the network of a card, or
+  in a VLAN of it, each as one more computer; `ipvlan` too ([test](tests/lan.sh)).
   In Linux containers `ping` works too.
 - **Packets**: `capture` saves the ones of a container, or the IPv4 ones of the computer, in a file for Wireshark,
   with no driver to install. In Linux containers `tcpdump` and `tshark` work too. As what their programs send goes

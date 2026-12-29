@@ -17,6 +17,7 @@ mod asks;
 #[cfg(target_os = "android")]
 mod bionic;
 mod bus;
+mod cards;
 mod files;
 mod fpga;
 #[cfg(not(target_os = "android"))]
@@ -37,15 +38,16 @@ mod usb;
 mod warden;
 mod wire;
 
+pub use cards::forget_vlan;
 pub use guard::{
     Setup, Started, capture, copy_changes, end_profile, exec, pause, processes, profile, resize,
     run, set_hosts, set_networks, set_usb, share_volumes, signal, stop, usage,
 };
 pub use plain::{build_in, built, is_on as is_plain, make_whole, shares_files, whole};
 pub use silobox_common::{
-    Change, Extra, Folder, Image, ImageKind, Layer, MOUNTS, Near, ProcessInfo, Program, Streams,
-    Tag, Usage, UsbDevice, close, copy, discard, is_settled, limit, pack, private_folder, rights,
-    settle, unpack,
+    Change, Extra, Folder, Image, ImageKind, Lan, Layer, MOUNTS, Near, ProcessInfo, Program,
+    Streams, Tag, Usage, UsbDevice, close, copy, discard, is_settled, limit, pack, private_folder,
+    rights, settle, unpack,
 };
 
 /// First argument of the processes that start programs. Who uses this engine has to call
@@ -54,14 +56,16 @@ pub const WORKER: &str = "linux-worker";
 
 /// To be called first of all by any program that uses this crate, before it has more threads. From
 /// then on, it is root for the containers and their files, and only for them.
-pub fn prepare() -> Result<(), String> {
+///
+/// With `cards`, containers can be put in the network of a card of the computer, if it is root.
+pub fn prepare(cards: bool) -> Result<(), String> {
     if std::env::args().nth(1).is_some_and(|a| a == WORKER) {
         return Ok(());
     }
     if plain::is_on() {
         return Ok(());
     }
-    hub::enter()
+    hub::enter(cards)
 }
 
 /// Does what a process that was started by this crate is for. The arguments are the ones after
@@ -69,6 +73,7 @@ pub fn prepare() -> Result<(), String> {
 pub fn worker(arguments: &[String]) -> Result<(), String> {
     match arguments {
         [what] if what == hub::NAME => hub::run(),
+        [what] if what == cards::NAME => cards::run(),
         [what] if what == inside::NAME => inside::run(),
         _ => Err("wrong arguments".into()),
     }

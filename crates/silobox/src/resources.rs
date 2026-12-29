@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::arguments::{Options, UsageError};
 use crate::container::new_id;
 use crate::home::Home;
+use crate::lan::{self, Card, Said};
 use crate::manage::print_line;
 use crate::networks::{Definition, shown};
 use crate::template::Template;
@@ -117,17 +118,45 @@ pub fn network(rest: &[String]) -> Result<(), Failure> {
         return inspect(names, |name| describe::network(&homes, name));
     }
     let flags = ["-q", "--quiet", "-f", "--force", "--internal"];
-    let values = ["-d", "--driver", "--alias", "--network-alias"];
+    let values = [
+        "-d",
+        "--driver",
+        "--alias",
+        "--network-alias",
+        "-o",
+        "--opt",
+    ];
     let ranges = ["--subnet", "--gateway", "--ip-range"];
     let options = Options::parse(rest, &flags, &[&values[..], &ranges].concat())?;
-    if let Some(range) = ranges.iter().find(|r| options.value(r).is_some()) {
+    let driver = options.value("-d").or(options.value("--driver"));
+    let mut card = None;
+    if let Some(driver) = driver.filter(|d| matches!(*d, "macvlan" | "ipvlan")) {
+        let mut said = Said {
+            driver,
+            subnet: options.value("--subnet"),
+            gateway: options.value("--gateway"),
+            range: options.value("--ip-range"),
+            ..Said::default()
+        };
+        for option in options.all("-o").iter().chain(options.all("--opt")) {
+            let (name, value) = option.split_once('=').unwrap_or((option, ""));
+            said.options.insert(name.into(), value.into());
+        }
+        if options.has("--internal") {
+            let why = "the network of a card is as open as the card is";
+            return Err(UsageError(format!("--internal: {why}")).into());
+        }
+        card = Some(Card::read(&said)?);
+        if let Some(why) = lan::refusal() {
+            return Err(why.into());
+        }
+    } else if let Some(range) = ranges.iter().find(|r| options.value(r).is_some()) {
         let why = "the addresses of all the networks are of 172.30.0.0/24, and what separates them is not \
             the address: run --ip chooses one";
         return Err(UsageError(format!("{range}: {why}")).into());
     }
-    let driver = options.value("-d").or(options.value("--driver"));
-    if let Some(driver) = driver.filter(|d| !matches!(*d, "nat" | "bridge")) {
-        let why = format!("--driver {driver}: silobox has only its own network, which is `bridge`");
+    if let Some(driver) = driver.filter(|d| card.is_none() && !matches!(*d, "nat" | "bridge")) {
+        let why = format!("--driver {driver}: only bridge, macvlan and ipvlan are known");
         return Err(UsageError(why).into());
     }
     let force = options.has("-f") || options.has("--force");
@@ -166,8 +195,9 @@ pub fn network(rest: &[String]) -> Result<(), Failure> {
                 return Err(format!("there is already a network called {name}").into());
             }
             let internal = options.has("--internal");
+            let wanted = Definition { internal, card };
             for home in &homes {
-                home.define_network(name, Definition { internal })?;
+                home.define_network(name, &wanted)?;
             }
             print_line(name);
         }

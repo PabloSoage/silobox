@@ -410,6 +410,7 @@ impl Session<'_> {
             networks: settings.networks().into_iter().map(String::from).collect(),
             inside,
             near,
+            lan: self.home.card_of(settings)?.map(|card| card.lan),
             memory: settings.resources.memory_mb.map(|mb| mb << 20),
             processor: settings.resources.processor,
             terminal: terminal.then(terminal_size),
@@ -572,7 +573,13 @@ impl Session<'_> {
             .bytes()
             .fold(0_u32, |n, b| n.wrapping_mul(31) + u32::from(b));
         let start = (start % u32::from(COUNT)) as u8;
-        let wanted = self.record().settings.address;
+        let settings = self.record().settings.clone();
+        let wanted = settings.address;
+        if let Some(card) = self.home.card_of(&settings)? {
+            let address = card.choose(wanted, |a| taken.contains(&a.to_string()))?;
+            self.change(|state| state.address = Some(address.to_string()))?;
+            return Ok(address);
+        }
         if let Some(address) = wanted.filter(|a| taken.contains(&a.to_string())) {
             return Err(format!("another container has the address {address}").into());
         }

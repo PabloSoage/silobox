@@ -367,6 +367,20 @@ impl Home {
         if self.os == Os::Windows && record.settings.address.is_some() {
             return Err("--ip is only for Linux images".into());
         }
+        let card = self.card_of(&record.settings)?;
+        if card.is_some() && !std::mem::take(&mut record.settings.ports).is_empty() {
+            eprintln!(
+                "silobox: it has an address in the network of the card, so its ports are not published"
+            );
+        }
+        if card.is_none()
+            && let Some(ip) = record.settings.address
+            // This computer, and who knows the names, have the first ones.
+            && !matches!(ip.octets(), [172, 30, 0, 3..=254])
+        {
+            let why = "containers have the addresses from 172.30.0.3 to 172.30.0.254";
+            return Err(format!("{ip}: {why}").into());
+        }
         ports::choose(&mut record.settings.ports)?;
         if self.os == Os::Windows {
             if record.settings.extra.sandbox {

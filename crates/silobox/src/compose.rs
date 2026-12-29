@@ -28,6 +28,7 @@ use crate::builder::Build;
 use crate::container::Request;
 use crate::dockerfile::expand;
 use crate::home::{Home, Os, Wanted, is_attended, is_name};
+use crate::lan::{Card, Said};
 use crate::log;
 use crate::manage::{Exec, print_line};
 use crate::networks::{self, Definition};
@@ -286,11 +287,16 @@ impl Project {
             if !is_name(&full) {
                 return Err(format!("not a name for a network: {full}").into());
             }
-            if let Some(driver) = settings.text("driver")?.filter(|d| d != "bridge") {
-                return Err(format!("network {network}: driver {driver}: not supported").into());
-            }
+            let driver = settings.text("driver")?.unwrap_or("bridge".into());
+            let card = match driver.as_str() {
+                "macvlan" | "ipvlan" => Some(read_card(network, &driver, &mut settings)?),
+                "bridge" => None,
+                _ => {
+                    return Err(format!("network {network}: driver {driver}: not supported").into());
+                }
+            };
             settings.finish(&["labels", "attachable"]);
-            let definition = (!external).then_some(Definition { internal });
+            let definition = (!external).then_some(Definition { internal, card });
             networks.insert(network.clone(), (full, definition));
         }
         let mut files = Files::new();
@@ -463,7 +469,7 @@ impl Project {
         }
         for (name, definition) in &self.networks {
             match definition {
-                Some(definition) => home.define_network(name, *definition)?,
+                Some(definition) => home.define_network(name, definition)?,
                 None if home.network(name)?.is_none() && home.uses_network(name)?.is_none() => {
                     let why = format!("there is no network {name}; see silobox network create");
                     return Err(why.into());
@@ -832,6 +838,26 @@ fn replace_variables(
 }
 
 type Volumes = BTreeMap<String, (String, Option<volumes::Definition>)>;
+/// What a file says of the network of a card.
+fn read_card(name: &str, driver: &str, settings: &mut Fields) -> Result<Card, Failure> {
+    let mut options = BTreeMap::new();
+    for (option, value) in entries("driver_opts", settings.take("driver_opts"))? {
+        options.insert(option.clone(), scalar("driver_opts", value)?);
+    }
+    let config = settings.take("ipam").map(|i| list(i.get("config")));
+    let config = config.unwrap_or_default();
+    let first = config.first();
+    let text = |what: &str| first.and_then(|c| c.get(what)).and_then(Value::as_str);
+    let said = Said {
+        driver,
+        options,
+        subnet: text("subnet"),
+        gateway: text("gateway"),
+        range: text("ip_range"),
+    };
+    Ok(Card::read(&said).map_err(|e| format!("network {name}: {}", e.0))?)
+}
+
 /// The networks of a file, by the name that they have in it, with what people call them.
 type Networks = BTreeMap<String, (String, Option<Definition>)>;
 

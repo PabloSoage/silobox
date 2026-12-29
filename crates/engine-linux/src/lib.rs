@@ -142,9 +142,9 @@ pub use guard::{
     run, set_hosts, set_networks, set_usb, share_volumes, signal, stop, usage,
 };
 pub use silobox_common::{
-    Change, Extra, Folder, Image, ImageKind, Layer, MOUNTS, Near, ProcessInfo, Program, Streams,
-    Tag, Usage, UsbDevice, discard, is_settled, limit, pack, private_folder, rights, settle,
-    unpack,
+    Change, Extra, Folder, Image, ImageKind, Lan, Layer, MOUNTS, Near, ProcessInfo, Program,
+    Streams, Tag, Usage, UsbDevice, discard, is_settled, limit, pack, private_folder, rights,
+    settle, unpack,
 };
 
 pub use worker::worker;
@@ -160,6 +160,6 @@ pub const WORKER: &str = "linux-worker";
 
 /// To be called first of all by any program that uses this crate, before it uses the network or
 /// loads anything.
-pub fn prepare() -> Result<(), String> {
+pub fn prepare(_cards: bool) -> Result<(), String> {
     thread::take_slots()
 }

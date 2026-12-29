@@ -190,6 +190,13 @@ part() {
 bash "$(dirname "$0")/profile.sh" "$s" || bad=$((bad+1))
 check debuggers "" "$(part $s run -v "$(cd "$(dirname "$0")" && pwd):/tests:ro" alpine sh /tests/debug.sh | grep -v "^ok ")"
 check networks "" "$(part bash "$(dirname "$0")/networks.sh" "$s" | grep -v "^ok ")"
+if [ "$(id -u)" = 0 ]; then
+    if modprobe -a macvlan ipvlan 8021q dummy 2>/dev/null; then
+        check "networks of a card" "" "$(part bash "$(dirname "$0")/lan.sh" "$s" | grep -v "^ok ")"
+    else
+        echo "note: this Linux has no macvlan, ipvlan or VLAN, so the networks of a card are not tried"
+    fi
+fi
 check sandbox "" "$(part bash "$(dirname "$0")/sandbox.sh" "$s" | grep -v "^ok ")"
 check volumes "" "$(part bash "$(dirname "$0")/volumes.sh" "$s" | grep -v "^ok ")"
 check trust "" "$(part bash "$(dirname "$0")/trust.sh" "$s" | grep -v "^ok ")"

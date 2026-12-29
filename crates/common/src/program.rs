@@ -38,6 +38,9 @@ pub struct Program {
     /// told apart.
     #[serde(default)]
     pub near: Option<Vec<Near>>,
+    /// If its network is that of a card of this computer. It is then its only one, and the address is of it.
+    #[serde(default)]
+    pub lan: Option<Lan>,
     /// The most memory that its programs may have, in bytes.
     pub memory: Option<u64>,
     /// The most processor time that they may use, in hundredths of a percent of the whole computer.
@@ -70,6 +73,22 @@ pub struct Program {
     /// What only Linux itself can do.
     #[serde(default)]
     pub extra: Extra,
+}
+
+/// The network of a card of this computer, for the containers to be in it as other computers are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lan {
+    /// Whether all have the address of the card for those next to it, `ipvlan`, as some networks only take one. If
+    /// not, each has its own, `macvlan`.
+    pub shares_address: bool,
+    /// The card.
+    pub parent: String,
+    /// The number of the VLAN, if they are in one.
+    pub vlan: Option<u16>,
+    /// How many bits of the address are those of the network.
+    pub bits: u8,
+    /// Who takes the rest to other networks, if anybody does.
+    pub gateway: Option<Ipv4Addr>,
 }
 
 /// The address of another container, and the network where it is found.

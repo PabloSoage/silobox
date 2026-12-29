@@ -90,6 +90,8 @@ struct Running {
     changes: PathBuf,
     made: Vec<String>,
     address: Ipv4Addr,
+    /// Whether it is in the network of a card, and has no others.
+    is_outside: bool,
     /// Its cables to other containers.
     cables: Mutex<net::Cables>,
     /// Whether its image is for 32 bits.
@@ -512,12 +514,13 @@ pub fn signal(number: u32, signal: u32) {
 }
 
 /// The text of `/etc/hosts`.
-fn hosts(own: Ipv4Addr, name: &str, more: &[(String, String)]) -> String {
-    let mut hosts = format!(
-        "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{own}\t{name}\n{}\t\
-         host.docker.internal\n",
-        net::HOST
-    );
+fn hosts(own: Ipv4Addr, is_outside: bool, name: &str, more: &[(String, String)]) -> String {
+    let mut hosts =
+        format!("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n{own}\t{name}\n");
+    // In the network of a card nobody finds this computer through that card.
+    if !is_outside {
+        hosts += &format!("{}\thost.docker.internal\n", net::HOST);
+    }
     for (name, address) in more {
         hosts += &format!("{address}\t{name}\n");
     }
@@ -536,7 +539,7 @@ fn own_files(changes: &Path) -> PathBuf {
 /// their addresses.
 pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
     let running = running()?;
-    let text = hosts(running.address, name, more);
+    let text = hosts(running.address, running.is_outside, name, more);
     // The same file, which is the one that the container has, and never without the first names.
     let path = own_files(&running.changes).join("hosts");
     let write = || {
@@ -550,7 +553,7 @@ pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
 /// The networks where the container is from now on, and the others that are in them.
 pub fn set_networks(networks: &[String], near: Option<&[Near]>) -> Result<(), String> {
     let running = running()?;
-    if running.plain.is_some() {
+    if running.plain.is_some() || running.is_outside {
         return Ok(());
     }
     let near = near.unwrap_or_default();
@@ -908,7 +911,10 @@ pub fn run(
     fs::create_dir_all(&own).map_err(bad)?;
     let mut mounts = Vec::new();
     for (name, text) in [
-        ("hosts", hosts(address, &setup.name, &setup.hosts)),
+        (
+            "hosts",
+            hosts(address, program.lan.is_some(), &setup.name, &setup.hosts),
+        ),
         ("hostname", format!("{}\n", setup.name)),
         ("resolv.conf", net::names(&program)),
     ] {
@@ -988,6 +994,7 @@ pub fn run(
             changes: changes.clone(),
             made,
             address,
+            is_outside: program.lan.is_some(),
             cables: Mutex::new(cables),
             narrow: program.narrow,
             usb: Mutex::new(all_of(&program.usb)),
