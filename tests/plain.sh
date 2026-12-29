@@ -27,6 +27,17 @@ check mount "*denied*" "$($s run --rm alpine mount -t tmpfs x /mnt 2>&1)"
 check reads-image "*denied*" "$($s run --rm -u 1000 alpine sh -c 'cat /etc/shadow' 2>&1)"
 check terminal "*/dev/pts/*" "$(script -qec "$s run --rm -it alpine tty" /dev/null)"
 check image-is-kept "no" "$($s run --rm alpine rm /etc/motd; $s run --rm alpine sh -c '[ -e /etc/motd ] || echo gone; echo no')"
+# One shell asks again and again, so that it knows the folder, and others change it meanwhile.
+check changes "1 0 new 0 file 0 again 0 through 1 " "$($s run --rm alpine sh -c '
+    f=/etc/apk/keys k=$(ls /etc/apk/keys | head -1)
+    is() { [ -e "$f/$1" ] && r=1 || r=0; printf "%s " $r; }
+    for i in 1 2 3 4 5 6; do [ -e $f/$k ]; read x < $f/$k; done; is $k
+    rm $f/$k; is $k
+    echo new > $f/$k; read x < $f/$k; printf "%s " $x
+    rm -r $f; is $k
+    echo file > $f; read x < $f; printf "%s " $x; is $k
+    rm $f; mkdir $f; echo again > $f/a; read x < $f/a; printf "%s " $x; is $k
+    rm -r /etc/apk; mkdir -p /other/keys; echo through > /other/keys/$k; ln -s /other /etc/apk; read x < $f/$k; printf "%s " $x; is $k')"
 check owner "1000:1000" "$($s run --rm -u 1000:1000 alpine sh -c 'touch /tmp/a; mkdir /tmp/b; stat -c %u:%g /tmp/a')"
 check forbids "*denied*" "$($s run --rm -u 1000 alpine touch /etc/new 2>&1)"
 check groups "10 12" "$($s run --rm -u 1000:10 --group-add 12 alpine id -G)"

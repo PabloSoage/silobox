@@ -5,16 +5,18 @@
 //! again has one of them for each thing that there was, so what there is under an upper folder that
 //! exists is always to be seen.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use linux_raw_sys::errno::{
-    EACCES, EEXIST, ELOOP, ENODATA, ENOENT, ENOTDIR, ENOTEMPTY, EOPNOTSUPP, EROFS, EXDEV,
+    EACCES, EBADF, EEXIST, ELOOP, ENODATA, ENOENT, ENOSYS, ENOTDIR, ENOTEMPTY, EOPNOTSUPP, EPERM,
+    EROFS, EXDEV,
 };
 use linux_raw_sys::general::*;
 
 use crate::path::{Path, under};
 use crate::raw::{Result, own};
-use crate::state::{Place, groups, state, user};
+use crate::state::{Place, groups, number, state, user};
 
 /// Where the link that says that something is not there any more goes.
 const GONE: &[u8] = b".silobox-gone";
@@ -193,12 +195,187 @@ pub fn from_real(real: &[u8]) -> Option<Path> {
     Some(out)
 }
 
+/// Folders of the image that are so in all their path, without links. As images do not change, this is
+/// true for ever, and only what the container has over them has to be looked at.
+struct Known {
+    /// How many there are. They are only added, and those that are there do not change.
+    count: AtomicUsize,
+    /// Held by who adds one. Nobody waits for it.
+    is_busy: AtomicBool,
+    /// The last ones that were not here. To know one costs more than to use it once, and programs that
+    /// end at once do not come back.
+    last: [AtomicU64; 16],
+    sums: [AtomicU64; Self::MOST],
+    names: UnsafeCell<[[u8; Self::LONGEST]; Self::MOST]>,
+}
+
+// SAFETY: names are written before the count tells that they are there, by who holds the mark.
+unsafe impl Sync for Known {}
+
+static KNOWN: Known = Known {
+    count: AtomicUsize::new(0),
+    is_busy: AtomicBool::new(false),
+    last: [const { AtomicU64::new(0) }; 16],
+    sums: [const { AtomicU64::new(0) }; Known::MOST],
+    names: UnsafeCell::new([[0; Known::LONGEST]; Known::MOST]),
+};
+
+impl Known {
+    const MOST: usize = 128;
+    const LONGEST: usize = 128;
+
+    fn sum(name: &[u8]) -> u64 {
+        name.iter().fold(0xcbf2_9ce4_8422_2325, |sum, byte| {
+            (sum ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+        })
+    }
+
+    /// Whether a folder is one of them.
+    fn has(&self, name: &[u8]) -> bool {
+        let sum = Self::sum(name);
+        let count = self.count.load(Ordering::Acquire);
+        let all = self.names.get().cast::<[u8; Self::LONGEST]>();
+        self.sums[..count].iter().enumerate().any(|(i, s)| {
+            // SAFETY: the ones before the count are written, and nobody changes them.
+            s.load(Ordering::Relaxed) == sum && unsafe { &(&(*all.add(i)))[..name.len()] } == name
+        })
+    }
+
+    /// Looks at one, the second time that it is asked for.
+    fn learn(&self, name: &[u8]) {
+        let sum = Self::sum(name);
+        if name.is_empty()
+            || name.len() >= Self::LONGEST
+            || self.last[sum as usize % 16].swap(sum, Ordering::Relaxed) != sum
+            || self.is_busy.swap(true, Ordering::Acquire)
+        {
+            return;
+        }
+        let count = self.count.load(Ordering::Relaxed);
+        if count < Self::MOST && !self.has(name) && Self::is_so(name) {
+            // SAFETY: nobody reads it before the count says so, and only who holds the mark writes.
+            let to = unsafe { &mut *self.names.get().cast::<[u8; Self::LONGEST]>().add(count) };
+            to[..name.len()].copy_from_slice(name);
+            self.sums[count].store(sum, Ordering::Relaxed);
+            self.count.store(count + 1, Ordering::Release);
+        }
+        self.is_busy.store(false, Ordering::Release);
+    }
+
+    fn is_so(name: &[u8]) -> bool {
+        let mut real = Path::new();
+        let ends = (1..=name.len()).filter(|i| *i == name.len() || name[*i] == b'/');
+        { ends }.all(|end| {
+            join(state().lower, &name[..end], &mut real).is_ok()
+                && look(&real).is_ok_and(|found| is(found.st_mode, FOLDER))
+        })
+    }
+}
+
+/// Whether the container surely has nothing of a path, asking only once. What it has deleted is a
+/// link, and here the kernel stops at any.
+fn is_untouched(text: &[u8]) -> bool {
+    // Before Linux 5.6 this does not exist, and there it may be a filter that says so, which takes as
+    // long as the call.
+    static IS_THERE: AtomicBool = AtomicBool::new(true);
+    if !IS_THERE.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mut real = Path::new();
+    if join(state().upper, text, &mut real).is_err() {
+        return false;
+    }
+    let how = open_how {
+        flags: u64::from(O_PATH | O_CLOEXEC),
+        mode: 0,
+        resolve: RESOLVE_NO_SYMLINKS.into(),
+    };
+    let size = size_of::<open_how>() as u64;
+    // SAFETY: the path ends in a zero, and the rest is there with that size.
+    match unsafe {
+        own(
+            __NR_openat2,
+            [AT, real.at(), &raw const how as u64, size, 0],
+        )
+    } {
+        Err(e) if e == ENOENT as i32 => return true,
+        Ok(file) => drop(File(file as i32)),
+        Err(e) if e == ENOSYS as i32 || e == EPERM as i32 => {
+            IS_THERE.store(false, Ordering::Relaxed)
+        }
+        Err(_) => {}
+    }
+    false
+}
+
+/// [`resolve`] for what is in one of the [`Known`] folders and the container has not changed. It says
+/// nothing of what is not so clear.
+fn resolve_known(path: &Path, followed: bool) -> Option<Found> {
+    let text = path.text();
+    let above = path.above();
+    if text[0] != b'/' || !KNOWN.has(&text[..above]) || place_of(text).is_some() {
+        return None;
+    }
+    let last = &text[above + 1..];
+    if matches!(last, b"" | b"." | b"..") {
+        return None;
+    }
+    let mut real = Path::new();
+    if !is_untouched(text) {
+        // What the container has of it, up to where it has nothing.
+        let ends = (1..=text.len()).filter(|i| *i == text.len() || text[*i] == b'/');
+        for end in ends {
+            join(state().upper, &text[..end], &mut real).ok()?;
+            match look(&real) {
+                Err(e) if e == ENOENT as i32 => break,
+                Ok(found) if end < text.len() && is(found.st_mode, FOLDER) => {}
+                _ => return None,
+            }
+        }
+    }
+    let inside = Path::of(text).ok()?;
+    join(state().lower, text, &mut real).ok()?;
+    let (from, mode) = match look(&real) {
+        Ok(found) if is(found.st_mode, LINK) && followed => return None,
+        Ok(found) => (From::Lower, found.st_mode),
+        Err(e) if e == ENOENT as i32 => {
+            join(state().upper, text, &mut real).ok()?;
+            (From::Nowhere, FOLDER)
+        }
+        Err(_) => return None,
+    };
+    Some(Found {
+        inside,
+        real,
+        from,
+        mode,
+        is_new: false,
+    })
+}
+
 /// Finds what a program calls `path`, from the folder that it has open as `at`. The last part, if
 /// it is a link, is only gone through if it is to be `followed`.
 pub fn resolve(at: i32, path: &Path, followed: bool) -> Result<Found> {
     if path.is_empty() {
         return Err(ENOENT as i32);
     }
+    if let Some(found) = resolve_known(path, followed) {
+        return Ok(found);
+    }
+    let found = resolve_all(at, path, followed);
+    if let Ok(Found {
+        from: From::Lower,
+        inside,
+        ..
+    }) = &found
+    {
+        KNOWN.learn(&inside.text()[..inside.above()]);
+    }
+    found
+}
+
+/// [`resolve`], looking at each part.
+fn resolve_all(at: i32, path: &Path, followed: bool) -> Result<Found> {
     let mut left = Path::of(path.text())?;
     let mut inside = if path.text()[0] == b'/' {
         Path::new()
@@ -367,12 +544,20 @@ pub fn tag(real: &Path) -> Option<Tag> {
     // SAFETY: the texts end in a zero, and there is room.
     let size = unsafe {
         let [name, to] = [TAG.as_ptr() as u64, out.as_mut_ptr() as u64];
-        let number = if is_open(real) {
+        // The usual one, and the quickest: the kernel does not have to look for its path.
+        if let Some(file) = real.text().strip_prefix(FILES).and_then(number) {
+            match own(__NR_fgetxattr, [file.into(), name, to, 16, 0]) {
+                // It is open only as a path.
+                Err(e) if e == EBADF as i32 => {}
+                size => return (size == Ok(16)).then_some(out),
+            }
+        }
+        let call = if is_open(real) {
             __NR_getxattr
         } else {
             __NR_lgetxattr
         };
-        own(number, [real.at(), name, to, 16, 0])
+        own(call, [real.at(), name, to, 16, 0])
     };
     (size == Ok(16)).then_some(out)
 }
