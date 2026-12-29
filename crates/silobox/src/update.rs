@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
-use silobox_oci::{Asset, Release, Releases, version};
+use silobox_oci::{Asset, Release, Releases, seal, version};
 
 use crate::Failure;
 use crate::arguments::{Options, UsageError};
@@ -97,7 +97,14 @@ pub fn update(arguments: &[String]) -> Result<(), Failure> {
     clean(&own)?;
     let work = Work::new(&own)?;
     let package = work.0.join("package");
+    let signatures = signatures(&releases, last, asset)?;
     fetch(&releases, asset, &package)?;
+    // What has come has the hash that GitHub tells, and this is about that hash.
+    if let Some(signatures) = signatures {
+        let digest = asset.digest.as_deref().unwrap_or_default();
+        let digest = digest.strip_prefix("sha256:").unwrap_or_default();
+        seal::check(&asset.name, digest, &signatures)?;
+    }
     let new = unpack(&package, &work.0)?;
     let wanted = last.tag.strip_prefix('v').unwrap_or(&last.tag);
     let is_it = |program: &Path| says(program).is_some_and(|v| v == wanted);
@@ -229,6 +236,25 @@ impl Drop for Work {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// What is signed of a package, if the versions of silobox are.
+fn signatures(
+    releases: &Releases,
+    release: &Release,
+    asset: &Asset,
+) -> Result<Option<String>, Failure> {
+    if !seal::is_needed() {
+        return Ok(None);
+    }
+    let name = format!("{}{}", asset.name, seal::END);
+    let found = release.assets.iter().find(|a| a.name == name);
+    let found = found.filter(|a| a.size <= seal::MOST);
+    let found =
+        found.ok_or_else(|| format!("{} is not signed, so it is not put here", asset.name))?;
+    let mut text = Vec::new();
+    releases.fetch(found, &mut text, |_| {})?;
+    Ok(Some(String::from_utf8(text)?))
 }
 
 fn fetch(releases: &Releases, asset: &Asset, to: &Path) -> Result<(), Failure> {

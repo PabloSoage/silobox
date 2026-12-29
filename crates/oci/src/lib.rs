@@ -4,6 +4,7 @@ mod flaws;
 mod reference;
 mod registry;
 mod release;
+pub mod seal;
 mod signature;
 mod store;
 
@@ -50,8 +51,8 @@ pub enum Error {
     /// Nobody of those that had to has signed the image.
     #[error("{0} is not signed by any of the keys that it needs")]
     Unsigned(String),
-    /// The text is not a public key.
-    #[error("not a public key: {0}")]
+    /// The key cannot be used.
+    #[error("the key is not good: {0}")]
     Key(String),
     /// The image exists, but not for this platform.
     #[error("the image has no variant for {0}")]

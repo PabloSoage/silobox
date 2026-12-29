@@ -56,7 +56,7 @@ for _ in $(seq 50); do curl -s "http://127.0.0.1:$port/v2/" >/dev/null && break;
 check 'nobody asks for a signature' "$at/tt:1" "$(take)"
 digest=$(curl -s -I -H "Accept: $one, application/vnd.docker.distribution.manifest.v2+json" "$url/manifests/1" | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: *//p')
 
-check 'a key that is not one' '*not a public key*' "$("$s" trust add $at/tt --key "$here/ec.key" 2>&1)"
+check 'a key that is not one' '*key is not good*' "$("$s" trust add $at/tt --key "$here/ec.key" 2>&1)"
 check 'who has to sign' "$at/tt" "$("$s" trust add $at/tt --key "$here/ec.pub" 2>&1)"
 check 'the list' "$at/tt  MFkw*" "$("$s" trust ls 2>&1)"
 check 'without a signature' '*is not signed*' "$(take)"

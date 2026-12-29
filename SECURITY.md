@@ -55,6 +55,9 @@ last version gets corrections.
   them, as cosign does. A signature tells who has made an image, not that it is the last one: who controls the registry can still give an
   older one with a good signature, and a name with its digest (`image@sha256:...`) stops that too. Images that were already here, and those of `load` and
   `import`, are not looked at. Signatures without a key of one's own (of Fulcio) are not known.
+- `silobox update` only takes files from GitHub, and checks the hash that it tells. It can also ask for two signatures of each package made
+  outside GitHub, of Ed25519 and of ML-DSA-65, which a quantum computer cannot forge, and refuse it if any of them is not good. That starts with the first
+  version built with a public key in [`release.pub`](crates/oci/src/release.pub), which is empty for now.
 - Passwords of registries are kept by the Credential Manager of Windows, and by the
   keychain in macOS. On Linux they are in a file that only you can read.
 - `cargo deny` looks for known vulnerabilities in the libraries at every change and every week, and the actions of the
