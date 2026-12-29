@@ -225,7 +225,7 @@ fn stop(state: &mut State, status: u32, info: Info, moment: Moment, call: u64) -
                 };
                 if let Some(stop) = traced.stop.take() {
                     *state = shared::privately(|| stop.state.clone());
-                    #[cfg(target_os = "macos")]
+                    #[cfg(unix)]
                     crate::thread::set_own_pointer(stop.bases[0]);
                     if state.words[PC] == stop.shown {
                         state.words[PC] = stop.place;
@@ -451,7 +451,7 @@ pub fn start_call(block: &mut Block, mut state: State) -> bool {
     block.restore(&state);
     #[cfg(windows)]
     block.registers.ask_again(call);
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         block.registers.set_number(call);
         block.go_back();

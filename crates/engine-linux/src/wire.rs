@@ -20,7 +20,7 @@ use crate::shared;
 use crate::{Near, Program, UsbDevice};
 
 #[cfg_attr(windows, path = "windows/ends.rs")]
-#[cfg_attr(target_os = "macos", path = "mac/ends.rs")]
+#[cfg_attr(unix, path = "mac/ends.rs")]
 mod ends;
 
 pub use ends::*;
@@ -63,7 +63,7 @@ pub enum Want {
     Watch(String),
     /// To ask a device of USB for things, in a line only for that: where it is plugged, and its
     /// number.
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     Device(String, u8),
     /// To open a device of USB: where it is plugged, its number, the interface, and which of its
     /// collections of reports.

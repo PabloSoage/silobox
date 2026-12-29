@@ -14,7 +14,7 @@ use crate::kernel::Kernel;
 use crate::packets::Taps;
 
 #[cfg_attr(windows, path = "windows/ground.rs")]
-#[cfg_attr(target_os = "macos", path = "mac/ground.rs")]
+#[cfg_attr(unix, path = "mac/ground.rs")]
 mod ground;
 
 pub use ground::*;

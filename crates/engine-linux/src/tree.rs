@@ -157,7 +157,7 @@ pub struct Tree {
     /// The folders of Windows.
     pub folders: Folders,
     /// What programs share of the cards.
-    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    #[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
     pub lent: Vec<Rc<u64>>,
     /// What has to be asked before trying again, after `HOST`.
     pub asked: RefCell<Option<Ask>>,

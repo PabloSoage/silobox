@@ -6,10 +6,10 @@ use std::time::Duration;
 use crate::calls::Structure;
 
 #[cfg_attr(windows, path = "windows/spent.rs")]
-#[cfg_attr(target_os = "macos", path = "mac/spent.rs")]
+#[cfg_attr(unix, path = "mac/spent.rs")]
 mod spent;
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub use spent::{ask, ticks};
 pub use spent::{of_this, of_thread};
 

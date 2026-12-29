@@ -30,7 +30,7 @@ use crate::shared::{self, kernel};
 use crate::tree::{Id, Kind, Node, ROOT, Tree};
 
 #[cfg_attr(windows, path = "windows/there.rs")]
-#[cfg_attr(target_os = "macos", path = "mac/there.rs")]
+#[cfg_attr(unix, path = "mac/there.rs")]
 mod there;
 
 use there::{bring, can_be_there, give, let_files_go, put_there};
@@ -46,7 +46,7 @@ const PIECE: u64 = 256 << 10;
 const AHEAD: u64 = 2 << 20;
 /// Files of this size or more are not copied while nobody changes them: Windows puts them in the
 /// memory of the processes.
-#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+#[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
 const LARGE: u64 = 4 << 20;
 /// The most that is read at once.
 const LARGEST: u64 = 4 << 20;
@@ -168,10 +168,10 @@ pub enum Ask {
     Give(u64),
     /// To keep a handle that the process that asks has for something of the cards. Answers with
     /// its number.
-    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    #[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
     Keep(u64),
     /// To have in the process that asks what has that number.
-    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    #[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
     Lend(u64),
     Make(String, What, Owner),
     /// `true` for a directory.
@@ -236,11 +236,11 @@ pub struct Folders {
     /// What programs may change in their memory.
     mapped: Vec<(Id, u64)>,
     /// The files that Windows has put in memory, by their place in the tree and their number.
-    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    #[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
     there: Vec<(Id, u64)>,
     /// Which processes of Windows have the files that are in each place: the handle of the process,
     /// and the one that it has.
-    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    #[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
     given: Vec<(u64, usize, u64)>,
     /// The files with several names: by their folder and what tells them apart in the disk, their
     /// place and their number.

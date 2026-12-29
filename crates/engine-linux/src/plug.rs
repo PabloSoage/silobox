@@ -11,7 +11,7 @@ use crate::shared::{self, kernel};
 use crate::usb::{Done, GONE, Work};
 
 #[cfg_attr(windows, path = "windows/usb.rs")]
-#[cfg_attr(target_os = "macos", path = "mac/usb.rs")]
+#[cfg_attr(unix, path = "mac/usb.rs")]
 mod system;
 #[cfg(windows)]
 pub use system::prepare;

@@ -7,7 +7,7 @@
 //! if a program had written it.
 
 #![cfg_attr(
-    target_os = "macos",
+    unix,
     allow(clippy::unnecessary_cast, reason = "handles are pointers in Windows")
 )]
 
@@ -277,7 +277,7 @@ impl Guard {
                     answer!(change.and_then(|()| disk::change_other(&path, kind, owner, written)))
                 }
                 Want::Watch(path) => return self.watch(&path, &mut to),
-                #[cfg(target_os = "macos")]
+                #[cfg(unix)]
                 Want::Device(place, address) => answer!(self.device(&place, address)),
                 #[cfg(windows)]
                 Want::Usb(place, address, interface, which) => {
@@ -373,7 +373,7 @@ impl Guard {
     }
 
     /// Has a device of USB used for the container, if it is one of its own.
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn device(&self, place: &str, address: u8) -> Result<(usize, usize), Errno> {
         let all = hold(&self.usb);
         let is_it = |d: &&UsbDevice| d.address == address && d.place() == place;
@@ -853,7 +853,7 @@ mod tests {
 
     #[test]
     fn nothing_leads_out_of_a_folder() {
-        if cfg!(target_os = "macos") {
+        if cfg!(unix) {
             for good in ["a", "a/b.c", "a/..b", ".../x", " ", r"a\..\b", "a:b"] {
                 assert!(is_inside(good), "{good}");
             }

@@ -27,7 +27,7 @@ use crate::users::User;
 use crate::{Answer, elf, files, filters, futex, proc, rewrite, thread, usage};
 
 #[cfg_attr(windows, path = "windows/body.rs")]
-#[cfg_attr(target_os = "macos", path = "mac/body.rs")]
+#[cfg_attr(unix, path = "mac/body.rs")]
 pub mod body;
 
 pub use body::{be_watched, sleep_until};
@@ -854,7 +854,7 @@ fn of_descriptor(k: &mut Kernel, number: u64) -> Result<u32, Errno> {
 
 /// Does something with the memory that this thread runs in, whose it is: after a `vfork`, of the
 /// parent, that may have other threads.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub fn with_memory<T>(
     k: &mut Kernel,
     f: impl FnOnce(&mut crate::memory::Memory, &mut crate::rewrite::Codes) -> T,
@@ -988,7 +988,7 @@ fn add_thread(block: &mut Block, flags: u64, a: [u64; 6]) -> Answer {
 }
 
 /// Says that this process of Windows cannot be used for another program.
-#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+#[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
 pub fn use_up() {
     MANY.store(true, Ordering::Relaxed);
 }
@@ -1758,7 +1758,7 @@ fn leave_locks(k: &mut Kernel, number: u32) {
 
 /// Ends a process at once, whichever it is, as Linux does when there is no memory left. Not for
 /// one of the threads of the program.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub fn end_now(k: &mut Kernel, number: u32) {
     let Some(slot) = k.processes.get(&number).map(|p| p.slot) else {
         return;
@@ -1959,7 +1959,7 @@ pub enum Then {
     /// It makes this call.
     Call(
         #[cfg_attr(
-            target_os = "macos",
+            unix,
             expect(dead_code, reason = "its registers also say which one")
         )]
         u64,
@@ -2136,7 +2136,7 @@ pub fn deal_with_signals(block: &mut Block, mut state: State, call: Option<u64>)
         Outcome::Again(call) => {
             crate::looked::ready_again(&mut state);
             block.restore(&state);
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             block.go_back();
             block.registers.ask_again(call);
             block.registers.set_place(state.words[PC]);

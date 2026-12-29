@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crate::errno::Errno;
 use crate::kernel::{End, Job, Kernel, Key, SUPERVISOR};
 use crate::memory::Kept;
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use crate::ports;
 use crate::shared::kernel;
 use crate::wire::HANDLE;
@@ -41,7 +41,7 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
     shared::join(section)?;
     processes::set_slot(slot);
     let process = std::process::id();
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     ports::keep(
         ports::PROCESSES + slot as u64,
         ports::own(),

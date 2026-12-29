@@ -775,7 +775,7 @@ pub fn load(
 }
 
 /// Makes a library with functions that need nothing: their names and their code.
-#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+#[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
 pub fn library(name: &str, functions: &[(String, Vec<u8>)]) -> Vec<u8> {
     const NAMES: usize = 24;
     let page = PAGE as usize;

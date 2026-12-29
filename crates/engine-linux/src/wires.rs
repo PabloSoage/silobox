@@ -12,7 +12,7 @@ use crate::shared::kernel;
 use crate::tree::Device;
 
 #[cfg_attr(windows, path = "windows/serial.rs")]
-#[cfg_attr(target_os = "macos", path = "mac/serial.rs")]
+#[cfg_attr(unix, path = "mac/serial.rs")]
 mod system;
 
 use system::Port;

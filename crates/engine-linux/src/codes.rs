@@ -1,7 +1,7 @@
 //! The code of programs that has already been changed, for others to have it.
 
 use std::collections::HashMap;
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use std::fs::File;
 use std::ops::Range;
 use std::rc::Rc;
@@ -40,7 +40,7 @@ pub fn set_traps(new: &[(u64, u64)]) {
 }
 
 /// The detour for the `int3` at `address`, if it is one of ours.
-#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+#[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
 pub fn trap(address: u64) -> Option<u64> {
     let traps = TRAPS.lock().unwrap_or_else(PoisonError::into_inner);
     traps.as_ref()?.get(&address).copied()
@@ -123,7 +123,7 @@ struct Ready {
 }
 
 /// How what is known of the code that runs in another place is called.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 const KNOWN: &str = "known";
 
 /// Writes code after its changes, for [`Codes::load`]. `detours` tells where they are, and what they
@@ -182,7 +182,7 @@ pub struct Codes {
     #[cfg(windows)]
     pub loaded: Vec<crate::elf::Loaded>,
     /// What is known of the code that runs in another place.
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     pub known: crate::low::Known,
 }
 
@@ -297,7 +297,7 @@ impl Codes {
     }
 
     /// Takes what other containers know of the code that runs in another place.
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     pub fn load_known(&mut self, section: Section) -> Option<()> {
         let (items, all) = crate::pack::open(section).ok()?;
         for item in items {
@@ -375,7 +375,7 @@ impl Codes {
 
     /// Leaves what is known of the code that runs in another place, if there is something new. If it
     /// is wrong, programs are only slower.
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     pub fn save_known(
         &self,
         make: impl FnOnce() -> std::io::Result<File>,

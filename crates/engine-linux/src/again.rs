@@ -6,7 +6,7 @@
 //! little as those of the programs, changes it from what the layer has.
 
 #![cfg_attr(
-    target_os = "macos",
+    unix,
     allow(clippy::unnecessary_cast, reason = "handles are pointers in Windows")
 )]
 

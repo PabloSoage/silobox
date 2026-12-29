@@ -125,7 +125,7 @@ pub enum What {
     /// The reports of one.
     Reports(Common<Reader>),
     /// Something of the cards that processes share, by its number.
-    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
+    #[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
     Lent(Rc<u64>),
 }
 

@@ -19,7 +19,7 @@ use crate::tree::{Kind, ROOT};
 use crate::wire;
 
 #[cfg_attr(windows, path = "windows/probe.rs")]
-#[cfg_attr(target_os = "macos", path = "mac/probe.rs")]
+#[cfg_attr(unix, path = "mac/probe.rs")]
 mod probe;
 
 use probe::Probe;
