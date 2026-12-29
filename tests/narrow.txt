@@ -84,8 +84,8 @@ waitid 0 1 9 1
 wait4 1 9
 12 x y
 execve 4
-spawn 0
 12 x y
+spawn 0
 nice 3
 mremap 1 0
 madvise 0 1

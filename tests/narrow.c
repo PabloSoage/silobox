@@ -523,8 +523,10 @@ static void process(void) {
     waitpid(p, &w, 0);
     SHOW("execve %d", WEXITSTATUS(w));
     p = 0;
-    SHOW("spawn %d", posix_spawn(&p, a[0], 0, 0, a, e));
+    // Shown when it has ended, for both not to write at the same time.
+    r = posix_spawn(&p, a[0], 0, 0, a, e);
     waitpid(p, &w, 0);
+    SHOW("spawn %d", r);
     SHOW("nice %d", nice(3));
 }
 
