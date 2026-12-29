@@ -173,7 +173,7 @@ impl Port {
     pub fn pause(&self, on: bool) {
         let how = if on { libc::TIOCSBRK } else { libc::TIOCCBRK };
         // SAFETY: takes nothing more.
-        unsafe { libc::ioctl(self.line.file.as_raw_fd(), how as libc::c_ulong) };
+        unsafe { libc::ioctl(self.line.file.as_raw_fd(), how as _) };
     }
 
     /// Lets others have it, once all has gone.
@@ -199,8 +199,6 @@ impl Port {
 }
 
 fn set(line: &Line, way: Way) -> Result<(), Errno> {
-    /// `IOSSIOSPEED`: any number, and not only the ones that have a name.
-    const SPEED: libc::c_ulong = 0x8008_5402;
     let file = line.file.as_raw_fd();
     // SAFETY: the structures are of the kinds that each one takes.
     unsafe {
@@ -235,8 +233,21 @@ fn set(line: &Line, way: Way) -> Result<(), Errno> {
         if libc::tcsetattr(file, libc::TCSANOW, &all) != 0 {
             return Err(Errno::INVAL);
         }
-        let speed = libc::speed_t::from(way.speed);
+    }
+    set_speed(file, way.speed)
+}
+
+/// Any number, and not only the ones that have a name.
+#[cfg(target_os = "macos")]
+fn set_speed(file: i32, speed: u32) -> Result<(), Errno> {
+    /// `IOSSIOSPEED`
+    const SPEED: libc::c_ulong = 0x8008_5402;
+    let speed = libc::speed_t::from(speed);
+    // SAFETY: the structures are of the kinds that each one takes.
+    unsafe {
         if libc::ioctl(file, SPEED, &speed) != 0 {
+            let mut all: libc::termios = std::mem::zeroed();
+            libc::tcgetattr(file, &mut all);
             libc::cfsetspeed(&mut all, speed);
             if libc::tcsetattr(file, libc::TCSANOW, &all) != 0 {
                 return Err(Errno::INVAL);
@@ -244,4 +255,25 @@ fn set(line: &Line, way: Way) -> Result<(), Errno> {
         }
     }
     Ok(())
+}
+
+/// Any number, and not only the ones that have a name.
+#[cfg(not(target_os = "macos"))]
+fn set_speed(file: i32, speed: u32) -> Result<(), Errno> {
+    /// `TCGETS2` and `TCSETS2`, whose structure has the ways, the letters and both speeds.
+    const GET: u32 = 0x802c_542a;
+    const SET: u32 = 0x402c_542b;
+    /// `CBAUD`, and `BOTHER` in it: the speed is the number.
+    const NAMED: u32 = 0o10017;
+    const OTHER: u32 = 0o10000;
+    let mut all = [0_u32; 11];
+    // SAFETY: the structure has that size.
+    let done = unsafe {
+        libc::ioctl(file, GET as _, all.as_mut_ptr()) == 0 && {
+            all[2] = all[2] & !(NAMED | NAMED << 16) | OTHER;
+            [all[9], all[10]] = [speed; 2];
+            libc::ioctl(file, SET as _, all.as_ptr()) == 0
+        }
+    };
+    if done { Ok(()) } else { Err(Errno::INVAL) }
 }

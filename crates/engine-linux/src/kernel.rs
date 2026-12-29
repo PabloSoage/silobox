@@ -237,6 +237,9 @@ impl Process {
 pub struct Slot {
     /// Somebody is going to give it something to do.
     pub taken: bool,
+    /// Somebody has made a process for it.
+    #[cfg(target_os = "linux")]
+    pub is_used: bool,
     /// Its number in Windows. 0 if there is none.
     pub process: u32,
     /// What it has to do next, and as which process of Linux.
@@ -436,6 +439,9 @@ impl Kernel {
         let which = which.or_else(|| self.idle.len().checked_sub(1));
         let slot = which.map(|which| self.take(which));
         if self.idle.len() + self.starting < SPARE {
+            #[cfg(target_os = "linux")]
+            shared::wake(shared::MOTHER);
+            #[cfg(not(target_os = "linux"))]
             shared::wake(SUPERVISOR);
         }
         slot

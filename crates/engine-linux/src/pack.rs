@@ -109,7 +109,7 @@ pub fn save_codes() {
             let _ = wire::ask::<()>(&Want::Codes(i, places, all));
         }
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     if let Some(last) = layers.len().checked_sub(1) {
         let make = || {
             let file = wire::ask_file(&Want::Known(last));
@@ -146,11 +146,11 @@ pub fn fill(k: &mut Kernel, steps: Vec<Step>) -> Result<(), String> {
                 for code in codes {
                     let _ = k.codes.load(start, code);
                 }
-                #[cfg(unix)]
+                #[cfg(target_os = "macos")]
                 for section in known {
                     let _ = k.codes.load_known(section);
                 }
-                #[cfg(not(unix))]
+                #[cfg(not(target_os = "macos"))]
                 drop(known);
                 let range = start..start + all.len() as u64;
                 shared::privately(|| layers().push((range, files)));

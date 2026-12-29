@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crate::errno::Errno;
 use crate::kernel::{End, Job, Kernel, Key, SUPERVISOR};
 use crate::memory::Kept;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 use crate::ports;
 use crate::shared::kernel;
 use crate::wire::HANDLE;
@@ -41,7 +41,7 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
     shared::join(section)?;
     processes::set_slot(slot);
     let process = std::process::id();
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     ports::keep(
         ports::PROCESSES + slot as u64,
         ports::own(),
@@ -58,19 +58,69 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
         }
     }
     jail::lock_programs()?;
+    #[cfg(target_os = "linux")]
+    if slot == shared::MOTHER {
+        return make_others();
+    }
     kernel(|k| {
         k.starting = k.starting.saturating_sub(1);
         k.slots[slot].process = process;
     });
+    serve(slot)
+}
+
+/// Makes the processes that wait for something to do, always some, until it is ended.
+#[cfg(target_os = "linux")]
+fn make_others() -> Result<(), String> {
+    use crate::kernel::SPARE;
+    use crate::processes::body;
+    kernel(|k| {
+        let slot = &mut k.slots[shared::MOTHER];
+        (slot.is_used, slot.process) = (true, std::process::id());
+    });
+    processes::set_slot(shared::MOTHER);
+    loop {
+        while kernel(|k| {
+            let more = k.idle.len() + k.starting < SPARE;
+            if more && body::new_process(k).is_ok() {
+                k.starting += 1;
+                return true;
+            }
+            false
+        }) {}
+        processes::sleep_until(shared::MOTHER, None);
+    }
+}
+
+/// Whether there are so many processes with nothing to do that this one is not needed.
+#[cfg(target_os = "linux")]
+fn is_not_needed(k: &mut Kernel, slot: usize) -> bool {
+    const MOST: usize = 16;
+    if k.idle.len() < MOST || processes::has_several() || !k.slots[slot].events.is_empty() {
+        return false;
+    }
+    k.slots[slot] = crate::kernel::Slot::default();
+    true
+}
+
+/// Runs what this process is given to do, until it is ended.
+pub fn serve(slot: usize) -> Result<(), String> {
     // What is left of the last program, that is given back if nobody wants it soon.
     let mut kept: Option<Kept> = None;
     let mut until = None;
     loop {
+        #[cfg(target_os = "linux")]
+        let mut leaves = false;
         let (job, has_to_clear) = kernel(|k| {
             let job = k.slots[slot].job.take();
             if job.is_some() {
                 (k.slots[slot].taken, k.slots[slot].ends) = (false, false);
             } else if !k.slots[slot].taken && !k.idle.contains(&slot) {
+                #[cfg(target_os = "linux")]
+                if is_not_needed(k, slot) {
+                    leaves = true;
+                    return (None, false);
+                }
                 k.idle.push(slot);
                 k.slots[slot].ends = false;
                 k.wake(&[Key::Worker]);
@@ -78,6 +128,10 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
             }
             (job, k.slots[slot].has_to_clear)
         });
+        #[cfg(target_os = "linux")]
+        if leaves {
+            return Ok(());
+        }
         let is_late = until.is_some_and(|until| until <= Instant::now());
         if job.is_none() && (has_to_clear || is_late) {
             until = None;

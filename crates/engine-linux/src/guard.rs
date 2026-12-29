@@ -277,7 +277,7 @@ impl Guard {
                     answer!(change.and_then(|()| disk::change_other(&path, kind, owner, written)))
                 }
                 Want::Watch(path) => return self.watch(&path, &mut to),
-                #[cfg(unix)]
+                #[cfg(target_os = "macos")]
                 Want::Device(place, address) => answer!(self.device(&place, address)),
                 #[cfg(windows)]
                 Want::Usb(place, address, interface, which) => {
@@ -373,7 +373,7 @@ impl Guard {
     }
 
     /// Has a device of USB used for the container, if it is one of its own.
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     fn device(&self, place: &str, address: u8) -> Result<(usize, usize), Errno> {
         let all = hold(&self.usb);
         let is_it = |d: &&UsbDevice| d.address == address && d.place() == place;

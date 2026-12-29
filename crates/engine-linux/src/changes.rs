@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use silobox_common::{Below, Item, Piece, Writer, below, remove};
+use silobox_common::packed::Writer;
+use silobox_common::{Below, Item, Piece, below, remove};
 
 use crate::data::Data;
 use crate::errno::Errno;

@@ -60,7 +60,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
     loop {
         let (number, a) = block.registers.call();
         let is_narrow = frame::is_narrow(block);
-        #[cfg(windows)]
+        #[cfg(target_arch = "x86_64")]
         {
             block.called = number;
         }
@@ -100,7 +100,7 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             block.registers.set_answer(status);
             return;
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
         if number == 11 && block.registers.stack().wrapping_sub(a[0]) <= a[1] {
             // What the detour does last would write in the stack, which may be of another by then.
             block.registers.set_place(block.registers.place());

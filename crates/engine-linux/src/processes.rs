@@ -27,7 +27,8 @@ use crate::users::User;
 use crate::{Answer, elf, files, filters, futex, proc, rewrite, thread, usage};
 
 #[cfg_attr(windows, path = "windows/body.rs")]
-#[cfg_attr(unix, path = "mac/body.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/body.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/body.rs")]
 pub mod body;
 
 pub use body::{be_watched, sleep_until};
@@ -831,6 +832,14 @@ fn tell_handle(k: &mut Kernel, child: u32, to: u64) -> Result<(), Errno> {
     me(k, |p| p.memory.put(to, &number.to_le_bytes()))
 }
 
+/// To be called in a process that has just been made as a copy of another one.
+#[cfg(target_os = "linux")]
+fn be_alone() {
+    MANY.store(false, Ordering::Relaxed);
+    LENT.with_borrow_mut(Vec::clear);
+    LOOK.set(true);
+}
+
 /// The process that a descriptor is of.
 fn of_descriptor(k: &mut Kernel, number: u64) -> Result<u32, Errno> {
     let handle = match me(k, |p| p.files.what(number))? {
@@ -854,7 +863,7 @@ fn of_descriptor(k: &mut Kernel, number: u64) -> Result<u32, Errno> {
 
 /// Does something with the memory that this thread runs in, whose it is: after a `vfork`, of the
 /// parent, that may have other threads.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 pub fn with_memory<T>(
     k: &mut Kernel,
     f: impl FnOnce(&mut crate::memory::Memory, &mut crate::rewrite::Codes) -> T,
@@ -1124,7 +1133,7 @@ fn exec_in(
     // Mistakes in the file are to be found while the old program is still there.
     elf::check(tree, &path)?;
     // From here on nothing of `/proc` is needed, so this is not going to be done twice.
-    #[cfg(windows)]
+    #[cfg(target_arch = "x86_64")]
     let is_traced = split(process).0.traced.is_some();
     #[cfg(windows)]
     let known = match is_traced || elf::reads_code(&path) {
@@ -1149,10 +1158,10 @@ fn exec_in(
         process.memory.clear()?;
         rewrite::set_traps(&[]);
     }
-    #[cfg(windows)]
+    #[cfg(target_arch = "x86_64")]
     {
         process.memory.code = crate::memory::Changed {
-            is_plain: is_traced,
+            is_plain: is_traced || cfg!(target_os = "linux"),
             ..Default::default()
         };
     }
@@ -1758,7 +1767,7 @@ fn leave_locks(k: &mut Kernel, number: u32) {
 
 /// Ends a process at once, whichever it is, as Linux does when there is no memory left. Not for
 /// one of the threads of the program.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 pub fn end_now(k: &mut Kernel, number: u32) {
     let Some(slot) = k.processes.get(&number).map(|p| p.slot) else {
         return;
@@ -2136,7 +2145,7 @@ pub fn deal_with_signals(block: &mut Block, mut state: State, call: Option<u64>)
         Outcome::Again(call) => {
             crate::looked::ready_again(&mut state);
             block.restore(&state);
-            #[cfg(unix)]
+            #[cfg(target_os = "macos")]
             block.go_back();
             block.registers.ask_again(call);
             block.registers.set_place(state.words[PC]);

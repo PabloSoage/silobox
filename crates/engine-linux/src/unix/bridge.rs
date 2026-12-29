@@ -8,7 +8,6 @@ use std::io::ErrorKind;
 use std::mem::ManuallyDrop;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
-use std::ptr::{null, null_mut};
 use std::time::Duration;
 
 use crate::echo;
@@ -17,6 +16,7 @@ use crate::kernel::Key;
 use crate::near::{self, Kind};
 use crate::net::{HOST, Net, Outside, Passed, Work, count, from_windows, to_windows};
 use crate::pipe::{Address, LARGE, key};
+use crate::queue::Queue;
 use crate::shared::{self, kernel};
 
 const BUFFER: usize = 128 << 10;
@@ -58,8 +58,11 @@ fn store(address: SocketAddr, six: bool) -> (libc::sockaddr_storage, u32) {
             IpAddr::V4(ip) if !six => {
                 let size = size_of::<libc::sockaddr_in>();
                 let a = &mut *place.cast::<libc::sockaddr_in>();
-                a.sin_len = size as u8;
-                a.sin_family = libc::AF_INET as u8;
+                #[cfg(target_os = "macos")]
+                {
+                    a.sin_len = size as u8;
+                }
+                a.sin_family = libc::AF_INET as libc::sa_family_t;
                 a.sin_port = address.port().to_be();
                 a.sin_addr.s_addr = u32::from_ne_bytes(ip.octets());
                 (out, size as u32)
@@ -71,8 +74,11 @@ fn store(address: SocketAddr, six: bool) -> (libc::sockaddr_storage, u32) {
                 };
                 let size = size_of::<libc::sockaddr_in6>();
                 let a = &mut *place.cast::<libc::sockaddr_in6>();
-                a.sin6_len = size as u8;
-                a.sin6_family = libc::AF_INET6 as u8;
+                #[cfg(target_os = "macos")]
+                {
+                    a.sin6_len = size as u8;
+                }
+                a.sin6_family = libc::AF_INET6 as libc::sa_family_t;
                 a.sin6_port = address.port().to_be();
                 a.sin6_addr.s6_addr = ip.octets();
                 (out, size as u32)
@@ -175,51 +181,24 @@ fn connect_near(socket: RawFd, whose: u8, port: u16) -> Result<(), i32> {
     }
 }
 
-/// Makes a queue tell something of a descriptor, once each time that it changes.
-fn listen(queue: RawFd, socket: RawFd, filters: &[i16], id: usize) {
-    for &filter in filters {
-        let change = libc::kevent {
-            ident: socket as usize,
-            filter,
-            flags: libc::EV_ADD | libc::EV_CLEAR,
-            fflags: 0,
-            data: 0,
-            udata: id as *mut _,
-        };
-        // SAFETY: there is one change, and nothing to be told.
-        unsafe { libc::kevent(queue, &change, 1, null_mut(), 0, null()) };
-    }
-}
-
 /// Runs for as long as the supervisor.
 pub fn run() {
-    const MOST: usize = 64;
     let port = shared::port();
-    // SAFETY: takes nothing.
-    let queue = unsafe { libc::kqueue() };
-    listen(queue, port, &[libc::EVFILT_READ], KICKED);
+    let queue = Queue::new();
+    queue.listen(port, false, KICKED);
     let mut all: HashMap<u32, Connection> = HashMap::new();
     let mut listeners = HashMap::new();
-    // SAFETY: zeros are right for structures of numbers.
-    let mut events: [libc::kevent; MOST] = unsafe { std::mem::zeroed() };
     loop {
-        // SAFETY: there is room for as many as it says.
-        let found =
-            unsafe { libc::kevent(queue, null(), 0, events.as_mut_ptr(), MOST as i32, null()) };
-        for event in &events[..usize::try_from(found).unwrap_or(0)] {
-            if event.udata as usize == KICKED {
-                look(&mut all, &mut listeners, (port, queue));
+        for event in queue.wait() {
+            if event.id == KICKED {
+                look(&mut all, &mut listeners, (port, &queue));
                 continue;
             }
-            let id = event.udata as usize as u32;
-            if let Some(c) = all
-                .get_mut(&id)
-                .filter(|c| c.socket as usize == event.ident)
-            {
-                // At the end both have something to say.
-                c.readable |= event.filter == libc::EVFILT_READ || event.flags & libc::EV_EOF != 0;
-                c.writable |= event.filter == libc::EVFILT_WRITE;
-                if c.connecting && event.filter == libc::EVFILT_WRITE {
+            let id = event.id as u32;
+            if let Some(c) = all.get_mut(&id) {
+                c.readable |= event.reads;
+                c.writable |= event.writes;
+                if c.connecting && event.writes {
                     arrive(c, id);
                 }
             }
@@ -232,7 +211,7 @@ pub fn run() {
 fn look(
     all: &mut HashMap<u32, Connection>,
     listeners: &mut HashMap<u16, RawFd>,
-    (port, queue): (RawFd, RawFd),
+    (port, queue): (RawFd, &Queue),
 ) {
     let mut bytes = [0_u8; 256];
     // SAFETY: it says how much room there is.
@@ -289,7 +268,7 @@ fn open(all: &mut HashMap<u16, RawFd>, port: u16) {
     }
 }
 
-fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: RawFd) {
+fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: &Queue) {
     let (packets, six) = match work {
         Work::Connect(to) => (false, to.ip().to_canonical().is_ipv6()),
         Work::Packets(six, _) => (true, *six),
@@ -376,8 +355,7 @@ fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: RawFd)
     if matches!(work, Work::Connect(_)) && !connecting {
         connected(id, Ok(SocketAddr::from(any_four())));
     }
-    let both = [libc::EVFILT_READ, libc::EVFILT_WRITE];
-    listen(queue, socket, &both, id as usize);
+    queue.listen(socket, true, id as usize);
     all.insert(
         id,
         Connection {

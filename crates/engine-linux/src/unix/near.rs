@@ -5,7 +5,6 @@
 //! user has: one directory for each container, by the end of its address, and in it a socket for
 //! each port. A container can only write in its own, so nobody can say that they are another.
 
-use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -32,23 +31,32 @@ const KINDS: [(Kind, &str); 3] = [
     (Kind::Connection, "end"),
 ];
 
-/// The directory of all.
-fn folder() -> Result<&'static Path, Error> {
-    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
-    if let Some(folder) = FOLDER.get() {
-        return Ok(folder);
-    }
+/// A directory that only this user has, for a while.
+#[cfg(target_os = "macos")]
+fn private() -> Option<PathBuf> {
     let mut bytes = [0_u8; 1024];
     // SAFETY: it says how much room there is.
     let size = unsafe {
         let to = bytes.as_mut_ptr().cast();
         libc::confstr(libc::_CS_DARWIN_USER_CACHE_DIR, to, bytes.len())
     };
-    let path = bytes.get(..size.saturating_sub(1)).unwrap_or_default();
-    if path.is_empty() {
-        return Err(ErrorKind::NotFound.into());
+    let path = bytes.get(..size.saturating_sub(1))?;
+    (!path.is_empty()).then(|| Path::new(std::ffi::OsStr::from_bytes(path)).into())
+}
+
+/// A directory that only this user has, for a while.
+#[cfg(not(target_os = "macos"))]
+fn private() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+}
+
+/// The directory of all.
+fn folder() -> Result<&'static Path, Error> {
+    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(folder) = FOLDER.get() {
+        return Ok(folder);
     }
-    let path = Path::new(OsStr::from_bytes(path)).join("silobox-net");
+    let path = private().ok_or(ErrorKind::NotFound)?.join("silobox-net");
     fs::create_dir_all(&path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
     let path = path.canonicalize()?;
@@ -86,8 +94,11 @@ pub fn store(whose: u8, port: u16, kind: Kind) -> Result<(libc::sockaddr_un, u32
         return Err(ErrorKind::InvalidInput.into());
     }
     let size = size_of_val(&out);
-    out.sun_len = size as u8;
-    out.sun_family = libc::AF_UNIX as u8;
+    #[cfg(target_os = "macos")]
+    {
+        out.sun_len = size as u8;
+    }
+    out.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (to, &from) in out.sun_path.iter_mut().zip(path) {
         *to = from.cast_signed();
     }

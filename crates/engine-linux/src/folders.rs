@@ -30,7 +30,7 @@ use crate::shared::{self, kernel};
 use crate::tree::{Id, Kind, Node, ROOT, Tree};
 
 #[cfg_attr(windows, path = "windows/there.rs")]
-#[cfg_attr(unix, path = "mac/there.rs")]
+#[cfg_attr(unix, path = "unix/there.rs")]
 mod there;
 
 use there::{bring, can_be_there, give, let_files_go, put_there};

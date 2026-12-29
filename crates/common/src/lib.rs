@@ -4,7 +4,6 @@
 mod account;
 mod below;
 mod extra;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod file;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod folder;
@@ -28,7 +27,6 @@ use std::path::{Path, PathBuf};
 pub use account::{Account, MOST, Pair, account};
 pub use below::{Below, below, direct, remove};
 pub use extra::{Extra, MOUNTS, limit, rights};
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use file::{MAP_FROM, list, read_list};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use folder::{FILES, TAG, WORK, close, copy, flatten, lay, open_in, reopen};
@@ -38,6 +36,11 @@ pub use program::{Folder, Lan, Near, ProcessInfo, Program, Streams, Usage};
 pub use store::{Pack, Part, Writer, discard, is_settled, settle};
 pub use text::{decode, encode};
 pub use usb::{UsbDevice, UsbNews, UsbPart, UsbReports, UsbWanted, UsbWay, split};
+
+/// Layers in one file, which an engine can have in memory as it is.
+pub mod packed {
+    pub use crate::file::{Pack, Writer};
+}
 
 /// Makes a folder for a while, that only this user can enter. Others may write where it is, so its
 /// name cannot be known before, and one that is already there is never used.

@@ -1,14 +1,15 @@
 //! The code of programs that has already been changed, for others to have it.
 
 use std::collections::HashMap;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 use std::fs::File;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
-use silobox_common::{Item, Piece, Writer};
+use silobox_common::packed::Writer;
+use silobox_common::{Item, Piece};
 
 use crate::data::{Data, Pages};
 use crate::errno::Errno;
@@ -123,7 +124,7 @@ struct Ready {
 }
 
 /// How what is known of the code that runs in another place is called.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 const KNOWN: &str = "known";
 
 /// Writes code after its changes, for [`Codes::load`]. `detours` tells where they are, and what they
@@ -182,7 +183,7 @@ pub struct Codes {
     #[cfg(windows)]
     pub loaded: Vec<crate::elf::Loaded>,
     /// What is known of the code that runs in another place.
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     pub known: crate::low::Known,
 }
 
@@ -297,7 +298,7 @@ impl Codes {
     }
 
     /// Takes what other containers know of the code that runs in another place.
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     pub fn load_known(&mut self, section: Section) -> Option<()> {
         let (items, all) = crate::pack::open(section).ok()?;
         for item in items {
@@ -375,7 +376,7 @@ impl Codes {
 
     /// Leaves what is known of the code that runs in another place, if there is something new. If it
     /// is wrong, programs are only slower.
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     pub fn save_known(
         &self,
         make: impl FnOnce() -> std::io::Result<File>,

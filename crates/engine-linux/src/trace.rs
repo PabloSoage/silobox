@@ -111,7 +111,7 @@ pub struct Traced {
     /// Nobody looks from then on.
     pub leaves: bool,
     /// The debug registers.
-    #[cfg(windows)]
+    #[cfg(target_arch = "x86_64")]
     pub debug: [u64; 8],
 }
 
@@ -225,7 +225,7 @@ fn stop(state: &mut State, status: u32, info: Info, moment: Moment, call: u64) -
                 };
                 if let Some(stop) = traced.stop.take() {
                     *state = shared::privately(|| stop.state.clone());
-                    #[cfg(unix)]
+                    #[cfg(target_os = "macos")]
                     crate::thread::set_own_pointer(stop.bases[0]);
                     if state.words[PC] == stop.shown {
                         state.words[PC] = stop.place;
@@ -422,7 +422,7 @@ pub fn tells_start(number: u64) -> bool {
 pub fn start_call(block: &mut Block, mut state: State) -> bool {
     let number = block.registers.number();
     // In others it is where the first thing that is given to it goes.
-    #[cfg(windows)]
+    #[cfg(target_arch = "x86_64")]
     {
         state.words[ANSWER] = i64::from(-crate::errno::Errno::NOSYS.0).cast_unsigned();
     }
@@ -449,9 +449,9 @@ pub fn start_call(block: &mut Block, mut state: State) -> bool {
         }
     }
     block.restore(&state);
-    #[cfg(windows)]
+    #[cfg(target_arch = "x86_64")]
     block.registers.ask_again(call);
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     {
         block.registers.set_number(call);
         block.go_back();

@@ -22,7 +22,8 @@ use crate::{
     serial, thread, timers, vulkan, wires,
 };
 
-#[path = "workers.rs"]
+#[cfg_attr(not(target_os = "linux"), path = "workers.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/workers.rs")]
 mod workers;
 
 use workers::Workers;

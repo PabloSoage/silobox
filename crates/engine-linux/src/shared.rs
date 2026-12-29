@@ -14,7 +14,8 @@ use crate::kernel::Kernel;
 use crate::packets::Taps;
 
 #[cfg_attr(windows, path = "windows/ground.rs")]
-#[cfg_attr(unix, path = "mac/ground.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/ground.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/ground.rs")]
 mod ground;
 
 pub use ground::*;
@@ -27,6 +28,10 @@ const STEP: usize = 1 << 20;
 pub const SLOTS: usize = 1024;
 /// Most threads that can wait at once. The first events are the ones of the slots.
 pub const EVENTS: usize = 4096;
+
+/// The slot of the process that makes the others, after the one of the supervisor.
+#[cfg(target_os = "linux")]
+pub const MOTHER: usize = 1;
 
 /// The lock, when nobody can have it again.
 const BROKEN: u32 = 3;
@@ -336,6 +341,17 @@ pub fn be_the_last() {
     while INSIDE.load(Ordering::SeqCst) != 0 {
         std::thread::yield_now();
     }
+}
+
+/// To be called in a process that has just been made as a copy of another one while that one had the
+/// lock: this one does not have it, and has only this thread.
+#[cfg(target_os = "linux")]
+pub fn be_alone() {
+    LOCKED.set(false);
+    PRIVATE.set(false);
+    LAST.set(false);
+    INSIDE.store(0, Ordering::SeqCst);
+    OVER.store(false, Ordering::SeqCst);
 }
 
 /// Waits for the process to end.

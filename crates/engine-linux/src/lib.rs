@@ -13,7 +13,7 @@
 mod again;
 mod aio;
 #[cfg_attr(windows, path = "windows/bridge.rs")]
-#[cfg_attr(unix, path = "mac/bridge.rs")]
+#[cfg_attr(unix, path = "unix/bridge.rs")]
 mod bridge;
 mod calls;
 mod changes;
@@ -24,16 +24,17 @@ mod data;
 #[path = "windows/day.rs"]
 mod day;
 #[cfg_attr(windows, path = "windows/deep.rs")]
-#[cfg_attr(unix, path = "mac/deep.rs")]
+#[cfg_attr(unix, path = "unix/deep.rs")]
 mod deep;
 #[cfg(windows)]
 #[path = "windows/desktop.rs"]
 mod desktop;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 #[path = "mac/devices.rs"]
 mod devices;
 #[cfg_attr(windows, path = "windows/disk.rs")]
-#[cfg_attr(unix, path = "mac/disk.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/disk.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/disk.rs")]
 mod disk;
 #[cfg(windows)]
 #[path = "windows/doors.rs"]
@@ -42,87 +43,98 @@ mod echo;
 mod elf;
 mod errno;
 #[cfg_attr(windows, path = "windows/facts.rs")]
-#[cfg_attr(unix, path = "mac/facts.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/facts.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/facts.rs")]
 mod facts;
 mod files;
 mod filters;
 mod folders;
 #[cfg_attr(windows, path = "windows/frame.rs")]
-#[cfg_attr(unix, path = "mac/frame.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/frame.rs")]
+#[cfg_attr(target_os = "linux", path = "windows/frame.rs")]
 mod frame;
 mod futex;
 #[cfg_attr(windows, path = "windows/gpu.rs")]
-#[cfg_attr(unix, path = "mac/gpu.rs")]
+#[cfg_attr(unix, path = "unix/gpu.rs")]
 mod gpu;
 mod guard;
 mod host;
 mod inner;
 mod ipc;
 #[cfg_attr(windows, path = "windows/jail.rs")]
-#[cfg_attr(unix, path = "mac/jail.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/jail.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/jail.rs")]
 mod jail;
 mod kernel;
 #[cfg_attr(windows, path = "windows/lent.rs")]
-#[cfg_attr(unix, path = "mac/lent.rs")]
+#[cfg_attr(unix, path = "unix/lent.rs")]
 mod lent;
 #[cfg_attr(windows, path = "windows/limits.rs")]
-#[cfg_attr(unix, path = "mac/limits.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/limits.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/limits.rs")]
 mod limits;
 mod links;
 mod locks;
 #[cfg_attr(windows, path = "windows/looked.rs")]
-#[cfg_attr(unix, path = "mac/looked.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/looked.rs")]
+#[cfg_attr(target_os = "linux", path = "windows/looked.rs")]
 mod looked;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 #[path = "mac/low.rs"]
 mod low;
 #[cfg_attr(windows, path = "windows/memory.rs")]
-#[cfg_attr(unix, path = "mac/memory.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/memory.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/memory.rs")]
 mod memory;
 mod more;
 mod mounts;
-#[cfg(windows)]
+#[cfg(target_arch = "x86_64")]
 #[path = "windows/narrow.rs"]
 mod narrow;
 #[cfg(unix)]
-#[path = "mac/near.rs"]
+#[path = "unix/near.rs"]
 mod near;
 mod net;
 mod notify;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 #[path = "mac/numbers.rs"]
 mod numbers;
 #[cfg_attr(windows, path = "windows/outside.rs")]
-#[cfg_attr(unix, path = "mac/outside.rs")]
+#[cfg_attr(unix, path = "unix/outside.rs")]
 mod outside;
 mod pack;
 mod packets;
 #[cfg_attr(windows, path = "windows/pe.rs")]
-#[cfg_attr(unix, path = "mac/pe.rs")]
+#[cfg_attr(unix, path = "unix/pe.rs")]
 mod pe;
 mod pipe;
 mod plug;
 mod poll;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 #[path = "mac/ports.rs"]
 mod ports;
 mod proc;
 mod processes;
+#[cfg(unix)]
+#[path = "unix/queue.rs"]
+mod queue;
 mod queues;
 mod quick;
 #[cfg_attr(windows, path = "windows/rewrite.rs")]
-#[cfg_attr(unix, path = "mac/rewrite.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/rewrite.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/rewrite.rs")]
 mod rewrite;
 mod sampler;
 #[cfg_attr(windows, path = "windows/screen.rs")]
-#[cfg_attr(unix, path = "mac/screen.rs")]
+#[cfg_attr(unix, path = "unix/screen.rs")]
 mod screen;
 mod serial;
 mod shared;
 mod signals;
 mod terminal;
 #[cfg_attr(windows, path = "windows/thread.rs")]
-#[cfg_attr(unix, path = "mac/thread.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/thread.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/thread.rs")]
 mod thread;
 mod timers;
 mod trace;
@@ -131,10 +143,11 @@ mod usage;
 mod usb;
 mod users;
 #[cfg_attr(windows, path = "windows/vdso.rs")]
-#[cfg_attr(unix, path = "mac/vdso.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/vdso.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/vdso.rs")]
 mod vdso;
 #[cfg_attr(windows, path = "windows/vulkan.rs")]
-#[cfg_attr(unix, path = "mac/vulkan.rs")]
+#[cfg_attr(unix, path = "unix/vulkan.rs")]
 mod vulkan;
 mod wire;
 mod wires;

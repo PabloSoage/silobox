@@ -16,7 +16,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use silobox_common::{Piece, Writer, list};
+use silobox_common::packed::Writer;
+use silobox_common::{Piece, list};
 
 use crate::codes::{self, Codes, FOR_NARROW, Spot};
 use crate::jail::{self, Cell};
