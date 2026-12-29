@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use crate::calls::{Call, Structure};
 use crate::errno::Errno;
-use crate::files::{NO_WAIT, Open, What};
+use crate::files::{Files, NO_WAIT, Open, What};
 use crate::kernel::Key;
+use crate::memory::Memory;
 use crate::pipe::{Common, common, key};
 use crate::{Answer, files};
 
@@ -47,6 +48,25 @@ pub struct Waits {
     pub limit: Option<Duration>,
     /// Signals that have come to this thread, and are blocked: a bit for each.
     pub signals: u64,
+    /// Nobody is going to wait, so the changes do not matter.
+    pub is_over: bool,
+}
+
+impl Waits {
+    fn over(signals: u64) -> Self {
+        Self {
+            signals,
+            is_over: true,
+            ..Self::default()
+        }
+    }
+
+    /// Notes a change to be woken by.
+    pub fn on(&mut self, key: Key) {
+        if !self.is_over {
+            self.keys.push(key);
+        }
+    }
 }
 
 /// A counter: `eventfd`.
@@ -145,6 +165,26 @@ impl List {
         {
             self.queue.push_back(place);
         }
+    }
+
+    /// Looks at all, when there are few. Returns how many have something to tell, `most` at most.
+    fn look_at_few(&mut self, most: u64, waits: &mut Waits, out: &mut Structure) -> u64 {
+        self.items.retain(|_, item| item.open.strong_count() > 0);
+        let count = self.items.len();
+        let turn = self.turn % count.max(1);
+        let mut found = 0;
+        for (from, to) in [(turn, count), (0, turn)] {
+            for item in self.items.values_mut().take(to).skip(from) {
+                if found < most && look(item, waits, out) == Some(true) {
+                    found += 1;
+                    waits.is_over = true;
+                }
+            }
+        }
+        if found == most {
+            self.turn = turn + found as usize;
+        }
+        found
     }
 
     fn take_out(&mut self, place: Place) -> Option<Item> {
@@ -254,27 +294,27 @@ pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
             changes: 0,
         },
         What::Notifier(notifier) => {
-            waits.keys.push(key(notifier));
+            waits.on(key(notifier));
             notifier.borrow().ready()
         }
         What::Usb(opened) => {
-            waits.keys.push(key(opened));
+            waits.on(key(opened));
             opened.borrow().ready()
         }
         What::Reports(reader) => {
-            waits.keys.push(key(reader));
+            waits.on(key(reader));
             reader.borrow().ready()
         }
         What::Terminal(terminal) => {
-            waits.keys.push(key(terminal));
+            waits.on(key(terminal));
             terminal.borrow().ready()
         }
         What::Master(terminal) => {
-            waits.keys.push(key(terminal));
+            waits.on(key(terminal));
             terminal.borrow().ready_master()
         }
         What::Reader(pipe) => {
-            waits.keys.push(key(pipe));
+            waits.on(key(pipe));
             let p = pipe.borrow();
             let mut events = if p.size() > 0 { IN } else { 0 };
             if p.writers == 0 {
@@ -286,7 +326,7 @@ pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
             }
         }
         What::Writer(pipe) => {
-            waits.keys.push(crate::pipe::room(pipe));
+            waits.on(crate::pipe::room(pipe));
             let p = pipe.borrow();
             let mut events = if p.can_write() { OUT } else { 0 };
             if p.readers == 0 {
@@ -298,7 +338,7 @@ pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
             }
         }
         What::Both(pipe) => {
-            waits.keys.push(key(pipe));
+            waits.on(key(pipe));
             let p = pipe.borrow();
             let some = if p.size() > 0 { IN } else { 0 };
             Ready {
@@ -307,11 +347,11 @@ pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
             }
         }
         What::Socket(socket) => {
-            waits.keys.push(key(socket));
+            waits.on(key(socket));
             socket.borrow().ready(waits)
         }
         What::Counter(counter) => {
-            waits.keys.push(key(counter));
+            waits.on(key(counter));
             let c = counter.borrow();
             let mut events = if c.value > 0 { IN } else { 0 };
             if c.value < u64::MAX - 1 {
@@ -323,7 +363,7 @@ pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
             }
         }
         What::Timer(timer) => {
-            waits.keys.push(key(timer));
+            waits.on(key(timer));
             let t = timer.borrow();
             let passed = t.passed();
             if passed == 0 {
@@ -335,11 +375,11 @@ pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
             }
         }
         What::Queue(queue) => {
-            waits.keys.push(key(queue));
+            waits.on(key(queue));
             queue.borrow().ready()
         }
         What::Process(handle) => {
-            waits.keys.push(key(handle));
+            waits.on(key(handle));
             let ended = handle.borrow().ended;
             Ready {
                 events: if ended { IN } else { 0 },
@@ -347,14 +387,14 @@ pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
             }
         }
         What::Signals(wanted) => {
-            waits.keys.push(Key::Signal);
+            waits.on(Key::Signal);
             Ready {
                 events: if waits.signals & wanted != 0 { IN } else { 0 },
                 changes: waits.signals,
             }
         }
         What::List(list) => {
-            waits.keys.push(key(list));
+            waits.on(key(list));
             let l = list.borrow();
             l.awaited.set(true);
             let any = l.items.values().any(|item| {
@@ -452,59 +492,10 @@ impl Call<'_> {
 
     /// `epoll_ctl`.
     pub fn change_list(&mut self, list: u64, what: u64, descriptor: u64, event: u64) -> Answer {
-        let What::List(list) = self.files.what(list)? else {
-            return Err(Errno::INVAL);
-        };
-        let open = self.files.open_file(descriptor)?;
-        match &open.borrow().what {
-            What::Node(_) | What::Text(..) => return Err(Errno::PERM),
-            What::List(other) if Rc::ptr_eq(other, &list) => return Err(Errno::INVAL),
-            What::List(other) if what == 1 && depth(other, &list)? >= DEEPEST => {
-                return Err(Errno::INVAL);
-            }
-            _ => {}
-        }
-        let place = (descriptor as u32, Rc::as_ptr(&open) as usize);
-        let mut l = list.borrow_mut();
-        // The file that there was is closed, and this one is in the same place.
-        let is_old = l
-            .items
-            .get(&place)
-            .is_some_and(|i| i.open.strong_count() == 0);
-        if is_old && let Some(old) = l.take_out(place) {
-            self.lists.remove(&old.keys, &list, place);
-        }
-        // 2: take it out.
-        if what == 2 {
-            let old = l.take_out(place).ok_or(Errno::NOENT)?;
-            self.lists.remove(&old.keys, &list, place);
-            return Ok(0);
-        }
-        let bytes = self.memory.read(event, BEFORE_DATA + 8)?;
-        let events = u32::from_le_bytes(*bytes.first_chunk().ok_or(Errno::FAULT)?);
-        let data = self.memory.number(event + BEFORE_DATA)?;
-        match (what, l.items.get_mut(&place)) {
-            (1, Some(_)) => return Err(Errno::EXIST),
-            (3, None) => return Err(Errno::NOENT),
-            (3, Some(item)) => (item.events, item.data, item.told) = (events, data, None),
-            (1, None) => {
-                let item = Item {
-                    open: Rc::downgrade(&open),
-                    events,
-                    data,
-                    told: None,
-                    keys: Vec::new(),
-                    queued: false,
-                };
-                l.items.insert(place, item);
-            }
-            _ => return Err(Errno::INVAL),
-        }
-        l.enqueue(place);
-        drop(l);
-        // Another thread may be waiting for this list already.
-        self.files.wakes.push(key(&list));
-        Ok(0)
+        change(
+            (self.memory, self.files, self.lists),
+            [list, what, descriptor, event],
+        )
     }
 
     /// `epoll_wait`.
@@ -520,22 +511,9 @@ impl Call<'_> {
         let mut out = Structure::default();
         let mut found = 0;
         if !l.has_many {
-            l.items.retain(|_, item| item.open.strong_count() > 0);
-            let count = l.items.len();
-            let turn = l.turn % count.max(1);
-            for (from, to) in [(turn, count), (0, turn)] {
-                for item in l.items.values_mut().take(to).skip(from) {
-                    if found < most {
-                        let is_ready = look(item, &mut self.files.waits, &mut out);
-                        found += u64::from(is_ready == Some(true));
-                    }
-                }
-            }
+            found = l.look_at_few(most, &mut self.files.waits, &mut out);
             if found == 0 {
                 return Err(Errno::WAIT);
-            }
-            if found == most {
-                l.turn = turn + found as usize;
             }
             self.memory.put(events, &out.0)?;
             return Ok(found);
@@ -661,6 +639,85 @@ impl Call<'_> {
             out = out.u64(time.as_secs()).u64(u64::from(time.subsec_nanos()));
         }
         self.memory.put(to, &out.0).map(|()| 0)
+    }
+}
+
+/// `epoll_ctl`: what to do in a list, with what descriptor, and what to tell of it.
+pub fn change(
+    (memory, files, lists): (&mut Memory, &mut Files, &mut Interests),
+    [list, what, descriptor, event]: [u64; 4],
+) -> Answer {
+    let What::List(list) = files.what(list)? else {
+        return Err(Errno::INVAL);
+    };
+    let open = files.open_file(descriptor)?;
+    match &open.borrow().what {
+        What::Node(_) | What::Text(..) => return Err(Errno::PERM),
+        What::List(other) if Rc::ptr_eq(other, &list) => return Err(Errno::INVAL),
+        What::List(other) if what == 1 && depth(other, &list)? >= DEEPEST => {
+            return Err(Errno::INVAL);
+        }
+        _ => {}
+    }
+    let place = (descriptor as u32, Rc::as_ptr(&open) as usize);
+    let mut l = list.borrow_mut();
+    // The file that there was is closed, and this one is in the same place.
+    let is_old = l
+        .items
+        .get(&place)
+        .is_some_and(|i| i.open.strong_count() == 0);
+    if is_old && let Some(old) = l.take_out(place) {
+        lists.remove(&old.keys, &list, place);
+    }
+    // 2: take it out.
+    if what == 2 {
+        let old = l.take_out(place).ok_or(Errno::NOENT)?;
+        lists.remove(&old.keys, &list, place);
+        return Ok(0);
+    }
+    let bytes = memory.read(event, BEFORE_DATA + 8)?;
+    let events = u32::from_le_bytes(*bytes.first_chunk().ok_or(Errno::FAULT)?);
+    let data = memory.number(event + BEFORE_DATA)?;
+    match (what, l.items.get_mut(&place)) {
+        (1, Some(_)) => return Err(Errno::EXIST),
+        (3, None) => return Err(Errno::NOENT),
+        (3, Some(item)) => (item.events, item.data, item.told) = (events, data, None),
+        (1, None) => {
+            let item = Item {
+                open: Rc::downgrade(&open),
+                events,
+                data,
+                told: None,
+                keys: Vec::new(),
+                queued: false,
+            };
+            l.items.insert(place, item);
+        }
+        _ => return Err(Errno::INVAL),
+    }
+    l.enqueue(place);
+    drop(l);
+    // Another thread may be waiting for this list already.
+    files.wakes.push(key(&list));
+    Ok(0)
+}
+
+/// `epoll_wait` for when there is something to tell already in a list of few. If not, it does
+/// nothing.
+pub fn few(
+    memory: &mut Memory,
+    list: &Common<List>,
+    signals: u64,
+    (events, most): (u64, u64),
+) -> Option<Answer> {
+    let mut list = list.borrow_mut();
+    if list.has_many || most == 0 || most > 1 << 24 {
+        return None;
+    }
+    let mut out = Structure::default();
+    match list.look_at_few(most, &mut Waits::over(signals), &mut out) {
+        0 => None,
+        found => Some(memory.put(events, &out.0).map(|()| found)),
     }
 }
 

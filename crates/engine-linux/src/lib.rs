@@ -20,6 +20,9 @@ mod changes;
 mod codes;
 mod counters;
 mod data;
+#[cfg(windows)]
+#[path = "windows/day.rs"]
+mod day;
 #[cfg_attr(windows, path = "windows/deep.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/deep.rs")]
 mod deep;

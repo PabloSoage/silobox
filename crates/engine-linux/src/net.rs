@@ -975,7 +975,7 @@ impl Socket {
         }
         if let Some(any) = self.tap.as_ref().and_then(|t| t.borrow().has_some()) {
             if let Some(input) = &self.input {
-                waits.keys.push(key(input));
+                waits.on(key(input));
                 out.changes += input.borrow().changes;
             }
             out.events = if any { IN } else { 0 };
@@ -989,7 +989,7 @@ impl Socket {
         }
         let mut closed = 0;
         if let Some(input) = &self.input {
-            waits.keys.push(key(input));
+            waits.on(key(input));
             let p = input.borrow();
             out.changes += p.changes;
             if p.reset {
@@ -1005,7 +1005,7 @@ impl Socket {
         }
         match &self.output {
             Some(output) => {
-                waits.keys.push(crate::pipe::room(output));
+                waits.on(crate::pipe::room(output));
                 let p = output.borrow();
                 out.changes += p.freed;
                 if p.can_write() || self.write_shut {

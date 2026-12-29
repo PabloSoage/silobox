@@ -11,6 +11,8 @@ check() { # name, what is expected (a pattern), what came
     case $3 in $2) echo "ok   $1" ;; *) echo "FAIL $1: $3"; failed=1 ;; esac
 }
 cd "$folder" || exit 1
+# The one of macOS does not know Ed25519.
+if [ -d /opt/homebrew/opt/openssl@3/bin ]; then PATH=/opt/homebrew/opt/openssl@3/bin:$PATH; fi
 one=application/vnd.oci.image.manifest.v1+json list=application/vnd.oci.image.index.v1+json
 sum() { openssl dgst -sha256 -r "$1" | cut -d' ' -f1; }
 encode() { base64 < "$1" | tr -d '\r\n'; }

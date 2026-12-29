@@ -33,23 +33,30 @@ pub fn abilities() -> [u64; 2] {
 /// The time since the start, in seconds and nanoseconds. Many programs ask for it all the time, so it
 /// does no more than needed: a division by a number that is known is not one for the processor.
 pub fn running() -> (i64, u32) {
-    /// What all the computers of today count in a second.
-    const USUAL: i64 = 10_000_000;
+    let (count, second) = count();
+    if second == USUAL {
+        return (count / USUAL, (count % USUAL) as u32 * 100);
+    }
+    split(count, second)
+}
+
+/// What all the computers of today count in a second.
+const USUAL: i64 = 10_000_000;
+
+/// The count of the clock that never goes back, and how much it counts in a second.
+pub fn count() -> (i64, i64) {
     /// What this one does, once it is known. It does not change.
     static SECOND: AtomicI64 = AtomicI64::new(0);
     let mut count = 0;
     // SAFETY: writes on a number.
     unsafe { QueryPerformanceCounter(&mut count) };
     let mut second = SECOND.load(Ordering::Relaxed);
-    if second == USUAL {
-        return (count / USUAL, (count % USUAL) as u32 * 100);
-    }
     if second == 0 {
         // SAFETY: as above.
         unsafe { QueryPerformanceFrequency(&mut second) };
         SECOND.store(second, Ordering::Relaxed);
     }
-    split(count, second)
+    (count, second)
 }
 
 fn split(count: i64, second: i64) -> (i64, u32) {

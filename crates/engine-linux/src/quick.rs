@@ -11,6 +11,7 @@ use crate::files::{LASTS, What};
 use crate::kernel::Key;
 use crate::memory::Memory;
 use crate::pipe::{Address, Common, Pipe, data, key};
+use crate::poll;
 use crate::processes;
 use crate::shared::kernel;
 
@@ -19,6 +20,9 @@ const WRITE: u64 = 1;
 const SEEK: u64 = 8;
 const SEND: u64 = 44;
 const RECEIVE: u64 = 45;
+const WAIT_LIST: u64 = 232;
+const CHANGE_LIST: u64 = 233;
+const WAIT_LIST_TOO: u64 = 281;
 
 /// `MSG_DONTWAIT` and `MSG_NOSIGNAL`: here nobody waits, and nothing brings a signal.
 const NOTHING: u64 = 0x4040;
@@ -30,6 +34,9 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
         // Without the address of anybody.
         SEND if a[3] & !NOTHING == 0 && a[4] == 0 => SEND,
         RECEIVE if a[3] & !NOTHING == 0 && a[4] == 0 => RECEIVE,
+        WAIT_LIST | CHANGE_LIST => return lists(number, a),
+        // Without other signals for as long as it waits.
+        WAIT_LIST_TOO if a[4] == 0 => return lists(number, a),
         _ => return None,
     };
     kernel(|k| {
@@ -101,6 +108,32 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
         let wakes = std::mem::take(&mut files.wakes);
         processes::looked(process);
         if !wakes.is_empty() || k.tree.watches.any_wakes() {
+            k.wake(&wakes);
+        }
+        Some(answer)
+    })
+}
+
+/// `epoll_wait`, if there is something to tell, and `epoll_ctl`.
+fn lists(number: u64, a: [u64; 6]) -> Option<Answer> {
+    kernel(|k| {
+        k.tree.group?;
+        let process = k.processes.get_mut(&processes::current())?;
+        let answer = if number == CHANGE_LIST {
+            let which = [a[0], a[1], a[2], a[3]];
+            let (memory, files) = (&mut process.memory, &mut process.files);
+            poll::change((memory, files, &mut k.lists), which)
+        } else {
+            let What::List(list) = process.files.what(a[0]).ok()? else {
+                return None;
+            };
+            let (thread, signals, memory) = processes::split(process);
+            let signals = signals.pending(&thread.mask);
+            poll::few(memory, &list, signals, (a[1], a[2]))?
+        };
+        let wakes = std::mem::take(&mut process.files.wakes);
+        processes::looked(process);
+        if !wakes.is_empty() {
             k.wake(&wakes);
         }
         Some(answer)

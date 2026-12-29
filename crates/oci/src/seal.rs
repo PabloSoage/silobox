@@ -163,12 +163,18 @@ impl Signer {
 mod tests {
     use super::*;
 
+    fn new_password() -> String {
+        let mut bytes = [0; 16];
+        aws_lc_rs::rand::fill(&mut bytes).unwrap();
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     #[test]
     fn both_signatures_are_needed() {
         let digest = "ab".repeat(32);
-        let password = "a long password";
+        let password = &new_password();
         let (first, file) = Signer::new(password).unwrap();
-        assert!(Signer::open(&file, "another password").is_err());
+        assert!(Signer::open(&file, &new_password()).is_err());
         assert!(Signer::open(&file[..40], password).is_err());
         let signer = Signer::open(&file, password).unwrap();
         assert_eq!(first.public(), signer.public());

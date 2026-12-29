@@ -39,6 +39,11 @@ static const char *in_memory(int shares) {
     if (!grow(file, first, size - first)) return "write more";
     wanted[first - 1] ^= 1;
     if (pwrite(file, wanted + first - 1, 1, first - 1) != 1) return "write one";
+    // Nobody says whether one that is not shared sees it. On Linux it does, and on macOS, where it is
+    // a copy from the start (COPIES), it does not.
+#ifdef COPIES
+    if (shares)
+#endif
     if (here[first - 1] != wanted[first - 1]) return "what is written later";
     if (pread(file, got, size, 0) != size || memcmp(got, wanted, size)) return "what is in the file";
     unsigned char *all = mmap(0, size, PROT_READ, MAP_SHARED, file, 0);
