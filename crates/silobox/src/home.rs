@@ -432,6 +432,15 @@ impl Home {
         path.parent() == Some(&self.root.join("volumes"))
     }
 
+    /// Whether a folder is where a volume has its files, which may be elsewhere.
+    pub fn is_of_volume(&self, path: &Path) -> bool {
+        let has = |name: String| {
+            self.volume_settings(&name)
+                .is_ok_and(|s| s.device.as_deref() == Some(path))
+        };
+        self.is_volume(path) || self.volumes().is_ok_and(|all| all.into_iter().any(has))
+    }
+
     /// Fails if a volume cannot be called so.
     pub fn volume_name(&self, name: &str) -> Result<(), Failure> {
         self.volume_path(name).map(|_| ())

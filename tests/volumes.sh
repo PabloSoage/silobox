@@ -3,7 +3,7 @@
 # Usage: tests/volumes.sh SILOBOX
 s=$1 failed=0
 folder=$(mktemp -d "$HOME/volumes.XXXXXX"); here=$folder; command -v cygpath >/dev/null && here=$(cygpath -m "$folder")
-clean() { "$s" compose -f "$here/compose.yaml" down -v; "$s" rm -f vt-one; "$s" volume rm vt-plain vt-there vt-gone; "$s" rmi vt-built; rm -rf "$folder"; }
+clean() { "$s" compose -f "$here/compose.yaml" down -v; "$s" rm -f vt-one; "$s" volume rm vt-plain vt-there vt-gone vt-empty; "$s" rmi vt-built; rm -rf "$folder"; }
 trap 'clean >/dev/null 2>&1' EXIT
 check() { # name, what is expected (a pattern), what came
     case $3 in $2) echo "ok   $1" ;; *) echo "FAIL $1: $3"; failed=1 ;; esac
@@ -28,6 +28,9 @@ check 'its files outlive it' inside "$(cat "$folder/data/file" 2>&1)"
 check 'it is gone' '' "$("$s" volume ls --filter name=vt-there 2>&1)"
 "$s" volume create vt-there >/dev/null 2>&1
 check 'and forgotten' '' "$("$s" run --rm -v vt-there:/x alpine ls /x 2>&1)"
+mkdir "$folder/empty"; "$s" volume create -o type=none -o "device=$here/empty" vt-empty >/dev/null 2>&1
+"$s" run --rm -v vt-empty:/etc/apk alpine true >/dev/null 2>&1
+check 'an empty one starts with what the image has' '*world*' "$(ls "$folder/empty" 2>&1)"
 "$s" volume create -o type=none -o "device=$here/gone" vt-gone >/dev/null 2>&1; rmdir "$folder/gone"
 check 'a folder that is not there' '*which is not there*' "$("$s" run --rm -v vt-gone:/x alpine true 2>&1)"
 for bad in 'type=nfs -o device=:/x' 'type=tmpfs -o device=tmpfs' 'size=1g'; do

@@ -278,8 +278,8 @@ options. Some things differ from Docker:
 - **In `-v`, a bare name is a volume** and a folder needs a path: `-v data:C:\data`,
   `-v .\code:C:\src:ro`.
 - **`volume create`** takes `--label`, and `-o type=none -o o=bind -o device=FOLDER` for a volume whose files are in
-  another folder, also in `compose` (`driver_opts`). That folder outlives the volume, and it does not start with what the
-  image has there. Volumes of other kinds, as NFS, are refused: mount them in the computer and give their folder.
+  another folder, also in `compose` (`driver_opts`). That folder outlives the volume. If it is empty, it starts with what a
+  Linux image has there. Volumes of other kinds, as NFS, are refused: mount them in the computer and give their folder.
 - **Published ports** open on every address of the computer. For Linux images, `-p 127.0.0.1:8080:80`
   opens one only there.
 - **`--cpus` is approximate** below one processor: Windows may give less than what is asked.

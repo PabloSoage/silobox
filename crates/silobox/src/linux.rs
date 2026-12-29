@@ -386,7 +386,7 @@ impl Session<'_> {
             target: folder.container_path.clone(),
             read_only: folder.read_only,
             // The volumes of silobox start with what the image has there, as with Docker.
-            fill: self.home.is_volume(Path::new(&folder.host_path)),
+            fill: self.home.is_of_volume(Path::new(&folder.host_path)),
             alone: alone && self.home.is_volume(Path::new(&folder.host_path)),
         });
         let folders = folders.collect();
