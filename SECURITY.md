@@ -65,7 +65,8 @@ last version gets corrections.
 - With `silobox trust add PREFIX --key FILE`, nothing of the images whose name starts so is downloaded unless one of those keys has signed
   them, as cosign does. A signature tells who has made an image, not that it is the last one: who controls the registry can still give an
   older one with a good signature, and a name with its digest (`image@sha256:...`) stops that too. Images that were already here, and those of `load` and
-  `import`, are not looked at. Signatures without a key of one's own (of Fulcio) are not known.
+  `import`, are not looked at. With `.sif` as the prefix, files of Apptainer are only read if one of the keys has signed all that is used of them.
+  What an encrypted one has is kept without encrypting in the folder of the user, that others cannot enter. Signatures without a key of one's own (of Fulcio) are not known.
 - `silobox update` only takes files from GitHub, and checks the hash that it tells. It can also ask for two signatures of each package made
   outside GitHub, of Ed25519 and of ML-DSA-65, which a quantum computer cannot forge, and refuse it if any of them is not good. That starts with the first
   version built with a public key in [`release.pub`](crates/oci/src/release.pub), which is empty for now.

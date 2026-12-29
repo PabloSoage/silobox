@@ -1,0 +1,9 @@
+Bootstrap: docker
+From: debian:bookworm-slim
+%files
+    ring.c /opt/ring.c
+%post
+    apt-get update -qq; apt-get install -qqy --no-install-recommends gcc libc6-dev libopenmpi-dev openmpi-bin libibverbs1 ibverbs-providers >/dev/null
+    mpicc -O2 -o /opt/ring /opt/ring.c; rm -rf /var/lib/apt/lists/*
+%runscript
+    exec /opt/ring

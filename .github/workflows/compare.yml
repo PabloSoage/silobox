@@ -123,6 +123,10 @@ jobs:
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - name: Images of each in the other
         run: bash tests/sif.sh ./silobox apptainer && bash tests/def.sh ./silobox apptainer && bash tests/sif-signed.sh ./silobox apptainer
+      - name: MPI
+        run: |
+          sudo apt-get install -qy openmpi-bin >/dev/null
+          bash tests/mpi.sh ./silobox apptainer
       - name: Where many people share many computers
         run: |
           export XDG_RUNTIME_DIR=/run/user/$(id -u)

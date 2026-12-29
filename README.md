@@ -195,6 +195,8 @@ that are published have it inside, so `silobox` is the only file to copy; from t
 leave it beside `silobox` or say where it is in `SILOBOX_GUEST` when `silobox` is compiled. `SILOBOX_PLAIN=1` does the same where nobody can have namespaces. That is how it
 has been tried in a cluster, without being root: with `--gpus all`, NCCL between the A100 of two nodes goes over InfiniBand
 as fast as outside the containers, 11.6 GB/s.
+Programs of MPI are started as with Apptainer, `srun --mpi=pmix silobox run --mine tool.sif` or with `mpirun` ([test](tests/mpi.sh)). With 32 processes in
+4 nodes of that cluster, that takes 0.8 s, and 4.7 s or more with the SingularityCE 4.2 that is there; messages go at the same speed with both.
 
 Where your folder is in a disk of the network, as in clusters, the first container of an image has it copied to `$TMPDIR` of
 that computer, for the next ones to open its files quickly. `SILOBOX_NEAR` is another place for them, and `0` is none.
@@ -252,7 +254,7 @@ options. Some things differ from Docker:
   but for `/tmp` and its volumes; it has no network, or only internal ones; no capabilities, devices nor way to get more
   rights; and 512 processes at most. `x-sandbox: true` in a Compose file. It is not a virtual machine: the kernel is still
   shared ([test](tests/sandbox.sh), [ways out that are tried](tests/escape.c)). With Windows images it is the same, but that they
-  get folders of the computer only with `:ro` ([test](.github/workflows/containers.yml)). Parts of it go alone too: `--read-only`, `--pids-limit` and
+  get folders of the computer only with `:ro`, and Windows does not let them `ping`, though the rest of the network goes ([test](.github/workflows/containers.yml)). Parts of it go alone too: `--read-only`, `--pids-limit` and
   `--security-opt no-new-privileges`, with Linux images. So does `--init`.
 - **`--mine`** is the other end, for programs you do trust and want close: they run as you, in the folder where you are, with
   your own folder and, on Linux, the network of the computer and the variables of Slurm and MPI. It is what Apptainer does by
