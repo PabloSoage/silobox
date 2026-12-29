@@ -31,7 +31,7 @@ const NO_LINKS: u64 = 4;
 /// The kind of a file, in its mode.
 const KIND: u32 = 0o170_000;
 
-/// Who owns something, and its mode.
+/// Who owns something, and its mode, without what kind of thing it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Owner {
     pub user: u32,
@@ -185,11 +185,19 @@ fn is_root() -> bool {
 fn set_owner(file: &File, owner: Owner, is_link: bool) {
     let at = file.as_raw_fd();
     if is_root() {
+        // Each change is one more thing for the disk to note, and what is new is often right already.
+        let now = file.metadata();
+        let is_of = |m: &std::fs::Metadata| (m.uid(), m.gid()) == (owner.user, owner.group);
+        let is_like = |m: &std::fs::Metadata| m.mode() & !KIND == owner.mode & !KIND;
+        let is_of = now.as_ref().is_ok_and(is_of);
+        let is_like = is_of && now.as_ref().is_ok_and(is_like);
         // SAFETY: the name is a text, which is empty: it is about the file itself.
         unsafe {
             let own = libc::AT_EMPTY_PATH;
-            libc::fchownat(at, c"".as_ptr(), owner.user, owner.group, own);
-            if !is_link {
+            if !is_of {
+                libc::fchownat(at, c"".as_ptr(), owner.user, owner.group, own);
+            }
+            if !is_link && !is_like {
                 libc::fchmod(at, owner.mode & !KIND);
             }
         }
@@ -234,12 +242,12 @@ fn entry(directory: &File, name: &std::ffi::CStr) -> Result<Entry, Errno> {
         _ if is_root() => Owner {
             user: facts.st_uid,
             group: facts.st_gid,
-            mode: facts.st_mode,
+            mode: facts.st_mode & !KIND,
         },
         true => Owner {
             user: number(0),
             group: number(4),
-            mode: kind | number(8) & !KIND,
+            mode: number(8) & !KIND,
         },
         // Nothing says who of the container it belongs to, so all may do what the owner here can.
         false => {
@@ -247,7 +255,7 @@ fn entry(directory: &File, name: &std::ffi::CStr) -> Result<Entry, Errno> {
             Owner {
                 user: 0,
                 group: 0,
-                mode: kind | own << 6 | own << 3 | own,
+                mode: own << 6 | own << 3 | own,
             }
         }
     };
@@ -358,10 +366,13 @@ pub fn make(path: &str, what: &What, owner: Owner) -> Result<(), Errno> {
     if wire::asks() {
         return wire::ask(&Want::Make(path.into(), what.clone(), owner));
     }
+    if matches!(what, What::File(_)) {
+        return make_file(path, owner).map(drop);
+    }
     let (directory, name) = place(path)?;
     let at = directory.as_raw_fd();
     let how = match what {
-        What::File(_) => return make_file(path, owner).map(drop),
+        What::File(_) => return Err(Errno::INVAL),
         What::Directory => {
             // SAFETY: the name is a text.
             done(unsafe { libc::mkdirat(at, name.as_ptr(), 0o777) })?;
@@ -754,7 +765,7 @@ mod tests {
         let owner = Owner {
             user: 7,
             group: 8,
-            mode: FILE | 0o640,
+            mode: 0o640,
         };
         make_file(&format!("{base}/a/file"), owner).unwrap();
         make(&format!("{base}/link"), &What::Link("a".into()), owner).unwrap();

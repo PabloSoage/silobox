@@ -53,6 +53,7 @@ check links-stay-in "*o such file*" '$s run -v "$work/d:/data" alpine ls /data/o
 check fills "*repositories*" '$s run -v nt-volume:/etc/apk alpine true; $s run -v nt-volume:/x alpine ls /x; $s volume rm nt-volume >/dev/null'
 check many-files "4501500 3000" '$s run -v nt-names:/v alpine sh -c "mkdir -p /v/a; for i in \$(seq 3000); do echo \$i > /v/a/.t\$i; mv /v/a/.t\$i /v/a/f\$i; done; mv /v/a /v/b"; $s run -v nt-names:/v alpine sh -c "cat /v/b/f* | awk \"{s+=\\\$1} END {print s, NR}\""; $s volume rm nt-names >/dev/null'
 check watch "*n*/data*new*" '$s run -d --name nt4 -v "$work/d:/data" alpine inotifyd - /data >/dev/null; sleep 1; echo x > "$work/d/new"; sleep 1.5; $s logs nt4; $s rm -f nt4 >/dev/null'
+check told-once 1 '$s run --rm -v "$work/d:/data" alpine sh -c "inotifyd - /data:w > /told & sleep 0.5; : > /data/own; sleep 1.5; grep -c own /told"'
 check tmpfs drwxrwxrwt '$s run --tmpfs /srv alpine sh -c "ls -ld /srv | cut -d\" \" -f1"'
 # The clock of another thread.
 check clock-of-another fine '$s run alpine sh -c "apk add -q python3 && python3 -c \"

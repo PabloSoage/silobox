@@ -132,6 +132,8 @@ $s kill nt1; $s rm nt1; check gone "" "$($s ps -a --format '{{.Names}}' | grep n
 # Without a handler it ends at once.
 $s run -d --name nt1 alpine sleep 1000 >/dev/null; a=$(date +%s%N); $s stop nt1 >/dev/null
 check stops-now yes "$([ $(( ($(date +%s%N)-a)/1000000 )) -lt 1500 ] && echo yes || echo no)"; $s rm nt1
+# What a program changes in a folder is told once, and not again when the disk tells about it.
+check told-once 1 "$($s run -v "$work/d:/data" alpine sh -c 'inotifyd - /data:w > /told & sleep 0.5; : > /data/own; sleep 1.5; grep -c own /told')"
 # Network.
 check internet "*latest-stable*" "$($s run alpine wget -qO- https://dl-cdn.alpinelinux.org/alpine/)"
 check no-network "*bad address*" "$($s run --network none alpine wget -T 3 -qO- http://example.com 2>&1)"

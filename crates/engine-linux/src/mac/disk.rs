@@ -30,7 +30,7 @@ const NO_LINKS: i32 = 0x2000_0000;
 /// The kind of a file, in its mode.
 const KIND: u32 = 0o170_000;
 
-/// Who owns something, and its mode.
+/// Who owns something, and its mode, without what kind of thing it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Owner {
     pub user: u32,
@@ -214,7 +214,7 @@ fn entry(directory: &File, name: &std::ffi::CStr) -> Result<Entry, Errno> {
         true => Owner {
             user: number(0),
             group: number(4),
-            mode: kind | number(8) & !KIND,
+            mode: number(8) & !KIND,
         },
         // Nothing says who of the container it belongs to, so all may do what the owner here can.
         false => {
@@ -222,7 +222,7 @@ fn entry(directory: &File, name: &std::ffi::CStr) -> Result<Entry, Errno> {
             Owner {
                 user: 0,
                 group: 0,
-                mode: kind | own << 6 | own << 3 | own,
+                mode: own << 6 | own << 3 | own,
             }
         }
     };
@@ -769,7 +769,7 @@ mod tests {
         let owner = Owner {
             user: 7,
             group: 8,
-            mode: FILE | 0o640,
+            mode: 0o640,
         };
         make_file(&format!("{base}/a/file"), owner).unwrap();
         make(&format!("{base}/link"), &What::Link("a".into()), owner).unwrap();

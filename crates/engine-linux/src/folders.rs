@@ -1889,6 +1889,8 @@ fn differs(
             let node = tree.node(id);
             let host = node.host.as_ref()?;
             let seen = match entry.what {
+                // One that has just been made here has nothing that could be seen before.
+                What::File(0) if host.seen == (0, 0) => true,
                 What::File(size) => host.seen == (size, entry.written),
                 _ => true,
             };
