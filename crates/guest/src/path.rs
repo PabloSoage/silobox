@@ -1,24 +1,26 @@
 //! Paths, in memory that is of the stack.
 
+use core::mem::MaybeUninit;
+
 use crate::raw::Result;
 use linux_raw_sys::errno::{EFAULT, ENAMETOOLONG};
 
 /// The longest one, with the zero at its end.
 pub const LONGEST: usize = 4096;
 
-/// A path, or part of one, that always ends in a zero.
+/// A path, or part of one, that always ends in a zero. What is after it has not been written: each
+/// call needs some of them, and to clean them would take longer than what the kernel does.
 pub struct Path {
-    bytes: [u8; LONGEST],
+    bytes: [MaybeUninit<u8>; LONGEST],
     size: usize,
 }
 
 impl Path {
     /// One with nothing.
     pub const fn new() -> Self {
-        Self {
-            bytes: [0; LONGEST],
-            size: 0,
-        }
+        let mut bytes = [const { MaybeUninit::uninit() }; LONGEST];
+        bytes[0].write(0);
+        Self { bytes, size: 0 }
     }
 
     /// One with some text.
@@ -40,13 +42,13 @@ impl Path {
             let at = at as *const u8;
             loop {
                 let byte = at.add(out.size).read();
+                out.bytes[out.size].write(byte);
                 if byte == 0 {
                     return Ok(out);
                 }
                 if out.size + 1 == LONGEST {
                     return Err(ENAMETOOLONG as i32);
                 }
-                out.bytes[out.size] = byte;
                 out.size += 1;
             }
         }
@@ -54,7 +56,9 @@ impl Path {
 
     /// Its bytes, without the zero.
     pub fn text(&self) -> &[u8] {
-        &self.bytes[..self.size]
+        let text = &raw const self.bytes[..self.size];
+        // SAFETY: all that is before its size has been written.
+        unsafe { &*(text as *const [u8]) }
     }
 
     /// Where it is, for the kernel.
@@ -73,8 +77,12 @@ impl Path {
         if end >= LONGEST {
             return Err(ENAMETOOLONG as i32);
         }
-        self.bytes[self.size..end].copy_from_slice(text);
-        self.bytes[end] = 0;
+        // SAFETY: there is room, and nobody else has it.
+        unsafe {
+            let to = self.bytes.as_mut_ptr().cast::<u8>().add(self.size);
+            to.copy_from_nonoverlapping(text.as_ptr(), text.len());
+        }
+        self.bytes[end].write(0);
         self.size = end;
         Ok(())
     }
@@ -83,7 +91,7 @@ impl Path {
     pub fn cut(&mut self, size: usize) {
         if size < self.size {
             self.size = size;
-            self.bytes[size] = 0;
+            self.bytes[size].write(0);
         }
     }
 
@@ -105,16 +113,19 @@ impl Path {
             return Err(ENAMETOOLONG as i32);
         }
         self.bytes.copy_within(..=self.size, text.len());
-        self.bytes[..text.len()].copy_from_slice(text);
+        for (to, byte) in self.bytes.iter_mut().zip(text) {
+            to.write(*byte);
+        }
         self.size = end;
         Ok(())
     }
 
-    /// Lets the kernel write in it, and takes what it says that it is long.
+    /// Lets the kernel write in it, and takes what it says that it is long, which is what it has
+    /// written.
     pub fn fill(&mut self, by: impl FnOnce(u64, u64) -> Result) -> Result<()> {
         let size = by(self.bytes.as_mut_ptr() as u64, LONGEST as u64 - 1)?;
         self.size = size.min(LONGEST - 1);
-        self.bytes[self.size] = 0;
+        self.bytes[self.size].write(0);
         Ok(())
     }
 }
