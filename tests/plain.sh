@@ -21,6 +21,7 @@ check streams "e" "$($s run --rm alpine sh -c 'echo o; echo e >&2' 2>&1 >/dev/nu
 check big "104857600" "$($s run --rm alpine head -c 104857600 /dev/zero | wc -c)"
 check user "1000:1000" "$($s run --rm -u 1000:1000 alpine sh -c 'echo $(id -u):$(id -g)')"
 check only-its-own "no no no 640" "$($s run --rm -u 1000 alpine sh -c 'cd /tmp; echo > a; for w in "chown 5 a" "chown 1000 /etc/motd" "chmod 777 /etc/motd" "chmod 640 a"; do $w 2>/dev/null || echo no; done; stat -c %a a' | xargs)"
+$s pull python:3.13-alpine >/dev/null 2>&1
 check its-own-outside "750 700" "$($s run --rm -u 1000 -v pt-its:/v python:3.13-alpine python3 -c 'import os;f=os.open("/v/a",os.O_CREAT|os.O_WRONLY);os.fchmod(f,0o750);print(oct(os.stat("/v/a").st_mode)[-3:],end=" ");os.chmod("/v/a",0o700);print(oct(os.stat("/v/a").st_mode)[-3:])' 2>&1)"; $s volume rm pt-its >/dev/null
 check directory "/some/where" "$($s run --rm -w /some/where alpine pwd)"
 check variable "b c" "$($s run --rm -e 'A=b c' alpine sh -c 'echo $A')"
