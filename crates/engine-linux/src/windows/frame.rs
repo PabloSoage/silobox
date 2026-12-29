@@ -18,7 +18,7 @@ const VECTORS: usize = REGISTERS + 23 * 8;
 const MARK: usize = REGISTERS + 24 * 8;
 const BLOCKED: usize = 296;
 /// The largest set of vector registers.
-const MOST_VECTORS: u64 = 2696;
+pub const MOST_VECTORS: u64 = 2696;
 /// Marks a call to be made again, in a field of the frame that Linux does not use.
 const AGAIN: u64 = 0x7369_6c6f_626f_7801;
 

@@ -300,22 +300,30 @@ impl Block {
     }
 }
 
-/// The size of all the vector registers of this processor.
+/// The registers of matrices. Linux only lets programs use them if they ask, which is not possible here,
+/// and otherwise it does not count them: they need more room than programs have for their signals.
+const MATRICES: u64 = 3 << 17;
+
+/// The size of all the vector registers that programs can use.
 fn whole() -> usize {
     static SIZE: OnceLock<usize> = OnceLock::new();
     *SIZE.get_or_init(|| {
-        let all = std::arch::x86_64::__cpuid_count(0xd, 0);
-        (all.ebx as usize).max(FIRST_VECTORS)
+        let ends = (2..63).filter(|i| known() >> i & 1 == 1).map(|i| {
+            let one = std::arch::x86_64::__cpuid_count(0xd, i);
+            // Its size, and where it starts.
+            (one.eax + one.ebx) as usize
+        });
+        ends.max().unwrap_or(0).max(FIRST_VECTORS)
     })
 }
 
-/// The ones that this system uses.
+/// The ones that this system uses, and programs can.
 fn known() -> u64 {
     // SAFETY: any processor that has `rdfsbase` has it, and Linux lets programs use it.
     unsafe {
         let (low, high): (u32, u32);
         std::arch::asm!("xgetbv", in("ecx") 0, out("eax") low, out("edx") high);
-        u64::from(high) << 32 | u64::from(low)
+        (u64::from(high) << 32 | u64::from(low)) & !MATRICES
     }
 }
 
@@ -1368,4 +1376,18 @@ unsafe extern "C" fn elsewhere(
     shared::tell(&what);
     // SAFETY: when this returns it happens again, and then the process ends.
     unsafe { libc::signal(signal, libc::SIG_DFL) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_kept_fits_in_the_frame_of_a_signal() {
+        assert_eq!(known() & MATRICES, 0);
+        assert!(whole() as u64 <= crate::frame::MOST_VECTORS);
+        let all = whole_vectors(&[]);
+        let size = kept_vectors(all, false).len();
+        assert_eq!(size, whole() + 4);
+    }
 }
