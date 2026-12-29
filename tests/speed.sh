@@ -3,10 +3,13 @@
 # Each program is called as `docker` is. In macOS that of Docker Desktop or of Colima is
 # `docker --context desktop-linux` or `docker --context colima`.
 # A folder of the user, as in macOS the others only show those to their virtual machines.
-shared=$(mktemp -d "$HOME/speed.XXXXXX"); trap 'rm -rf "$shared"' EXIT
+shared=$(mktemp -d "$HOME/speed.XXXXXX"); trap "rm -rf '$shared'" EXIT
+# In Windows the programs want its own paths, and `python3` may be only an advertisement.
+command -v cygpath >/dev/null && shared=$(cygpath -m "$shared")
+python=python3; $python -c "" 2>/dev/null || python=python
 # Times a command some times. In Python, as `date` of macOS may not know of less than a second.
 repeat() { # times, command...
-    python3 -c '
+    $python -c '
 import subprocess, sys, time
 all = []
 for _ in range(int(sys.argv[1])):
@@ -49,7 +52,7 @@ for p in "$@"; do
         say 'redis, 16 at once' "$($p exec speed redis-benchmark -q -t set,get -n 1000000 -P 16 2>/dev/null | tr '\r' '\n' | grep 'requests per second' | sed 's/ requests.*//' | tr '\n' ' ')"
         $p exec speed sh -c 'iperf3 -s -D' >/dev/null 2>&1; sleep 1
         command -v iperf3 >/dev/null && say 'to a published port' "$(iperf3 -c 127.0.0.1 -p 18099 -t 3 -J |
-            python3 -c 'import json, sys; print("%.1f Gbit/s" % (json.load(sys.stdin)["end"]["sum_received"]["bits_per_second"] / 1e9))' 2>&1 | tail -1)"
+            $python -c 'import json, sys; print("%.1f Gbit/s" % (json.load(sys.stdin)["end"]["sum_received"]["bits_per_second"] / 1e9))' 2>&1 | tail -1)"
     fi
     say 'end' "$(repeat 1 $p rm -f speed)"
 done

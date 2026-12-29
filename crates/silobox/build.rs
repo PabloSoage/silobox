@@ -26,6 +26,9 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}");
         }
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        // The first thread of a program also calls the drivers of graphics cards, and the one of
+        // Intel compiles in it. It only takes what is used.
+        println!("cargo:rustc-link-arg-bins=/STACK:{}", 4 << 20);
     }
 }
 
