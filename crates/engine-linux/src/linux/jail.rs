@@ -111,10 +111,11 @@ impl Jail {
                 let mut good = libc::setpgid(0, group.cast_signed()) == 0;
                 good &= libc::personality(SAME_PLACE) != -1;
                 {
-                    // Nothing of the container goes to the computer when a process ends in a wrong way.
+                    // Nothing of the container goes to the computer when a process ends in a wrong way. When it
+                    // is a program that takes it, Linux does not heed zero, but this.
                     let none = libc::rlimit {
-                        rlim_cur: 0,
-                        rlim_max: 0,
+                        rlim_cur: 1,
+                        rlim_max: 1,
                     };
                     good &= libc::setrlimit(libc::RLIMIT_CORE, &none) == 0;
                 }

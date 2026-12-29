@@ -118,6 +118,7 @@ jobs:
         timeout-minutes: 20
         if: runner.arch == 'X64'
         run: |
+          uname -r; grep -m1 "model name" /proc/cpuinfo; grep -o -m1 -w amx_tile /proc/cpuinfo || true
           target=x86_64-unknown-linux-musl
           cargo clippy --release --locked --target $target -p silobox-engine-linux --lib --tests -- -D warnings
           cargo test --release --locked --target $target -p silobox-engine-linux --lib

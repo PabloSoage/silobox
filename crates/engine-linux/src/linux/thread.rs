@@ -763,8 +763,12 @@ unsafe extern "C" fn back() {
         "je 4f",
         "mov qword ptr [rbx + {way}], {plain}",
         "mov rcx, [rbx + {vectors}]",
-        "mov eax, [rbx + {known}]",
-        "mov edx, [rbx + {known} + 4]",
+        // Only those that are said to be there. Where Linux left them may have no room for others, as the ones
+        // of matrices, and the processor can look at all the room of what it is asked for.
+        "mov eax, [rcx + 472]",
+        "mov edx, [rcx + 476]",
+        "and eax, [rbx + {known}]",
+        "and edx, [rbx + {known} + 4]",
         "xrstor64 [rcx]",
         // From here on, what this thread does is nothing that somebody else has to know.
         "mov byte ptr [rbx + {selector}], {program}",
