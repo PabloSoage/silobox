@@ -227,7 +227,7 @@ jobs:
           sudo apt-get update -q; sudo apt-get install -qy adb
           sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"
           docker run -d --privileged --name phone -v phone:/data -p 127.0.0.1:5600:5555 \
-            redroid/redroid:14.0.0_64only-latest@sha256:cda8aecf98597ca487d6567ee0e1e5eacec615e7bfcd100937c4fdff0ef5006d
+            redroid/redroid:14.0.0_64only-latest@sha256:0a611199ba2e0b5d60af39b3327a517f6407231f4352114ed3bd3cbfe2be69aa
           for _ in $(seq 60); do
             adb connect "$ANDROID_SERIAL" >/dev/null 2>&1 || true
             [ "$(adb shell getprop sys.boot_completed 2>/dev/null)" = 1 ] && break
