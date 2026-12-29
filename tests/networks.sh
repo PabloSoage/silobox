@@ -22,8 +22,11 @@ up() { # number, options
     "$s" run -d --name "net-$n" "$@" net-test sh -c "socat TCP-LISTEN:80,fork,reuseaddr SYSTEM:'echo $n' & socat UDP-LISTEN:53,fork SYSTEM:'echo $n'" >/dev/null
 }
 up 0; up 1 --network net-a; up 2 --network net-b; up 3 --network net-in; up 4 --network net-a --network net-b --network net-in
-sleep 1
+# Until both answer in each.
 for n in 0 1 2 3 4; do
+    "$s" exec "net-$n" sh -c 'for _ in $(seq 40); do
+        [ "$(nc -w 1 127.0.0.1 80 </dev/null 2>/dev/null)" ] && [ "$(echo | socat -t 1 - UDP:127.0.0.1:53 2>/dev/null)" ] && break
+        sleep 0.5; done'
     addresses+=" $("$s" exec "net-$n" sh -c 'hostname -i | tr " " "\n" | grep 172.30.0 | head -n 1')"
 done
 # Whom one can reach, by their addresses.
