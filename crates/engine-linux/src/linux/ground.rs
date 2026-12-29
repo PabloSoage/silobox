@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -27,8 +27,6 @@ const LAYERS: usize = 1024;
 /// What the state has of Linux.
 pub struct Ground {
     events: [AtomicU32; EVENTS],
-    /// The threads that have to stop calculating, by their events.
-    stops: [AtomicBool; EVENTS],
     /// The file of the pages of all the files, and the pipe of [`post`].
     store: i32,
     port: i32,
@@ -99,14 +97,6 @@ pub fn is_over(process: u32) -> bool {
     }
 }
 
-/// Whether a process does not run because somebody has stopped it.
-pub fn is_stopped(process: u32) -> bool {
-    let text = std::fs::read_to_string(format!("/proc/{process}/stat")).unwrap_or_default();
-    // Its name may have anything.
-    let rest = text.rsplit_once(") ").map_or("", |t| t.1);
-    rest.is_empty() || rest.starts_with(['T', 't', 'Z'])
-}
-
 /// The end of the pipe that makes the supervisor look at its connections, for it to wait there.
 static PORT: AtomicI32 = AtomicI32::new(-1);
 
@@ -160,11 +150,6 @@ pub fn wait_event(slot: usize, longest: Option<Duration>) {
     wait_word(event, 0, longest);
     event.swap(0, Ordering::SeqCst);
     WAS_SOON.set(start.elapsed() < SOON);
-}
-
-/// Whether the thread of an event has to stop calculating.
-pub fn stops(slot: usize) -> &'static AtomicBool {
-    &ground().stops[slot]
 }
 
 /// Puts a part of a file at an address, for ever.
@@ -332,7 +317,6 @@ pub fn start(handles: &Handles) -> Result<(), String> {
     unsafe {
         begin(Ground {
             events: [const { AtomicU32::new(0) }; EVENTS],
-            stops: [const { AtomicBool::new(false) }; EVENTS],
             store: handles.store as i32,
             port: handles.port[1] as i32,
             layers: [(-1, 0, 0); LAYERS],

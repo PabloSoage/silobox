@@ -1962,7 +1962,13 @@ pub enum Then {
     /// The process has ended.
     End,
     /// It makes this call.
-    Call(#[cfg_attr(unix, expect(dead_code, reason = "its registers also say which one"))] u64),
+    Call(
+        #[cfg_attr(
+            target_os = "macos",
+            expect(dead_code, reason = "its registers also say which one")
+        )]
+        u64,
+    ),
 }
 
 /// Makes a thread go to the handler of a signal.

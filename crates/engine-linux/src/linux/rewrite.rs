@@ -18,11 +18,6 @@ pub fn call_in(_code: &[u8], _at: u64) -> Option<u64> {
     None
 }
 
-/// Nor is there anything to change in it.
-pub fn fixed_places(_code: &[u8]) -> Vec<Range<usize>> {
-    Vec::new()
-}
-
 /// The changes for some code: there are never any.
 pub enum Plan {}
 

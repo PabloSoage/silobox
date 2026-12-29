@@ -47,11 +47,6 @@ impl Other {
         Ok(Self(which.map(|(_, process)| process)))
     }
 
-    /// This one.
-    pub fn own() -> Self {
-        Self(None)
-    }
-
     fn move_bytes(&self, how: libc::c_long, at: u64, bytes: (usize, usize)) -> Result<(), Errno> {
         let process = self.0.unwrap_or_else(std::process::id);
         let part = |start, size| libc::iovec {

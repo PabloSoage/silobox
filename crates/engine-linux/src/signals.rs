@@ -59,12 +59,12 @@ pub struct Entry {
     /// The other stack, as `stack_t`.
     pub stack: [u64; 3],
     /// Whether it goes to that one, and not where the program was.
-    #[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
     pub is_other_stack: bool,
     /// The signals that were blocked.
     pub blocked: u64,
     /// Whether the program is of 32 bits, and then, whether it wants to know what the signal tells.
-    #[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
     pub narrow: Option<bool>,
 }
 

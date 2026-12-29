@@ -51,12 +51,31 @@ static int wrong(int calls, long times) {
     return 0;
 }
 
+// Whether calls leave how to calculate as it was, in a program that has not used the registers yet: the
+// processor may not write what it knows to be as at first.
+static int forgets(void) {
+#ifdef __x86_64__
+    static unsigned char clean[4096] __attribute__((aligned(64)));
+    unsigned after = 0;
+    memcpy(clean, "\x7f\x03", 2);
+    memcpy(clean + 24, "\x80\x1f", 2);
+    __asm__ volatile("xor %%edx, %%edx; mov $7, %%eax; xrstor (%1); mov $200, %%ebx;"
+                     "1: mov $39, %%eax; syscall; dec %%ebx; jnz 1b; stmxcsr %0"
+                     : "+m"(after) : "r"(clean)
+                     : "rax", "rbx", "rcx", "rdx", "r11", "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5",
+                       "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+    return (after & ~0x3f) != 0x1f80;
+#else
+    return 0;
+#endif
+}
+
 static void *work(void *which) {
     return (void *)(long)wrong((long)which & 1, 100000);
 }
 
 int main(void) {
-    printf("alone %d %d\n", wrong(0, 100000), wrong(1, 100000));
+    printf("alone %d %d\n", wrong(0, 100000), wrong(1, 100000) + 2 * forgets());
     signal(SIGALRM, on_signal);
     struct itimerval timer = {{0, 500}, {0, 500}};
     setitimer(ITIMER_REAL, &timer, 0);

@@ -17,6 +17,10 @@ mod aio;
 mod bridge;
 mod calls;
 mod changes;
+#[cfg_attr(
+    target_os = "linux",
+    allow(dead_code, reason = "the code of programs is not kept there")
+)]
 mod codes;
 mod counters;
 mod data;
@@ -147,6 +151,7 @@ mod timers;
 mod trace;
 mod tree;
 mod usage;
+#[cfg_attr(target_os = "linux", allow(dead_code, reason = "no device gets there"))]
 mod usb;
 mod users;
 #[cfg_attr(windows, path = "windows/vdso.rs")]

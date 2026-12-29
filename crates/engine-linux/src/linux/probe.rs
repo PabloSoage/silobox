@@ -71,8 +71,8 @@ fn read(process: &Other, block: u64) -> Option<Sample> {
     let mut words = [0_u64; size_of::<Sample>() / 8];
     let mut bytes = [0; size_of::<Sample>()];
     process.read(thread::sample_of(block), &mut bytes).ok()?;
-    for (word, bytes) in words.iter_mut().zip(bytes.chunks_exact(8)) {
-        *word = u64::from_le_bytes(bytes.try_into().unwrap_or_default());
+    for (word, bytes) in words.iter_mut().zip(bytes.as_chunks::<8>().0) {
+        *word = u64::from_le_bytes(*bytes);
     }
     let [first, used, at, stack, frame, called, size] = words;
     Some(Sample {

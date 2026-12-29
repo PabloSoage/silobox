@@ -239,7 +239,7 @@ fn is_for_later(a: &[u64; 6]) -> bool {
 }
 
 /// Makes a call for the program, as if it had made it.
-#[cfg_attr(unix, expect(dead_code, reason = "only for Windows"))]
+#[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
 pub fn ask(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
     answer(block, number, a)
 }

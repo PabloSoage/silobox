@@ -192,6 +192,10 @@ impl Pages {
     }
 
     /// What tells their contents from any others, if programs cannot change them on their own.
+    #[cfg_attr(
+        target_os = "linux",
+        allow(dead_code, reason = "the code of programs is not kept there")
+    )]
     pub fn stamp(&self) -> Option<u64> {
         (!self.mapped.get()).then(|| self.stamp.get())
     }

@@ -142,13 +142,6 @@ pub struct Move {
 /// What a child still has to put in its memory: nothing, as its parent does it all.
 pub struct Snapshot;
 
-/// How the code that is at an address gets to run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Code {
-    /// It already can.
-    Ready,
-}
-
 impl Snapshot {
     /// Nothing.
     #[allow(clippy::unnecessary_wraps, reason = "in other systems it can fail")]
@@ -217,8 +210,6 @@ pub struct Memory {
     stack: Range<u64>,
     /// The ones that have [`UNDER_STACK`] bytes more below: where each starts.
     with_room: BTreeSet<u64>,
-    /// Where handlers of signals that do not say where to go back do it.
-    way_back: u64,
 }
 
 /// Whether code changes in the same way at two addresses.
@@ -313,7 +304,6 @@ impl Memory {
             heap: HIGH.start..HIGH.start,
             stack: 0..0,
             with_room: BTreeSet::new(),
-            way_back: 0,
             code: Changed::default(),
             added: patches::Added::default(),
         }
@@ -599,6 +589,7 @@ impl Memory {
     /// Takes `range` out of the regions, cutting those that are only partly in it.
     fn cut(&mut self, range: &Range<u64>) {
         self.added.forget(range);
+        self.code.forget(range);
         let files: Vec<_> = self.files_in(range).map(|(part, _)| part).collect();
         for part in files {
             let Some((&start, &(end, file))) = self.files.range(..=part.start).next_back() else {
@@ -688,12 +679,6 @@ impl Memory {
         let place = address..address + 1;
         let mut found = self.overlapping(&place);
         found.any(|(_, r)| r.rights.executes())
-    }
-
-    /// How it gets to run: as it is.
-    #[expect(clippy::unused_self, reason = "as in macOS")]
-    pub fn code_at(&self, _address: u64) -> Code {
-        Code::Ready
     }
 
     /// To be told that somebody else has written: there is nothing to do.

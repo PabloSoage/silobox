@@ -40,6 +40,7 @@ pub const NARROW_CODE: u16 = 0x23;
 /// The one of the stack and of the rest.
 pub const DATA: u16 = 0x2b;
 /// The one that Windows puts in `fs`. It is smaller.
+#[cfg(windows)]
 pub const WINDOWS_DATA: u16 = 0x53;
 
 /// Places in [`State::words`].

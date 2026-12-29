@@ -212,6 +212,21 @@ check copy-attacks "" "$(part bash "$(dirname "$0")/copy-attacks.sh" "$s" | grep
 check build-attacks "" "$(part bash "$(dirname "$0")/build-attacks.sh" "$s" | grep -v "^ok ")"
 check scan "" "$(part bash "$(dirname "$0")/scan.sh" "$s" | grep -v "^ok ")"
 check attacks "" "$(part bash "$(dirname "$0")/attacks.sh" "$s" | grep -vE "^ok |good, 0 bad$")"
+if [ "${ISOLATION:-}" = kernel ]; then
+    # What here is not of Linux itself, but of the engine.
+    own() { # name, wanted, how to compile it
+        check "$1" "$2" "$($s run --rm -v "$PWD/$(dirname "$0")/$1.c:/x.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc $3 -pthread -o /x /x.c && /x" 2>&1 | tr '\n' ' ')"
+    }
+    own vectors "alone 0 0 signals 0 0 1 threads 0 " -O2
+    own forks "* 60 forks, 0 without memory " -O2
+    own overflow "recovered 3 times the child, 3 the threads, 12 without a handler, signal 11 " -O1
+    own zeros "zeros ok " -O2
+    own holes "good " "-O2 -DCOPIES"
+    own leftovers "nothing left " -O1
+    own detached "ended 300 " -O1
+    check java "*21.*" "$($s run --rm eclipse-temurin:21-alpine java -version 2>&1)"
+    check node "42" "$($s run --rm node:22-alpine node -e "console.log(6*7)" 2>&1 | tail -n 1)"
+fi
 check debugger "" "$(part bash "$(dirname "$0")/debugger.sh" "$s" | grep -vE "^ok |^debugger: 0 failed")"
 clean
 # Nothing is left.

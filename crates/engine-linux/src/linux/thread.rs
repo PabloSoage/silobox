@@ -170,18 +170,6 @@ impl Registers {
     }
 }
 
-/// Where in a [`Block`] is what tells where the program was when it made a call: where in its code,
-/// its stack, its frame, and which call.
-pub fn places() -> [usize; 4] {
-    const START: usize = offset_of!(Block, registers);
-    [
-        START + offset_of!(Registers, rcx),
-        START + offset_of!(Registers, rsp),
-        START + offset_of!(Registers, rbp),
-        offset_of!(Block, called),
-    ]
-}
-
 impl Block {
     /// The registers of a child, with this stack if it is not 0.
     pub fn for_child(&self, stack: u64) -> Registers {
@@ -706,6 +694,8 @@ pub unsafe extern "C" fn enter() {
         "mov [rdi + 520], rax",
         "mov ecx, 1",
         "xgetbv",
+        // The ways of calculating go with the first two, also when nothing else of them is used.
+        "or eax, 3",
         "xsave64 [rdi]",
         "ldmxcsr [rip + {control}]",
         "cld",

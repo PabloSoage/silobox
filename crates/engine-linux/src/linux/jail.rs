@@ -110,13 +110,13 @@ impl Jail {
                 const SAME_PLACE: libc::c_ulong = 0x4_0000;
                 let mut good = libc::setpgid(0, group.cast_signed()) == 0;
                 good &= libc::personality(SAME_PLACE) != -1;
-                for file in [libc::RLIMIT_CORE] {
+                {
                     // Nothing of the container goes to the computer when a process ends in a wrong way.
                     let none = libc::rlimit {
                         rlim_cur: 0,
                         rlim_max: 0,
                     };
-                    good &= libc::setrlimit(file, &none) == 0;
+                    good &= libc::setrlimit(libc::RLIMIT_CORE, &none) == 0;
                 }
                 if !leads {
                     // If there is not enough memory, they end before who looks after them.
