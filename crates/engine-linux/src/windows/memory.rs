@@ -32,6 +32,7 @@ use crate::data::{FILES, Pages};
 use crate::errno::Errno;
 use crate::pe;
 use crate::rewrite::{self, Codes, Image};
+use crate::scatter::Scatter;
 use crate::shared;
 
 /// Size of a page.
@@ -307,6 +308,8 @@ pub struct Memory {
     stack: Range<u64>,
     /// The ones that have [`UNDER_STACK`] bytes more below: where each starts.
     with_room: BTreeSet<u64>,
+    /// By how much they are not where they could be.
+    apart: Scatter,
     /// The pages that tell that a stack has overflowed.
     watched: BTreeSet<u64>,
     low: bool,
@@ -1173,6 +1176,7 @@ impl Memory {
             heap: HIGH.start..HIGH.start,
             stack: 0..0,
             with_room: BTreeSet::new(),
+            apart: Scatter::default(),
             watched: BTreeSet::new(),
             low,
             narrow: false,
@@ -1697,7 +1701,7 @@ impl Memory {
 
     /// Addresses for `size` bytes, that the program cannot use yet, where files go.
     pub fn map_nothing(&mut self, size: u64) -> Result<u64, Errno> {
-        let at = self.find_in(&VIEWS, pages(size)?)?;
+        let at = self.find_scattered(1, &VIEWS, pages(size)?)?;
         self.map(Some(at), size, Rights::NONE)
     }
 
@@ -1726,7 +1730,7 @@ impl Memory {
         };
         let start = match at {
             Some(at) => at,
-            None => self.find_in(&VIEWS, size)?,
+            None => self.find_scattered(1, &VIEWS, size)?,
         };
         // Some libraries have more tables than code. Those are as in the file.
         let code = codes.around(size);
@@ -1891,7 +1895,7 @@ impl Memory {
         let size = self::pages(size)?;
         let start = match at {
             Some(at) => at,
-            None => self.find_in(&VIEWS, size)?,
+            None => self.find_scattered(1, &VIEWS, size)?,
         };
         let range = start..start.checked_add(size).ok_or(Errno::NOMEM)?;
         self.check(&range)?;
@@ -1952,7 +1956,13 @@ impl Memory {
 
     /// The free place of `size` bytes nearest to the top of the large range.
     fn find(&self, size: u64) -> Result<u64, Errno> {
-        self.find_in(&HIGH, size)
+        self.find_scattered(0, &HIGH, size)
+    }
+
+    /// The free place of `size` bytes in a range, first where this program has things.
+    fn find_scattered(&self, which: usize, all: &Range<u64>, size: u64) -> Result<u64, Errno> {
+        let scattered = self.find_in(&self.apart.part(which, all), size);
+        scattered.or_else(|_| self.find_in(all, size))
     }
 
     /// The same below 2 GB; `None` if Windows has not left those addresses to the program.
@@ -2167,7 +2177,7 @@ impl Memory {
         let first = low_for_all().start..low_for_all().start.saturating_add(size);
         let at = match self.narrow && is_first && self.is_free(&first) {
             true => first.start,
-            false => self.find_in(&VIEWS, size)?,
+            false => self.find_scattered(1, &VIEWS, size)?,
         };
         self.map(Some(at), size, Rights::WRITE)
     }
@@ -2892,6 +2902,19 @@ impl Memory {
             FlushInstructionCache(GetCurrentProcess(), at as *const c_void, size as usize);
         }
         Ok(())
+    }
+
+    /// Puts all somewhere else, for nobody to know where. Only when there is nothing yet.
+    pub fn scatter(&mut self) -> Result<(), Errno> {
+        self.apart = Scatter::new()?;
+        let start = HIGH.start + self.apart.heap;
+        self.heap = start..start;
+        Ok(())
+    }
+
+    /// How far from its end the stack starts.
+    pub fn stack_gap(&self) -> u64 {
+        self.apart.stack
     }
 
     /// Moves the end of the heap and returns it. If it cannot be there, it stays.

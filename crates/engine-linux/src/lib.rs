@@ -136,6 +136,7 @@ mod quick;
 #[cfg_attr(target_os = "linux", path = "linux/rewrite.rs")]
 mod rewrite;
 mod sampler;
+mod scatter;
 #[cfg_attr(windows, path = "windows/screen.rs")]
 #[cfg_attr(unix, path = "unix/screen.rs")]
 mod screen;

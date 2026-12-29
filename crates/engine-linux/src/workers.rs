@@ -32,6 +32,7 @@ impl Workers {
                 k.events.extend(events);
                 k.slots[slot] = Slot::default();
                 k.idle.retain(|&s| s != slot);
+                k.leave_unborn(slot);
                 k.processes
                     .iter()
                     .filter(|(_, p)| p.slot == slot && p.ended.is_none())

@@ -82,14 +82,11 @@ fn make_others() -> Result<(), String> {
     });
     processes::set_slot(shared::MOTHER);
     loop {
-        while kernel(|k| {
-            let more = k.idle.len() + k.starting < SPARE;
-            if more && body::new_process(k).is_ok() {
-                k.starting += 1;
-                return true;
+        while kernel(|k| k.idle.len() + k.starting < SPARE) {
+            if body::new_process(|k, _| k.starting += 1).is_err() {
+                break;
             }
-            false
-        }) {}
+        }
         processes::sleep_until(shared::MOTHER, None);
     }
 }

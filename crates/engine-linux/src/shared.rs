@@ -216,6 +216,27 @@ unsafe impl GlobalAlloc for Allocator {
     }
 }
 
+/// The number of this process. It is asked for in every call of the programs, and Linux is only asked once.
+fn own_number() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        match NUMBER.load(Ordering::Relaxed) {
+            0 => {
+                let number = std::process::id();
+                NUMBER.store(number, Ordering::Relaxed);
+                number
+            }
+            number => number,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::process::id()
+}
+
+/// What [`own_number`] gives. 0 if it is not known yet.
+#[cfg(target_os = "linux")]
+static NUMBER: AtomicU32 = AtomicU32::new(0);
+
 fn lock() {
     /// Milliseconds. The one that was woken may have been ended before it could take the lock,
     /// and then nobody would wake the others.
@@ -224,7 +245,7 @@ fn lock() {
     let state = unsafe { &(*shared()).lock };
     // SAFETY: as above.
     let owner = unsafe { &(*shared()).owner };
-    let me = std::process::id();
+    let me = own_number();
     for _ in 0..2000 {
         // Only looking first, as trying to take it takes the memory away from who has it.
         let is_free = state.load(Ordering::Relaxed) == 0;
@@ -343,10 +364,11 @@ pub fn be_the_last() {
     }
 }
 
-/// To be called in a process that has just been made as a copy of another one while that one had the
+/// To be called in a process that has just been made as a copy of another one, that may have had the
 /// lock: this one does not have it, and has only this thread.
 #[cfg(target_os = "linux")]
 pub fn be_alone() {
+    NUMBER.store(0, Ordering::Relaxed);
     LOCKED.set(false);
     PRIVATE.set(false);
     LAST.set(false);

@@ -12,6 +12,7 @@ use std::sync::Once;
 use crate::data::Pages;
 use crate::errno::Errno;
 use crate::rewrite::Codes;
+use crate::scatter::Scatter;
 use crate::{patches, shared};
 
 /// Size of a page.
@@ -210,6 +211,8 @@ pub struct Memory {
     stack: Range<u64>,
     /// The ones that have [`UNDER_STACK`] bytes more below: where each starts.
     with_room: BTreeSet<u64>,
+    /// By how much they are not where they could be.
+    apart: Scatter,
 }
 
 /// Whether code changes in the same way at two addresses.
@@ -304,6 +307,7 @@ impl Memory {
             heap: HIGH.start..HIGH.start,
             stack: 0..0,
             with_room: BTreeSet::new(),
+            apart: Scatter::default(),
             code: Changed::default(),
             added: patches::Added::default(),
         }
@@ -325,6 +329,26 @@ impl Memory {
 
     /// Where what nobody has given a place to goes, and where files go.
     const PLACES: [Range<u64>; 2] = [HIGH, VIEWS];
+
+    /// Puts all somewhere else, for nobody to know where. Only when there is nothing yet.
+    pub fn scatter(&mut self) -> Result<(), Errno> {
+        self.apart = Scatter::new()?;
+        let start = HIGH.start + self.apart.heap;
+        self.heap = start..start;
+        Ok(())
+    }
+
+    /// How far from its end the stack starts.
+    pub fn stack_gap(&self) -> u64 {
+        self.apart.stack
+    }
+
+    /// The free place of `size` bytes in one of [`Memory::PLACES`].
+    fn find(&self, place: usize, size: u64) -> Result<u64, Errno> {
+        let all = &Self::PLACES[place];
+        let scattered = self.find_in(&self.apart.part(place, all), size);
+        scattered.or_else(|_| self.find_in(all, size))
+    }
 
     fn is_inside(range: &Range<u64>) -> bool {
         let is_good = range.start < range.end
@@ -477,7 +501,7 @@ impl Memory {
 
     /// Addresses for `size` bytes, that the program cannot use yet, where files go.
     pub fn map_nothing(&mut self, size: u64) -> Result<u64, Errno> {
-        let at = self.find_in(&Self::PLACES[1], pages(size)?)?;
+        let at = self.find(1, pages(size)?)?;
         self.map(Some(at), size, Rights::NONE)
     }
 
@@ -508,7 +532,7 @@ impl Memory {
         let size = self::pages(size)?;
         let start = match at {
             Some(at) => at,
-            None => self.find_in(&Self::PLACES[1], size)?,
+            None => self.find(1, size)?,
         };
         let range = start..start.checked_add(size).ok_or(Errno::NOMEM)?;
         self.check(&range)?;
@@ -643,7 +667,7 @@ impl Memory {
         }
         let start = match at {
             Some(at) => at,
-            None => self.find_in(&Self::PLACES[0], size)?,
+            None => self.find(0, size)?,
         };
         let range = start..start.checked_add(size).ok_or(Errno::NOMEM)?;
         self.check(&range)?;
@@ -670,7 +694,7 @@ impl Memory {
 
     /// Memory for a program, which will have files in it.
     pub fn map_for_files(&mut self, size: u64, _is_first: bool) -> Result<u64, Errno> {
-        let at = self.find_in(&Self::PLACES[1], pages(size)?)?;
+        let at = self.find(1, pages(size)?)?;
         self.map(Some(at), size, Rights::WRITE)
     }
 
@@ -709,7 +733,7 @@ impl Memory {
 
     /// Somewhere to leave things that a program of 32 bits cannot get to.
     pub fn map_apart(&mut self, size: u64) -> Result<u64, Errno> {
-        let at = self.find_in(&HIGH, pages(size)?)?;
+        let at = self.find(0, pages(size)?)?;
         self.map(Some(at), size, Rights::WRITE)
     }
 

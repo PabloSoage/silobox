@@ -74,6 +74,7 @@ impl Workers {
             k.events.extend(events);
             k.slots[slot] = Slot::default();
             k.idle.retain(|&s| s != slot);
+            k.leave_unborn(slot);
             let lost = k.processes.iter();
             let lost = lost.filter(|(_, p)| p.slot == slot && p.ended.is_none());
             shared::privately(|| lost.map(|(&number, _)| number).collect())
@@ -120,6 +121,9 @@ impl Workers {
                 while !shared::is_over(process) {
                     std::thread::yield_now();
                 }
+            }
+            for &(slot, _) in &all {
+                k.leave_unborn(slot);
             }
             for number in k.processes.keys().copied().collect::<Vec<_>>() {
                 k.end(number, End::Signal(9));

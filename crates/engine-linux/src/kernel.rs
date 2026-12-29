@@ -240,6 +240,8 @@ pub struct Slot {
     /// Somebody has made a process for it.
     #[cfg(target_os = "linux")]
     pub is_used: bool,
+    /// The slot of the process that is going to give it something to do, until it does.
+    pub maker: Option<usize>,
     /// Its number in Windows. 0 if there is none.
     pub process: u32,
     /// What it has to do next, and as which process of Linux.
@@ -260,6 +262,11 @@ pub struct Slot {
     /// The events of the threads that it had when its program ended. They may still be asleep in
     /// them, so nobody else can have them until the process is gone.
     pub events: Vec<usize>,
+}
+
+impl Slot {
+    /// The maker of those that have been left alone before they started.
+    pub const NOBODY: usize = usize::MAX;
 }
 
 /// It is not yet, but it is worth waiting for it.
@@ -451,6 +458,29 @@ impl Kernel {
             shared::wake(SUPERVISOR);
         }
         slot
+    }
+
+    /// To be told that a process of the system is no more: those that it was making have nobody to
+    /// tell them what to do.
+    pub fn leave_unborn(&mut self, maker: usize) {
+        for (number, slot) in self.slots.iter_mut().enumerate() {
+            if slot.maker != Some(maker) {
+                continue;
+            }
+            match slot.process {
+                // It will see it when it starts.
+                0 => slot.maker = Some(Slot::NOBODY),
+                process => {
+                    crate::processes::body::end(number, process);
+                    slot.maker = None;
+                    // In the others, who has started it takes note of its end.
+                    #[cfg(target_os = "linux")]
+                    {
+                        *slot = Slot::default();
+                    }
+                }
+            }
+        }
     }
 
     fn take(&mut self, which: usize) -> usize {

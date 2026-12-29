@@ -72,6 +72,10 @@ check settled 1 "$($s run --security-opt no-new-privileges alpine sh -c 'grep No
 filters() { grep Seccomp_filters /proc/self/status | cut -f2; }
 check unfiltered "$(filters)" "$($s run --security-opt seccomp=unconfined alpine sh -c 'grep Seccomp_filters /proc/self/status | cut -f2')"
 check filtered "$(($(filters)+1))" "$($s run alpine sh -c 'grep Seccomp_filters /proc/self/status | cut -f2')"
+check kills "still running: 0" "$($s run --rm -v "$PWD/$(dirname "$0")/kills.sh:/k.sh:ro" alpine sh /k.sh 2>/dev/null)"
+# Where a program has its things is not known before.
+where() { $s run --rm alpine grep -E 'stack|heap|busybox' /proc/self/maps | cut -d- -f1; }
+check scattered "" "$( (where; where) | sort | uniq -d)"
 check no-such-right "*no such right*" "$($s run --cap-add NOTHING alpine true 2>&1)"
 check closed "*ead-only*" "$($s run --read-only alpine touch /x 2>&1)"
 check closed-but "ok" "$($s run --read-only --tmpfs /tmp alpine sh -c 'touch /tmp/x /dev/shm/x && echo ok')"

@@ -15,6 +15,7 @@ use crate::low::{self, Change, Known};
 pub use crate::low::{is_there, there};
 use crate::ports::{self, Right};
 use crate::rewrite::{self, Codes, Image};
+use crate::scatter::Scatter;
 use crate::shared;
 
 /// Size of a page.
@@ -242,6 +243,8 @@ pub struct Memory {
     stack: Range<u64>,
     /// The ones that have [`UNDER_STACK`] bytes more below: where each starts.
     with_room: BTreeSet<u64>,
+    /// By how much they are not where they could be.
+    apart: Scatter,
     /// Where handlers of signals that do not say where to go back do it.
     way_back: u64,
     /// Whether the program is [below 4 GB](crate::low).
@@ -440,6 +443,7 @@ impl Memory {
             heap: HIGH.start..HIGH.start,
             stack: 0..0,
             with_room: BTreeSet::new(),
+            apart: Scatter::default(),
             way_back: 0,
             low: false,
             copies: BTreeMap::new(),
@@ -452,7 +456,8 @@ impl Memory {
     pub fn be_low(&mut self, range: &Range<u64>) {
         if range.end <= low::END && self.regions.is_empty() {
             self.low = true;
-            self.heap = low::HIGH.start..low::HIGH.start;
+            let start = low::HIGH.start + self.apart.heap;
+            self.heap = start..start;
             low::set(true);
         }
     }
@@ -672,7 +677,7 @@ impl Memory {
 
     /// Addresses for `size` bytes, that the program cannot use yet, where files go.
     pub fn map_nothing(&mut self, size: u64) -> Result<u64, Errno> {
-        let at = self.find_in(&self.places()[1], pages(size)?)?;
+        let at = self.find(1, pages(size)?)?;
         self.map(Some(at), size, Rights::NONE)
     }
 
@@ -702,7 +707,7 @@ impl Memory {
         };
         let start = match at {
             Some(at) => at,
-            None => self.find_in(&self.places()[1], size)?,
+            None => self.find(1, size)?,
         };
         // Some libraries have more tables than code. Those are as in the file.
         let code = codes.around(size);
@@ -807,7 +812,7 @@ impl Memory {
         let size = self::pages(size)?;
         let start = match at {
             Some(at) => at,
-            None => self.find_in(&self.places()[1], size)?,
+            None => self.find(1, size)?,
         };
         let range = start..start.checked_add(size).ok_or(Errno::NOMEM)?;
         self.check(&range)?;
@@ -846,6 +851,13 @@ impl Memory {
     #[allow(clippy::unnecessary_wraps, reason = "in other systems it can fail")]
     pub fn find_low(&self, _size: u64) -> Result<Option<u64>, Errno> {
         Ok(None)
+    }
+
+    /// The free place of `size` bytes in one of its [places](Self::places).
+    fn find(&self, place: usize, size: u64) -> Result<u64, Errno> {
+        let all = &self.places()[place];
+        let scattered = self.find_in(&self.apart.part(place, all), size);
+        scattered.or_else(|_| self.find_in(all, size))
     }
 
     /// The free place of `size` bytes nearest to the top of a range.
@@ -962,7 +974,7 @@ impl Memory {
         }
         let start = match at {
             Some(at) => at,
-            None => self.find_in(&self.places()[0], size)?,
+            None => self.find(0, size)?,
         };
         let range = start..start.checked_add(size).ok_or(Errno::NOMEM)?;
         self.check(&range)?;
@@ -993,7 +1005,7 @@ impl Memory {
 
     /// Memory for a program, which will have files in it.
     pub fn map_for_files(&mut self, size: u64, _is_first: bool) -> Result<u64, Errno> {
-        let at = self.find_in(&self.places()[1], pages(size)?)?;
+        let at = self.find(1, pages(size)?)?;
         self.map(Some(at), size, Rights::WRITE)
     }
 
@@ -1045,7 +1057,7 @@ impl Memory {
     /// Somewhere for a thread to do only the instruction that is at `from`, and then stop.
     pub fn put_step(&mut self, from: u64, word: u32) -> Result<u64, Errno> {
         if self.code.page == 0 {
-            let at = self.find_in(&self.places()[1], PAGE)?;
+            let at = self.find(1, PAGE)?;
             self.map(Some(at), PAGE, Rights::WRITE)?;
             self.set_region(at, PAGE, Rights::RUN, Contents::Detours)?;
             self.code.page = at;
@@ -1858,7 +1870,7 @@ impl Memory {
         /// `mov x8, #139` and `svc #0`.
         const CODE: [u32; 2] = [0xd280_1168, 0xd400_0001];
         if self.way_back == 0 {
-            let at = self.find_in(&self.places()[1], PAGE)?;
+            let at = self.find(1, PAGE)?;
             self.map(Some(at), PAGE, Rights::WRITE)?;
             self.put(at, &CODE.map(u32::to_le_bytes).concat())?;
             self.set_region(at, PAGE, Rights(1), Contents::File)?;
@@ -1870,6 +1882,19 @@ impl Memory {
     /// Whether an address is that one.
     pub fn is_way_back(&self, address: u64) -> bool {
         self.way_back != 0 && self.way_back == address
+    }
+
+    /// Puts all somewhere else, for nobody to know where. Only when there is nothing yet.
+    pub fn scatter(&mut self) -> Result<(), Errno> {
+        self.apart = Scatter::new()?;
+        let start = self.places()[0].start + self.apart.heap;
+        self.heap = start..start;
+        Ok(())
+    }
+
+    /// How far from its end the stack starts.
+    pub fn stack_gap(&self) -> u64 {
+        self.apart.stack
     }
 
     /// Moves the end of the heap and returns it. If it cannot be there, it stays.

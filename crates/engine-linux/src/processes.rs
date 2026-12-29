@@ -234,7 +234,12 @@ pub fn set_current(process: u32) {
     EVENT.set(SLOT.load(Ordering::Relaxed));
 }
 
-/// Says which slot this process has.
+/// The slot that this process has.
+pub fn slot() -> usize {
+    SLOT.load(Ordering::Relaxed)
+}
+
+/// Says which one it is.
 pub fn set_slot(slot: usize) {
     SLOT.store(slot, Ordering::Relaxed);
 }
@@ -469,7 +474,10 @@ fn take_worker(kept: Option<u64>) -> Result<usize, Errno> {
                 Err(_) => None,
             };
             match found {
-                Some(slot) => Ok(slot as u64),
+                Some(slot) => {
+                    k.slots[slot].maker = Some(self::slot());
+                    Ok(slot as u64)
+                }
                 None if k.slots.iter().skip(1).all(|s| s.taken) => Err(Errno::AGAIN),
                 None => {
                     set_waits(k, vec![Key::Worker]);
@@ -584,7 +592,7 @@ pub fn fork(block: &mut Block, number: u64, mut a: [u64; 6]) -> Answer {
         block.pointer()
     };
     let pointers = [pointer, crate::thread::other_pointer()];
-    let child = kernel(|k| {
+    kernel(|k| {
         let child = k.number();
         let new = me(k, |p| Process {
             memory: made.memory,
@@ -643,27 +651,28 @@ pub fn fork(block: &mut Block, number: u64, mut a: [u64; 6]) -> Answer {
                 thread.traced = traced;
             }
         }
-        child
-    });
-    if flags & PARENT_NUMBER != 0 {
-        kernel(|k| me(k, |p| p.memory.put(a[2], &child.to_le_bytes())))?;
-    }
-    if flags & HANDLE != 0 {
-        kernel(|k| tell_handle(k, child, a[5]))?;
-    }
-    let number = (flags & CHILD_NUMBER != 0).then_some(a[3]);
-    kernel(|k| {
+        if flags & PARENT_NUMBER != 0 {
+            // As Linux, that does not mind if it cannot.
+            let _ = me(k, |p| p.memory.put(a[2], &child.to_le_bytes()));
+        }
+        let told = match flags & HANDLE != 0 {
+            true => tell_handle(k, child, a[5]),
+            false => Ok(()),
+        };
+        // All at once: if this process is ended before, there is no child, and if it is after, the
+        // child does not need it.
         let job = Job::Go {
+            // Made again here, with the lock, for what it has inside to be where the child gets to.
             registers: Box::new(registers.clone()),
             pointers,
             traps: rewrite::traps(),
             memory: made.snapshot,
-            number,
+            number: (flags & CHILD_NUMBER != 0).then_some(a[3]),
         };
-        k.slots[slot].job = Some((child, job));
-    });
-    set_off(slot);
-    Ok(u64::from(child))
+        (k.slots[slot].job, k.slots[slot].maker) = (Some((child, job)), None);
+        set_off(slot);
+        told.map(|()| child.into())
+    })
 }
 
 /// What `clone3` is asked for, in the order of `clone`: how, the stack, where to leave the number
@@ -1097,6 +1106,11 @@ fn resolve(
     Err(Errno::LOOP)
 }
 
+/// `ADDR_NO_RANDOMIZE`, of `personality`.
+const SAME_PLACES: u32 = 0x4_0000;
+/// `PER_CLEAR_ON_SETID`: that one, memory that can always be run, addresses of 3 GB and page zero.
+const LIKES_LESS_CARE: u32 = SAME_PLACES | 0x40_0000 | 0x20_0000 | 0x10_0000;
+
 /// Changes the program of this process. Returns the registers to start with.
 pub fn exec(
     path: &str,
@@ -1135,7 +1149,9 @@ fn exec_in(
     #[cfg(target_arch = "x86_64")]
     let is_traced = split(process).0.traced.is_some();
     #[cfg(windows)]
-    let known = match is_traced || elf::reads_code(&path) {
+    let stays = process.user.likes & SAME_PLACES != 0;
+    #[cfg(windows)]
+    let known = match is_traced || stays || elf::reads_code(&path) {
         true => None,
         false => Loaded::known(tree, &path),
     };
@@ -1176,6 +1192,14 @@ fn exec_in(
     }
     process.user.saved = process.user.effective;
     process.user.begin();
+    if process.user.effective != process.user.real {
+        // Who asks for it does not choose how a program with more rights is.
+        process.user.likes &= !LIKES_LESS_CARE;
+    }
+    if placed.is_none() && process.user.likes & SAME_PLACES == 0 {
+        let done = process.memory.scatter();
+        done.inspect_err(|_| process.signals.kill())?;
+    }
     let start = elf::load(
         &mut process.memory,
         codes,
@@ -1400,9 +1424,9 @@ fn exec_elsewhere(
             arguments: arguments.to_vec(),
             environment: environment.to_vec(),
         };
-        k.slots[slot].job = Some((number, job));
+        (k.slots[slot].job, k.slots[slot].maker) = (Some((number, job)), None);
+        set_off(slot);
     });
-    set_off(slot);
     if guest {
         go_back(block);
         return Ok(0);
@@ -1705,6 +1729,7 @@ pub fn signal(k: &mut Kernel, number: u32, thread: Option<u32>, signal: u32) {
         let slot = process.slot;
         leave_locks(k, number);
         if body::end(slot, k.slots[slot].process) {
+            k.leave_unborn(slot);
             k.end(number, End::Signal(signal));
             return;
         }
@@ -1770,6 +1795,7 @@ pub fn end_now(k: &mut Kernel, number: u32) {
     };
     leave_locks(k, number);
     if body::end(slot, k.slots[slot].process) {
+        k.leave_unborn(slot);
         k.end(number, End::Signal(9));
     }
 }

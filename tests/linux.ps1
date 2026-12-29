@@ -344,6 +344,10 @@ print(seen > 25, good)
     Test 'files that grow and have holes' '^good$' $text
     $text = sb run --rm -v "$PSScriptRoot\leftovers.c:/l.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O1 -o /l /l.c && /l'
     Test 'nothing left by other programs' '^nothing left$' $text
+    $text = sb run --rm -v "$PSScriptRoot\kills.sh:/k.sh:ro" alpine sh /k.sh
+    Test 'programs ended while they make others' '^still running: 0$' ($text | Select-Object -Last 1)
+    $where = 1..2 | ForEach-Object { (sb run --rm alpine grep -E 'stack|heap|busybox' /proc/self/maps) -replace '-.*' }
+    Test 'programs are never in the same place' '^0$' @($where | Group-Object | Where-Object Count -gt 1).Count
     $text = sb run --rm -v "$PSScriptRoot\overflow.c:/overflow.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O1 -pthread -o /overflow /overflow.c && /overflow'
     Test 'a stack that overflows' 'recovered 3 times the child, 3 the threads, 12 without a handler, signal 11$' ($text -join ' ')
     $text = sb run --rm -v "$PSScriptRoot\forks.c:/f.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -o /f /f.c && /f'

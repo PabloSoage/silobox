@@ -687,7 +687,7 @@ pub fn load(
     } = placed;
     let own_entry = base.wrapping_add(elf.entry);
     // The end is left free: Windows reads a bit past the stack when there is an exception.
-    let mut top = bottom + STACK - 256;
+    let mut top = bottom + STACK - 256 - memory.stack_gap();
     let mut push = |bytes: &[u8]| -> Result<u64, Errno> {
         top -= bytes.len() as u64;
         if top < bottom + STACK / 4 {

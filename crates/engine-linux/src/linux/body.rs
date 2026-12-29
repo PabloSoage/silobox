@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::errno::Errno;
-use crate::kernel::{Process, Thread};
+use crate::kernel::{Kernel, Process, Slot, Thread};
 use crate::memory::{self, Memory, Snapshot};
 use crate::shared::{self, SLOTS, kernel};
 use crate::thread::{self, Block};
@@ -150,29 +150,59 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// Makes a process for a child, with the memory of this one: Linux copies it as it is written.
 pub fn make(_block: &Block) -> Result<Made, Errno> {
-    // With the lock no other thread changes what there is, though it may write in it.
-    kernel(|k| {
-        let slot = new_process(k)?;
+    let (slot, memory) = new_process(|k, slot| {
         // Nobody else gives it anything to do.
         k.slots[slot].taken = true;
-        let memory = super::me(k, |p| p.memory.for_child());
-        Ok(Made {
-            slot,
-            memory,
-            snapshot: None,
-        })
+        super::me(k, |p| p.memory.for_child())
+    })?;
+    Ok(Made {
+        slot,
+        memory,
+        snapshot: None,
     })
 }
 
-/// Makes a process as this one, which waits for something to do.
-pub fn new_process(k: &mut crate::kernel::Kernel) -> Result<usize, Errno> {
-    let all = k.slots.iter().skip(2);
-    let free = all.take(SLOTS - 2).position(|s| !s.is_used);
-    let slot = free.ok_or(Errno::AGAIN)? + 2;
-    NEXT.store(slot, Ordering::Relaxed);
-    let process = thread::fork(begin).ok_or(Errno::AGAIN)?;
-    (k.slots[slot].is_used, k.slots[slot].process) = (true, process);
-    Ok(slot)
+/// Makes a process as this one, which waits for something to do. `prepare` does what has to be done
+/// before with its slot.
+pub fn new_process<T>(prepare: impl FnOnce(&mut Kernel, usize) -> T) -> Result<(usize, T), Errno> {
+    let before = |k: &mut Kernel| {
+        let all = k.slots.iter().skip(2);
+        let free = all.take(SLOTS - 2).position(|s| !s.is_used);
+        let slot = free.ok_or(Errno::AGAIN)? + 2;
+        (k.slots[slot].is_used, k.slots[slot].maker) = (true, Some(super::slot()));
+        NEXT.store(slot, Ordering::Relaxed);
+        Ok::<_, Errno>((slot, prepare(k, slot)))
+    };
+    let after = |k: &mut Kernel, slot: usize, process: Option<u32>| match process {
+        Some(process) => {
+            // It may have said it itself, and even be over.
+            let new = &mut k.slots[slot];
+            if new.process == 0 && new.maker == Some(super::slot()) {
+                new.process = process;
+            }
+            Ok(())
+        }
+        None => {
+            if !k.slots[slot].taken {
+                k.starting = k.starting.saturating_sub(1);
+            }
+            k.slots[slot] = Slot::default();
+            Err(Errno::AGAIN)
+        }
+    };
+    if super::has_several() {
+        // With the lock no other thread changes what there is, though it may write in it.
+        return kernel(|k| {
+            let (slot, made) = before(k)?;
+            after(k, slot, thread::fork(begin))?;
+            Ok((slot, made))
+        });
+    }
+    // Linux takes its time, and all the others would wait.
+    let (slot, made) = kernel(before)?;
+    let process = thread::fork(begin);
+    kernel(|k| after(k, slot, process))?;
+    Ok((slot, made))
 }
 
 /// What the new one does.
@@ -181,13 +211,21 @@ extern "C" fn begin() -> ! {
     super::be_alone();
     let slot = NEXT.load(Ordering::Relaxed);
     super::set_slot(slot);
-    kernel(|k| {
+    let is_wanted = kernel(|k| {
+        let own = &mut k.slots[slot];
+        if own.maker == Some(Slot::NOBODY) {
+            *own = Slot::default();
+            return false;
+        }
+        own.process = std::process::id();
         // Not the ones that a program has made.
-        if !k.slots[slot].taken {
+        if !own.taken {
+            own.maker = None;
             k.starting = k.starting.saturating_sub(1);
         }
+        true
     });
-    if let Err(error) = crate::worker::serve(slot) {
+    if is_wanted && let Err(error) = crate::worker::serve(slot) {
         eprintln!("silobox: {error}");
         // SAFETY: as in `vanish`.
         unsafe { libc::_exit(70) }
