@@ -403,6 +403,7 @@ impl Home {
             let extra = &record.settings.extra;
             let alone = !extra.sandbox;
             for (is_wanted, name) in [
+                (extra.isolated, "isolation kernel"),
                 (extra.no_host, "no-host"),
                 (extra.read_only, "read-only"),
                 (extra.settled, "security-opt"),

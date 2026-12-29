@@ -321,6 +321,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
             }
             "--no-host" => settings.extra.no_host = true,
             "--sandbox" => settings.extra.sandbox = true,
+            "--isolation" => settings.extra.isolated = is_isolated(reader.value()?)?,
             "--profile" => {
                 let file = reader.value()?;
                 crate::profile::format_of(file)?;
@@ -559,6 +560,16 @@ pub fn add_extra(extra: &mut Extra, name: &str, value: &str) -> Result<(), Usage
     Ok(())
 }
 
+/// Whether the programs do not reach the kernel, by what `--isolation` says.
+pub fn is_isolated(text: &str) -> Result<bool, UsageError> {
+    match text {
+        "kernel" => Ok(true),
+        "default" | "process" => Ok(false),
+        "hyperv" => Err("--isolation hyperv is a virtual machine, and silobox uses none".into()),
+        other => Err(UsageError(format!("--isolation {other}: not supported"))),
+    }
+}
+
 /// Checks that what has been asked for goes together.
 pub fn settle_extra(settings: &mut Settings) -> Result<(), UsageError> {
     let extra = &mut settings.extra;
@@ -574,6 +585,19 @@ pub fn settle_extra(settings: &mut Settings) -> Result<(), UsageError> {
     if extra.no_host && (extra.same_network || cfg!(target_os = "android")) {
         let why = "--no-host cannot be with the network of the computer, nor in Android";
         return Err(UsageError(why.into()));
+    }
+    if extra.isolated && cfg!(any(target_os = "linux", target_os = "android")) {
+        let opens = extra.privileged
+            || extra.same_network
+            || !extra.devices.is_empty()
+            || !extra.usb.is_empty()
+            || !extra.hardware.is_empty()
+            || settings.resources.gpus;
+        if opens {
+            let why = "--isolation kernel does not go with what is of the kernel: devices, graphics cards, \
+                       --privileged, or the network of the computer";
+            return Err(UsageError(why.into()));
+        }
     }
     if extra.sandbox {
         let opens = extra.privileged

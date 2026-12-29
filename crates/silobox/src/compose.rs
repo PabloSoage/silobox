@@ -19,7 +19,7 @@ use silobox_oci::{Digest, Healthcheck, Reference};
 
 use crate::Failure;
 use crate::arguments::{
-    Options, UsageError, add_extra, add_variable, add_variables, is_known, parse_cards,
+    Options, UsageError, add_extra, add_variable, add_variables, is_isolated, is_known, parse_cards,
     parse_empty, parse_folder, parse_host, parse_memory, parse_own_address, parse_platform,
     parse_processors, parse_restart, parse_seconds, parse_time, settle_extra,
 };
@@ -1159,6 +1159,9 @@ fn read_service(
             settings.address = Some(parse_own_address(&address)?);
         }
     }
+    if let Some(value) = fields.take("isolation") {
+        settings.extra.isolated = is_isolated(&scalar("isolation", value)?)?;
+    }
     settings.extra.no_host = fields.take("x-no-host") == Some(&Value::Bool(true));
     read_extra(&mut fields, &mut settings.extra)?;
     for value in list(fields.take("x-usb")) {
@@ -1208,7 +1211,6 @@ fn read_service(
         "expose",
         "init",
         "links",
-        "isolation",
         "networks",
         "pull_policy",
     ]);

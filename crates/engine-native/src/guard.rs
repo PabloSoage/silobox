@@ -373,6 +373,9 @@ impl Coming {
 pub struct Started {
     /// Its number.
     pub number: u32,
+    /// If the other engine has it.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    other: Option<engine::Started>,
     /// Its process, or how it ended if it never was the program.
     process: Result<i32, i32>,
     carriers: Vec<JoinHandle<()>>,
@@ -381,6 +384,10 @@ pub struct Started {
 impl Started {
     /// Waits for it to end and for all its output to be out.
     pub fn wait(self) -> i32 {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(other) = self.other {
+            return other.wait();
+        }
         let code = match self.process {
             Ok(process) => sys::wait_for(process).unwrap_or(128 + 9),
             Err(code) => code,
@@ -410,6 +417,15 @@ impl Started {
 
 /// Starts another program in the container that this process runs.
 pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::isolated::is_on() {
+        return engine::exec(program, streams).map(|other| Started {
+            number: other.number,
+            other: Some(other),
+            process: Ok(0),
+            carriers: Vec::new(),
+        });
+    }
     let running = running()?;
     let order = match &running.plain {
         None => {
@@ -449,6 +465,8 @@ pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
     match start() {
         Ok(carriers) => Ok(Started {
             number,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            other: None,
             process: Ok(process),
             carriers,
         }),
@@ -459,6 +477,8 @@ pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
                 Problem::Ours(why) => Err(why),
                 Problem::Its(code) => Ok(Started {
                     number,
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    other: None,
                     process: Err(code),
                     carriers: Vec::new(),
                 }),
@@ -493,6 +513,10 @@ fn handles(process: i32, signal: u32) -> bool {
 /// do nothing, as it is the first process of its own, and there would be nothing to wait for: it
 /// ends now.
 pub fn stop(signal: u32) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::isolated::is_on() {
+        return engine::stop(signal);
+    }
     if let Ok(running) = running() {
         let signal = if (1..=64).contains(&signal) && handles(running.first, signal) {
             signal
@@ -505,6 +529,10 @@ pub fn stop(signal: u32) {
 
 /// Sends a signal to a program that was started from outside.
 pub fn signal(number: u32, signal: u32) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::isolated::is_on() {
+        return engine::signal(number, signal);
+    }
     let Ok(running) = running() else { return };
     if number == FIRST {
         let _ = sys::send_signal(&running.process, signal);
@@ -538,6 +566,10 @@ fn own_files(changes: &Path) -> PathBuf {
 /// Writes `/etc/hosts` again: the name of the container, and the ones that it has to know with
 /// their addresses.
 pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::isolated::is_on() {
+        return engine::set_hosts(name, more);
+    }
     let running = running()?;
     let text = hosts(running.address, running.is_outside, name, more);
     // The same file, which is the one that the container has, and never without the first names.
@@ -552,6 +584,10 @@ pub fn set_hosts(name: &str, more: &[(String, String)]) -> Result<(), String> {
 
 /// The networks where the container is from now on, and the others that are in them.
 pub fn set_networks(networks: &[String], near: Option<&[Near]>) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::isolated::is_on() {
+        return engine::set_networks(networks, near);
+    }
     let running = running()?;
     if running.plain.is_some() || running.is_outside {
         return Ok(());
@@ -569,6 +605,10 @@ fn all_of(all: &[UsbDevice]) -> (BTreeSet<String>, Vec<UsbNews>) {
 
 /// The devices of USB that the container has from now on, and no others.
 pub fn set_usb(all: Vec<UsbDevice>) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::isolated::is_on() {
+        return engine::set_usb(all);
+    }
     let running = running()?;
     if running.plain.is_some() {
         // It sees the ones of the computer, but in Android.
@@ -609,11 +649,19 @@ pub fn set_usb(all: Vec<UsbDevice>) -> Result<(), String> {
 /// Tells the container that another one is going to use its volumes. Here all of them have the
 /// same files, and there is nothing to do.
 pub fn share_volumes() -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::isolated::is_on() {
+        return engine::share_volumes();
+    }
     Ok(())
 }
 
 /// Stops all the programs of the container where they are, or lets them go on.
 pub fn pause(paused: bool) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::isolated::is_on() {
+        return engine::pause(paused);
+    }
     let running = running()?;
     if let Some(group) = &running.group {
         return group.freeze(paused).map_err(|e| e.to_string());
@@ -629,6 +677,10 @@ pub fn pause(paused: bool) -> Result<(), String> {
 /// Changes the size of the terminal of a program that was started from outside: its columns and
 /// its rows.
 pub fn resize(number: u32, size: (u16, u16)) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::isolated::is_on() {
+        return engine::resize(number, size);
+    }
     let Ok(running) = running() else { return };
     if let Some(terminal) = hold(&running.terminals).get(&number) {
         let size = libc::winsize {
@@ -723,6 +775,10 @@ fn time_of(process: i32) -> Duration {
 
 /// The programs that run in the container.
 pub fn processes() -> Result<Vec<ProcessInfo>, String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::isolated::is_on() {
+        return engine::processes();
+    }
     let all = members(running()?)?;
     let field = |status: &str, name: &str| -> Vec<u32> {
         let line = status.lines().find_map(|l| l.strip_prefix(name));
@@ -759,6 +815,10 @@ pub fn processes() -> Result<Vec<ProcessInfo>, String> {
 
 /// Writes a pack at `path` with what the container has changed until now in its files.
 pub fn copy_changes(path: &Path) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::isolated::is_on() {
+        return crate::isolated::copy_changes(path);
+    }
     let running = running()?;
     // For what is copied to be of one moment. If somebody else had it so, it stays.
     let group = running.group.as_ref().filter(|g| g.freeze(true).is_ok());
@@ -772,6 +832,10 @@ pub fn copy_changes(path: &Path) -> Result<(), String> {
 /// Gives each packet that comes to the container or goes from it to `to`, from the header of the
 /// network on and with its time, until it says that it is enough.
 pub fn capture(to: impl FnMut(Duration, &[u8]) -> bool) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::isolated::is_on() {
+        return engine::capture(to);
+    }
     if let Ok(running) = running() {
         let _ = net::capture(running.first, to);
     }
@@ -781,6 +845,10 @@ pub fn capture(to: impl FnMut(Duration, &[u8]) -> bool) {
 /// somebody [says](end_profile) that it is enough, or it ends. Without a rate, tells what has been seen
 /// since the start of one with [`Program::profile`].
 pub fn profile(rate: Option<u32>, time: Option<Duration>) -> Result<Profile, String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::isolated::is_on() {
+        return engine::profile(rate, time);
+    }
     running()?;
     let mut out = Err(String::new());
     sampler::SESSION.take(rate, time, look, |made| out = made);
@@ -789,6 +857,10 @@ pub fn profile(rate: Option<u32>, time: Option<Duration>) -> Result<Profile, Str
 
 /// Takes no more samples: [`profile`] tells what it has.
 pub fn end_profile() {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::isolated::is_on() {
+        return engine::end_profile();
+    }
     sampler::SESSION.stop();
 }
 
@@ -804,6 +876,10 @@ fn look(rate: u32, time: Option<Duration>, session: &Session) -> Result<Profile,
 
 /// What the container that this process runs has used.
 pub fn usage() -> Usage {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if crate::isolated::is_on() {
+        return engine::usage();
+    }
     let Ok(running) = running() else {
         return Usage::default();
     };
@@ -874,6 +950,40 @@ fn clean(changes: &Path, made: &[String]) {
     }
 }
 
+/// The same as [`run`] with the other engine.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn run_isolated(
+    setup: &Setup,
+    program: &Program,
+    streams: Streams,
+    started: impl FnOnce(&Started),
+) -> Result<i32, String> {
+    let files = crate::isolated::Files {
+        layers: &setup.layers,
+        changes: setup.changes.as_deref(),
+        name: &setup.name,
+        hosts: &setup.hosts,
+    };
+    crate::isolated::run(&files, program, streams, |first| {
+        started(&Started {
+            number: first.number,
+            other: None,
+            process: Ok(0),
+            carriers: Vec::new(),
+        });
+    })
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn run_isolated(
+    _: &Setup,
+    _: &Program,
+    _: Streams,
+    _: impl FnOnce(&Started),
+) -> Result<i32, String> {
+    Err("the kernel can only be isolated in Linux with an x86-64 processor".into())
+}
+
 /// Runs a program and the ones that it starts, and returns its exit code. `fill` puts the files.
 /// `started` is called when it has started: from then on, [`exec`] and [`signal`] can be used.
 /// Only once per process.
@@ -886,6 +996,9 @@ pub fn run(
     let bad = |e: io::Error| format!("the files of the container: {e}");
     let mut setup = Setup::default();
     fill(&mut setup)?;
+    if program.extra.isolated {
+        return run_isolated(&setup, program, streams, started);
+    }
     let mut program = program.clone();
     let changes = match &program.save {
         Some(path) => path.clone(),
@@ -1017,6 +1130,8 @@ pub fn run(
         Ok((carriers, network)) => {
             let first = Started {
                 number: FIRST,
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                other: None,
                 process: Ok(first),
                 carriers,
             };
@@ -1034,7 +1149,9 @@ pub fn run(
                     // For whoever waits for it to start.
                     started(&Started {
                         number: FIRST,
-                        process: Err(code),
+                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    other: None,
+                    process: Err(code),
                         carriers: Vec::new(),
                     });
                     Ok(code)

@@ -323,7 +323,7 @@ fn rules(all: &[&[libc::c_long]]) -> Vec<libc::sock_filter> {
         out.push(step(ANSWER, REFUSED, 0, 0));
         out.push(step(ANSWER, ALLOWED, 0, 0));
     }
-    out.push(step(EQUAL, libc::SYS_prctl as u32, 0, 7));
+    out.push(step(EQUAL, libc::SYS_prctl as u32, 0, 6));
     out.push(step(LOAD, FIRST, 0, 0));
     // To catch the calls of programs, to give a name to a thread and to memory, and what filters ask.
     for what in [59, libc::PR_SET_NAME as u32] {

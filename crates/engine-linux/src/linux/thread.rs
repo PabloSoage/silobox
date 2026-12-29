@@ -803,7 +803,8 @@ pub fn run(mut registers: Registers, [pointer, other]: [u64; 2]) -> Result<(), S
     unsafe {
         if processes::begin(place as u64, (*place).registers.rsp) {
             set_other_pointer(other);
-            start(place, stack.end);
+            // The end itself is already of the next room.
+            start(place, stack.end - 64);
         }
         libc::prctl(59, 0, 0, 0, 0);
         let none = libc::stack_t {

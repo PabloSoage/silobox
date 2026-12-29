@@ -18,5 +18,8 @@ silobox-common.workspace = true
 silobox-host.workspace = true
 silobox-profile.workspace = true
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+engine = { package = "silobox-engine-linux", path = "../engine-linux" }
+
 [lints]
 workspace = true

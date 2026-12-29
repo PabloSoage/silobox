@@ -140,6 +140,9 @@ pub struct Extra {
     pub same_network: bool,
     /// Whether it is closed as much as it can be.
     pub sandbox: bool,
+    /// Whether its programs do not reach the kernel of the computer. In the systems where that is always so
+    /// it changes nothing.
+    pub isolated: bool,
     /// Whether it cannot come to what only listens inside the computer.
     pub no_host: bool,
     /// Where to tell, when it ends, what its programs did with their time.

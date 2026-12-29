@@ -3392,6 +3392,7 @@ dependencies = [
  "serde",
  "serde_json",
  "silobox-common",
+ "silobox-engine-linux",
  "silobox-host",
  "silobox-profile",
 ]

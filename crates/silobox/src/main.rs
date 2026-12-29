@@ -220,6 +220,9 @@ with the same exit code.
                        rights, files that cannot change but in /tmp and volumes,
                        no network but internal ones, 512 processes and, in Linux,
                        fewer calls to its kernel. Say how much memory with -m
+  --isolation kernel   Its programs do not reach the kernel of this computer: silobox
+                       serves their system calls. Slower. In Windows and macOS it
+                       is always so (Linux images)
   --read-only          Nobody can change its files, but for volumes and --tmpfs
   --pids-limit N       The most processes it may have, counting their threads
   --security-opt no-new-privileges

@@ -52,7 +52,7 @@ fn message(part: &mut libc::iovec, control: &mut Control) -> libc::msghdr {
     message.msg_iovlen = 1;
     message.msg_control = control.0.as_mut_ptr().cast();
     // SAFETY: only calculates.
-    message.msg_controllen = unsafe { libc::CMSG_SPACE(4) };
+    message.msg_controllen = unsafe { libc::CMSG_SPACE(4) } as _;
     message
 }
 
@@ -74,7 +74,7 @@ pub fn give(process: HANDLE, file: &impl Raw) -> Done<usize> {
         let header = libc::CMSG_FIRSTHDR(&message);
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = libc::CMSG_LEN(4);
+        (*header).cmsg_len = libc::CMSG_LEN(4) as _;
         libc::CMSG_DATA(header)
             .cast::<RawFd>()
             .write_unaligned(file.raw() as RawFd);
