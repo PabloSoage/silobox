@@ -15,7 +15,7 @@ audit() { # OPTIONS AND PROGRAM
     [ -n "$is_bad" ] && { cat "$here/said"; sed "/^WHICH/,\$d" "$here/report"; }
     is_bad=
     sudo rm -rf "$here"/out*
-    timeout 60 sudo "$silobox" audit --run "$here/out" "$@" > "$here/said" 2>&1
+    sudo timeout -k 5 60 "$silobox" audit --run "$here/out" "$@" > "$here/said" 2>&1
     code=$?
     mode=$(stat -c %a out.plain 2>/dev/null)
     sudo chmod -R a+rX "$here"/out*
@@ -70,9 +70,11 @@ rm ~/.ssh/id_silobox_test
 
 echo "--- the network"
 cat > net.py <<'END'
-import os, socket, threading
+import ctypes, os, socket, threading
 server = socket.create_server(("127.0.0.1", 0))
 threading.Thread(target=lambda: server.accept()[0].recv(9), daemon=True).start()
+# With another name it is still the same program.
+ctypes.CDLL(None).prctl(15, b"other")
 one = socket.create_connection(server.getsockname()); one.sendall(b"GET /secret HTTP/1.0\r\n\r\n")
 two = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); two.sendto(b"hello", ("127.0.0.1", 9999))
 try: socket.getaddrinfo("silobox-test.example", 80)
@@ -171,7 +173,7 @@ if sudo modprobe scsi_debug dev_size_mb=8 lbpu=1; then
     disk=/dev/$(basename "$(ls -d /sys/bus/pseudo/drivers/scsi_debug/adapter0/host*/target*/*/block/*)")
     sudo chown "$USER" "$disk"
     audit python3 devices.py disk "$disk"
-    tells "formats it" "^!! .*$disk \(scsi_debug\): .*by hand"
+    tells "erases it" "^!! .*$disk \(scsi_debug\): .*by hand"
     tells "forgets blocks" "^!! .*$disk \(scsi_debug\): tells it to forget blocks"
     tells "writes in it" "^!! .*$disk \(scsi_debug\): writes right in it"
     if grep -q landlock /sys/kernel/security/lsm; then

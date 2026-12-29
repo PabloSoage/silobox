@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The kinds of what comes.
 const LOST: u32 = 2;
 const COMM: u32 = 3;
+/// What a name has when it is of another program: `PERF_RECORD_MISC_COMM_EXEC`.
+const EXEC: u16 = 1 << 13;
 const EXIT: u32 = 4;
 const FORK: u32 = 7;
 const SAMPLE: u32 = 9;
@@ -253,7 +255,10 @@ impl Ring {
             }
             whole.resize(size - 8, 0);
             self.copy(at + 8, &mut whole);
-            each(kind, &whole);
+            // A thread may take another name and be the same program.
+            if kind != COMM || u16::from_ne_bytes([start[4], start[5]]) & EXEC != 0 {
+                each(kind, &whole);
+            }
             at += size as u64;
         }
         tail.store(at, Ordering::Release);
@@ -531,7 +536,6 @@ fn understand(
             from: four(bytes, 4)?,
         },
         EXIT if process == four(bytes, 8)? => Told::Ends,
-        // PERF_RECORD_MISC_COMM_EXEC is not needed: a probe tells the program.
         COMM => Told::Becomes,
         MMAP2 => {
             let name = bytes.get(64..end)?.split(|b| *b == 0).next()?;

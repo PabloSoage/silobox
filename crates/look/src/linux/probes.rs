@@ -113,6 +113,14 @@ impl Writer<'_> {
         ))
     }
 
+    /// What opens files by their name, for whoever asks: it has had two names. The one of the system
+    /// calls is no good, as compilers put it inside of them.
+    fn opener(&self) -> Option<&'static str> {
+        let all = ["do_filp_open", "do_file_open"];
+        all.into_iter()
+            .find(|f| self.types.argument(f, "dfd").is_some())
+    }
+
     /// What to write for a probe: the function and its arguments.
     fn probe(&self, name: &str) -> Option<(String, String)> {
         let arg = |function: &str, name: &str| self.types.argument(function, name);
@@ -147,18 +155,20 @@ impl Writer<'_> {
             }
             // What is asked for, that may not be let or not be there.
             "asks" => {
-                let (from, path) = (
-                    arg("do_sys_openat2", "dfd")?,
-                    arg("do_sys_openat2", "filename")?,
-                );
-                let how = self.argument("do_sys_openat2", "how", "open_how")?;
-                let flags = self.get(&how, "flags")?;
+                let function = self.opener()?;
+                let from = arg(function, "dfd")?;
+                let path = self.argument(function, "pathname", "filename")?;
+                let how = self.argument(function, "op", "open_flags")?;
+                let (path, flags) = (self.get(&path, "name")?, self.get(&how, "open_flag")?);
                 on(
-                    "do_sys_openat2",
-                    format!(" from=$arg{from}:s32 path=+0($arg{path}):ustring flags={flags}:u32"),
+                    function,
+                    format!(" from=$arg{from}:s32 path=+0({path}):string flags={flags}:u32"),
                 )
             }
-            "asked" => Some(("r do_sys_openat2".into(), " result=$retval:s64".into())),
+            "asked" => Some((
+                format!("r {}", self.opener()?),
+                " result=$retval:s64".into(),
+            )),
             "fills" | "writes" => {
                 let file = self.argument("vfs_write", "file", "file")?;
                 let (from, count) = (arg("vfs_write", "buf")?, arg("vfs_write", "count")?);
