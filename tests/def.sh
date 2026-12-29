@@ -20,7 +20,7 @@ Stage: build
     echo built > /made; mkdir -p /out/deep; echo deep > /out/deep/f
 
 Bootstrap: docker
-From: docker://alpine:3.22   # The one that stays
+From: alpine:3.22   # The one that stays
 
 %files from build
     /made /opt/made

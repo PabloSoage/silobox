@@ -190,8 +190,9 @@ programs without a profile make containers without being root, and `doctor` prin
 
 With an older Linux, from 4.18 on, nothing has to be installed, and `run --read-only` makes closed containers, which can
 write in their volumes and in `--tmpfs`, and use the network of the computer. The others are made without namespaces, as on
-Android, and are not closed, as [SECURITY.md](SECURITY.md) says. They need `silobox-guest` beside `silobox`:
-`cargo build --release` in `crates/guest`. `SILOBOX_PLAIN=1` does the same where nobody can have namespaces. That is how it
+Android, and are not closed, as [SECURITY.md](SECURITY.md) says. They need `silobox-guest`: the versions
+that are published have it inside, so `silobox` is the only file to copy; from the source, `cargo build --release` in `crates/guest`, and
+leave it beside `silobox` or say where it is in `SILOBOX_GUEST` when `silobox` is compiled. `SILOBOX_PLAIN=1` does the same where nobody can have namespaces. That is how it
 has been tried in a cluster, without being root: with `--gpus all`, NCCL between the A100 of two nodes goes over InfiniBand
 as fast as outside the containers, 11.6 GB/s.
 

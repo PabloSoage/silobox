@@ -29,9 +29,11 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.processor }}-unknown-linux-musl
       - run: sudo apt-get update -q && sudo apt-get install -qy musl-tools
-      - run: cargo build --release --locked -p silobox --target ${{ matrix.processor }}-unknown-linux-musl
       - run: cargo build --release --locked
         working-directory: crates/guest
+      - run: cargo build --release --locked -p silobox --target ${{ matrix.processor }}-unknown-linux-musl
+        env:
+          SILOBOX_GUEST: ${{ github.workspace }}/crates/guest/target/release/silobox-guest
       - run: cargo build --release --locked
         if: matrix.processor == 'aarch64'
         working-directory: crates/arm
@@ -43,7 +45,7 @@ jobs:
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           $name = "silobox-v$version-${{ matrix.processor }}-linux"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target/${{ matrix.processor }}-unknown-linux-musl/release/silobox, crates/guest/target/release/silobox-guest, crates/debugger/target/${{ matrix.processor }}-unknown-linux-musl/release/silobox-debug, LICENSE, README.md, THIRD_PARTY.md, SECURITY.md $name
+          Copy-Item target/${{ matrix.processor }}-unknown-linux-musl/release/silobox, crates/debugger/target/${{ matrix.processor }}-unknown-linux-musl/release/silobox-debug, LICENSE, README.md, THIRD_PARTY.md, SECURITY.md $name
           if ('${{ matrix.processor }}' -eq 'aarch64') { Copy-Item crates/arm/target/release/silobox-arm $name }
           .github/scripts/licenses.ps1 -Out "$name/THIRD-PARTY.txt"
           tar --owner 0 --group 0 -czf "$name.tar.gz" $name

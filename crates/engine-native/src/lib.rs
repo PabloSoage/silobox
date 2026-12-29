@@ -46,7 +46,7 @@ pub use guard::{
     Setup, Started, capture, copy_changes, end_profile, exec, pause, processes, profile, resize,
     run, set_hosts, set_networks, set_usb, share_volumes, signal, stop, usage,
 };
-pub use plain::{build_in, built, is_on as is_plain, make_whole, shares_files, whole};
+pub use plain::{build_in, built, is_on as is_plain, live_in, make_whole, shares_files, whole};
 /// How a name of a file of a container is written in this computer.
 pub fn name_there(name: &str) -> String {
     name.into()

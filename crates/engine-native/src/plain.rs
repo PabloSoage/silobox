@@ -78,7 +78,48 @@ fn beside(names: [&str; 2]) -> Result<PathBuf, String> {
 
 /// What loads the programs of a container of this kind.
 pub fn guest() -> Result<PathBuf, String> {
-    beside(NAMES)
+    // One that is beside can be of an older version.
+    carried().unwrap_or_else(|| beside(NAMES))
+}
+
+/// The folder of the user, where what this program carries inside is written to be run.
+static HOME: OnceLock<PathBuf> = OnceLock::new();
+
+/// Says which is the folder of the user, that nobody else can enter.
+pub fn live_in(folder: &Path) {
+    let _ = HOME.set(folder.to_owned());
+}
+
+/// The one that is inside this program, if there is one.
+#[cfg(carries_guest)]
+fn carried() -> Option<Result<PathBuf, String>> {
+    use std::os::unix::fs::PermissionsExt;
+    const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/guest"));
+    // Another version has another name, as there can be containers that use it.
+    let path = HOME.get()?.join(concat!("guest-", env!("GUEST_MARK")));
+    let write = || {
+        if fs::metadata(&path).is_ok_and(|m| m.len() == PROGRAM.len() as u64) {
+            return Ok(());
+        }
+        // In clusters many computers do this at once, in the same folder.
+        let random = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0);
+        let part = path.with_extension(format!("{random:016x}"));
+        let made = fs::write(&part, PROGRAM)
+            .and_then(|()| fs::set_permissions(&part, PermissionsExt::from_mode(0o755)))
+            .and_then(|()| fs::rename(&part, &path));
+        if made.is_err() {
+            let _ = fs::remove_file(&part);
+        }
+        made
+    };
+    let written = write().map_err(|e: io::Error| format!("{}: {e}", path.display()));
+    Some(written.map(|()| path))
+}
+
+/// The one that is inside this program: this has none.
+#[cfg(not(carries_guest))]
+fn carried() -> Option<Result<PathBuf, String>> {
+    None
 }
 
 /// What runs programs for ARM of 32 bits where the processor does not.

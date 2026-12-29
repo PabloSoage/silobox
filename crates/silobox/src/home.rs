@@ -172,6 +172,8 @@ impl Home {
     /// silobox in `Library/Application Support`.
     pub fn linux() -> Result<Self, Failure> {
         let root = own_folder()?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        silobox_engine_native::live_in(&root);
         for name in [
             "layers",
             "containers",

@@ -58,7 +58,10 @@ pub fn run(file: &Path) -> Result<ExitCode, Failure> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let saved = run.save.clone();
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    silobox_engine_linux::build_in(run.whole);
+    {
+        silobox_engine_linux::live_in(&crate::home::own_folder()?);
+        silobox_engine_linux::build_in(run.whole);
+    }
     let folders = run.folders.into_iter();
     let folders = folders.map(|(path, target, read_only)| Folder {
         path,

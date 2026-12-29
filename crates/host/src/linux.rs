@@ -193,6 +193,8 @@ pub fn checks(host: &Host) -> Vec<Check> {
         }
         if is_beside(["silobox-guest", "libsilobox-guest.so"]) {
             add("silobox-guest", Verdict::Ok, "beside silobox".into());
+        } else if option_env!("SILOBOX_GUEST").is_some() {
+            add("silobox-guest", Verdict::Ok, "inside silobox".into());
         } else {
             let why = "missing: it has to be beside silobox".into();
             add("silobox-guest", Verdict::Fail, why);
