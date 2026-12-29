@@ -55,6 +55,19 @@ try {
     $got = try { $line.Connect(($addresses[3] -replace '^172', '127'), 80); $line.GetStream().ReadByte() } catch { -1 }
     $line.Dispose()
     Test 'nor from it' '^-1$' $got
+    # What listens at all the addresses of this computer is not to be found at that of another container,
+    # and it does not take the port from it.
+    $here = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Any, 0)
+    $here.ExclusiveAddressUse = $true
+    $here.Start()
+    $port = $here.LocalEndpoint.Port
+    $ask = "nc -w 2 $($addresses[4]) $port </dev/null >/dev/null 2>&1; echo `$?"
+    Test 'nor through another container' '^1$' (sb exec net-3 sh -c $ask)
+    Test 'nor what Windows has' '^1$' (sb exec net-3 sh -c $ask.Replace("$port", '135'))
+    sb exec -d net-4 socat "TCP-LISTEN:$port,fork" "SYSTEM:echo mine" | Out-Null
+    Start-Sleep 0.5
+    Test 'a port that is taken here' '^mine$' (sb exec net-3 nc -w 2 net-4 $port)
+    $here.Stop()
     sb network connect net-b net-1 | Out-Null
     Test 'connect' '^2 2$' (sb exec net-1 sh -c 'nc -w 1 net-2 80 </dev/null; echo | socat -t 0.5 - UDP:net-2:53')
     sb exec -d net-2 socat TCP-LISTEN:81 "SYSTEM:while sleep 0.2; do echo x; done" | Out-Null

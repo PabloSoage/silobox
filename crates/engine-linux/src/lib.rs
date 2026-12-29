@@ -32,6 +32,9 @@ mod devices;
 #[cfg_attr(windows, path = "windows/disk.rs")]
 #[cfg_attr(target_os = "macos", path = "mac/disk.rs")]
 mod disk;
+#[cfg(windows)]
+#[path = "windows/doors.rs"]
+mod doors;
 mod echo;
 mod elf;
 mod errno;

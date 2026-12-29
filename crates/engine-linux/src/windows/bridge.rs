@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::mem::ManuallyDrop;
-use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::windows::io::{AsRawSocket, IntoRawSocket};
 use std::ptr::{null, null_mut};
 
@@ -16,6 +16,7 @@ use windows_sys::Win32::System::IO::{
     CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
 };
 
+use crate::doors::{self, Kind, Known};
 use crate::echo;
 use crate::errno::Errno;
 use crate::kernel::Key;
@@ -64,6 +65,10 @@ struct Connection {
     ended: bool,
     shut: bool,
     closed: bool,
+    /// For the packets of other containers: its own address, and where their ports are.
+    near: Option<(Ipv4Addr, Known)>,
+    /// The port of this computer where it is, for those.
+    real: u16,
 }
 
 /// An address as Windows has it.
@@ -156,13 +161,14 @@ unsafe fn connect(c: &mut Connection, to: SocketAddr) -> Result<(), u32> {
         );
         let any = if c.six { "[::]:0" } else { "0.0.0.0:0" };
         let mut any: SocketAddr = any.parse().map_err(|_| 0_u32)?;
-        if let IpAddr::V4(ip) = to.ip().to_canonical()
-            && ip != HOST
-            && to_windows(ip) != ip
+        let mut to = to;
+        if let Some(whose) = doors::of(to.ip())
             && let Some(own) = kernel(|k| k.net.address)
         {
             // For the other container to know who it is.
             any.set_ip(own.into());
+            let refused = WSAECONNREFUSED as u32;
+            to.set_port(doors::find(own, whose, Kind::Stream, to.port()).ok_or(refused)?);
         }
         let (from, from_size) = store(any, c.six);
         let (to, to_size) = store(to, c.six);
@@ -193,6 +199,11 @@ pub fn run() {
     let mut data = WSADATA::default();
     // SAFETY: the structure is right.
     unsafe { WSAStartup(0x202, &mut data) };
+    if let Some(own) = kernel(|k| k.net.address)
+        && let Err(e) = doors::start(own)
+    {
+        eprintln!("silobox: other containers cannot come to this one: {e}");
+    }
     loop {
         let (mut size, mut id, mut state) = (0, 0, null_mut());
         // SAFETY: all of them are there to be written.
@@ -244,13 +255,17 @@ pub fn run() {
 
 /// Opens a port for other containers, or closes it if nobody listens there any more.
 fn open(all: &mut HashMap<u16, SOCKET>, port: u16) {
-    let (listens, own) = kernel(|k| (k.net.listens(port), k.net.address));
+    let (listens, own, inside) = kernel(|k| (k.net.listens(port), k.net.address, k.net.inside));
     let Some(own) = own else { return };
     if listens && !all.contains_key(&port) {
-        let at = SocketAddr::from((to_windows(own), port));
-        match publish(at, port) {
+        // The programs of this computer can find it at the same port, unless it is closed to them or
+        // somebody has it.
+        let at = |port| SocketAddr::from((to_windows(own), port));
+        let usual = (!inside).then(|| publish(at(port), port).ok()).flatten();
+        match usual.map_or_else(|| publish(at(0), port), Ok) {
             Ok(socket) => {
                 all.insert(port, socket);
+                doors::open(Kind::Stream, port, port_of(socket));
                 kernel(|k| k.net.open.push(port));
             }
             Err(e) => {
@@ -260,9 +275,21 @@ fn open(all: &mut HashMap<u16, SOCKET>, port: u16) {
             }
         }
     } else if !listens && let Some(socket) = all.remove(&port) {
+        doors::close(Kind::Stream, port_of(socket));
         // SAFETY: the thread that has it ends with this, and does not close it.
         unsafe { closesocket(socket) };
         kernel(|k| k.net.open.retain(|&p| p != port));
+    }
+}
+
+/// The port of this computer that a socket has. 0 if it has none.
+fn port_of(socket: SOCKET) -> u16 {
+    let mut address = SOCKADDR_STORAGE::default();
+    let mut size = size_of_val(&address) as i32;
+    // SAFETY: it says how much room there is.
+    match unsafe { getsockname(socket, (&raw mut address).cast(), &mut size) } {
+        0 => load(&address).port(),
+        _ => 0,
     }
 }
 
@@ -300,6 +327,8 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
         ended: false,
         shut: false,
         closed: false,
+        near: None,
+        real: 0,
     });
     // SAFETY: the socket is ours, and the options are numbers.
     let failure = unsafe {
@@ -326,9 +355,20 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
                 })
             }
             Work::Near(at) => {
-                let (address, size) = store(*at, false);
-                let failed = bind(socket, (&raw const address).cast(), size) != 0;
-                failed.then(|| WSAGetLastError() as u32)
+                // As with those that listen.
+                let inside = kernel(|k| k.net.inside);
+                let first = if inside { 0 } else { at.port() };
+                let done = [first, 0].into_iter().any(|port| {
+                    let (address, size) = store(SocketAddr::new(at.ip(), port), false);
+                    bind(socket, (&raw const address).cast(), size) == 0
+                });
+                if done && let IpAddr::V4(own) = seen(*at).ip() {
+                    c.near = Some((own, Known::default()));
+                    c.real = port_of(socket);
+                    let port = if at.port() == 0 { c.real } else { at.port() };
+                    doors::open(Kind::Packets, port, c.real);
+                }
+                (!done).then(|| WSAGetLastError() as u32)
             }
             Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) | Work::Cut => None,
         }
@@ -422,8 +462,18 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
     }
     c.receiving.going = false;
     if c.packets {
-        if failure == 0 {
-            let from = seen(load(&c.from));
+        let from = seen(load(&c.from));
+        let from = match &mut c.near {
+            // Nor do programs of this computer send from there.
+            Some((own, known)) if doors::of(from.ip()).is_some() => {
+                known.change(*own, Kind::From, from)
+            }
+            Some(_) => None,
+            None => Some(from),
+        };
+        if failure == 0
+            && let Some(from) = from
+        {
             let bytes = &c.receiving.buffer[..size];
             kernel(|k| {
                 let Some(outside) = k.net.outside.get(&id) else {
@@ -491,7 +541,7 @@ fn advance(all: &mut HashMap<u32, Box<Connection>>, id: u32) {
     // Whether anybody is still there.
     let mut left = false;
     if !c.sending.going && !c.shut {
-        send(c, id);
+        while send(c, id) {}
     }
     if !c.closed {
         let (room, readers) = with(id, |o, _| {
@@ -510,6 +560,9 @@ fn advance(all: &mut HashMap<u32, Box<Connection>>, id: u32) {
     }
     if !c.closed && c.shut && !c.sending.going && (c.ended || !left) {
         c.closed = true;
+        if c.near.is_some() {
+            doors::close(Kind::Packets, c.real);
+        }
         // SAFETY: only this had it. What was going on finishes with an error.
         unsafe { closesocket(c.socket) };
     }
@@ -522,7 +575,9 @@ fn advance(all: &mut HashMap<u32, Box<Connection>>, id: u32) {
     }
 }
 
-fn send(c: &mut Connection, id: u32) {
+/// Sends what is next. Returns whether it was a packet for a port that nobody has, which is lost as in
+/// any network, and there may be more.
+fn send(c: &mut Connection, id: u32) -> bool {
     let mut to = Address::None;
     c.sending.buffer.resize(BUFFER, 0);
     let buffer = &mut c.sending.buffer;
@@ -536,7 +591,7 @@ fn send(c: &mut Connection, id: u32) {
     });
     let size = match taken.flatten() {
         // Nothing yet.
-        None => return,
+        None => return false,
         Some((size, from)) => {
             // The copy that the state of the container has cannot be kept.
             to.clone_from(&from);
@@ -547,7 +602,13 @@ fn send(c: &mut Connection, id: u32) {
         c.shut = true;
         // SAFETY: the socket is ours.
         unsafe { shutdown(c.socket, SD_SEND) };
-        return;
+        return false;
+    }
+    if let (Some((own, known)), Address::Net(at)) = (&mut c.near, &mut to) {
+        match known.change(*own, Kind::Packets, *at) {
+            Some(there) => *at = there,
+            None => return true,
+        }
     }
     c.sending.buffer.truncate(size);
     c.sending.state = OVERLAPPED::default();
@@ -568,6 +629,7 @@ fn send(c: &mut Connection, id: u32) {
     if failed && !c.packets {
         broken(c, id);
     }
+    false
 }
 
 fn receive(c: &mut Connection, id: u32) {
