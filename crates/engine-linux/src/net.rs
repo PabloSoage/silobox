@@ -236,6 +236,8 @@ pub struct Net {
     pub no_host: bool,
     /// Whether there are only the usual sockets.
     pub is_narrow: bool,
+    /// Whether it has devices, and may be told of them even so.
+    pub has_devices: bool,
     /// Whether there are only other containers.
     pub inside: bool,
     /// The ends of the addresses of the containers of its networks, and no others are for it. None if it is
@@ -1251,7 +1253,8 @@ impl Call<'_> {
             return Err(Errno::INVAL);
         }
         let family = u16::try_from(family).map_err(|_| Errno::AFNOSUPPORT)?;
-        if self.net.is_narrow && matches!(family, NETLINK | LINK) {
+        let tells = family == NETLINK && protocol == DEVICES && self.net.has_devices;
+        if self.net.is_narrow && matches!(family, NETLINK | LINK) && !tells {
             return Err(Errno::PERM);
         }
         if family == NETLINK {

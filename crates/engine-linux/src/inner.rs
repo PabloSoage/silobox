@@ -72,6 +72,7 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         k.net.alone = program.alone;
         k.net.no_host = program.extra.no_host;
         k.net.is_narrow = program.extra.sandbox;
+        k.net.has_devices = !program.usb.is_empty();
         k.net.inside = program.inside;
         k.net.near = program.near.as_deref().map(ends);
         k.net.address = program.address;
