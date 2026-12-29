@@ -11,14 +11,16 @@ use crate::Failure;
 pub fn image() -> String {
     crate::app::tagged("silobox-screen", HOW)
 }
-/// How it is made. The servers of windows and of sound know the programs by keys made each time, which
+/// How it is made: the server of X of Alpine does not know OpenGL. The servers of windows and of sound know the programs by keys made each time, which
 /// they are given in files: other containers can get to them, but not in.
 ///
 /// It says where it is and its keys, and ends when nobody has the other end of its input, which is
 /// also what happens when `silobox app` is killed.
-pub const HOW: &str = r#"FROM alpine:edge
-RUN apk add -q --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community \
-    tigervnc openbox setxkbmap xrdb xsetroot font-dejavu pulseaudio pulseaudio-utils
+pub const HOW: &str = r#"FROM debian:testing-slim
+RUN --mount=type=tmpfs,target=/var/lib/apt/lists apt-get update -qq && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+    tigervnc-standalone-server libgl1-mesa-dri openbox x11-xkb-utils x11-xserver-utils fonts-dejavu-core \
+    pulseaudio pulseaudio-utils netcat-openbsd >/dev/null
 COPY <<'END' /bin/screen
 #!/bin/sh
 umask 077
@@ -99,7 +101,14 @@ pub struct Server {
 
 impl Server {
     /// Starts one in a container with this name, in this network if it is not the usual one.
-    pub fn start(name: &str, network: Option<&str>, dots: u32) -> Result<Self, Failure> {
+    ///
+    /// Its programs draw without a card, but if they have been given one.
+    pub fn start(
+        name: &str,
+        network: Option<&str>,
+        dots: u32,
+        has_card: bool,
+    ) -> Result<Self, Failure> {
         let mut child = Command::new(std::env::current_exe()?);
         child.args(["run", "--rm", "-i", "--platform", "linux", "--name", name]);
         if let Some(network) = network {
@@ -138,9 +147,11 @@ impl Server {
         server.environment.push(format!("DISPLAY={address}:0"));
         let sound = format!("PULSE_SERVER=tcp:{address}:4713");
         server.environment.push(sound);
-        // There is no card in it. Without one, GTK leaves empty what a window grows if it draws with OpenGL.
-        let how = ["LIBGL_ALWAYS_SOFTWARE=1", "GSK_RENDERER=cairo"];
-        server.environment.extend(how.map(String::from));
+        if !has_card {
+            // Without one, GTK leaves empty what a window grows if it draws with OpenGL.
+            let how = ["LIBGL_ALWAYS_SOFTWARE=1", "GSK_RENDERER=cairo"];
+            server.environment.extend(how.map(String::from));
+        }
         Ok(server)
     }
 
@@ -178,10 +189,10 @@ pub struct Screen(pub Server);
 impl Screen {
     /// Starts one, and its window with that title. The window is told how large its programs show
     /// things, and they, how many points there are in an inch.
-    pub fn start(title: &str, scale: f32, dots: u32) -> Result<Self, Failure> {
+    pub fn start(title: &str, scale: f32, dots: u32, has_card: bool) -> Result<Self, Failure> {
         // The window of Android knows them by their name.
         let name = format!("silobox-screen-{}", std::process::id());
-        let screen = Self(Server::start(&name, None, dots)?);
+        let screen = Self(Server::start(&name, None, dots, has_card)?);
         // The one of Android is already there, and looks for it.
         if cfg!(not(target_os = "android")) {
             window(&["--screen", &name, title], scale)?;

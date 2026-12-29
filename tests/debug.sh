@@ -43,6 +43,6 @@ if [ "$(cat /proc/sys/kernel/yama/ptrace_scope 2> /dev/null || echo 0)" = 0 ]; t
     /t wait > /out & one=$!
     sleep 0.2
     timeout -s INT 1 strace -o /o -p $one 2> /dev/null
-    kill $one && wait $one
+    { kill $one; wait $one; } 2> /dev/null
     check "strace -p" "*nanosleep*" "$(tail -n 5 /o)"
 fi

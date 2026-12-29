@@ -46,8 +46,9 @@ shows() { # COLOR PART [TARGET]
 
 echo "--- one that nobody looks at"
 "$silobox" run -d --name "$name" --screen -u nobody -e HOME=/tmp screen-test \
-    sh -c 'exec xterm -maximized -bg "#123456" -fg white -e sh -c "read a; xsetroot -solid \"#\$a\"; exec sleep 1000"' > /dev/null
+    sh -c 'exec xterm -maximized -bg "#123456" -fg white -e sh -c "read a; xsetroot -solid \"#\$a\"; exec sleep 1000"' > id
 check "it starts" $?
+own=screen-of-$(cut -c1-12 id)
 shows 123456 0.8; check "a picture, of a user that is not root" $?
 
 echo "--- in the terminal"
@@ -104,10 +105,10 @@ fi
 ! "$silobox" screen --shot shot.png "ssh://host/a;b" 2> said && grep -q "it has to be" said; check "no strange names" $?
 
 echo "--- it lives as long as the container"
-"$silobox" ps | grep -q screen-of-; check "it is there" $?
+"$silobox" ps | grep -q "$own"; check "it is there" $?
 "$silobox" stop -t 1 "$name" > /dev/null
-for _ in $(seq 50); do "$silobox" ps -a | grep -q screen-of- || break; sleep 0.1; done
-! "$silobox" ps -a | grep screen-of-; check "it is not left behind" $?
+for _ in $(seq 50); do "$silobox" ps -a | grep -q "$own" || break; sleep 0.1; done
+! "$silobox" ps -a | grep "$own"; check "it is not left behind" $?
 ! "$silobox" screen --shot shot.png "$name" 2> said && grep -q "is not running" said; check "it says so" $?
 "$silobox" start "$name" > /dev/null; shows 123456 0.8; check "a new one when it starts again" $?
 "$silobox" run -d --name "$name-2" screen-test sleep 100 > /dev/null

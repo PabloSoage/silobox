@@ -153,6 +153,7 @@ check first "" '$s run -v "$here/first.c:/first.c:ro" alpine sh -c "apk add -q g
 for how in "" "-static -no-pie"; do export how
     check "stopped$how" "19200 pages, many signals" '$s run -v "$here/stopped.c:/s.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -O2 -pthread $how -o /s /s.c && /s"'
 done
+check crowd "all together" '$s run -v "$here/crowd.c:/c.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -O2 -pthread -o /c /c.c && /c"'
 check zeros "zeros ok" '$s run -v "$here/zeros.c:/z.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -O2 -pthread -o /z /z.c && /z"'
 check holes "good" '$s run -v "$here/holes.c:/h.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -O2 -DCOPIES -o /h /h.c && /h"'
 check kills "still running: 0" '$s run -v "$here/kills.sh:/k.sh:ro" alpine sh /k.sh 2>/dev/null'

@@ -162,7 +162,7 @@ them, nor images for x86-64.
   one. `silobox screen NAME` opens it in a window, `--web` in a browser of this computer (with an address that is good once), `--term` in the
   terminal, with its points where it knows pictures (kitty, sixel) and otherwise with halves of letters, and `--shot FILE` saves what it
   shows, for tests and scripts. `silobox screen ssh://USER@COMPUTER/NAME` opens that of another computer that has silobox. Closing it
-  leaves the program as it was. Linux images; programs draw without the card there. In the browser and in the terminal there is no
+  leaves the program as it was. Linux images; with `--gpus all` programs draw with the card there too. In the browser and in the terminal there is no
   sound ([test](tests/screen.sh)).
 - **`ui`**: everything at a glance in the terminal, in the manner of [lazydocker](https://github.com/jesseduffield/lazydocker):
   projects, containers, images, volumes and networks, with logs, graphs of CPU and memory, programs and settings, and

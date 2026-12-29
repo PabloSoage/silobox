@@ -239,6 +239,7 @@ if [ "${ISOLATION:-}" = kernel ]; then
     own zeros "zeros ok " -O2
     own holes "good " "-O2 -DCOPIES"
     own leftovers "nothing left " -O1
+    own crowd "all together " -O2
     own detached "ended 300 " -O1
     check java "*21.*" "$($s run --rm eclipse-temurin:21-alpine java -version 2>&1)"
     check node "42" "$($s run --rm node:22-alpine node -e "console.log(6*7)" 2>&1 | tail -n 1)"

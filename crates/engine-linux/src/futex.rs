@@ -356,15 +356,21 @@ pub fn wait_any(
 
 /// Wakes up to `count` of those that wait for `address`.
 pub fn wake(address: u64, count: u32, bits: u32) -> u64 {
+    let is_one = |w: &Waiter| w.address == address && w.bits & bits != 0;
     let mut events = [0; 16];
-    let mut done = 0;
+    let (mut most, mut done) = (u64::from(count), 0);
     let mut left = true;
     while left {
         let mut found = 0;
         left = false;
         let mut waiters = list(place(address));
+        if done == 0 {
+            // Those that are awake may come back to wait before the last ones are, and so for ever.
+            let there = waiters.iter().filter(|w| is_one(w)).count();
+            most = most.min(there as u64);
+        }
         waiters.retain(|w| {
-            if w.address != address || w.bits & bits == 0 || done >= u64::from(count) {
+            if done >= most || !is_one(w) {
                 return true;
             }
             if found == events.len() {

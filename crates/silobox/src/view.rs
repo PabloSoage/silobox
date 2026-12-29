@@ -45,7 +45,7 @@ pub fn screen_of(id: &str) -> String {
 }
 
 /// Goes to where the server of X listens for who looks, in its container, once it does.
-const LOOK: &str = "until [ -S /run/screen ]; do sleep 0.05; done; exec nc local:/run/screen";
+const LOOK: &str = "until [ -S /run/screen ]; do sleep 0.05; done; exec nc -NU /run/screen";
 
 pub fn screen(arguments: &[String]) -> Result<ExitCode, Failure> {
     let options = Options::parse(

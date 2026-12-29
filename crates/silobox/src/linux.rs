@@ -416,7 +416,12 @@ impl Session<'_> {
             let network = networks.first().map(|key| shown(key));
             let network = network.filter(|_| !settings.networks.is_empty());
             let dots = crate::screen::dots(silobox_host::scale());
-            crate::screen::Server::start(&view::screen_of(&record.id), network, dots)
+            crate::screen::Server::start(
+                &view::screen_of(&record.id),
+                network,
+                dots,
+                settings.resources.gpus,
+            )
         });
         let screen = screen.transpose()?;
         if let Some(screen) = &screen {

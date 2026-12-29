@@ -781,7 +781,12 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
             } else {
                 screen::dots(scale)
             };
-            Some(Screen::start(&title, scale, dots)?)
+            Some(Screen::start(
+                &title,
+                scale,
+                dots,
+                options.value("--gpus").is_some(),
+            )?)
         }
         None => None,
     };

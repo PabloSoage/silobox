@@ -356,6 +356,8 @@ print(seen > 25, good)
     Test 'signals at new pages' '^19200 pages, many signals$' $text
     $text = sb run --rm -v "$PSScriptRoot\zeros.c:/z.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -pthread -o /z /z.c && /z'
     Test 'memory given back is there for other threads' '^zeros ok$' $text
+    $text = sb run --rm -v "$PSScriptRoot\crowd.c:/c.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -pthread -o /c /c.c && /c'
+    Test 'more threads than processors, all together' '^all together$' $text
     $text = sb run --rm -v "$PSScriptRoot\holes.c:/h.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -o /h /h.c && /h'
     Test 'files that grow and have holes' '^good$' $text
     $text = sb run --rm -v "$PSScriptRoot\leftovers.c:/l.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O1 -o /l /l.c && /l'

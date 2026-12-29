@@ -398,7 +398,11 @@ refused, or reported and left out.";
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     // The programs that `audit` looks at are not in containers, and with those would not get their rights.
-    let is_alone = arguments.first().is_some_and(|command| command == "audit");
+    // And ssh has to be of the user, to find their keys.
+    let is_alone = arguments.first().is_some_and(|command| {
+        let is_far = || arguments.iter().any(|a| a.starts_with("ssh://"));
+        command == "audit" || command == "screen" && is_far()
+    });
     if !is_alone && let Err(error) = silobox_engine_linux::prepare(lan::is_used()) {
         eprintln!("silobox: {error}");
         return ExitCode::from(125);
