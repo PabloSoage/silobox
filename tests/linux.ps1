@@ -86,6 +86,8 @@ try {
         $cards = @(nvidia-smi -L).Count
         Test 'graphics cards' "^$cards$" (sb run --rm --gpus all debian sh -c 'nvidia-smi -L | grep -c UUID')
         Test 'one graphics card' '^1$' (sb run --rm --gpus device=0 debian sh -c 'nvidia-smi -L | grep -c UUID')
+        # What it says while it downloads is not of the test.
+        sb pull python:3.12-slim | Out-Null
         Test 'shared memory of a card' '^shared: 0 wrong$' `
             (sb run --rm --gpus all -v "${PSScriptRoot}:/tests:ro" python:3.12-slim python /tests/cards.py)
     }
@@ -340,6 +342,8 @@ print(seen > 25, good)
     Test 'memory given back is there for other threads' '^zeros ok$' $text
     $text = sb run --rm -v "$PSScriptRoot\holes.c:/h.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -o /h /h.c && /h'
     Test 'files that grow and have holes' '^good$' $text
+    $text = sb run --rm -v "$PSScriptRoot\leftovers.c:/l.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O1 -o /l /l.c && /l'
+    Test 'nothing left by other programs' '^nothing left$' $text
     $text = sb run --rm -v "$PSScriptRoot\overflow.c:/overflow.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O1 -pthread -o /overflow /overflow.c && /overflow'
     Test 'a stack that overflows' 'recovered 3 times the child, 3 the threads, 12 without a handler, signal 11$' ($text -join ' ')
     $text = sb run --rm -v "$PSScriptRoot\forks.c:/f.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O2 -o /f /f.c && /f'

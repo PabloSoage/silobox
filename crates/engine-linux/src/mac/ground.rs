@@ -253,6 +253,9 @@ fn failed() -> String {
 /// Makes sure that this process has these bytes of the store. All of them have it all.
 pub fn view_store(_bytes: Range<usize>) {}
 
+/// Whether large files are apart. Here there would be nothing to win.
+pub const HAS_LARGE: bool = false;
+
 /// Gives memory to these bytes of the store.
 pub fn fill_store(_bytes: Range<usize>) -> bool {
     true

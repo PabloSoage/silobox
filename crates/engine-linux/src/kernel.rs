@@ -200,6 +200,8 @@ pub struct Process {
     pub session: u32,
     /// The process of Windows that runs it.
     pub slot: usize,
+    /// The one that ran its last child.
+    pub last: Option<usize>,
     /// Its threads.
     pub threads: BTreeMap<u32, Thread>,
     /// The process that it sees as number 1, if it is not that of the container. If not, 0.
@@ -245,12 +247,21 @@ pub struct Slot {
     pub kept: Option<u64>,
     /// Somebody waits for it to have nothing.
     pub has_to_clear: bool,
+    /// Its last program has ended, and it is not among the ones with nothing to do yet.
+    pub ends: bool,
+    /// Its last program has read or written large files. For whoever does it next, it is much
+    /// quicker to have the pages of the same ones in memory already.
+    pub warm: bool,
     /// Somebody takes care of its [exceptions](crate::deep).
     pub watched: bool,
     /// The events of the threads that it had when its program ended. They may still be asleep in
     /// them, so nobody else can have them until the process is gone.
     pub events: Vec<usize>,
 }
+
+/// It is not yet, but it is worth waiting for it.
+#[derive(Debug)]
+pub struct Soon;
 
 /// The state of a container.
 #[derive(Default)]
@@ -422,17 +433,31 @@ impl Kernel {
             all.rposition(|&slot| self.slots[slot].kept == what)
         };
         let which = kept.and_then(|_| find(kept)).or_else(|| find(None));
-        let slot = match which {
-            Some(which) => Some(self.idle.remove(which)),
-            None => self.idle.pop(),
-        };
-        if let Some(slot) = slot {
-            self.slots[slot].taken = true;
-        }
+        let which = which.or_else(|| self.idle.len().checked_sub(1));
+        let slot = which.map(|which| self.take(which));
         if self.idle.len() + self.starting < SPARE {
             shared::wake(SUPERVISOR);
         }
         slot
+    }
+
+    fn take(&mut self, which: usize) -> usize {
+        let slot = self.idle.remove(which);
+        self.slots[slot].taken = true;
+        slot
+    }
+
+    /// Takes the one that ran the last child of who asks, if that has left it warm: the next one is
+    /// likely to use the same files. `Err` if it is about to have nothing to do.
+    pub fn take_warm(&mut self, slot: usize) -> Result<Option<usize>, Soon> {
+        let Some(found) = self.slots.get(slot).filter(|s| s.warm && !s.taken) else {
+            return Ok(None);
+        };
+        match self.idle.iter().rposition(|&s| s == slot) {
+            Some(which) => Ok(Some(self.take(which))),
+            None if found.ends => Err(Soon),
+            None => Ok(None),
+        }
     }
 
     /// Notes what a parent has to know about the end of a child, with its signal.
@@ -507,8 +532,12 @@ impl Kernel {
         let empty = process.memory.empty();
         let memory = std::mem::replace(&mut process.memory, empty);
         if !process.borrowed {
-            self.slots[process.slot].left = Some(memory);
+            let slot = &mut self.slots[process.slot];
+            slot.left = Some(memory);
+            slot.ends = true;
+            slot.warm = number == crate::processes::current() && crate::data::has_moved_much();
         }
+        let last = (!process.borrowed).then_some(process.slot);
         process.files.close_all(&mut self.tree);
         self.tree.folders.end(number);
         let mut signals = std::mem::take(&mut process.files.signals);
@@ -522,7 +551,13 @@ impl Kernel {
         }
         let parent = process.parent;
         keys.extend([Key::Child(parent), Key::Released(number)]);
-        if let Some(handle) = &process.handle {
+        let handle = process.handle.clone();
+        if let Some(parent) = self.processes.get_mut(&parent)
+            && last.is_some()
+        {
+            parent.last = last;
+        }
+        if let Some(handle) = &handle {
             handle.borrow_mut().ended = true;
             keys.push(key(handle));
         }
