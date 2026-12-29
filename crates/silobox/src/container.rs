@@ -306,9 +306,17 @@ impl Home {
             scratch.keep();
         }
         let mut wait = FIRST_WAIT;
+        let mut stuck = 0;
         loop {
             let began = Instant::now();
-            let turn = session.turn(&scratch)?;
+            let turn = match session.turn(&scratch) {
+                Err(e) if stuck < 3 && !session.stop_asked() && is_stuck(&e) => {
+                    stuck += 1;
+                    eprintln!("silobox: {e}, so it is made again");
+                    continue;
+                }
+                turn => turn?,
+            };
             let again = session.goes_again(turn.exit.code != 0, turn.stopped);
             // The next turn needs the ports free.
             drop(turn);
@@ -583,7 +591,7 @@ impl<'a> Session<'a> {
         )?;
         thread::scope(|scope| {
             let attached = connection.as_ref().map(|c| scope.spawn(|| c.attach()));
-            system.start()?;
+            system.start(LONGEST_START)?;
             match attached.map(|thread| thread.join()) {
                 Some(Ok(result)) => result,
                 Some(Err(panic)) => std::panic::resume_unwind(panic),
@@ -844,6 +852,16 @@ fn write_hosts(system: &System, hosts: &[(String, String)]) -> Result<(), Failur
         Some(0) => Ok(()),
         _ => Err("the names of other containers could not be written".into()),
     }
+}
+
+/// How long Windows may take to start a container. Some hundreds of milliseconds are usual.
+pub const LONGEST_START: Duration = Duration::from_secs(45);
+
+fn is_stuck(error: &Failure) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(silobox_engine_windows::Error::Stuck)
+    )
 }
 
 /// Starts another silobox with no window, which goes on when this one ends.

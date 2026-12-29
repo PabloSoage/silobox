@@ -22,6 +22,7 @@ mod describe;
 mod distro;
 mod dockerfile;
 mod events;
+mod git;
 mod given;
 mod gzip;
 mod hardware;
@@ -727,10 +728,11 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         }
         "load" => {
             // -i, as in Docker, or the file alone.
-            let options = Options::parse(rest, &[], &["-i"])?;
+            let options = Options::parse(rest, &["-q", "--quiet"], &["-i", "--input"])?;
             let names = options.names(0..=1)?;
             let file = options
                 .value("-i")
+                .or(options.value("--input"))
                 .or(names.first().map(String::as_str))
                 .ok_or_else(|| UsageError("load needs a file".into()))?;
             for name in Home::load(file.as_ref())? {
@@ -777,10 +779,13 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             Home::list_images(&Home::all()?, options.has("-q"), options.value("--format"))?;
         }
         "rmi" => {
-            let options = Options::parse(rest, &[], &[])?;
+            // Images are never kept because of a container, so all that -f does is to let them be missing.
+            let options = Options::parse(rest, &["-f", "--force"], &[])?;
+            let is_forced = options.has("-f") || options.has("--force");
             let names = options.names(1..=usize::MAX)?;
-            each(names, |name| {
-                Home::having_image(&name.parse()?)?.remove_image(name)
+            each(names, |name| match Home::having_image(&name.parse()?) {
+                Err(_) if is_forced => Ok(()),
+                home => home?.remove_image(name),
             })?;
         }
         "trust" => trust::trust(rest)?,

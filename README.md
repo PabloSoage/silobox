@@ -46,6 +46,8 @@ them, nor images for x86-64.
   `scan` looks for known flaws (CVE) in what an image has of Alpine, Debian, Ubuntu, Red Hat, Rocky, Alma and openSUSE, and in its packages of
   Python, npm, Java (Maven), Go, and Rust if built with `cargo auditable`. It asks [osv.dev](https://osv.dev), which is told the names and versions of the packages, and only when you run it.
   `--fail-on high` makes a script stop. Of distributions that are no longer looked after nobody tells ([test](tests/scan.sh)).
+  `build` also takes `ADD` of repositories of git, `https://.../name.git#branch:folder`, which are cloned in a container with
+  the image `alpine/git`.
   `trust add ghcr.io/me --key cosign.pub` only lets in images from there that are signed with that key by
   [cosign](https://github.com/sigstore/cosign), and `verify` tells whether one is ([test](tests/trust.sh)).
 - **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `create`, `ps`,

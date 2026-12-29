@@ -12,6 +12,7 @@ use silobox_oci::Reference;
 
 use crate::build_linux::Temporary;
 use crate::builder::Stand;
+use crate::container::LONGEST_START;
 use crate::control;
 use crate::home::{Home, Os, is_attended, lock_container};
 use crate::linux;
@@ -57,7 +58,7 @@ impl Home {
         };
         let name = &record.settings.host_name;
         let system = System::create(&record.id, name, &scratch, None, &resources)?;
-        system.start()?;
+        system.start(LONGEST_START)?;
         Ok(Visit {
             system,
             _scratch: scratch,

@@ -6,6 +6,7 @@ use std::io;
 use std::os::windows::io::FromRawHandle;
 use std::ptr::null_mut;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -117,6 +118,8 @@ fn result(call: &'static str, code: i32, details: &str) -> Result<(), Error> {
 pub struct System {
     handle: Handle,
     owner: bool,
+    /// Whether everything possible has been done to stop it.
+    is_over: AtomicBool,
 }
 
 // SAFETY: the service lets any thread use its handles, several at once too.
@@ -164,6 +167,7 @@ impl System {
         let system = Self {
             handle,
             owner: true,
+            is_over: AtomicBool::new(false),
         };
         created?;
         mark("HcsCreateComputeSystem");
@@ -180,6 +184,7 @@ impl System {
         Ok(Self {
             handle,
             owner: false,
+            is_over: AtomicBool::new(false),
         })
     }
 
@@ -212,12 +217,22 @@ impl System {
         operation.finish("HcsGetComputeSystemProperties", code)
     }
 
-    /// Starts it.
-    pub fn start(&self) -> Result<(), Error> {
+    /// Starts it. Windows sometimes never does, after another one with the same name has just been
+    /// killed. Then, after `longest`, it is stopped, and there has to be a new one: `Error::Stuck`.
+    pub fn start(&self, longest: Duration) -> Result<(), Error> {
         let operation = Operation::new()?;
         // SAFETY: both handles are live.
         let code = unsafe { HcsStartComputeSystem(self.handle, operation.0, null_mut()) };
-        operation.finish("HcsStartComputeSystem", code)?;
+        match operation.finish_within("HcsStartComputeSystem", code, longest) {
+            Err(Error::Compute { source, .. })
+                if source.raw_os_error().is_some_and(|c| TIMEOUTS.contains(&c)) =>
+            {
+                self.terminate_within(Duration::from_secs(30));
+                self.is_over.store(true, Ordering::Relaxed);
+                return Err(Error::Stuck);
+            }
+            started => started?,
+        };
         mark("HcsStartComputeSystem");
         Ok(())
     }
@@ -275,12 +290,16 @@ impl System {
     /// Stops everything in the container and waits until it has. Nothing happens if it had
     /// already stopped.
     pub fn terminate(&self) {
+        self.terminate_within(Duration::from_millis(TIMEOUT_MS.into()));
+    }
+
+    fn terminate_within(&self, longest: Duration) {
         if let Ok(operation) = Operation::new() {
             // Fails when the container is already gone, which is fine. Waiting matters: the
             // storage cannot be unmounted before.
             // SAFETY: both handles are live.
             let code = unsafe { HcsTerminateComputeSystem(self.handle, operation.0, null_mut()) };
-            let _ = operation.finish("HcsTerminateComputeSystem", code);
+            let _ = operation.finish_within("HcsTerminateComputeSystem", code, longest);
             mark("HcsTerminateComputeSystem");
         }
     }
@@ -297,7 +316,7 @@ impl System {
 
 impl Drop for System {
     fn drop(&mut self) {
-        if self.owner {
+        if self.owner && !*self.is_over.get_mut() {
             self.terminate();
         }
         // SAFETY: closed once.

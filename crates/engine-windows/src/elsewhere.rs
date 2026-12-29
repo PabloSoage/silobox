@@ -50,7 +50,7 @@ never! {
         /// The programs that run in it.
         fn processes(&self) -> Result<Vec<Running>, Error>;
         /// Starts it.
-        fn start(&self) -> Result<(), Error>;
+        fn start(&self, longest: Duration) -> Result<(), Error>;
         /// Starts a program in it.
         fn spawn(&self, spec: &ProcessSpec) -> Result<Process, Error>;
         /// Stops it.

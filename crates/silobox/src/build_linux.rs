@@ -23,6 +23,7 @@ use crate::container::new_id;
 use crate::context::{Plan, matches, plan};
 use crate::control;
 use crate::dockerfile::{Copy, Line};
+use crate::git::{self, Repository};
 use crate::gzip::Gzip;
 use crate::home::{self, Home, Made};
 use crate::linux::{PATH, shell};
@@ -482,6 +483,7 @@ impl Builder<'_> {
         let mut downloads = Vec::new();
         let mut found = Plan::default();
         let mut other = None;
+        let mut trees = Vec::new();
         if let Some(name) = &copy.from {
             let from = self.start(name, stage)?;
             on.push(from.key.to_string());
@@ -490,11 +492,21 @@ impl Builder<'_> {
         } else {
             let is_address = |s: &&String| copy.adds && s.contains("://");
             for url in copy.sources.iter().filter(is_address) {
+                if let Some(from) = Repository::parse(url) {
+                    let commit = from.commit()?;
+                    if copy.sum.as_ref().is_some_and(|sum| commit != *sum) {
+                        let why = format!("it is now at {commit}, and that is not --checksum");
+                        return Err(format!("{url}: {why}").into());
+                    }
+                    let path = from.path()?;
+                    on.push(format!("{} {commit} {path} {}", from.url, copy.keeps_git));
+                    let tree = self.clone_git(stage, from.url, &commit, copy.keeps_git)?;
+                    trees.push((tree, path));
+                    continue;
+                }
                 let name = url.split(['?', '#']).next().unwrap_or(url);
                 if name.ends_with(".git") || !url.starts_with("http") {
-                    let why =
-                        "repositories of git are not known; `RUN git clone` in a stage does it";
-                    return Err(format!("ADD {url}: {why}").into());
+                    return Err(format!("ADD {url}: only addresses of http and https").into());
                 }
                 let name = name.rsplit('/').next();
                 let name = name.filter(|n| !["", ".", ".."].contains(n) && !n.contains('\\'));
@@ -517,7 +529,7 @@ impl Builder<'_> {
                 .filter(|s| !is_address(s))
                 .cloned()
                 .collect();
-            if copy.sum.is_some() && (!files.is_empty() || downloads.len() != 1) {
+            if copy.sum.is_some() && (!files.is_empty() || downloads.len() + trees.len() != 1) {
                 return Err("ADD --checksum is of only one address".into());
             }
             if !files.is_empty() {
@@ -536,6 +548,9 @@ impl Builder<'_> {
                 Some(other) => from_image(other, &copy.sources)?,
                 None => from_context(&builder.context, &found, copy.adds)?,
             };
+            for (tree, path) in &trees {
+                all.extend(from_image(tree, std::slice::from_ref(path))?);
+            }
             for (name, path) in downloads {
                 all.push(Placing {
                     to: name,
@@ -569,6 +584,24 @@ impl Builder<'_> {
         })
     }
 
+    /// The files of a repository of git, in `/tree` of an image.
+    fn clone_git(
+        &mut self,
+        stage: usize,
+        url: &str,
+        commit: &str,
+        keeps: bool,
+    ) -> Result<Image, Failure> {
+        let mut made = self.start(git::IMAGE, stage)?;
+        let keeps = keeps.to_string();
+        let words = ["sh", "-c", git::CLONE, "sh", url, commit, &keeps];
+        let line = Line::Exec(words.map(String::from).into());
+        let known = git::ENVIRONMENT.map(|(name, value)| (name.into(), value.into()));
+        let tree = self.run_linux(stage, &mut made, &line, &[], false, &known.into())?;
+        made.layers.push(tree.layer);
+        self.view(&self.home.layers(&made.layers)?)
+    }
+
     /// `RUN`. `known` are the variables it sees.
     pub fn run_linux(
         &mut self,
@@ -587,7 +620,6 @@ impl Builder<'_> {
         if !known.contains_key("PATH") {
             environment.push(PATH.into());
         }
-        let alone = alone || self.build.offline;
         let folder = Temporary::new(&self.home)?;
         let mut folders = Vec::new();
         let mut on = vec!["run".to_owned()];
@@ -693,6 +725,21 @@ impl Builder<'_> {
     }
 }
 
+/// The place in the folder `to` of something that an image calls `name`. It is never out of it: images
+/// can have names that here would lead somewhere else, and links on the way to other names.
+fn place_in(to: &Path, name: &str) -> Result<PathBuf, Failure> {
+    let mut path = to.to_owned();
+    for part in name.split('/').filter(|p| !p.is_empty()) {
+        path.push(silobox_engine_linux::name_there(part));
+        let is_inside = !matches!(part, "." | "..") && path.parent().is_some_and(|p| p != path);
+        let is_link = fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink());
+        if !is_inside || is_link {
+            return Err(format!("{name}: it cannot be put in a folder of this computer").into());
+        }
+    }
+    Ok(path)
+}
+
 /// Takes a file or a directory out of an image, as files of the computer in `to`.
 fn extract(image: &Image, source: &str, to: &Path) -> Result<PathBuf, Failure> {
     let source = if source.is_empty() { "/" } else { source };
@@ -700,7 +747,7 @@ fn extract(image: &Image, source: &str, to: &Path) -> Result<PathBuf, Failure> {
     fs::create_dir(to)?;
     let all = from_image(image, &[source.to_owned()])?;
     for one in all {
-        let path = to.join(&one.to);
+        let path = place_in(to, &one.to)?;
         match one.what {
             What::Directory => fs::create_dir_all(&path)?,
             What::File(_, open) => {
@@ -711,7 +758,7 @@ fn extract(image: &Image, source: &str, to: &Path) -> Result<PathBuf, Failure> {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&path, fs::Permissions::from_mode(one.mode))?;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(one.mode & 0o777))?;
                 }
                 if !one.to.contains('/') && image.find(source).is_some_and(|p| is_file(image, &p)) {
                     out = path;
@@ -748,6 +795,27 @@ mod tests {
         assert_eq!(absolute("/app/", "../x/"), "/x/");
         assert_eq!(absolute("/app", "/x"), "/x");
         assert_eq!(absolute("", "../../"), "/");
+    }
+
+    #[test]
+    fn what_an_image_has_stays_in_its_folder() {
+        let folder = silobox_engine_linux::private_folder().unwrap();
+        assert_eq!(place_in(&folder, "").unwrap(), folder);
+        assert_eq!(
+            place_in(&folder, "a/b").unwrap(),
+            folder.join("a").join("b")
+        );
+        assert!(place_in(&folder, "a/../../b").is_err());
+        for name in [r"a\..\..\b", r"C:\b", "C:b", r"\\a\b", "a:b", "..."] {
+            let path = place_in(&folder, name).unwrap();
+            assert_eq!(path.parent(), Some(&*folder), "{name}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/", folder.join("link")).unwrap();
+            assert!(place_in(&folder, "link/x").is_err() && place_in(&folder, "link").is_err());
+        }
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

@@ -20,7 +20,7 @@ use silobox_oci::{Descriptor, Digest, Hashing, Image, Manifest, Reference, RunCo
 use crate::Failure;
 use crate::attach::{Output, attend};
 use crate::build_linux;
-use crate::container::{ADMINISTRATOR, new_id, shell_line};
+use crate::container::{ADMINISTRATOR, LONGEST_START, new_id, shell_line};
 use crate::context::{Ignored, Plan, absolute, plan};
 use crate::dockerfile::{Copy, Instruction, Line, Step, escape_of, expand, parse};
 use crate::gzip::Gzip;
@@ -552,7 +552,14 @@ impl<'a> Builder<'a> {
                     .iter()
                     .map(|m| expand(m))
                     .collect::<Result<Vec<_>, _>>()?;
-                layer = Some(self.run_linux(stage, made, line, &mounts, *alone, &known)?);
+                layer = Some(self.run_linux(
+                    stage,
+                    made,
+                    line,
+                    &mounts,
+                    *alone || self.build.offline,
+                    &known,
+                )?);
             }
             Instruction::Run {
                 line,
@@ -882,7 +889,7 @@ impl<'a> Container<'a> {
             connection.as_ref(),
             &resources,
         )?;
-        system.start()?;
+        system.start(LONGEST_START)?;
         if let Some(connection) = &connection {
             connection.attach()?;
         }

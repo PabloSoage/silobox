@@ -6,6 +6,7 @@ use silobox_oci::Healthcheck;
 
 use crate::Failure;
 use crate::arguments::parse_time;
+use crate::git::is_commit;
 
 /// One instruction, with where it is.
 #[derive(Debug, Clone, PartialEq)]
@@ -97,6 +98,8 @@ pub struct Copy {
     pub adds: bool,
     /// The SHA-256 of what `ADD` downloads.
     pub sum: Option<String>,
+    /// Whether what git keeps for itself in a repository is wanted.
+    pub keeps_git: bool,
 }
 
 /// A here-document.
@@ -316,10 +319,13 @@ fn instruction(text: &str, escape: char, texts: Vec<Text>) -> Result<Instruction
                 return Err(format!("{name} needs a source and a target").into());
             }
             let sum = options.get("checksum").map(|sum| {
-                let hex = sum.strip_prefix("sha256:").filter(|_| name == "ADD");
-                let hex = hex.filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-                hex.map(str::to_ascii_lowercase)
-                    .ok_or_else(|| format!("{name} --checksum={sum}: only sha256:HEX, and in ADD"))
+                // Of a file, or the commit of a repository of git.
+                let hex = sum.strip_prefix("sha256:").filter(|h| h.len() == 64);
+                let hex = hex.unwrap_or(sum);
+                let hex = Some(hex).filter(|h| name == "ADD" && is_commit(h));
+                hex.map(str::to_ascii_lowercase).ok_or_else(|| {
+                    format!("{name} --checksum={sum}: only sha256:HEX or a commit, and in ADD")
+                })
             });
             let sum = sum.transpose()?;
             words.retain(|w| marks(&format!("COPY {w}")).is_empty() || texts.is_empty());
@@ -331,6 +337,9 @@ fn instruction(text: &str, escape: char, texts: Vec<Text>) -> Result<Instruction
                 owner: options.get("chown").cloned(),
                 mode: options.get("chmod").cloned(),
                 adds: name == "ADD",
+                keeps_git: options
+                    .get("keep-git-dir")
+                    .is_some_and(|k| !matches!(&**k, "false" | "0")),
                 sum,
             })
         }
@@ -369,7 +378,7 @@ fn instruction(text: &str, escape: char, texts: Vec<Text>) -> Result<Instruction
 }
 
 /// Options of `COPY` and `ADD`. Layers are never linked to others here, so `--link` is nothing.
-const COPY: [&str; 5] = ["from", "chown", "chmod", "link", "checksum"];
+const COPY: [&str; 6] = ["from", "chown", "chmod", "link", "checksum", "keep-git-dir"];
 
 /// The JSON form if it is one, and otherwise text for the shell, as Docker does.
 fn line(text: &str) -> Line {

@@ -82,7 +82,10 @@ impl Image {
             if at.is_empty() {
                 return Some(at);
             }
-            let Piece::Link(to) = &self.below.get(&at)?.what else {
+            let Some(item) = self.below.get(&at) else {
+                return self.is_implied(&at).then_some(at);
+            };
+            let Piece::Link(to) = &item.what else {
                 return Some(at);
             };
             path = if to.starts_with('/') {
@@ -94,10 +97,18 @@ impl Image {
         None
     }
 
+    /// Whether there is something in a directory that no layer has an entry for.
+    fn is_implied(&self, path: &str) -> bool {
+        let start = format!("{path}/");
+        let first = self.below.range(start.clone()..).next();
+        first.is_some_and(|(at, _)| at.starts_with(&start))
+    }
+
     /// What there is at a path, without following it if it is a link.
     pub fn at(&self, path: &str) -> Option<(Kind, Tag)> {
         let path = direct(&self.below, path);
-        if path.is_empty() {
+        let item = self.below.get(&path);
+        if path.is_empty() || item.is_none() && self.is_implied(&path) {
             let tag = Tag {
                 owner: (0, 0),
                 mode: DIRECTORY,
@@ -105,7 +116,7 @@ impl Image {
             };
             return Some((Kind::Directory, tag));
         }
-        self.below.get(&path).map(seen)
+        item.map(seen)
     }
 
     /// The names in a directory, in order.

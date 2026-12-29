@@ -184,6 +184,9 @@ pub enum Error {
         /// The JSON document that came with it.
         details: String,
     },
+    /// Windows has not started the container in all the time that there was.
+    #[error("Windows does not start the container")]
+    Stuck,
     /// A layer is damaged, or tries something it must not.
     #[error("invalid layer: {0}")]
     Layer(String),
