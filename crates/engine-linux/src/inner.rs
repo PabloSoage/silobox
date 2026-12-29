@@ -71,11 +71,14 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         k.events = (SLOTS..EVENTS).collect();
         k.net.alone = program.alone;
         k.net.no_host = program.extra.no_host;
+        k.net.same = program.extra.same_network;
+        crate::net::SAME.store(k.net.same, std::sync::atomic::Ordering::Relaxed);
         k.net.is_narrow = program.extra.sandbox;
         k.net.has_devices = !program.usb.is_empty();
         k.net.inside = program.inside;
         k.net.near = program.near.as_deref().map(ends);
         k.net.address = program.address;
+        k.processors = chosen(&program.extra.processors)?;
         k.reaps = program.extra.first;
         k.is_tight = program.extra.sandbox;
         k.tree.shared_size = program.extra.shared;
@@ -354,6 +357,19 @@ fn hosts(own: Ipv4Addr, name: &str, more: &[(String, String)]) -> String {
         hosts += &format!("{address}\t{name}\n");
     }
     hosts
+}
+
+/// A bit for each of these processors. Nothing if they are not said, or Linux already keeps to them.
+fn chosen(which: &[u32]) -> Result<Option<u64>, String> {
+    if which.is_empty() || cfg!(target_os = "linux") {
+        return Ok(None);
+    }
+    let bits = which.iter().filter_map(|n| 1_u64.checked_shl(*n));
+    let bits = bits.fold(0, |a, b| a | b) & crate::processes::all_processors();
+    if bits == 0 {
+        return Err("this computer does not have the processors of --cpuset-cpus".into());
+    }
+    Ok(Some(bits))
 }
 
 /// Says what the container may use where Linux says it, as many programs look there to know how

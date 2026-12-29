@@ -408,12 +408,29 @@ impl Home {
             for (is_wanted, name) in [
                 (extra.isolated, "isolation kernel"),
                 (extra.no_host, "no-host"),
+                (extra.same_network, "network host"),
                 (extra.read_only, "read-only"),
                 (extra.settled, "security-opt"),
                 (extra.processes.is_some(), "pids-limit"),
             ] {
                 if is_wanted && alone {
                     return Err(format!("--{name} is only for Linux images").into());
+                }
+            }
+            for (is_said, name) in [
+                (!extra.add.is_empty(), "cap-add"),
+                (!extra.drop.is_empty(), "cap-drop"),
+                (extra.privileged, "privileged"),
+                (extra.first, "init"),
+                (extra.shared.is_some(), "shm-size"),
+                (!extra.limits.is_empty(), "ulimit"),
+                (!extra.settings.is_empty(), "sysctl"),
+                (!extra.groups.is_empty(), "group-add"),
+                (!extra.names.is_empty(), "dns"),
+                (!extra.processors.is_empty(), "cpuset-cpus"),
+            ] {
+                if is_said {
+                    eprintln!("silobox: --{name} is only for Linux images and is ignored");
                 }
             }
             if record.settings.ports.iter().any(|p| p.address.is_some()) {

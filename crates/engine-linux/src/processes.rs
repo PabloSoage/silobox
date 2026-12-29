@@ -143,7 +143,7 @@ pub fn begin(block: u64, stack: u64) -> bool {
 }
 
 /// A bit for each processor. Of those over 64, which Windows has in groups, nothing is told.
-fn all_processors() -> u64 {
+pub fn all_processors() -> u64 {
     u64::MAX >> (64 - proc::processors().clamp(1, 64))
 }
 
@@ -157,7 +157,7 @@ fn set_processors(number: u32, size: u64, at: u64) -> Answer {
             mask[..size as usize].copy_from_slice(p.memory.read(at, size)?);
             Ok::<_, Errno>(())
         })?;
-        let which = u64::from_le_bytes(mask) & all_processors();
+        let which = u64::from_le_bytes(mask) & k.processors.unwrap_or_else(all_processors);
         if which == 0 {
             return Err(Errno::INVAL);
         }

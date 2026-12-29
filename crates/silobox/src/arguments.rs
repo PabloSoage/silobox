@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Duration;
 
-use silobox_engine_linux::{Extra, MOUNTS, limit, rights};
+use silobox_engine_linux::{Extra, limit, rights};
 use silobox_engine_windows::Folder;
 use silobox_host::hardware::HardwareWanted;
 use silobox_host::usb::UsbWanted;
@@ -294,13 +294,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
             "--tmpfs" => settings.empty.push(parse_empty(reader.value()?)?),
             "--network" | "--net" => match reader.value()? {
                 "none" => settings.network = false,
-                "host" if cfg!(any(target_os = "linux", target_os = "android")) => {
-                    settings.extra.same_network = true
-                }
-                "host" => {
-                    let why = "--network host: not supported; publish its ports with -p";
-                    return Err(UsageError(why.into()));
-                }
+                "host" => settings.extra.same_network = true,
                 name if is_name(name) => {
                     let key = networks::key(name);
                     if !settings.networks.contains(&key) {
@@ -347,13 +341,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
             "--hardware" => add_extra(&mut settings.extra, "hardware", reader.value()?)?,
             "--read-only" => settings.extra.read_only = true,
             "--init" => settings.extra.first = true,
-            "--privileged" => {
-                if cfg!(any(target_os = "linux", target_os = "android")) {
-                    settings.extra.privileged = true;
-                } else {
-                    reader.leave_out();
-                }
-            }
+            "--privileged" => settings.extra.privileged = true,
             name @ ("--cap-add" | "--cap-drop" | "--security-opt" | "--ulimit" | "--shm-size"
             | "--device" | "--dns" | "--memory-swap" | "--pids-limit" | "--cpuset-cpus"
             | "--sysctl" | "--group-add") => {
@@ -434,12 +422,10 @@ pub fn parse_own_address(text: &str) -> Result<Ipv4Addr, UsageError> {
 /// Whether every engine does something with this option, called without its dashes.
 pub fn is_known(name: &str, value: &str) -> bool {
     match name {
-        // To mount is the only right that the other engines tell apart.
-        "cap-add" | "cap-drop" => rights(value).is_some_and(|r| r & MOUNTS != 0),
         "device" => is_for_all(value),
-        "read-only" | "pids-limit" => true,
-        "security-opt" => value.starts_with("no-new-privileges"),
-        _ => false,
+        // What a container has on the disk is for Windows and macOS to say.
+        "memory-swap" => false,
+        _ => true,
     }
 }
 
@@ -460,7 +446,7 @@ fn port_number(name: &str) -> Option<u8> {
     number.filter(|n| *n > 0)
 }
 
-/// Notes one of the options that only Linux can do, called without its dashes.
+/// Notes one of the options about what Linux programs have, called without its dashes.
 pub fn add_extra(extra: &mut Extra, name: &str, value: &str) -> Result<(), UsageError> {
     let wrong = || UsageError(format!("--{name} {value}: not understood"));
     match name {
@@ -607,14 +593,12 @@ pub fn settle_extra(settings: &mut Settings) -> Result<(), UsageError> {
         extra.isolated = true;
     }
     if extra.isolated && cfg!(any(target_os = "linux", target_os = "android")) {
-        let opens = extra.same_network
-            || !extra.devices.is_empty()
+        let opens = !extra.devices.is_empty()
             || !extra.usb.is_empty()
             || !extra.hardware.is_empty()
             || settings.resources.gpus;
         if opens {
-            let why = "--isolation kernel does not go with what is of the kernel: devices, graphics cards, \
-                       or the network of the computer";
+            let why = "--isolation kernel does not go with what is of the kernel: devices and graphics cards";
             return Err(UsageError(why.into()));
         }
     }
@@ -1276,8 +1260,6 @@ mod tests {
             "-p 80:81:x image",
             "-p 1:70000 image",
             "-p 1:1/x image",
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            "--network host image",
             "--network host -p 1:1 image",
             "--gpus 0 image",
             "--gpus device=GPU-1 image",

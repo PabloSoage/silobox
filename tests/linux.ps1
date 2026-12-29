@@ -293,12 +293,21 @@ print(seen > 25, good)
     sb kill test-two | Out-Null
     Test 'killed' '^test-two$' (sb ps -a --filter status=exited | Select-String 'exited \(137\).* (test-two)$' | ForEach-Object { $_.Matches[0].Groups[1].Value })
     sb rm test-two | Out-Null
+    Test 'what else Docker lets say' '^100 200 777 2 134217728 nameserver 9.9.9.9 no$' ((sb run --rm --ulimit nofile=100:200 --shm-size 128m --sysctl net.core.somaxconn=777 --cpuset-cpus 0-1 --dns 9.9.9.9 --cap-drop CHOWN alpine sh -c 'ulimit -Sn; ulimit -Hn; cat /proc/sys/net/core/somaxconn; nproc; echo $(($(stat -f -c "%b*%S" /dev/shm))); cat /etc/resolv.conf; chown 5 /etc/motd 2>/dev/null || echo no') -join ' ')
+    # With the network of the computer: what listens here is there, and the other way, and nobody can have the port of another.
+    $here = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $here.Start(); $port = $here.LocalEndpoint.Port
+    sb run -d --name test-two --network host alpine sh -c "nc -w 5 127.0.0.1 $port < /etc/hostname; nc -l -p $port 2>&1 | head -1; echo hello | nc -l -s 127.0.0.1 -p 48217" | Out-Null
+    $client = $here.AcceptTcpClientAsync(); $came = $client.Wait(10000); if ($came) { $client.Result.Close() }
+    Test 'the network of the computer: out' '^True$' $came
+    Test 'the network of the computer: in' '^hello$' (Wait-For 'hello' { try { $c = [Net.Sockets.TcpClient]::new('127.0.0.1', 48217); [IO.StreamReader]::new($c.GetStream()).ReadLine() } catch {} })
+    Test 'the network of the computer: taken' 'in use' "$(sb logs test-two)"
+    $here.Stop(); sb rm -f test-two | Out-Null
     # All its processes are killed at once, as when the computer loses its power.
-    $id = sb run -d --name test-one alpine sh -c 'if [ -e /kept ]; then cat /kept /new /etc/motd; exit; fi; echo one > /kept; sleep 7; echo two > /new; rm /etc/motd; sleep 1000'
+    $id = sb run -d --name test-one alpine sh -c 'if [ -e /kept ]; then cat /kept /new; [ -e /etc/motd ] || echo gone; exit; fi; echo one > /kept; sleep 7; echo two > /new; rm /etc/motd; sleep 1000'
     Start-Sleep 16
     Get-CimInstance Win32_Process -Filter "Name='silobox.exe'" | Where-Object CommandLine -Match "supervise linux $id" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
     Start-Sleep 1
-    Test 'what it had changed when it was killed' '^one two .*No such file' ((sb start -a test-one) -join ' ')
+    Test 'what it had changed when it was killed' '^one two gone$' ((sb start -a test-one) -join ' ')
     sb rm -f test-one | Out-Null
 
     # Names of the same file, and a volume that a second container begins to use.

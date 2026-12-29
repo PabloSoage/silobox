@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::Answer;
@@ -135,6 +136,9 @@ enum Name {
     Text(Vec<u8>),
 }
 
+/// The same as [`Net::same`], for the bridge.
+pub static SAME: AtomicBool = AtomicBool::new(false);
+
 /// Something for the bridge to do.
 #[derive(Debug)]
 pub enum Work {
@@ -151,6 +155,9 @@ pub enum Work {
     Echo(echo::Question),
     /// Let other containers come to a port, as long as somebody listens there.
     Listen(u16),
+    /// Listen at an address of this computer, as long as somebody in the container does. Only with
+    /// [`Net::same`].
+    Here(SocketAddr),
     /// End a connection, as who is at the other end is not for the container any more.
     Cut,
 }
@@ -234,6 +241,10 @@ pub struct Net {
     pub alone: bool,
     /// Whether this computer is not to be found at [`HOST`].
     pub no_host: bool,
+    /// Whether what is of this computer alone is as if it was inside.
+    pub same: bool,
+    /// The addresses of this computer where it listens then, and whether it could.
+    pub here: Vec<(SocketAddr, bool)>,
     /// Whether there are only the usual sockets.
     pub is_narrow: bool,
     /// Whether it has devices, and may be told of them even so.
@@ -303,9 +314,34 @@ impl Net {
         }
     }
 
+    /// The address of this computer that one of the container is, for packets.
+    fn outer(&self, at: SocketAddr) -> SocketAddr {
+        let ip = match at.ip().to_canonical() {
+            IpAddr::V4(ip) if ip == self.own() || ip.is_unspecified() => Ipv6Addr::UNSPECIFIED,
+            IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+            IpAddr::V6(ip) => ip,
+        };
+        SocketAddr::from((ip, at.port()))
+    }
+
+    /// Whether what goes to an address where nobody inside listens has to be tried in this computer.
+    fn is_tried_here(&self, to: SocketAddr) -> bool {
+        self.same && (is_here(to.ip()) || to.ip().to_canonical().is_unspecified())
+    }
+
     /// Whether somebody listens at a port for others to come.
     pub fn listens(&self, port: u16) -> bool {
         self.find(true, (self.own(), port).into(), None).is_some()
+    }
+
+    /// Who listens at exactly this address.
+    pub fn who_listens(&self, at: SocketAddr) -> Option<Common<Socket>> {
+        let mut all = self.bound.iter().filter(|b| b.0 && b.1 == at);
+        all.find_map(|b| {
+            let socket = b.2.upgrade()?;
+            let listens = matches!(socket.borrow().state, State::Listening(..));
+            listens.then_some(socket)
+        })
     }
 
     /// Changes who is near, and cuts the connections with those that are not any more. Returns whom to wake.
@@ -337,9 +373,13 @@ impl Net {
             .copied()
             .filter(|&p| !self.listens(p))
             .collect();
-        let any = !gone.is_empty();
+        let here = self.here.iter().map(|h| h.0);
+        let here: Vec<_> = here.filter(|&at| self.who_listens(at).is_none()).collect();
+        let any = !gone.is_empty() || !here.is_empty();
         self.work
             .extend(gone.into_iter().map(|p| (0, Work::Listen(p))));
+        self.work
+            .extend(here.into_iter().map(|at| (0, Work::Here(at))));
         any
     }
 
@@ -781,8 +821,16 @@ impl Net {
         if self.refuses(from.ip()) {
             return None;
         }
-        let to = SocketAddr::new(self.own().into(), port);
-        let listener = self.find(true, to, Some(from))?;
+        let own = SocketAddr::new(self.own().into(), port);
+        let (to, listener) = if self.same {
+            let inside = [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()];
+            let mut all = inside.map(|ip: IpAddr| SocketAddr::new(ip, port)).to_vec();
+            all.insert(if is_here(from.ip()) { 2 } else { 0 }, own);
+            all.into_iter()
+                .find_map(|to| Some((to, self.find(true, to, Some(from))?)))?
+        } else {
+            (own, self.find(true, own, Some(from))?)
+        };
         let mut l = listener.borrow_mut();
         let six = l.family == INET6;
         if !matches!(&l.state, State::Listening(queue, most) if queue.len() <= *most) {
@@ -809,6 +857,21 @@ impl Net {
         drop(l);
         Some(wakes)
     }
+}
+
+/// Where Linux goes when it is told to go to no address: to the computer itself.
+fn to_itself(mut to: SocketAddr) -> SocketAddr {
+    match to.ip().to_canonical() {
+        IpAddr::V4(ip) if ip.is_unspecified() => to.set_ip(Ipv4Addr::LOCALHOST.into()),
+        IpAddr::V6(ip) if ip.is_unspecified() => to.set_ip(Ipv6Addr::LOCALHOST.into()),
+        _ => {}
+    }
+    to
+}
+
+/// Whether an address only leads to the computer where it is said.
+fn is_here(ip: IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
 }
 
 /// Whether two addresses are the same one, of whichever version.
@@ -1416,14 +1479,21 @@ impl Call<'_> {
             Address::None | Address::Link(_) | Address::System(_) => return Err(Errno::INVAL),
         };
         let port = match &address {
-            Address::Net(at) if !stream && !at.ip().is_loopback() => at.port(),
+            Address::Net(at) if !stream && (!is_here(at.ip()) || self.net.same) => at.port(),
             _ => 0,
         };
         socket.borrow_mut().local = address;
         if port != 0 && self.net.share(socket, port) {
             return Ok(0);
         }
-        if let Some(&(_, at)) = self.net.published.iter().find(|p| p.0 == port) {
+        let here = match &socket.borrow().local {
+            Address::Net(at) if self.net.same && port != 0 && wants_port => {
+                Some(self.net.outer(*at))
+            }
+            _ => None,
+        };
+        let published = self.net.published.iter().find(|p| p.0 == port);
+        if let Some(at) = here.or(published.map(|p| p.1)) {
             self.net.add_outside(socket, Work::Packets(true, Some(at)));
             self.files.wakes.push(Key::Bridge(0));
         }
@@ -1559,12 +1629,13 @@ impl Call<'_> {
         }
         let listener = match &address {
             Address::Net(to) if socket.borrow().family != UNIX => {
-                if !self.net.is_inside(to.ip()) {
-                    if self.net.is_closed(to.ip()) {
+                let here = self.net.is_tried_here(*to) && self.net.find(true, *to, None).is_none();
+                if here || !self.net.is_inside(to.ip()) {
+                    if !here && self.net.is_closed(to.ip()) {
                         return Err(Errno::NETUNREACH);
                     }
                     self.bind_any(&socket, &address)?;
-                    self.net.add_outside(&socket, Work::Connect(*to));
+                    self.net.add_outside(&socket, Work::Connect(to_itself(*to)));
                     self.files.wakes.push(Key::Bridge(0));
                     let mut s = socket.borrow_mut();
                     s.state = State::Connecting;
@@ -2092,6 +2163,16 @@ impl Call<'_> {
         })
     }
 
+    /// What a socket of packets has for those that go outside, to there.
+    fn way_out(&mut self, socket: &Common<Socket>, to: SocketAddr) -> Result<Common<Pipe>, Errno> {
+        if socket.borrow().output.is_none() {
+            let six = to.ip().to_canonical().is_ipv6();
+            self.net.add_outside(socket, Work::Packets(six, None));
+            self.files.wakes.push(Key::Bridge(0));
+        }
+        socket.borrow().output.clone().ok_or(Errno::INVAL)
+    }
+
     /// Where a packet has to go, and from which address the other will see it come.
     fn packet_target(
         &mut self,
@@ -2123,12 +2204,7 @@ impl Call<'_> {
                     }
                     return socket.borrow().near.clone().ok_or(Errno::INVAL);
                 }
-                if socket.borrow().output.is_none() {
-                    let six = to.ip().to_canonical().is_ipv6();
-                    self.net.add_outside(socket, Work::Packets(six, None));
-                    self.files.wakes.push(Key::Bridge(0));
-                }
-                return socket.borrow().output.clone().ok_or(Errno::INVAL);
+                return self.way_out(socket, *to);
             }
             Address::Net(to) => {
                 let Address::Net(mut own) = socket.borrow().local.clone() else {
@@ -2145,8 +2221,15 @@ impl Call<'_> {
                     });
                 }
                 *from = Address::Net(own);
-                let target = self.net.find(false, *to, Some(own));
-                target.ok_or(Errno::CONNREFUSED)?
+                match self.net.find(false, *to, Some(own)) {
+                    Some(target) => target,
+                    None if self.net.is_tried_here(*to) => {
+                        let to = to_itself(*to);
+                        *from = Address::Net(to);
+                        return self.way_out(socket, to);
+                    }
+                    None => return Err(Errno::CONNREFUSED),
+                }
             }
         };
         let six = target.borrow().family == INET6;
@@ -2790,6 +2873,28 @@ impl Call<'_> {
                 s.state = State::Listening(VecDeque::new(), most);
             }
             _ => return Err(Errno::INVAL),
+        }
+        if let Address::Net(at) = s.local
+            && self.net.same
+        {
+            // It may be that a program of this computer has it, so it waits to know.
+            let done = self.net.here.iter().find(|h| h.0 == at).map(|h| h.1);
+            if done == Some(false) {
+                s.state = State::New;
+            }
+            if done != Some(true) {
+                self.net.work.push((0, Work::Here(at)));
+                self.files.wakes.push(Key::Bridge(0));
+            }
+            return match done {
+                Some(true) => Ok(0),
+                Some(false) => Err(Errno::ADDRINUSE),
+                None => {
+                    self.files.waits.limit = None;
+                    self.files.waits.keys.push(key(&socket));
+                    Err(Errno::WAIT)
+                }
+            };
         }
         if let Address::Net(at) = &s.local
             && !at.ip().to_canonical().is_loopback()

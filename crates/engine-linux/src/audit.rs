@@ -274,7 +274,7 @@ pub fn opens(id: u32, work: &Work, from: impl FnOnce(usize) -> Option<SocketAddr
         Work::Connect(to) => (Some(*to), false, false),
         Work::Packets(..) | Work::Near(_) => (None, true, false),
         Work::Accepted(socket) => (from(*socket), false, true),
-        Work::Listen(_) | Work::Echo(_) | Work::Cut => return,
+        Work::Listen(_) | Work::Here(_) | Work::Echo(_) | Work::Cut => return,
     };
     let record = Record::Opens {
         id,

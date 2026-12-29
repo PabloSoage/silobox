@@ -8,6 +8,7 @@ use std::io::ErrorKind;
 use std::mem::ManuallyDrop;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::audit;
@@ -15,7 +16,7 @@ use crate::echo;
 use crate::errno::Errno;
 use crate::kernel::Key;
 use crate::near::{self, Kind};
-use crate::net::{HOST, Net, Outside, Passed, Work, count, from_windows, to_windows};
+use crate::net::{HOST, Net, Outside, Passed, SAME, Work, count, from_windows, to_windows};
 use crate::pipe::{Address, LARGE, key};
 use crate::queue::Queue;
 use crate::shared::{self, kernel};
@@ -91,6 +92,7 @@ fn store(address: SocketAddr, six: bool) -> (libc::sockaddr_storage, u32) {
 /// An address of macOS as the container has to see it.
 fn seen(address: SocketAddr) -> SocketAddr {
     let ip = match address.ip().to_canonical() {
+        ip if ip.is_loopback() && SAME.load(Ordering::Relaxed) => ip,
         IpAddr::V4(ip) => from_windows(ip).into(),
         IpAddr::V6(ip) if ip.is_loopback() => HOST.into(),
         six => six,
@@ -189,10 +191,11 @@ pub fn run() {
     queue.listen(port, false, KICKED);
     let mut all: HashMap<u32, Connection> = HashMap::new();
     let mut listeners = HashMap::new();
+    let mut here = HashMap::new();
     loop {
         for event in queue.wait() {
             if event.id == KICKED {
-                look(&mut all, &mut listeners, (port, &queue));
+                look(&mut all, (&mut listeners, &mut here), (port, &queue));
                 continue;
             }
             let id = event.id as u32;
@@ -211,7 +214,10 @@ pub fn run() {
 /// Does what the container has asked for.
 fn look(
     all: &mut HashMap<u32, Connection>,
-    listeners: &mut HashMap<u16, RawFd>,
+    (listeners, here): (
+        &mut HashMap<u16, RawFd>,
+        &mut HashMap<SocketAddr, Vec<RawFd>>,
+    ),
     (port, queue): (RawFd, &Queue),
 ) {
     let mut bytes = [0_u8; 256];
@@ -227,6 +233,7 @@ fn look(
         match work {
             Work::Echo(question) => echo::send(question),
             Work::Listen(port) => open(listeners, port),
+            Work::Here(at) => open_here(here, at),
             Work::Cut => {
                 if let Some(c) = all.get_mut(&id) {
                     broken(c, id);
@@ -241,6 +248,55 @@ fn look(
     }
     // What they have is of the container.
     kernel(|_| drop(kicks));
+}
+
+/// Has a thread that listens end. In Linux it is the one that closes it, as it would go on waiting.
+fn stop(socket: RawFd) {
+    // SAFETY: takes no pointers.
+    unsafe {
+        if cfg!(target_os = "macos") {
+            libc::close(socket);
+        } else {
+            libc::shutdown(socket, libc::SHUT_RDWR);
+        }
+    }
+}
+
+/// Listens at an address of this computer for a program that does, or stops if none does any more.
+fn open_here(all: &mut HashMap<SocketAddr, Vec<RawFd>>, at: SocketAddr) {
+    let listens = kernel(|k| k.net.who_listens(at).is_some());
+    if listens && !all.contains_key(&at) {
+        let own = kernel(|k| k.net.own());
+        let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, at.port()));
+        let wanted = match at.ip().to_canonical() {
+            // One of the sixth version is for both.
+            IpAddr::V6(ip) if ip.is_unspecified() => vec![any, at],
+            IpAddr::V4(ip) if ip == own => vec![any],
+            ip => vec![SocketAddr::new(ip, at.port())],
+        };
+        let mut sockets = Vec::new();
+        let mut done = true;
+        for at in wanted {
+            match publish(at, at.port()) {
+                Ok(socket) => sockets.push(socket),
+                Err(e) => done &= !sockets.is_empty() && e.kind() != ErrorKind::AddrInUse,
+            }
+        }
+        if !done {
+            sockets.drain(..).for_each(stop);
+        }
+        all.insert(at, sockets);
+        kernel(|k| {
+            k.net.here.push((at, done));
+            if let Some(socket) = k.net.who_listens(at) {
+                let key = key(&socket);
+                k.wake(&[key]);
+            }
+        });
+    } else if !listens && let Some(sockets) = all.remove(&at) {
+        sockets.into_iter().for_each(stop);
+        kernel(|k| k.net.here.retain(|h| h.0 != at));
+    }
 }
 
 /// Opens a port for other containers, or closes it if nobody listens there any more.
@@ -260,16 +316,7 @@ fn open(all: &mut HashMap<u16, RawFd>, port: u16) {
             }
         }
     } else if !listens && let Some(socket) = all.remove(&port) {
-        // The thread that has it ends with this. In Linux it is the one that closes it, as it would
-        // go on waiting.
-        // SAFETY: takes no pointers.
-        unsafe {
-            if cfg!(target_os = "macos") {
-                libc::close(socket);
-            } else {
-                libc::shutdown(socket, libc::SHUT_RDWR);
-            }
-        }
+        stop(socket);
         if let Some(own) = near::of(own.into()) {
             near::forget(own, port, Kind::Stream);
         }
@@ -283,7 +330,9 @@ fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: &Queue
         Work::Packets(six, _) => (true, *six),
         // They only have the fourth.
         Work::Near(_) => (true, false),
-        Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) | Work::Cut => (false, false),
+        Work::Accepted(_) | Work::Listen(_) | Work::Here(_) | Work::Echo(_) | Work::Cut => {
+            (false, false)
+        }
     };
     let near = match work {
         Work::Connect(to) => near::of(to.ip()).is_some(),
@@ -353,7 +402,9 @@ fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: &Queue
                 done.map_err(|e| e.raw_os_error().unwrap_or(0))
             })
             .map(|_| false),
-        Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) | Work::Cut => Ok(false),
+        Work::Accepted(_) | Work::Listen(_) | Work::Here(_) | Work::Echo(_) | Work::Cut => {
+            Ok(false)
+        }
     };
     let connecting = match result {
         Ok(connecting) => connecting,

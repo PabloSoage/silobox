@@ -1126,9 +1126,7 @@ fn read_service(
     match fields.text("network_mode")?.as_deref() {
         None | Some("nat" | "bridge" | "default") => {}
         Some("none") => settings.network = false,
-        Some("host") if cfg!(any(target_os = "linux", target_os = "android")) => {
-            settings.extra.same_network = true
-        }
+        Some("host") => settings.extra.same_network = true,
         Some(other) => return Err(format!("network_mode {other}: not supported").into()),
     }
     let nothing = Value::Null;
@@ -1217,8 +1215,7 @@ fn read_service(
     })
 }
 
-/// Reads what only Linux can do, and what of it the other systems also can. The rest stays there, to be
-/// told.
+/// Reads what is said of the Linux of a container.
 fn read_extra(fields: &mut Fields, extra: &mut Extra) -> Result<(), Failure> {
     let is_linux = cfg!(any(target_os = "linux", target_os = "android"));
     if fields.take("read_only") == Some(&Value::Bool(true)) {
@@ -1226,25 +1223,6 @@ fn read_extra(fields: &mut Fields, extra: &mut Extra) -> Result<(), Failure> {
     }
     if fields.take("init") == Some(&Value::Bool(true)) {
         add_extra(extra, "init", "true")?;
-    }
-    if !is_linux {
-        for (name, option) in [
-            ("cap_add", "cap-add"),
-            ("cap_drop", "cap-drop"),
-            ("security_opt", "security-opt"),
-            ("devices", "device"),
-            ("pids_limit", "pids-limit"),
-        ] {
-            for value in list(fields.take(name)) {
-                let value = scalar(name, value)?;
-                if is_known(option, &value) {
-                    add_extra(extra, option, &value)?;
-                } else {
-                    eprintln!("silobox: {name}: {value} is not supported and is ignored");
-                }
-            }
-        }
-        return Ok(());
     }
     if fields.take("privileged") == Some(&Value::Bool(true)) {
         add_extra(extra, "privileged", "true")?;
@@ -1262,7 +1240,12 @@ fn read_extra(fields: &mut Fields, extra: &mut Extra) -> Result<(), Failure> {
         ("group_add", "group-add"),
     ] {
         for value in list(fields.take(name)) {
-            add_extra(extra, option, &scalar(name, value)?)?;
+            let value = scalar(name, value)?;
+            if is_linux || is_known(option, &value) {
+                add_extra(extra, option, &value)?;
+            } else {
+                eprintln!("silobox: {name}: {value} is not supported and is ignored");
+            }
         }
     }
     for pair in pairs("sysctls", fields.take("sysctls"), '=')? {

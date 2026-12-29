@@ -243,6 +243,7 @@ fn start(k: &mut Kernel, slot: usize, program: &Program, low: bool) -> Result<Pa
             Thread {
                 event: slot,
                 rules: crate::filters::Rules::new(program.extra.settled),
+                processors: k.processors,
                 ..Thread::default()
             },
         )]),

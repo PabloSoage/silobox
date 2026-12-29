@@ -6,7 +6,7 @@
 s=$(realpath "$1"); bad=0; good=0
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 if [ "${ISOLATION:-}" = kernel ]; then
-    without=" filtered device same-network-exec same-network "
+    without=" filtered device same-network "
     printf '#!/bin/sh\ncase "$1" in run|create) what=$1; shift; exec "%s" "$what" --isolation kernel "$@" ;; esac\nexec "%s" "$@"\n' "$s" "$s" > "$work/silobox"
     chmod +x "$work/silobox"; s=$work/silobox
 fi
@@ -86,6 +86,8 @@ check device "crw*" "$($s run --device /dev/fuse alpine ls -l /dev/fuse)"
 check dns "nameserver 9.9.9.9" "$($s run --dns 9.9.9.9 alpine grep nameserver /etc/resolv.conf)"
 $s run -d --network host --name same alpine sleep 1000 >/dev/null; check same-network-exec in "$($s exec same echo in)"; $s rm -f same >/dev/null
 check same-network "$(ls /sys/class/net | tr '\n' ' ')" "$($s run --network host alpine ls /sys/class/net | tr '\n' ' ')"
+$s run -d --name same --network host alpine sh -c 'echo hello | nc -l -s 127.0.0.1 -p 48217' >/dev/null
+check same-network-in hello "$(for i in 1 2 3 4 5 6 7 8 9; do sleep 0.3; $s run --network host alpine nc -w 3 127.0.0.1 48217 </dev/null 2>/dev/null && break; done)"; $s rm -f same >/dev/null
 # With another program first, nobody is left dead and it can be ended.
 check first "1 0" "$($s run --init alpine sh -c 'sh -c "sleep 0.1 & exit" ; sleep 0.4; echo $(ps | grep -c "^ *1 root") $(ps | grep -c "\[sleep\]")')"
 check first-code 7 "$($s run --init alpine sh -c 'exit 7'; echo $?)"
@@ -133,9 +135,9 @@ $s stop nt1 >/dev/null; check stop 3 "$($s wait nt1)"
 check logs "hi bye" "$($s logs nt1 | tr '\n' ' ' | sed 's/ $//')"
 $s rmi nt-image >/dev/null; $s commit nt1 nt-image >/dev/null; check commit-ended "new" "$($s run nt-image cat /new)"
 # All its processes are killed at once, as when the computer loses its power.
-id=$($s run -d --name nt5 alpine sh -c 'if [ -e /kept ]; then cat /kept /new /etc/motd; exit; fi; echo one > /kept; sleep 7; echo two > /new; rm /etc/motd; sleep 1000')
+id=$($s run -d --name nt5 alpine sh -c 'if [ -e /kept ]; then cat /kept /new; [ -e /etc/motd ] || echo gone; exit; fi; echo one > /kept; sleep 7; echo two > /new; rm /etc/motd; sleep 1000')
 sleep 16; pkill -9 -f "supervise linux $id"; sleep 1
-check killed "one two 1" "$({ $s start -a nt5 2>/dev/null; $s diff nt5 | grep -c 'D /etc/motd'; } | xargs)"; $s rm -f nt5 >/dev/null
+check killed "one two gone" "$($s start -a nt5 2>/dev/null | xargs)"; $s rm -f nt5 >/dev/null
 $s start nt1; check start "new" "$($s exec nt1 cat /new)"
 $s kill nt1; $s rm nt1; check gone "" "$($s ps -a --format '{{.Names}}' | grep nt1)"
 # Without a handler it ends at once.

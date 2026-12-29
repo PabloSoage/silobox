@@ -282,6 +282,8 @@ pub struct Kernel {
     pub gone: Vec<Gone>,
     /// Whether it is closed as much as it can be: without what few programs use and has had faults.
     pub is_tight: bool,
+    /// The processors that its programs may use, a bit for each. Nothing for all.
+    pub processors: Option<u64>,
     /// Whether nobody has to wait for those that lose their parent, as when there is another program
     /// first.
     pub reaps: bool,

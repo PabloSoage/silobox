@@ -9,6 +9,7 @@ use std::mem::ManuallyDrop;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::windows::io::{AsRawSocket, IntoRawSocket};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::Ordering;
 
 use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
 use windows_sys::Win32::Networking::WinSock::*;
@@ -21,7 +22,7 @@ use crate::doors::{self, Kind, Known};
 use crate::echo;
 use crate::errno::Errno;
 use crate::kernel::Key;
-use crate::net::{HOST, Net, Outside, Passed, Work, count, from_windows, to_windows};
+use crate::net::{HOST, Net, Outside, Passed, SAME, Work, count, from_windows, to_windows};
 use crate::pipe::{Address, LARGE, key};
 use crate::shared::{self, kernel};
 
@@ -110,6 +111,7 @@ fn store(address: SocketAddr, six: bool) -> (SOCKADDR_STORAGE, i32) {
 /// An address of Windows as the container has to see it.
 fn seen(address: SocketAddr) -> SocketAddr {
     let ip = match address.ip().to_canonical() {
+        ip if ip.is_loopback() && SAME.load(Ordering::Relaxed) => ip,
         IpAddr::V4(ip) => from_windows(ip).into(),
         IpAddr::V6(ip) if ip.is_loopback() => HOST.into(),
         six => six,
@@ -199,6 +201,7 @@ pub fn run() {
     let port = shared::port();
     let mut all: HashMap<u32, Box<Connection>> = HashMap::new();
     let mut listeners = HashMap::new();
+    let mut here = HashMap::new();
     let mut data = WSADATA::default();
     // SAFETY: the structure is right.
     unsafe { WSAStartup(0x202, &mut data) };
@@ -232,6 +235,10 @@ pub fn run() {
                 };
                 if let Work::Listen(port) = work {
                     open(&mut listeners, port);
+                    continue;
+                }
+                if let Work::Here(at) = work {
+                    open_here(&mut here, at);
                     continue;
                 }
                 if let Work::Cut = work {
@@ -279,9 +286,51 @@ fn open(all: &mut HashMap<u16, SOCKET>, port: u16) {
         }
     } else if !listens && let Some(socket) = all.remove(&port) {
         doors::close(Kind::Stream, port_of(socket));
-        // SAFETY: the thread that has it ends with this, and does not close it.
-        unsafe { closesocket(socket) };
+        stop(socket);
         kernel(|k| k.net.open.retain(|&p| p != port));
+    }
+}
+
+/// Has a thread that listens end.
+fn stop(socket: SOCKET) {
+    // SAFETY: the thread that has it ends with this, and does not close it.
+    unsafe { closesocket(socket) };
+}
+
+/// Listens at an address of this computer for a program that does, or stops if none does any more.
+fn open_here(all: &mut HashMap<SocketAddr, Vec<SOCKET>>, at: SocketAddr) {
+    let listens = kernel(|k| k.net.who_listens(at).is_some());
+    if listens && !all.contains_key(&at) {
+        let own = kernel(|k| k.net.own());
+        let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, at.port()));
+        let wanted = match at.ip().to_canonical() {
+            // One of the sixth version is for both.
+            IpAddr::V6(ip) if ip.is_unspecified() => vec![any, at],
+            IpAddr::V4(ip) if ip == own => vec![any],
+            ip => vec![SocketAddr::new(ip, at.port())],
+        };
+        let mut sockets = Vec::new();
+        let mut done = true;
+        for at in wanted {
+            match publish(at, at.port()) {
+                Ok(socket) => sockets.push(socket),
+                Err(e) => done &= !sockets.is_empty() && e.kind() != ErrorKind::AddrInUse,
+            }
+        }
+        if !done {
+            sockets.drain(..).for_each(stop);
+        }
+        all.insert(at, sockets);
+        kernel(|k| {
+            k.net.here.push((at, done));
+            if let Some(socket) = k.net.who_listens(at) {
+                let key = key(&socket);
+                k.wake(&[key]);
+            }
+        });
+    } else if !listens && let Some(sockets) = all.remove(&at) {
+        sockets.into_iter().for_each(stop);
+        kernel(|k| k.net.here.retain(|h| h.0 != at));
     }
 }
 
@@ -302,7 +351,9 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
         Work::Packets(six, _) => (true, *six),
         // They only have the fourth.
         Work::Near(_) => (true, false),
-        Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) | Work::Cut => (false, false),
+        Work::Accepted(_) | Work::Listen(_) | Work::Here(_) | Work::Echo(_) | Work::Cut => {
+            (false, false)
+        }
     };
     // SAFETY: takes no pointers but an empty one.
     let socket = unsafe {
@@ -381,7 +432,7 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
                 }
                 (!done).then(|| WSAGetLastError() as u32)
             }
-            Work::Accepted(_) | Work::Listen(_) | Work::Echo(_) | Work::Cut => None,
+            Work::Accepted(_) | Work::Listen(_) | Work::Here(_) | Work::Echo(_) | Work::Cut => None,
         }
     };
     if let Some(number) = failure {
