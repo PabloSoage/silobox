@@ -958,6 +958,10 @@ fn run_isolated(
     streams: Streams,
     started: impl FnOnce(&Started),
 ) -> Result<i32, String> {
+    if cfg!(not(target_env = "musl")) {
+        let why = "only the silobox that needs no libraries of the system can isolate the kernel";
+        return Err(format!("{why}: build it for x86_64-unknown-linux-musl"));
+    }
     let files = crate::isolated::Files {
         layers: &setup.layers,
         changes: setup.changes.as_deref(),

@@ -209,7 +209,7 @@ fn serve_narrow([request, number, address, data, ..]: [u64; 6]) -> Option<Answer
     const SHORT_DEBUG: u64 = 252;
     let thread = number as u32;
     let place = |at: u64| match at {
-        _ if at % 4 != 0 => Err(Errno::IO),
+        _ if !at.is_multiple_of(4) => Err(Errno::IO),
         SHORT_DEBUG.. => Ok(DEBUG + (at - SHORT_DEBUG) * 2),
         _ => Err(Errno::IO),
     };
@@ -385,7 +385,7 @@ pub fn call_info(stop: &Stop) -> Vec<u8> {
 }
 
 fn user_word(traced: &Traced, at: u64) -> Result<u64, Errno> {
-    if at % 8 != 0 || at >= USER {
+    if !at.is_multiple_of(8) || at >= USER {
         return Err(Errno::IO);
     }
     let stop = traced.stop.as_ref().ok_or(Errno::SRCH)?;
@@ -398,7 +398,7 @@ fn user_word(traced: &Traced, at: u64) -> Result<u64, Errno> {
 
 fn set_user_word(k: &mut Kernel, number: u32, at: u64, value: u64) -> Answer {
     let (process, traced) = stopped(k, number)?;
-    if at % 8 != 0 || at >= USER {
+    if !at.is_multiple_of(8) || at >= USER {
         return Err(Errno::IO);
     }
     let i = (at / 8) as usize;

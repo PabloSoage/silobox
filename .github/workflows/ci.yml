@@ -114,8 +114,18 @@ jobs:
           cp "target/$target/release/silobox-debug" ../../target/release/
       - name: Containers
         run: tests/linux.sh target/release/silobox
+      - name: Containers that do not reach the kernel
+        if: runner.arch == 'X64'
+        run: |
+          target=x86_64-unknown-linux-musl
+          cargo clippy --release --locked --target $target -p silobox-engine-linux --lib --tests -- -D warnings
+          cargo test --release --locked --target $target -p silobox-engine-linux --lib
+          ISOLATION=kernel tests/linux.sh target/release/silobox
       - name: Speed
-        run: bash tests/speed.sh target/release/silobox docker
+        run: |
+          printf '#!/bin/sh\ncase "$1" in run) shift; exec target/release/silobox run --isolation kernel "$@" ;; esac\nexec target/release/silobox "$@"\n' > isolated
+          chmod +x isolated; [ "$(uname -m)" = x86_64 ] || rm isolated
+          bash tests/speed.sh target/release/silobox $(ls ./isolated 2>/dev/null) docker
       - name: They start with the computer
         run: |
           s=$PWD/target/release/silobox

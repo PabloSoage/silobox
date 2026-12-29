@@ -167,7 +167,7 @@ impl Pack {
 /// Whether [`settle`] has nothing to do. All the layers are read here, and what a folder is comes
 /// from the ones that name it.
 #[cfg_attr(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "android"),
     expect(dead_code, reason = "there they are folders")
 )]
 pub fn is_settled(_: &Path) -> bool {
@@ -176,7 +176,7 @@ pub fn is_settled(_: &Path) -> bool {
 
 /// See [`is_settled`].
 #[cfg_attr(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "android"),
     expect(dead_code, reason = "there they are folders")
 )]
 pub fn settle(_: &Path, _: &[&Path]) -> std::io::Result<()> {
@@ -185,7 +185,7 @@ pub fn settle(_: &Path, _: &[&Path]) -> std::io::Result<()> {
 
 /// Deletes one.
 #[cfg_attr(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "android"),
     expect(dead_code, reason = "there they are folders")
 )]
 pub fn discard(path: &Path) -> std::io::Result<()> {
