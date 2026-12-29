@@ -2,6 +2,7 @@
 
 use std::arch::x86_64::{__cpuid, __cpuid_count};
 use std::fmt::Write;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Security::Cryptography::{
@@ -29,14 +30,29 @@ pub fn abilities() -> [u64; 2] {
     [__cpuid(1).edx.into(), 0]
 }
 
-/// The time since the start, in seconds and nanoseconds.
+/// The time since the start, in seconds and nanoseconds. Many programs ask for it all the time, so it
+/// does no more than needed: a division by a number that is known is not one for the processor.
 pub fn running() -> (i64, u32) {
-    let (mut count, mut second) = (0, 1);
-    // SAFETY: writes on two numbers.
-    unsafe {
-        QueryPerformanceCounter(&mut count);
-        QueryPerformanceFrequency(&mut second);
+    /// What all the computers of today count in a second.
+    const USUAL: i64 = 10_000_000;
+    /// What this one does, once it is known. It does not change.
+    static SECOND: AtomicI64 = AtomicI64::new(0);
+    let mut count = 0;
+    // SAFETY: writes on a number.
+    unsafe { QueryPerformanceCounter(&mut count) };
+    let mut second = SECOND.load(Ordering::Relaxed);
+    if second == USUAL {
+        return (count / USUAL, (count % USUAL) as u32 * 100);
     }
+    if second == 0 {
+        // SAFETY: as above.
+        unsafe { QueryPerformanceFrequency(&mut second) };
+        SECOND.store(second, Ordering::Relaxed);
+    }
+    split(count, second)
+}
+
+fn split(count: i64, second: i64) -> (i64, u32) {
     let rest = i128::from(count % second) * 1_000_000_000 / i128::from(second);
     (count / second, rest as u32)
 }
@@ -187,4 +203,22 @@ fn flags() -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clock_goes_on() {
+        assert_eq!(split(35, 10), (3, 500_000_000));
+        // The first time it asks how fast it is.
+        let first = running();
+        let all: Vec<_> = (0..1000).map(|_| running()).collect();
+        assert!(first <= all[0] && all.is_sorted(), "{first:?} {all:?}");
+        assert!(
+            all.iter()
+                .all(|t| t.0 - first.0 <= 5 && t.1 < 1_000_000_000)
+        );
+    }
 }
