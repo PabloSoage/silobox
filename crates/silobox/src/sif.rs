@@ -10,11 +10,12 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::thread;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use silobox_engine_linux::Image;
 use silobox_oci::{
-    Digest, Hashing, Key, Reference, RunConfig, gocryptfs, key_in_message, luks, mark, signed_text,
+    Digest, Hashing, Key, Lock, Reference, RunConfig, Signer, gocryptfs, key_in_message, luks,
+    mark, message_with_key, new_key, signed_text,
 };
 
 use crate::Failure;
@@ -209,15 +210,31 @@ fn setting(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Writes the squashfs of a file whose files are encrypted.
-fn decrypt(file: &mut File, main: &Part, parts: &[Part], to: &File) -> Result<(), Failure> {
-    let private = match setting("PEM_DATA") {
-        Some(text) => Some(text),
-        None => match setting("PEM_PATH") {
-            Some(path) => Some(fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?),
-            None => None,
-        },
+/// The key in PEM that the variables say: the private one to read a file, and the public one to make it.
+fn pem_setting() -> Result<Option<String>, Failure> {
+    if let Some(text) = setting("PEM_DATA") {
+        return Ok(Some(text));
+    }
+    let Some(path) = setting("PEM_PATH") else {
+        return Ok(None);
     };
+    Ok(Some(
+        fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?,
+    ))
+}
+
+/// How the name of the encrypted files starts, inside the one that has them: Apptainer looks for it.
+const INNER: &str = "squashfs-";
+
+/// Writes the squashfs of a file whose files are encrypted. What silobox says of the image, if it made it, is
+/// what it returns.
+fn decrypt(
+    file: &mut File,
+    main: &Part,
+    parts: &[Part],
+    to: &File,
+) -> Result<Option<RunConfig>, Failure> {
+    let private = pem_setting()?;
     let is_message = |p: &&Part| p.kind == MESSAGE && p.about == main.number && p.size <= DOCUMENT;
     let key = match (private, parts.iter().find(is_message)) {
         (Some(private), Some(part)) => {
@@ -236,6 +253,7 @@ fn decrypt(file: &mut File, main: &Part, parts: &[Part], to: &File) -> Result<()
         }
     };
     let mut to = io::BufWriter::with_capacity(1 << 20, to);
+    let mut config = None;
     if main.system == LUKS {
         luks(&mut *file, main.offset, &key, &mut to)?;
     } else {
@@ -244,33 +262,79 @@ fn decrypt(file: &mut File, main: &Part, parts: &[Part], to: &File) -> Result<()
         let settings = outer.read_file(SETTINGS, DOCUMENT)?;
         let settings = settings.ok_or("what tells how it is encrypted is missing")?;
         let names = outer.names()?;
-        let name = names.iter().find(|n| *n != SETTINGS);
+        let name = names.iter().find(|n| n.starts_with(INNER));
         let name = name.ok_or("it has no files")?;
         let from = outer.open_file(name)?.ok_or("it has no files")?;
         gocryptfs(&settings, from, &key, &mut to)?;
+        if let Some(sealed) = outer.read_file(CONFIG, DOCUMENT)? {
+            let mut text = Vec::new();
+            gocryptfs(&settings, &sealed[..], &key, &mut text)?;
+            config = Some(serde_json::from_slice(&text)?);
+        }
     }
-    Ok(to.flush()?)
+    to.flush()?;
+    Ok(config)
 }
 
 /// What a signature says that it has seen.
-#[derive(Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 struct Seen {
     version: u32,
     header: SeenHead,
     objects: Vec<SeenPart>,
 }
 
-#[derive(Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 struct SeenHead {
     digest: String,
 }
 
-#[derive(Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SeenPart {
     relative_id: u32,
     descriptor_digest: String,
     object_digest: String,
+}
+
+/// What says that a number is that of a group.
+const GROUP: u32 = 0xf000_0000;
+
+/// The group of what is run of a file.
+fn main_group(parts: &[Part]) -> Result<u32, Failure> {
+    let main = parts.iter().find(|p| p.kind == FILES && p.purpose == MAIN);
+    Ok(main.ok_or("it has no files")?.group)
+}
+
+/// What somebody that signs what is run of a file, and all that goes with it, sees now.
+fn see(file: &mut File, head: &[u8; HEADER], parts: &[Part]) -> Result<Seen, Failure> {
+    let sum = |from: &mut dyn Read| -> io::Result<String> {
+        let mut sum = Hashing::new(io::sink());
+        io::copy(from, &mut sum)?;
+        Ok(format!("sha256:{}", sum.finish().1.hex()))
+    };
+    let group = main_group(parts)?;
+    let all: Vec<_> = parts.iter().filter(|p| p.group == group).collect();
+    let first = all.iter().map(|p| p.number).min().unwrap_or_default();
+    let mut objects = Vec::new();
+    for part in all {
+        let number = part.number - first;
+        let kind = part.kind.to_le_bytes();
+        let told = [&kind[..], &[1], &number.to_le_bytes(), &part.told].concat();
+        file.seek(SeekFrom::Start(part.offset))?;
+        objects.push(SeenPart {
+            relative_id: number,
+            descriptor_digest: sum(&mut &told[..])?,
+            object_digest: sum(&mut (&mut *file).take(part.size))?,
+        });
+    }
+    objects.sort_by_key(|o| o.relative_id);
+    let digest = sum(&mut &[&head[..45], &head[48..64]].concat()[..])?;
+    Ok(Seen {
+        version: 1,
+        header: SeenHead { digest },
+        objects,
+    })
 }
 
 /// Checks that one of `keys` has signed what is run of a file, and all that goes with it.
@@ -280,16 +344,12 @@ fn check(
     parts: &[Part],
     keys: &[Key],
 ) -> Result<(), Failure> {
-    /// What says that a number is that of a group.
-    const GROUP: u32 = 0xf000_0000;
-    let main = parts.iter().find(|p| p.kind == FILES && p.purpose == MAIN);
-    let group = main.ok_or("it has no files")?.group;
-    let all: Vec<_> = parts.iter().filter(|p| p.group == group).collect();
-    let first = all.iter().map(|p| p.number).min().unwrap_or_default();
+    let group = main_group(parts)?;
     let signatures = parts
         .iter()
         .filter(|p| p.kind == SIGNATURE && p.about == group && group & GROUP == GROUP);
     let mut why = "it is not signed";
+    let mut is = None;
     for part in signatures.filter(|p| p.size <= DOCUMENT) {
         why = "nobody trusted has signed it";
         let mut text = Vec::new();
@@ -298,42 +358,114 @@ fn check(
         let Some(text) = signed_text(keys, &text, now()) else {
             continue;
         };
-        let Ok(seen) = serde_json::from_slice::<Seen>(&text) else {
+        let Ok(mut seen) = serde_json::from_slice::<Seen>(&text) else {
             why = "its signature is of the older kind, that does not protect all of it";
             continue;
         };
-        why = "it is not as it was when it was signed";
-        let is_same = |wanted: &str, from: &mut dyn Read| -> io::Result<bool> {
-            // Of a longer sum there is no need: it is what Apptainer uses.
-            let Some(wanted) = wanted.strip_prefix("sha256:") else {
-                return Ok(false);
-            };
-            let mut sum = Hashing::new(io::sink());
-            io::copy(from, &mut sum)?;
-            Ok(sum.finish().1.hex() == wanted)
-        };
-        let start = [&head[..45], &head[48..64]].concat();
-        let mut is_good = seen.version == 1
-            && seen.objects.len() == all.len()
-            && is_same(&seen.header.digest, &mut &start[..])?;
-        for part in &all {
-            let number = part.number - first;
-            let one = seen.objects.iter().find(|o| o.relative_id == number);
-            let Some(one) = one.filter(|_| is_good) else {
-                is_good = false;
-                break;
-            };
-            let kind = part.kind.to_le_bytes();
-            let told = [&kind[..], &[1], &number.to_le_bytes(), &part.told].concat();
-            file.seek(SeekFrom::Start(part.offset))?;
-            is_good = is_same(&one.descriptor_digest, &mut &told[..])?
-                && is_same(&one.object_digest, &mut (&mut *file).take(part.size))?;
+        seen.objects.sort_by_key(|o| o.relative_id);
+        if is.is_none() {
+            is = Some(see(file, head, parts)?);
         }
-        if is_good {
+        if is.as_ref() == Some(&seen) {
             return Ok(());
         }
+        why = "it is not as it was when it was signed";
     }
     Err(why.into())
+}
+
+/// `silobox sign`: adds a signature to a file.
+pub fn sign(path: &Path, signer: &Signer) -> Result<(), Failure> {
+    let shown = path.display();
+    let file = File::options().read(true).write(true).open(path);
+    let mut file = file.map_err(|e| format!("{shown}: {e}"))?;
+    let head = head(&mut file)?.ok_or_else(|| format!("{shown} is not an image of Apptainer"))?;
+    add_signature(&mut file, &head, signer).map_err(|e| format!("{shown}: {e}").into())
+}
+
+fn add_signature(file: &mut File, head: &[u8; HEADER], signer: &Signer) -> Result<(), Failure> {
+    let parts = parts(file, head)?;
+    let group = main_group(&parts)?;
+    if group & GROUP != GROUP {
+        return Err("what it runs is not of a group, and only groups are signed".into());
+    }
+    let text = serde_json::to_vec(&see(file, head, &parts)?)?;
+    let signature = signer.sign_text(&text)?;
+
+    let [free, total, at] = [80, 88, 96].map(|n| i64::from_le_bytes(number(head, n)));
+    let at = u64::try_from(at)?;
+    let mut place = None;
+    for i in 0..u64::try_from(total)? {
+        let mut used = [0; 5];
+        file.seek(SeekFrom::Start(at + i * PART as u64))?;
+        file.read_exact(&mut used)?;
+        if used[4] == 0 {
+            place = Some(at + i * PART as u64);
+            break;
+        }
+    }
+    let place = place.ok_or("it has no room for one more signature")?;
+    let start = file.seek(SeekFrom::End(0))?;
+    file.write_all(&signature)?;
+    // Before anything says that it is there.
+    file.sync_all()?;
+    let size = signature.len() as u64;
+    let time = now();
+    let part = Written {
+        kind: SIGNATURE,
+        name: "signature",
+        at: start,
+        size,
+        padded: size,
+        about: group,
+        // SHA-256, as Go calls it.
+        more: 5_u32.to_le_bytes().to_vec(),
+    };
+    let next = parts.iter().map(|p| p.number).max().unwrap_or_default() + 1;
+    file.seek(SeekFrom::Start(place))?;
+    file.write_all(&part.told(next, 0, time))?;
+    let data = u64::from_le_bytes(number(head, 112));
+    for (at, value) in [
+        (72, time),
+        (80, u64::try_from(free)?.saturating_sub(1)),
+        (120, (start + size).saturating_sub(data)),
+    ] {
+        file.seek(SeekFrom::Start(at))?;
+        file.write_all(&value.to_le_bytes())?;
+    }
+    Ok(file.sync_all()?)
+}
+
+/// One part of a file that is being written.
+struct Written {
+    kind: i32,
+    name: &'static str,
+    at: u64,
+    size: u64,
+    /// With what goes before it so that it starts where it has to.
+    padded: u64,
+    about: u32,
+    /// What is only told of its kind.
+    more: Vec<u8>,
+}
+
+impl Written {
+    fn told(&self, number: u32, group: u32, time: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(PART);
+        out.extend(self.kind.to_le_bytes());
+        out.push(1);
+        for n in [number, group, self.about] {
+            out.extend(n.to_le_bytes());
+        }
+        for n in [self.at, self.size, self.padded, time, time, 0, 0] {
+            out.extend(n.to_le_bytes());
+        }
+        out.extend(self.name.as_bytes());
+        out.resize(201, 0);
+        out.extend(&self.more);
+        out.resize(PART, 0);
+        out
+    }
 }
 
 /// `silobox verify` of one of these files.
@@ -413,7 +545,9 @@ pub fn load(path: &Path, reference: &Reference) -> Result<(), Failure> {
         );
         let plain = folder.0.join("plain");
         let to = File::create(&plain)?;
-        decrypt(&mut file, main, &parts, &to).map_err(|e| format!("{shown}: {e}"))?;
+        let said = decrypt(&mut file, main, &parts, &to).map_err(|e| format!("{shown}: {e}"))?;
+        // What is beside the encrypted files is not of who has the key.
+        whole = said;
         Squash::open(File::open(&plain)?, 0, to.metadata()?.len())?
     };
     let config = match whole {
@@ -486,8 +620,9 @@ fn pipe<T>(
 }
 
 impl Home {
-    /// Writes an image to a file as Apptainer has them.
-    pub fn save_sif(&self, name: &str, out: &Path) -> Result<(), Failure> {
+    /// Writes an image to a file as Apptainer has them. Encrypted, with the key that its variables say.
+    pub fn save_sif(&self, name: &str, out: &Path, encrypt: bool) -> Result<(), Failure> {
+        let secret = encrypt.then(Secret::new).transpose()?;
         if self.os != Os::Linux {
             return Err("only images of Linux can be saved as .sif".into());
         }
@@ -506,13 +641,18 @@ impl Home {
         let mut partial = out.as_os_str().to_owned();
         partial.push(format!(".{}.partial", std::process::id()));
         let partial = Path::new(&partial);
+        let plain = partial.with_extension("plain");
         let file = File::options()
             .read(true)
             .write(true)
             .create_new(true)
             .open(partial);
         let file = file.map_err(|e| format!("{}: {e}", partial.display()))?;
-        let done = write_sif(file, &files, &made.config, **processor, &reference);
+        let secret = secret.map(|s| -> io::Result<_> { Ok((s, passing(&plain)?)) });
+        let done = secret.transpose().map_err(Failure::from);
+        let done = done.and_then(|secret| {
+            write_sif(file, &files, &made.config, **processor, &reference, secret)
+        });
         let done = done.and_then(|()| Ok(fs::rename(partial, out)?));
         if done.is_err() {
             let _ = fs::remove_file(partial);
@@ -521,37 +661,138 @@ impl Home {
     }
 }
 
+/// What opens the files that are to be written.
+struct Secret {
+    password: Vec<u8>,
+    /// For who has a private key, if they are not for who knows the password.
+    message: Option<String>,
+}
+
+impl Secret {
+    fn new() -> Result<Self, Failure> {
+        if let Some(public) = pem_setting()? {
+            let password = new_key()?.into_bytes();
+            let message = message_with_key(&public, &password)?;
+            return Ok(Self {
+                password,
+                message: Some(message),
+            });
+        }
+        let password = setting("PASSPHRASE").ok_or(
+            "what to encrypt it with is missing: set APPTAINER_ENCRYPTION_PASSPHRASE to a password, or \
+             APPTAINER_ENCRYPTION_PEM_PATH to the file with a public key of RSA",
+        )?;
+        if password.contains(['\n', '\r']) {
+            return Err("a password of more than one line cannot be used by Apptainer".into());
+        }
+        Ok(Self {
+            password: password.into_bytes(),
+            message: None,
+        })
+    }
+}
+
+/// A file that goes away by itself, for what is not to be left written.
+fn passing(path: &Path) -> io::Result<File> {
+    let mut how = File::options();
+    how.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        how.custom_flags(DELETE_ON_CLOSE).share_mode(0);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        how.mode(0o600);
+    }
+    let file = how.open(path)?;
+    #[cfg(unix)]
+    fs::remove_file(path)?;
+    Ok(file)
+}
+
 fn write_sif(
     mut file: File,
     files: &Image,
     config: &RunConfig,
     processor: [u8; 2],
     name: &Reference,
+    secret: Option<(Secret, File)>,
 ) -> Result<(), Failure> {
+    let encrypted = secret.is_some();
     let recipe = format!("bootstrap: docker\nfrom: {name}\n");
     let document = serde_json::to_vec(config)?;
     file.seek(SeekFrom::Start((FIRST + PLACES * PART) as u64))?;
     let mut parts = Vec::new();
-    for (kind, name, data) in [
-        (0x4001, "recipe", recipe.as_bytes()),
-        (JSON, CONFIG, &document[..]),
-    ] {
+    let mut add = |file: &mut File, kind, name, data: &[u8], about, more| -> io::Result<()> {
         let at = file.stream_position()?;
         file.write_all(data)?;
-        parts.push((kind, name, at, data.len() as u64, data.len() as u64));
+        let size = data.len() as u64;
+        parts.push(Written {
+            kind,
+            name,
+            at,
+            size,
+            padded: size,
+            about,
+            more,
+        });
+        Ok(())
+    };
+    add(&mut file, 0x4001, "recipe", recipe.as_bytes(), 0, vec![])?;
+    if secret.is_none() {
+        add(&mut file, JSON, CONFIG, &document, 0, vec![])?;
     }
     let end = file.stream_position()?;
     let start = end.next_multiple_of(4096);
     file.seek(SeekFrom::Start(start))?;
-    let mut maker = Maker::new(io::BufWriter::with_capacity(1 << 20, file))?;
-    pipe(
-        |to| files.write_tar(io::BufWriter::with_capacity(1 << 20, to)),
-        |from| maker.add_tar(from),
-    )?;
-    add_own(&mut maker, config, &recipe)?;
-    let (to, size) = maker.finish()?;
+    let buffered = |file| io::BufWriter::with_capacity(1 << 20, file);
+    let (to, message) = match secret {
+        None => (write_files(buffered(file), files, config, &recipe)?, None),
+        Some((secret, plain)) => {
+            let to = write_files(buffered(plain), files, config, &recipe)?;
+            let mut plain = to.into_inner().map_err(io::IntoInnerError::into_error)?;
+            plain.seek(SeekFrom::Start(0))?;
+            let lock = Lock::new(&secret.password)?;
+            let mut maker = Maker::new(buffered(file))?;
+            maker.add_file("gocryptfs.conf", 0o400, &lock.settings)?;
+            let inner = format!("{INNER}{}", &new_id()[..12]);
+            maker.add_from(&inner, 0o600, lock.lock(plain)?)?;
+            maker.add_from(CONFIG, 0o600, lock.lock(&document[..])?)?;
+            (maker.finish()?.0, secret.message)
+        }
+    };
     let mut file = to.into_inner().map_err(io::IntoInnerError::into_error)?;
-    parts.push((FILES, "files", start, size, start - end + size));
+    let size = file.seek(SeekFrom::End(0))? - start;
+    let system = if encrypted { GOCRYPTFS } else { SQUASH };
+    let more = [&system.to_le_bytes()[..], &MAIN.to_le_bytes(), &processor].concat();
+    parts.push(Written {
+        kind: FILES,
+        name: "files",
+        at: start,
+        size,
+        padded: start - end + size,
+        about: 0,
+        more,
+    });
+    if let Some(message) = message {
+        let at = file.stream_position()?;
+        file.write_all(message.as_bytes())?;
+        let size = message.len() as u64;
+        parts.push(Written {
+            kind: MESSAGE,
+            name: "key",
+            at,
+            size,
+            padded: size,
+            about: parts.len() as u32,
+            // In PEM, with RSA and OAEP.
+            more: [2_u32.to_le_bytes(), 0x200_u32.to_le_bytes()].concat(),
+        });
+    }
+    let end = file.stream_position()?;
 
     let time = now();
     let mut head = vec![0; 32];
@@ -573,31 +814,13 @@ fn write_sif(
         FIRST as u64,
         (PLACES * PART) as u64,
         data,
-        start + size - data,
+        end - data,
     ] {
         head.extend(n.to_le_bytes());
     }
     head.resize(FIRST, 0);
-    for (i, (kind, name, at, size, padded)) in parts.into_iter().enumerate() {
-        let mut part = Vec::with_capacity(PART);
-        part.extend(i32::to_le_bytes(kind));
-        part.push(1);
-        // Its number, its group, which has a mark, and what it is linked to.
-        for n in [i as u32 + 1, 0xf000_0001, 0] {
-            part.extend(n.to_le_bytes());
-        }
-        for n in [at, size, padded, time, time, 0, 0] {
-            part.extend(n.to_le_bytes());
-        }
-        part.extend(name.as_bytes());
-        part.resize(201, 0);
-        if kind == FILES {
-            part.extend(SQUASH.to_le_bytes());
-            part.extend(MAIN.to_le_bytes());
-            part.extend(processor);
-        }
-        part.resize(PART, 0);
-        head.extend(part);
+    for (i, part) in parts.into_iter().enumerate() {
+        head.extend(part.told(i as u32 + 1, GROUP | 1, time));
     }
     head.resize(data as usize, 0);
     file.seek(SeekFrom::Start(0))?;
@@ -609,6 +832,22 @@ fn write_sif(
         file.set_permissions(fs::Permissions::from_mode(0o755))?;
     }
     Ok(file.sync_all()?)
+}
+
+/// Writes the squashfs with all the files of an image.
+fn write_files<W: Write + Seek>(
+    to: W,
+    files: &Image,
+    config: &RunConfig,
+    recipe: &str,
+) -> Result<W, Failure> {
+    let mut maker = Maker::new(to)?;
+    pipe(
+        |to| files.write_tar(io::BufWriter::with_capacity(1 << 20, to)),
+        |from| maker.add_tar(from),
+    )?;
+    add_own(&mut maker, config, recipe)?;
+    Ok(maker.finish()?.0)
 }
 
 /// Adds what Apptainer looks for in an image, if it does not have it because it came from there.

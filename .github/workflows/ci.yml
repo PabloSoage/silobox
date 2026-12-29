@@ -129,6 +129,10 @@ jobs:
           cargo test --release --locked --target $target -p silobox-engine-linux --lib
           ISOLATION=kernel tests/linux.sh target/release/silobox
           tests/audit.sh target/release/silobox
+      - name: Programs of the computer itself, looked at
+        run: |
+          sudo apt-get install -qy "linux-tools-$(uname -r)" linux-tools-common "linux-modules-extra-$(uname -r)" || true
+          tests/audit-run.sh target/release/silobox
       - name: Speed
         run: |
           printf '#!/bin/sh\ncase "$1" in run) shift; exec target/release/silobox run --isolation kernel "$@" ;; esac\nexec target/release/silobox "$@"\n' > isolated

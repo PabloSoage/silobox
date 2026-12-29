@@ -8,16 +8,19 @@
 //! gives as something that refers to the image or, if it does not know how to, is in a list with the
 //! tag `sha256-HEX`.
 
+use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{
-    ECDSA_P256_SHA256_ASN1, ECDSA_P384_SHA256_ASN1, ECDSA_P384_SHA384_ASN1, ECDSA_P521_SHA256_ASN1,
-    ECDSA_P521_SHA512_ASN1, ED25519, ParsedPublicKey, RSA_PKCS1_2048_8192_SHA256,
-    RSA_PSS_2048_8192_SHA256, VerificationAlgorithm,
+    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA256_ASN1,
+    ECDSA_P384_SHA384_ASN1, ECDSA_P521_SHA256_ASN1, ECDSA_P521_SHA512_ASN1, ED25519, EcdsaKeyPair,
+    Ed25519KeyPair, ParsedPublicKey, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256,
+    RSA_PSS_2048_8192_SHA256, RsaKeyPair, VerificationAlgorithm,
 };
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::crypt::pem;
 use crate::pgp;
 use crate::{Descriptor, Digest, Error, Reference, Registry};
 
@@ -39,6 +42,8 @@ const SIMPLE: &str = "cosign container image signature";
 const STATEMENT: &str = "https://sigstore.dev/cosign/sign/v1";
 /// The most signatures to look at of an image: anybody that can write in the registry adds them.
 const MOST: usize = 32;
+/// The kind of what is signed of a file of Apptainer.
+const OF_FILES: &str = "application/vnd.sylabs.sif-metadata+json";
 const LIST: &str = "application/vnd.oci.image.index.v1+json";
 const ONE: &str = "application/vnd.oci.image.manifest.v1+json, \
     application/vnd.docker.distribution.manifest.v2+json";
@@ -125,7 +130,7 @@ struct Bundle {
     dsse_envelope: Envelope,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Envelope {
     payload: String,
@@ -133,18 +138,95 @@ struct Envelope {
     signatures: Vec<Signature>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Signature {
     sig: String,
+}
+
+/// What is signed of a text in an envelope: it has the kind of the text too, each with its size.
+fn in_envelope(kind: &str, text: &[u8]) -> Vec<u8> {
+    let mut out = format!("DSSEv1 {} {kind} {} ", kind.len(), text.len()).into_bytes();
+    out.extend(text);
+    out
+}
+
+/// The private key of somebody.
+pub struct Signer(Private);
+
+enum Private {
+    Ec(EcdsaKeyPair),
+    Edwards(Ed25519KeyPair),
+    Rsa(RsaKeyPair),
+}
+
+impl Signer {
+    /// Reads a PEM file as `openssl genpkey`, `ecparam` and `genrsa` make them.
+    pub fn read(text: &str) -> Result<Self, Error> {
+        let wrong = |why: &str| Error::Key(why.into());
+        if text.contains("ENCRYPTED") {
+            return Err(wrong(
+                "a private key with a password is not read: write it without one with openssl pkey",
+            ));
+        }
+        let ec = |key: &[u8]| {
+            let key = EcdsaKeyPair::from_private_key_der(&ECDSA_P256_SHA256_ASN1_SIGNING, key);
+            key.ok().map(Private::Ec)
+        };
+        let any = |key: Vec<u8>| {
+            let edwards = || Ed25519KeyPair::from_pkcs8_maybe_unchecked(&key).ok();
+            let rsa = || RsaKeyPair::from_pkcs8(&key).ok();
+            ec(&key)
+                .or_else(|| edwards().map(Private::Edwards))
+                .or_else(|| rsa().map(Private::Rsa))
+        };
+        let found = if let Some(key) = pem(text, "PRIVATE KEY") {
+            any(key)
+        } else if let Some(key) = pem(text, "EC PRIVATE KEY") {
+            ec(&key)
+        } else if let Some(key) = pem(text, "RSA PRIVATE KEY") {
+            RsaKeyPair::from_der(&key).ok().map(Private::Rsa)
+        } else {
+            return Err(wrong("it does not have a private key in PEM"));
+        };
+        found.map(Self).ok_or_else(|| {
+            wrong("only private keys of ECDSA P-256, Ed25519 and RSA from 2048 bits are known")
+        })
+    }
+
+    fn sign(&self, text: &[u8]) -> Result<Vec<u8>, Error> {
+        let random = SystemRandom::new();
+        let wrong = |_| Error::Key("it could not sign".into());
+        Ok(match &self.0 {
+            Private::Ec(key) => key.sign(&random, text).map_err(wrong)?.as_ref().to_vec(),
+            Private::Edwards(key) => key.sign(text).as_ref().to_vec(),
+            Private::Rsa(key) => {
+                let mut out = vec![0; key.public_modulus_len()];
+                key.sign(&RSA_PKCS1_SHA256, &random, text, &mut out)
+                    .map_err(wrong)?;
+                out
+            }
+        })
+    }
+
+    /// A signature for an image of Apptainer, that [`signed_text`] reads.
+    pub fn sign_text(&self, text: &[u8]) -> Result<Vec<u8>, Error> {
+        let sig = self.sign(&in_envelope(OF_FILES, text))?;
+        let envelope = Envelope {
+            payload: BASE64_STANDARD.encode(text),
+            payload_type: OF_FILES.into(),
+            signatures: vec![Signature {
+                sig: BASE64_STANDARD.encode(sig),
+            }],
+        };
+        serde_json::to_vec(&envelope).map_err(|e| Error::Key(e.to_string()))
+    }
 }
 
 /// The text in an envelope, if it is of that kind and one of `keys` has signed it.
 fn opened(keys: &[Key], e: &Envelope, wanted: &str) -> Option<Vec<u8>> {
     let text = BASE64_STANDARD.decode(&e.payload).ok()?;
-    // What is signed has the kind of the text too, each with its size.
     let kind = &e.payload_type;
-    let mut signed = format!("DSSEv1 {} {kind} {} ", kind.len(), text.len()).into_bytes();
-    signed.extend(&text);
+    let signed = in_envelope(kind, &text);
     let is_good = e.signatures.iter().take(MOST).any(|s| {
         let signature = BASE64_STANDARD.decode(&s.sig).unwrap_or_default();
         keys.iter().any(|k| k.has_signed(&signed, &signature))
@@ -160,7 +242,7 @@ pub fn signed_text(keys: &[Key], signature: &[u8], now: u64) -> Option<Vec<u8>> 
         return pgp::opened(&keys, signature, now).map(String::into_bytes);
     }
     let envelope = serde_json::from_slice(signature).ok()?;
-    opened(keys, &envelope, "application/vnd.sylabs.sif-metadata+json")
+    opened(keys, &envelope, OF_FILES)
 }
 
 /// Whether one of `keys` has signed a bundle about `digest`.

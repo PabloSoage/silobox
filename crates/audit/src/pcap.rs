@@ -8,9 +8,11 @@ use std::path::Path;
 pub const NETWORK: u32 = 0;
 /// What goes through USB, as Linux tells it.
 pub const USB: u32 = 1;
+/// What goes through a Bluetooth adapter, after four bytes that tell which way.
+pub const RADIO: u32 = 2;
 
 /// The numbers of those kinds in the format.
-const KINDS: [(u16, &str); 2] = [(101, "network"), (220, "usb")];
+const KINDS: [(u16, &str); 3] = [(101, "network"), (220, "usb"), (201, "bluetooth")];
 
 pub struct Pcap {
     to: BufWriter<File>,

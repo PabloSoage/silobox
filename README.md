@@ -45,9 +45,10 @@ them, nor images for x86-64.
   registries, with the password kept by the system; `save` and `load` for files that Docker reads too, and those of Podman.
   Files `.sif` of Apptainer and SingularityCE are run as they are, in every system (`silobox run tool.sif`), and `save -o tool.sif`
   makes them from any image ([test](tests/sif.sh)). `trust add .sif --key FILE` only lets in those that somebody with that key has signed, of OpenPGP or
-  PEM, and `verify tool.sif --key FILE` checks one. Encrypted ones are read too, by any user and without anything of the system, with the
-  variables of Apptainer for the key, such as `APPTAINER_ENCRYPTION_PASSPHRASE`; what they have is then kept in your folder of silobox as it
-  is ([test](tests/sif-signed.sh)). silobox does not make signed nor encrypted ones.
+  PEM; `verify tool.sif --key FILE` checks one, and `sign --key FILE tool.sif` signs it with a private key in PEM. Encrypted ones are read
+  too, by any user and without anything of the system, with the variables of Apptainer for the key, such as `APPTAINER_ENCRYPTION_PASSPHRASE`;
+  what they have is then kept in your folder of silobox as it is. `save --encrypt` makes them. Apptainer reads those signatures and those files
+  ([test](tests/sif-signed.sh)).
   `scan` looks for known flaws (CVE) in what an image has of Alpine, Debian, Ubuntu, Red Hat, Rocky, Alma and openSUSE, and in its packages of
   Python, npm, Java (Maven), Go, and Rust if built with `cargo auditable`. It asks [osv.dev](https://osv.dev), which is told the names and versions of the packages, and only when you run it.
   `--fail-on high` makes a script stop. Of distributions that are no longer looked after nobody tells ([test](tests/scan.sh)).
@@ -115,6 +116,17 @@ them, nor images for x86-64.
   that is told too. It goes with `--sandbox`, and `--usb` then opens only that device. With `--usb-only-read`, what
   would change a device, or is not known, does not reach it (Windows and macOS). In Linux it uses `--isolation kernel`, so without USB yet. A
   report with nothing in it does not prove that a program is safe, and what is encrypted is seen so.
+  **Programs of Windows, on Windows itself**: `silobox audit --run FILE setup.exe` runs one in your session, without a container and
+  without putting anything in it: Windows itself tells silobox what it does. So there are also the registry, the web before it is encrypted
+  if the libraries of Windows do it, the memory of other programs, orders sent by hand to a disk (NVMe, SCSI, ATA) with which one it is, and
+  what is left at the end that runs by itself. It needs an administrator; the program does not get those rights, unless with `--elevated`.
+  With `--sandbox` it can write nowhere that matters ([test](tests/audit-run.ps1), on Windows Server 2025 with simulated USB). What
+  it asks of a service that was already running is only seen by what is left.
+  **And those of Linux, on Linux itself**: `sudo silobox audit --run FILE ./installer` runs it as you, not as root, and it is the kernel (its
+  probes, and the monitors of USB and Bluetooth) who tells what it does and which of its functions asked for it, also after a `sudo` of its own.
+  With `--sandbox` it writes only in files that go away with it, cannot speak with your other programs, and gets only the
+  devices that `--device PATH` says. It needs a kernel with BTF, as those of all the large distributions, and Linux 6.2 for `--sandbox`. Opening
+  a file costs 1.4 µs more, and what does not touch the system, nothing ([test](tests/audit-run.sh), with a simulated disk, USB and Bluetooth adapter).
 - **USB**: `--usb all`, `--usb 0403:6001` (its kind, and `:SERIAL` for only one) or `--usb 1-4` (where it is plugged)
   gives a device to a container, also if it is plugged in later. `silobox usb` lists them, with what a container would get of each.
   In Linux containers, `libusb`, `hidraw`, `/dev/ttyUSB0` and `/dev/ttyACM0` work on every system, and

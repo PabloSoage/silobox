@@ -41,6 +41,20 @@ pub struct Flows {
     names: HashMap<IpAddr, String>,
     own: IpAddr,
     host: Option<IpAddr>,
+    /// The connections that are seen as packets: its own port, and who is at the other end.
+    seen: HashMap<(u8, u16, SocketAddr), Seen>,
+    last: u32,
+    /// Whether the packets are written as they come, and not made here.
+    is_real: bool,
+}
+
+/// A connection that is seen as packets.
+struct Seen {
+    id: u32,
+    /// The next number of what it sends and of what it gets, once it is known.
+    next: [Option<u32>; 2],
+    /// Whether each side has said that it is over.
+    over: [bool; 2],
 }
 
 impl Flows {
@@ -50,7 +64,143 @@ impl Flows {
             names: HashMap::new(),
             own: own.unwrap_or(Ipv4Addr::new(172, 30, 0, 1).into()),
             host,
+            seen: HashMap::new(),
+            last: 0,
+            is_real: false,
         }
+    }
+
+    /// Notes what a name was said to be.
+    pub fn name(&mut self, name: &str, addresses: &[IpAddr]) {
+        for &ip in addresses {
+            if self.names.len() < NAMES {
+                self.names.insert(ip.to_canonical(), name.to_owned());
+            }
+        }
+    }
+
+    /// Notes a packet of the network, from its IP header on, that the program sends or gets.
+    pub fn whole(&mut self, out: &mut Out, goes: bool, packet: &[u8]) -> Result<()> {
+        out.packets.add(pcap::NETWORK, out.now, &[packet])?;
+        self.is_real = true;
+        let done = self.understand(out, goes, packet);
+        self.is_real = false;
+        done
+    }
+
+    fn understand(&mut self, out: &mut Out, goes: bool, packet: &[u8]) -> Result<()> {
+        let Some((protocol, from, to, inside)) = addresses(packet) else {
+            return Ok(());
+        };
+        let port = |at: usize| Some(u16::from_be_bytes([*inside.get(at)?, *inside.get(at + 1)?]));
+        let (with, order) = if goes { (to, [0, 2]) } else { (from, [2, 0]) };
+        if matches!(protocol, 1 | 58) {
+            let asks = if protocol == 1 { 8 } else { 128 };
+            if goes && inside.first() == Some(&asks) {
+                return self.ping(out, with);
+            }
+            return Ok(());
+        }
+        let (Some(own), Some(other)) = (port(order[0]), port(order[1])) else {
+            return Ok(());
+        };
+        let with = SocketAddr::new(with, other);
+        if protocol == 17 {
+            // Whoever it talks to, it is the same socket.
+            let key = (17, own, SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0));
+            let id = match self.seen.get(&key) {
+                Some(seen) => seen.id,
+                None => self.meets(key, out, None, false)?,
+            };
+            let bytes = inside.get(8..).unwrap_or_default();
+            return self.moves(out, id, goes, Some(with), bytes);
+        }
+        let (Some(&flags), Some(&size)) = (inside.get(13), inside.get(12)) else {
+            return Ok(());
+        };
+        if protocol != 6 {
+            return Ok(());
+        }
+        let number = u32::from_be_bytes([inside[4], inside[5], inside[6], inside[7]]);
+        let bytes = inside.get(usize::from(size >> 4) * 4..).unwrap_or_default();
+        let key = (6, own, with);
+        let begins = flags & (SYN | ACK) == SYN;
+        if begins && let Some(old) = self.seen.get(&key) {
+            // The same again, as nobody has answered, or another one with the same port.
+            if old.next[usize::from(!goes)] == Some(number.wrapping_add(1)) {
+                return Ok(());
+            }
+            let id = old.id;
+            self.seen.remove(&key);
+            self.close(out, id, false)?;
+        }
+        let id = match self.seen.get(&key) {
+            Some(seen) if seen.over == [true; 2] => return Ok(()),
+            Some(seen) => seen.id,
+            // The end of one that is not known says nothing.
+            None if flags & (FIN | RST) != 0 => return Ok(()),
+            None => {
+                let id = self.meets(key, out, Some(with), begins && !goes)?;
+                if !begins {
+                    self.meet(out, id)?;
+                }
+                id
+            }
+        };
+        if flags & (SYN | ACK) == SYN | ACK {
+            self.meet(out, id)?;
+        }
+        let mut fresh = bytes;
+        if let Some(seen) = self.seen.get_mut(&key) {
+            let next = &mut seen.next[usize::from(!goes)];
+            if flags & SYN != 0 {
+                *next = Some(number.wrapping_add(1));
+            } else {
+                // What was already seen comes again when it is lost.
+                let before = next.map_or(0, |next| next.wrapping_sub(number));
+                if before < 1 << 31 {
+                    fresh = bytes.get(before as usize..).unwrap_or_default();
+                }
+                if !fresh.is_empty() {
+                    *next = Some(number.wrapping_add(bytes.len() as u32));
+                }
+            }
+        }
+        if !fresh.is_empty() {
+            self.moves(out, id, goes, None, fresh)?;
+        }
+        if let Some(seen) = self.seen.get_mut(&key)
+            && flags & (FIN | RST) != 0
+        {
+            // It is still known, as more may come to say that it was heard.
+            seen.over[usize::from(!goes)] = true;
+            if flags & RST != 0 || seen.over == [true; 2] {
+                seen.over = [true; 2];
+                self.close(out, id, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Begins to follow a connection that is seen for the first time.
+    fn meets(
+        &mut self,
+        key: (u8, u16, SocketAddr),
+        out: &mut Out,
+        with: Option<SocketAddr>,
+        comes: bool,
+    ) -> Result<u32> {
+        // A program could open them for ever.
+        if self.seen.len() >= NAMES {
+            self.seen.clear();
+        }
+        self.last = self.last.wrapping_add(1);
+        let id = self.last;
+        let next = [None, None];
+        let over = [false; 2];
+        self.seen.insert(key, Seen { id, next, over });
+        self.open(out, id, with, with.is_none(), comes)?;
+        Ok(id)
     }
 
     /// An address, with its name if it was asked for, and whether it is near.
@@ -294,6 +444,9 @@ impl Flows {
         sum_at: usize,
         bytes: &[u8],
     ) -> Result<()> {
+        if self.is_real {
+            return Ok(());
+        }
         let with = with.to_canonical();
         let size = head.len() + bytes.len();
         let mut ip = Vec::with_capacity(40);
@@ -326,6 +479,34 @@ impl Flows {
         let sum = sum(&[&ip[addresses], &extra, head, bytes]);
         head[sum_at..sum_at + 2].copy_from_slice(&sum);
         out.packets.add(pcap::NETWORK, out.now, &[&ip, head, bytes])
+    }
+}
+
+/// The protocol of a packet, whom it is from and to, and what is in it.
+fn addresses(packet: &[u8]) -> Option<(u8, IpAddr, IpAddr, &[u8])> {
+    match packet.first()? >> 4 {
+        4 if packet.len() >= 20 => {
+            let head = usize::from(packet[0] & 15) * 4;
+            let [from, to] = [12, 16].map(|at| packet.get(at..at + 4)?.first_chunk::<4>().copied());
+            // The parts of one that was cut have no ports, but for the first one.
+            if packet.get(6)? & 0x1f != 0 || *packet.get(7)? != 0 {
+                return None;
+            }
+            let size = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+            // With zero, it was going to be cut by the card, and all of it is there.
+            let end = if size == 0 {
+                packet.len()
+            } else {
+                size.min(packet.len())
+            };
+            Some((packet[9], from?.into(), to?.into(), packet.get(head..end)?))
+        }
+        6 if packet.len() >= 40 => {
+            let [from, to] =
+                [8, 24].map(|at| packet.get(at..at + 16)?.first_chunk::<16>().copied());
+            Some((packet[6], from?.into(), to?.into(), packet.get(40..)?))
+        }
+        _ => None,
     }
 }
 

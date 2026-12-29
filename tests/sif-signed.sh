@@ -1,5 +1,5 @@
 #!/bin/bash
-# Who has signed the images of Apptainer: sif-signed.sh SILOBOX [APPTAINER]. Without the last one, they are signed in
+# Images of Apptainer that are signed or encrypted, read and made: sif-signed.sh SILOBOX [APPTAINER]. Without the last one, they are signed in
 # the same way by sif-sign.py.
 s=$1 a=$2 good=0 bad=0; here=$(dirname "$0")
 export MSYS_NO_PATHCONV=1
@@ -49,6 +49,34 @@ for k in rsa ec; do
     check "its signature changed, $k" '*nobody trusted*' "$(tell $( [ $k = ec ] && echo ec.pub || echo $k.asc) bad.sif)"
 done
 run() { $s run --rm "$at/$1" echo it runs 2>&1 | tail -n 1; }
+# Signed by silobox, with each kind of key, and twice.
+openssl genpkey -algorithm ed25519 -out "$at/ed.pem" 2>/dev/null; openssl pkey -in "$at/ed.pem" -pubout -out "$at/ed.pub" 2>/dev/null
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$at/long.pem" 2>/dev/null; openssl pkey -in "$at/long.pem" -pubout -out "$at/long.pub" 2>/dev/null
+cp "$folder/plain.sif" "$folder/own.sif"
+check 'nothing is signed without a private key' '*does not have a private key*' "$($s sign --key "$at/ec.pub" "$at/own.sif" 2>&1)"
+for k in ec ed long; do
+    check "signed here, $k" "$at/own.sif" "$($s sign --key "$at/$k.pem" "$at/own.sif" 2>&1)"
+    check "and good, $k" "$at/own.sif" "$(tell $k.pub own.sif)"
+done
+check 'the first one still is' "$at/own.sif" "$(tell ec.pub own.sif)"
+check 'not that of another key' '*nobody trusted*' "$(tell other.pub own.sif)"
+check 'and it runs' 'it runs' "$(run own.sif)"
+# Encrypted by silobox.
+openssl genrsa -traditional -out "$at/rsa.pem" 3072 2>/dev/null || openssl genrsa -out "$at/rsa.pem" 3072 2>/dev/null
+openssl rsa -in "$at/rsa.pem" -RSAPublicKey_out -out "$at/rsa.pub" 2>/dev/null
+forget() { $s rmi -f $($s images | awk '$1 ~ /sif.[eo]-/ {print $1":"$2}') >/dev/null 2>&1; }
+printf 'FROM alpine\nENV WHO="somebody unusual"\nRUN echo a secret file > /note\nCMD ["sh", "-c", "echo $WHO, $(cat /note)"]\n' | $s build -q -t sif-secret - >/dev/null
+check 'not encrypted without a key' '*set APPTAINER_ENCRYPTION_PASSPHRASE*' "$($s save --encrypt -o "$at/o-pass.sif" sif-secret 2>&1)"
+APPTAINER_ENCRYPTION_PASSPHRASE='a pass' $s save --encrypt -o "$at/o-pass.sif" sif-secret
+APPTAINER_ENCRYPTION_PEM_PATH=$at/rsa.pub $s save --encrypt -o "$at/o-key.sif" sif-secret
+check 'nothing of it can be read' 0 "$(cat "$folder"/o-*.sif | grep -a -c 'unusual\|secret file')"
+check 'nor is anything left' '' "$(ls -A "$folder" | grep 'partial\|plain$')"
+check 'encrypted here with a password' '*somebody unusual, a secret file' "$(APPTAINER_ENCRYPTION_PASSPHRASE='a pass' $s run --rm "$at/o-pass.sif" 2>&1)"
+check 'and with a key' '*somebody unusual, a secret file' "$(APPTAINER_ENCRYPTION_PEM_PATH=$at/rsa.pem $s run --rm "$at/o-key.sif" 2>&1)"
+check 'not with another password' '*not encrypted with that key*' "$(APPTAINER_ENCRYPTION_PASSPHRASE='a pas' run o-pass.sif)"
+check 'nor with none' '*set APPTAINER_ENCRYPTION_PEM_PATH*' "$(run o-key.sif)"
+check 'signed too' "$at/o-key.sif" "$($s sign --key "$at/ec.pem" "$at/o-key.sif" 2>&1)"
+check 'and good without its key' "$at/o-key.sif" "$(tell ec.pub o-key.sif)"
 check 'before anybody is trusted' 'it runs' "$(run plain.sif)"
 $s trust add .sif --key "$at/rsa.asc" >/dev/null; $s trust add .sif --key "$at/ec.pub" >/dev/null
 check 'one that is signed runs' 'it runs' "$(run rsa.sif)"
@@ -61,24 +89,31 @@ if [ -n "$a" ]; then
     cp "$folder/plain.sif" "$folder/theirs.sif"; $a sign --key "$at/ec.pem" "$at/theirs.sif" >/dev/null 2>&1
     check 'signed by Apptainer' "$at/theirs.sif" "$(tell ec.pub theirs.sif)"
     check 'which believes these too' '*' "$($a verify --key "$at/ec.pub" "$at/ec.sif" >/dev/null 2>&1 && echo yes || echo BAD)"
+    for k in ec ed long; do
+        check "and those signed by silobox, $k" yes "$($a verify --key "$at/$k.pub" "$at/own.sif" >/dev/null 2>&1 && echo yes)"
+    done
+    check 'but not of another key' no "$($a verify --key "$at/other.pub" "$at/own.sif" >/dev/null 2>&1 || echo no)"
     export APPTAINER_CONFIGDIR=$folder/config
     $a key newpair -N Who -E who@example.org -C x -P '' -U=false >/dev/null 2>&1
     $a key export --armor "$folder/who.asc" >/dev/null 2>&1 <<< 0
     cp "$folder/plain.sif" "$folder/theirs.sif"; $a sign "$folder/theirs.sif" >/dev/null 2>&1 <<< 0
     check 'signed by Apptainer with OpenPGP' "$at/theirs.sif" "$(tell who.asc theirs.sif)"
     $s trust rm .sif >/dev/null
+    check 'encrypted by silobox, with a password' 'somebody unusual, a secret file' "$(APPTAINER_ENCRYPTION_PASSPHRASE='a pass' $a run "$at/o-pass.sif" 2>&1 | tail -n 1)"
+    check 'and with a key' 'somebody unusual, a secret file' "$($a run --pem-path="$at/rsa.pem" "$at/o-key.sif" 2>&1 | tail -n 1)"
+    check 'which Apptainer does not run with another password' no "$(APPTAINER_ENCRYPTION_PASSPHRASE='a pas' $a run "$at/o-pass.sif" >/dev/null 2>&1 || echo no)"
     # Encrypted by root, with LUKS, and by anybody else, with gocryptfs; with a password and with a key.
-    openssl genrsa -traditional -out "$at/rsa.pem" 3072 2>/dev/null; openssl rsa -in "$at/rsa.pem" -RSAPublicKey_out -out "$at/rsa.pub" 2>/dev/null
     for who in '' sudo; do
         rm -f "$folder"/e-*.sif
         $who env APPTAINER_ENCRYPTION_PASSPHRASE='a pass' $a build --encrypt "$at/e-pass.sif" "$at/plain.sif" >"$folder/log" 2>&1 || tail -n 3 "$folder/log"
         $who $a build --pem-path="$at/rsa.pub" "$at/e-key.sif" "$at/plain.sif" >"$folder/log" 2>&1 || tail -n 3 "$folder/log"
         check "encrypted with a password, by ${who:-anybody}" 'it runs' "$(APPTAINER_ENCRYPTION_PASSPHRASE='a pass' run e-pass.sif)"
         check "with a key" 'it runs' "$(APPTAINER_ENCRYPTION_PEM_PATH=$at/rsa.pem run e-key.sif)"
-        $s rmi -f $($s images | awk '$1 ~ /sif.e-/ {print $1":"$2}') >/dev/null 2>&1
+        forget
         check 'with another password' '*not encrypted with that key*' "$(APPTAINER_ENCRYPTION_PASSPHRASE='a pas' run e-pass.sif)"
         check 'without one' '*set APPTAINER_ENCRYPTION_PASSPHRASE*' "$(run e-pass.sif)"
         check 'nor with a key' '*set APPTAINER_ENCRYPTION_PEM_PATH*' "$(run e-key.sif)"
     done
 fi
+forget; $s rmi -f sif-secret >/dev/null 2>&1
 echo "$good good, $bad bad"; [ $bad = 0 ]

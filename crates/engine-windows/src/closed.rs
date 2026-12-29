@@ -18,9 +18,10 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, GetSecurityDescriptorDacl, GetTokenInformation,
-    LABEL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SetKernelObjectSecurity,
-    SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_DEFAULT_DACL, TOKEN_MANDATORY_LABEL, TOKEN_OWNER,
-    TOKEN_USER, TokenDefaultDacl, TokenIntegrityLevel, TokenOwner, TokenUser,
+    LABEL_SECURITY_INFORMATION, LUA_TOKEN, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
+    SetKernelObjectSecurity, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_DEFAULT_DACL,
+    TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_USER, TokenDefaultDacl, TokenIntegrityLevel,
+    TokenOwner, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
@@ -40,8 +41,9 @@ use crate::start::{line_after, run};
 use crate::types::Error;
 use crate::win::{create_dir_with, last_error, wide};
 
-/// Low integrity.
+/// Low integrity, and that of the programs of a user that is not an administrator.
 const LOW: &str = "S-1-16-4096";
+const MEDIUM: &str = "S-1-16-8192";
 /// What says that a file is of low integrity, and what is made in it if it is a folder.
 const LABEL: &str = "S:(ML;OICI;NW;;;LW)";
 const ADMINISTRATORS: &str = "S-1-5-32-544";
@@ -167,7 +169,17 @@ pub fn start_closed(after: &str) -> Result<u32, Error> {
 }
 
 /// A copy of the token of this process with nothing that lets it change the container.
-fn low_token() -> Result<OwnedHandle, Error> {
+pub(crate) fn low_token() -> Result<OwnedHandle, Error> {
+    token(DISABLE_MAX_PRIVILEGE, LOW)
+}
+
+/// The one that a user has who is not an administrator, or has not said yes to being so.
+pub(crate) fn user_token() -> Result<OwnedHandle, Error> {
+    token(LUA_TOKEN, MEDIUM)
+}
+
+/// A copy of the token of this process without the rights of an administrator.
+fn token(flags: u32, integrity: &str) -> Result<OwnedHandle, Error> {
     let (mut own, mut token) = (null_mut(), null_mut());
     // SAFETY: the pseudo-handle of this process needs no closing, and the pointer is writable.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own) } == 0 {
@@ -184,7 +196,7 @@ fn low_token() -> Result<OwnedHandle, Error> {
     let made = unsafe {
         CreateRestrictedToken(
             own.as_raw_handle(),
-            DISABLE_MAX_PRIVILEGE,
+            flags,
             1,
             &deny,
             0,
@@ -233,7 +245,7 @@ fn low_token() -> Result<OwnedHandle, Error> {
         (&raw const list).cast(),
         size_of_val(&list),
     )?;
-    let low = sid(LOW)?;
+    let low = sid(integrity)?;
     let label = TOKEN_MANDATORY_LABEL {
         Label: SID_AND_ATTRIBUTES {
             Sid: low.0,
@@ -249,7 +261,7 @@ fn low_token() -> Result<OwnedHandle, Error> {
 }
 
 /// A job with a limit. One with a name is shared by those who say it.
-fn job(name: Option<&str>, limit: u32, most: u32) -> Result<OwnedHandle, Error> {
+pub(crate) fn job(name: Option<&str>, limit: u32, most: u32) -> Result<OwnedHandle, Error> {
     // Any user that `exec` runs something as can put it there, but nobody of low integrity.
     let access = descriptor("D:(A;;GA;;;WD)S:(ML;;NW;;;ME)")?;
     let attributes = SECURITY_ATTRIBUTES {

@@ -25,7 +25,7 @@ pub fn capture(target: &str, file: &str) -> Result<(), Failure> {
         return Err("packets are not text: choose a file with -w, or pipe them".into());
     }
     if let Ok(address) = target.parse::<Ipv4Addr>() {
-        return follow(&Capture::start(address)?, address, file, || true);
+        return follow(&Capture::start(address.into())?, address, file, || true);
     }
     let (home, record) = Home::having(target)?;
     if !home.is_running(&record) {

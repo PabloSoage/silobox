@@ -8,7 +8,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use silobox_oci::{Error, Key, Reference};
+use silobox_oci::{Error, Key, Reference, Signer};
 
 use crate::Failure;
 use crate::arguments::{Options, UsageError, parse_platform};
@@ -175,6 +175,24 @@ pub fn trust(arguments: &[String]) -> Result<(), Failure> {
         }
         other => return Err(UsageError(format!("trust has no {other}")).into()),
     }
+    Ok(())
+}
+
+/// `silobox sign`.
+pub fn sign(arguments: &[String]) -> Result<(), Failure> {
+    let options = Options::parse(arguments, &[], &["--key"])?;
+    let name = &options.names(1..=1)?[0];
+    let key = options.value("--key");
+    let key =
+        key.ok_or_else(|| UsageError("sign needs --key FILE, a private key in PEM".into()))?;
+    if !name.ends_with(FILES) {
+        let why = "only files .sif are signed here: for images in a registry there is cosign";
+        return Err(UsageError(format!("{name}: {why}")).into());
+    }
+    let text = fs::read_to_string(key).map_err(|e| format!("{key}: {e}"))?;
+    let signer = Signer::read(&text).map_err(|e| format!("{key}: {e}"))?;
+    sif::sign(Path::new(name), &signer)?;
+    print_line(name);
     Ok(())
 }
 

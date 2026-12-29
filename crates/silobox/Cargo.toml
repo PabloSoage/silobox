@@ -19,6 +19,7 @@ silobox-host.workspace = true
 silobox-oci.workspace = true
 silobox-panel.workspace = true
 silobox-audit.workspace = true
+silobox-look.workspace = true
 silobox-profile.workspace = true
 ratatui = "0.30.2"
 tar = "0.4.47"

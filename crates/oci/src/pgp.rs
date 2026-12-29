@@ -105,7 +105,7 @@ fn block<'a>(text: &'a str, kind: &str) -> Option<(Vec<u8>, &'a str)> {
     Some((BASE64_STANDARD.decode(body).ok()?, rest))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02X}")).collect()
 }
 

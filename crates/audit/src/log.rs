@@ -12,6 +12,7 @@ use silobox_profile::Frame;
 
 use crate::flows::Flows;
 use crate::pcap::Pcap;
+use crate::radio::Radio;
 use crate::usb::Devices;
 use crate::{Event, Kind, Level, Record, Use, names, plain};
 
@@ -138,6 +139,7 @@ pub struct Log {
     out: Out,
     flows: Flows,
     devices: Devices,
+    radio: Radio,
     programs: HashMap<u32, String>,
     /// The files whose contents were not random.
     readable: HashSet<String>,
@@ -176,6 +178,7 @@ impl Log {
             out,
             flows: Flows::new(start.own, start.host),
             devices: Devices::default(),
+            radio: Radio::default(),
             programs: HashMap::new(),
             readable: HashSet::new(),
             lost: 0,
@@ -206,6 +209,25 @@ impl Log {
             } => self.flows.moves(out, id, goes, with, bytes)?,
             Record::Meets(id) => self.flows.meet(out, id)?,
             Record::Closes { id, failed } => self.flows.close(out, id, failed)?,
+            Record::Packet(goes) => self.flows.whole(out, goes, bytes)?,
+            Record::Asked(name, kind, addresses) => {
+                self.flows.name(&name, &addresses);
+                let said = names::Asked {
+                    kind,
+                    ..names::Asked::default()
+                };
+                out.say(
+                    Said::new(Level::Note, Kind::Network, &name, asked(&said)),
+                    0,
+                )?;
+            }
+            Record::Told(level, kind, process, about, what) => {
+                let mut said = Said::new(level, kind, &about, what);
+                if let Some(program) = self.programs.get(&process) {
+                    said.who.clone_from(program);
+                }
+                out.say(said, bytes.len() as u64)?;
+            }
             Record::Ping(to) => self.flows.ping(out, to)?,
             Record::Device(number, device) => self.devices.come(out, number, *device)?,
             Record::Asks(device, id, what) => self.devices.asks(out, device, id, what, bytes)?,
@@ -216,6 +238,7 @@ impl Log {
             Record::Report(device, interface) => {
                 self.devices.report(out, device, interface, bytes)?;
             }
+            Record::Radio(goes) => self.radio.take(out, goes, bytes)?,
             Record::Serial(name, goes) => {
                 let what = if goes { "sends" } else { "receives" };
                 let level = if goes { Level::Care } else { Level::Note };
@@ -510,6 +533,57 @@ pub mod tests {
     }
 
     #[test]
+    fn what_is_done_with_bluetooth() {
+        let (report, packets) = audit("radio", |tell| {
+            // It looks for devices, one is connected, and some of its values are read and changed.
+            tell(
+                Record::Radio(true),
+                &[1, 0x01, 4, 5, 0x33, 0x8b, 0x9e, 8, 0],
+            );
+            let mut met = vec![4, 0x3e, 19, 1, 0, 0x40, 0, 0, 0, 6, 5, 4, 3, 2, 0xa1];
+            met.extend([0; 7]);
+            tell(Record::Radio(false), &met);
+            tell(
+                Record::Radio(true),
+                &[2, 0x40, 0, 7, 0, 3, 0, 4, 0, 0x0a, 0x2a, 0],
+            );
+            tell(
+                Record::Radio(true),
+                &[2, 0x40, 0, 8, 0, 4, 0, 4, 0, 0x52, 0x2c, 0, 1],
+            );
+            // Another one that was there before has a channel for a serial port.
+            let ask = [2, 0x0b, 0x20, 12, 0, 8, 0, 1, 0, 2, 1, 4, 0, 3, 0, 0x50, 0];
+            tell(Record::Radio(true), &ask);
+            let good = [
+                2, 0x0b, 0x20, 16, 0, 12, 0, 1, 0, 3, 1, 8, 0, 0x60, 0, 0x50, 0, 0, 0, 0, 0,
+            ];
+            tell(Record::Radio(false), &good);
+            tell(
+                Record::Radio(true),
+                &[2, 0x0b, 0x20, 5, 0, 1, 0, 0x60, 0, 9],
+            );
+            tell(Record::Radio(true), &[1, 0x01, 0xfc, 0]);
+            // Nothing that is cut makes it fail.
+            for size in 0..good.len() {
+                tell(Record::Radio(false), &good[..size]);
+                tell(Record::Radio(false), &met[..size]);
+            }
+        });
+        for (mark, what) in [
+            ("! ", "looks for devices around"),
+            ("! ", "a1:02:03:04:05:06: is connected"),
+            ("  ", "a1:02:03:04:05:06: its value 0x002a is read"),
+            ("! ", "a1:02:03:04:05:06: its value 0x002c is changed"),
+            ("! ", "a channel is opened: a serial port"),
+            ("! ", "sends to it: a serial port"),
+            ("!!", "sends an order of its maker"),
+        ] {
+            assert!(has(&report, mark, what), "{what}: {report}");
+        }
+        assert!(packets.windows(4).any(|w| w == [0x52, 0x2c, 0, 1]));
+    }
+
+    #[test]
     fn whom_it_talks_to() {
         let (report, packets) = audit("network", |tell| {
             let with = "8.8.8.8:53".parse().ok();
@@ -589,6 +663,58 @@ pub mod tests {
             assert!(has(&report, mark, what), "{what}\n{report}");
         }
         assert!(packets.len() > 500);
+    }
+
+    #[test]
+    fn whole_packets_are_joined_again() {
+        const SYN: u8 = 2;
+        const ACK: u8 = 16;
+        let packet = |goes: bool, number: u32, flags: u8, bytes: &[u8]| {
+            let mut all = vec![0; 40];
+            (all[0], all[9], all[32], all[33]) = (0x45, 6, 0x50, flags);
+            all[3] = 40 + bytes.len() as u8;
+            let (own, other) = (([192, 0, 2, 1], 5000_u16), ([198, 51, 100, 7], 80_u16));
+            let (from, to) = if goes { (own, other) } else { (other, own) };
+            all[12..16].copy_from_slice(&from.0);
+            all[16..20].copy_from_slice(&to.0);
+            all[20..22].copy_from_slice(&from.1.to_be_bytes());
+            all[22..24].copy_from_slice(&to.1.to_be_bytes());
+            all[24..28].copy_from_slice(&number.to_be_bytes());
+            all.extend(bytes);
+            all
+        };
+        let (report, packets) = audit("whole", |tell| {
+            tell(
+                Record::Asked(
+                    "far.example".into(),
+                    1,
+                    vec!["198.51.100.7".parse().unwrap()],
+                ),
+                &[],
+            );
+            // It comes twice, as nobody answers at first.
+            tell(Record::Packet(true), &packet(true, 9, SYN, &[]));
+            tell(Record::Packet(true), &packet(true, 9, SYN, &[]));
+            tell(Record::Packet(false), &packet(false, 70, SYN | ACK, &[]));
+            let asks = b"GET /a HTTP/1.1\r\nHost: far.example\r\n\r\n";
+            for _ in 0..2 {
+                tell(Record::Packet(true), &packet(true, 10, ACK, asks));
+            }
+            tell(Record::Packet(false), &packet(false, 71, ACK, b"12345"));
+            // Broken ones say nothing.
+            for size in 0..40 {
+                tell(Record::Packet(true), &packet(true, 500, ACK, b"x")[..size]);
+            }
+        });
+        let line = |what: &str| {
+            let found = report.lines().find(|l| l.contains(what));
+            found
+                .unwrap_or_else(|| panic!("no {what} in {report}"))
+                .to_owned()
+        };
+        assert!(line("GET").contains("far.example"));
+        assert!(!report.contains("nobody"), "{report}");
+        assert!(packets.windows(5).any(|w| w == b"12345"));
     }
 
     #[test]

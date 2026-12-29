@@ -123,9 +123,9 @@ Containers:
            also those of this computer, with one of its addresses as NAME
   profile  Tell where the programs of a container spend their time (Linux):
            profile [-t SECONDS] [-o FILE] NAME. See help profile
-  audit    Tell what a container of `run --audit FILE` did with the network, the
-           devices and the files of the computer (Linux): audit FILE. See help
-           audit
+  audit    Tell what a container of `run --audit FILE` (Linux), or a program of this
+           computer (Windows), did with the network, the devices and the files:
+           audit FILE. See help audit
   debug    Let gdb or lldb look at a program of a container, instruction by
            instruction (Linux): debug NAME [NUMBER]. See help debug
 
@@ -134,7 +134,10 @@ Images and volumes:
   build    Build an image from a Dockerfile
   push     Send images to their registry
   tag      Give an image one more name: tag IMAGE NAME
-  save     Write images to a file: save -o FILE IMAGE...
+  save     Write images to a file: save -o FILE IMAGE... If it ends with .sif, as Apptainer
+           has them, and with --encrypt, only for who has the key: a password in
+           APPTAINER_ENCRYPTION_PASSPHRASE, or the public key of RSA in the file of
+           APPTAINER_ENCRYPTION_PEM_PATH
   load     Bring the images in a file written by save, or by Docker 25 or later
   import   Make an image from a tar with all its files, such as those of export:
            import FILE IMAGE; -m and --change, as in commit (Linux)
@@ -145,6 +148,7 @@ Images and volumes:
            or rm PREFIX. The prefix is a registry, a folder of it or an image, such as
            ghcr.io/me, and the file, a public key. With .sif it is for the files of
            Apptainer, and the key can be of OpenPGP
+  sign     Sign a file .sif: sign --key FILE IMAGE.sif, with a private key in PEM
   verify   Tell whether an image is signed, and its digest: verify [--key FILE] IMAGE,
            or a file .sif
   images   List images; -q, only names; --format '{{.Repository}}', only that
@@ -387,11 +391,13 @@ Services find each other by name. What the file asks for and silobox cannot do i
 refused, or reported and left out.";
 
 fn main() -> ExitCode {
-    if let Err(error) = silobox_engine_linux::prepare(lan::is_used()) {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    // The programs that `audit` looks at are not in containers, and with those would not get their rights.
+    let is_alone = arguments.first().is_some_and(|command| command == "audit");
+    if !is_alone && let Err(error) = silobox_engine_linux::prepare(lan::is_used()) {
         eprintln!("silobox: {error}");
         return ExitCode::from(125);
     }
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
     let result = match arguments.split_first() {
         Some((command, rest)) => dispatch(command, rest),
         None => {
@@ -722,7 +728,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             pcap::capture(&names[0], options.value("-w").unwrap_or("-"))?;
         }
         "profile" => profile::profile(rest)?,
-        "audit" => audit::audit(rest)?,
+        "audit" => return audit::audit(rest),
         "debug" => return debug::debug(rest),
         "pull" => {
             let options = Options::parse(rest, &[], &["--platform"])?;
@@ -750,7 +756,8 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             Home::having_image(&names[0].parse()?)?.tag(&names[0], &names[1])?;
         }
         "save" => {
-            let options = Options::parse(rest, &[], &["-o"])?;
+            let options = Options::parse(rest, &["--encrypt"], &["-o"])?;
+            let encrypt = options.has("--encrypt");
             let file = options
                 .value("-o")
                 .ok_or_else(|| UsageError("save needs a file: -o FILE".into()))?;
@@ -760,7 +767,9 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 let [name] = names else {
                     return Err(UsageError("a .sif has only one image".into()).into());
                 };
-                home.save_sif(name, file.as_ref())?;
+                home.save_sif(name, file.as_ref(), encrypt)?;
+            } else if encrypt {
+                return Err(UsageError("--encrypt is only for files .sif".into()).into());
             } else {
                 home.save(names, file.as_ref())?;
             }
@@ -832,6 +841,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             })?;
         }
         "trust" => trust::trust(rest)?,
+        "sign" => trust::sign(rest)?,
         "verify" => trust::verify(rest)?,
         "volume" => resources::volume(rest)?,
         "network" => resources::network(rest)?,

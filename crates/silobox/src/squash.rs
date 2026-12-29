@@ -736,8 +736,13 @@ impl<W: Write + Seek> Maker<W> {
 
     /// Adds a file with some text.
     pub fn add_file(&mut self, path: &str, mode: u16, text: &[u8]) -> io::Result<()> {
+        self.add_from(path, mode, text)
+    }
+
+    /// Adds a file with all that there is to read.
+    pub fn add_from(&mut self, path: &str, mode: u16, from: impl Read) -> io::Result<()> {
         let at = self.put(path, Node::new(2, mode))?;
-        self.fill(at, text)
+        self.fill(at, from)
     }
 
     /// Adds a link.

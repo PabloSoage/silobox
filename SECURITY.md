@@ -28,6 +28,12 @@ last version gets corrections.
   read all of it, unless the computer has an IOMMU that stops it. They do not go with `--sandbox`.
 - With `--audit`, a way for a program to use the network, a device or a file of the computer without it being told, unless it first
   breaks silobox itself; and a way for a program to make the report do something when it is read.
+- `audit --run` runs the program in Windows itself, as the user who asks, so what it does is told and not stopped, unless there is `--sandbox`.
+  Ending what looks at it is told as a danger. What Windows does not tell is not in the report: what a program asks to a service
+  is only seen in what is left when it ends.
+  In Linux it is the same, by the probes of the kernel. A program that gets to be root, because you let it or by a fault, can take them away.
+  With `--sandbox`, a way to write in a file that is not its own, to use a device that was not given with `--device`, or to have another program
+  do it, is a vulnerability; the network of the computer, with what listens in `127.0.0.1`, is within its reach.
 - With `--usb-only-read`, a way to change a device.
 - With `--sandbox`, a way for a Linux container to change its image, to use any network that is not internal, or to get
   rights is a vulnerability too, in all the systems.

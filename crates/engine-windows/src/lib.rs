@@ -21,9 +21,13 @@ mod export;
 #[cfg(windows)]
 mod graphics;
 #[cfg(windows)]
+mod here;
+#[cfg(windows)]
 mod interrupt;
 #[cfg(windows)]
 mod layer;
+#[cfg(windows)]
+mod monitor;
 #[cfg(windows)]
 mod network;
 #[cfg(windows)]
@@ -33,6 +37,8 @@ mod storage;
 #[cfg(windows)]
 mod terminal;
 mod timing;
+#[cfg(windows)]
+mod trace;
 mod types;
 #[cfg(unix)]
 mod unix;
@@ -55,9 +61,13 @@ pub use elsewhere::{
 #[cfg(windows)]
 pub use graphics::find_cards;
 #[cfg(windows)]
+pub use here::{Program, Rights, end_process, start_here};
+#[cfg(windows)]
 pub use interrupt::{catch_interrupts, interrupted};
 #[cfg(windows)]
 pub use layer::{Staged, import};
+#[cfg(windows)]
+pub use monitor::Monitor;
 #[cfg(windows)]
 pub use network::{Connection, delete_network, discard_connection};
 #[cfg(windows)]
@@ -67,6 +77,8 @@ pub use storage::{Scratch, destroy_layer, discard_abandoned, unmount_abandoned};
 #[cfg(windows)]
 pub use terminal::{Keys, Terminal};
 pub use timing::mark;
+#[cfg(windows)]
+pub use trace::{Event, Source, Trace, Value, end_left};
 pub use types::{
     Cards, Change, Console, Error, Exit, Folder, Port, ProcessSpec, Protocol, RegistryValue,
     Resources, Running, Usage,

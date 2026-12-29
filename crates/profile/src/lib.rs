@@ -18,6 +18,7 @@ mod session;
 use serde::{Deserialize, Serialize};
 
 pub use calls::call_name;
+pub use code::around;
 pub use collect::{Collector, Frame, Map, Place, Registers};
 pub use report::{Format, compare, summary, write};
 

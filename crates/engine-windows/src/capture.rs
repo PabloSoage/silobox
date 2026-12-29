@@ -4,17 +4,17 @@
 //! return it only sees IPv4, from the IP header on.
 
 use std::io;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetCurrentThreadCompartmentId, SetCurrentThreadCompartmentId,
 };
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, IN_ADDR, IN_ADDR_0, INVALID_SOCKET, IPPROTO_IP, RCVALL_ON, SIO_RCVALL, SO_RCVBUF,
-    SO_RCVTIMEO, SOCK_RAW, SOCKADDR, SOCKADDR_IN, SOCKET, SOL_SOCKET, WSA_FLAG_OVERLAPPED,
-    WSAEMSGSIZE, WSAETIMEDOUT, WSAGetLastError, WSAIoctl, WSASocketW, bind, closesocket, recv,
-    setsockopt,
+    AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, INVALID_SOCKET, IPPROTO_IP,
+    IPPROTO_IPV6, RCVALL_ON, SIO_RCVALL, SO_RCVBUF, SO_RCVTIMEO, SOCK_RAW, SOCKADDR, SOCKADDR_IN,
+    SOCKADDR_IN6, SOCKET, SOL_SOCKET, WSA_FLAG_OVERLAPPED, WSAEMSGSIZE, WSAETIMEDOUT,
+    WSAGetLastError, WSAIoctl, WSASocketW, bind, closesocket, recv, setsockopt,
 };
 
 use crate::network::compartment;
@@ -67,20 +67,24 @@ impl Capture {
     pub fn inside(id: u128, address: Ipv4Addr) -> Result<Self, Error> {
         // From outside there is little to see: Windows does not show the packets it forwards.
         let _inside = Inside::enter(compartment(id)?)?;
-        Self::start(address)
+        Self::start(address.into())
     }
 
     /// The same with an interface of the computer.
-    pub fn start(address: Ipv4Addr) -> Result<Self, Error> {
+    pub fn start(address: IpAddr) -> Result<Self, Error> {
         // The standard library starts Winsock with its first socket.
         drop(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?);
         // Without this flag Windows ignores the time limit set below.
+        let (family, protocol) = match address {
+            IpAddr::V4(_) => (AF_INET, IPPROTO_IP),
+            IpAddr::V6(_) => (AF_INET6, IPPROTO_IPV6),
+        };
         // SAFETY: only numbers, and no protocol description.
         let socket = unsafe {
             WSASocketW(
-                AF_INET.into(),
+                family.into(),
                 SOCK_RAW,
-                IPPROTO_IP,
+                protocol,
                 null(),
                 0,
                 WSA_FLAG_OVERLAPPED,
@@ -90,19 +94,38 @@ impl Capture {
             return Err(last("WSASocketW"));
         }
         let capture = Self(socket);
-        let name = SOCKADDR_IN {
-            sin_family: AF_INET,
-            sin_port: 0,
-            sin_addr: IN_ADDR {
-                S_un: IN_ADDR_0 {
-                    S_addr: u32::from_ne_bytes(address.octets()),
-                },
-            },
-            sin_zero: [0; 8],
+        let code = match address {
+            IpAddr::V4(address) => {
+                let name = SOCKADDR_IN {
+                    sin_family: AF_INET,
+                    sin_port: 0,
+                    sin_addr: IN_ADDR {
+                        S_un: IN_ADDR_0 {
+                            S_addr: u32::from_ne_bytes(address.octets()),
+                        },
+                    },
+                    sin_zero: [0; 8],
+                };
+                let size = size_of::<SOCKADDR_IN>() as i32;
+                // SAFETY: `name` is an IPv4 address of that size.
+                unsafe { bind(socket, (&raw const name).cast::<SOCKADDR>(), size) }
+            }
+            IpAddr::V6(address) => {
+                let name = SOCKADDR_IN6 {
+                    sin6_family: AF_INET6,
+                    sin6_addr: IN6_ADDR {
+                        u: IN6_ADDR_0 {
+                            Byte: address.octets(),
+                        },
+                    },
+                    ..Default::default()
+                };
+                let size = size_of::<SOCKADDR_IN6>() as i32;
+                // SAFETY: `name` is an IPv6 address of that size.
+                unsafe { bind(socket, (&raw const name).cast::<SOCKADDR>(), size) }
+            }
         };
-        let size = size_of::<SOCKADDR_IN>() as i32;
-        // SAFETY: `name` is an IPv4 address of that size.
-        if unsafe { bind(socket, (&raw const name).cast::<SOCKADDR>(), size) } != 0 {
+        if code != 0 {
             return Err(last(&format!("bind to {address}")));
         }
         // Often enough to notice Ctrl+C, and room for bursts.

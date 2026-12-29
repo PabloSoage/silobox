@@ -2,7 +2,7 @@
 //! Windows says that it cannot be, so of what is made later there is never one.
 
 use std::io::{self, Read, Write};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -192,7 +192,7 @@ impl Capture {
         no()
     }
     /// Starts in the network of this computer.
-    pub fn start(_: Ipv4Addr) -> Result<Self, Error> {
+    pub fn start(_: IpAddr) -> Result<Self, Error> {
         no()
     }
     /// The next packet.

@@ -248,7 +248,7 @@ pub fn class((class, kind, protocol): (u8, u8, u8)) -> &'static str {
         (0xe0, 1, 1) => "Bluetooth",
         (0xe0, ..) => "radio",
         (0xfe, 1, _) => "update of firmware",
-        (0xff, ..) => "something of its maker",
+        (0xff, ..) => "part of a kind of its own",
         _ => "something else",
     }
 }

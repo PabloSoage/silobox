@@ -1,5 +1,5 @@
 //! Reads the files that Apptainer encrypts: with LUKS2 if root makes them, and with gocryptfs if not. What
-//! comes out is written in order, so nothing of the system is needed for it.
+//! comes out is written in order, so nothing of the system is needed for it. The second kind is also made.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
@@ -7,8 +7,11 @@ use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, BlockSizeUser, KeyInit
 use aes::{Aes128, Aes256, Block};
 use aes_gcm::AesGcm;
 use aes_gcm::aead::{Aead, Payload, consts::U16};
-use aws_lc_rs::rsa::{OAEP_SHA256_MGF1SHA256, OaepPrivateDecryptingKey, PrivateDecryptingKey};
-use aws_lc_rs::{digest, hkdf, pbkdf2};
+use aws_lc_rs::rsa::{
+    OAEP_SHA256_MGF1SHA256, OaepPrivateDecryptingKey, OaepPublicEncryptingKey,
+    PrivateDecryptingKey, PublicEncryptingKey,
+};
+use aws_lc_rs::{digest, hkdf, pbkdf2, rand};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use serde::Deserialize;
@@ -46,7 +49,7 @@ pub fn mark(password: &[u8], about: &[u8]) -> io::Result<[u8; 32]> {
 }
 
 /// What there is between the lines of a PEM file of this kind.
-fn pem(text: &str, kind: &str) -> Option<Vec<u8>> {
+pub(crate) fn pem(text: &str, kind: &str) -> Option<Vec<u8>> {
     let (_, rest) = text.split_once(&format!("-----BEGIN {kind}-----"))?;
     let (body, _) = rest.split_once(&format!("-----END {kind}-----"))?;
     let body: String = body.split_whitespace().collect();
@@ -109,6 +112,48 @@ pub fn key_in_message(private: &str, message: &str) -> io::Result<Vec<u8>> {
         let told = key.decrypt(&OAEP_SHA256_MGF1SHA256, part, &mut to, None);
         out.extend_from_slice(told.map_err(|_| other_key())?);
     }
+    Ok(out)
+}
+
+/// A new key for files, that nobody can guess.
+pub fn new_key() -> io::Result<String> {
+    Ok(crate::pgp::hex(&random::<32>()?))
+}
+
+fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut out = [0; N];
+    rand::fill(&mut out).map_err(|_| io::Error::other("the system gives no random numbers"))?;
+    Ok(out)
+}
+
+/// What is said beside some files for who has the private key of this public one of RSA, in PEM, to get theirs.
+pub fn message_with_key(public: &str, key: &[u8]) -> io::Result<String> {
+    let whole = match pem(public, "PUBLIC KEY") {
+        Some(whole) => whole,
+        None => {
+            let key = pem(public, "RSA PUBLIC KEY");
+            let key = key.ok_or_else(|| wrong("a public key of RSA in PEM is what is wanted"))?;
+            let rsa = b"\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00";
+            let inside = [&rsa[..], &der(3, &[&[0], &key[..]].concat())].concat();
+            der(0x30, &inside)
+        }
+    };
+    let public = PublicEncryptingKey::from_der(&whole).ok();
+    let public = public.and_then(|k| OaepPublicEncryptingKey::new(k).ok());
+    let public = public.ok_or_else(|| wrong("the public key is not one of RSA from 2048 bits"))?;
+    let mut message = Vec::new();
+    for part in key.chunks(public.max_plaintext_size(&OAEP_SHA256_MGF1SHA256)) {
+        let mut to = vec![0; public.ciphertext_size()];
+        let made = public.encrypt(&OAEP_SHA256_MGF1SHA256, part, &mut to, None);
+        message.extend_from_slice(made.map_err(|_| wrong("the key could not be encrypted"))?);
+    }
+    let text = BASE64_STANDARD.encode(der(4, &message));
+    let mut out = String::from("-----BEGIN MESSAGE-----\n");
+    for line in text.as_bytes().chunks(64) {
+        out.extend(line.iter().map(|b| char::from(*b)));
+        out.push('\n');
+    }
+    out.push_str("-----END MESSAGE-----\n");
     Ok(out)
 }
 
@@ -421,6 +466,94 @@ fn open_piece(cipher: &Gcm, piece: &[u8], about: &[u8]) -> Option<Vec<u8>> {
     cipher.decrypt(&(*nonce).into(), payload).ok()
 }
 
+fn seal_piece(cipher: &Gcm, msg: &[u8], about: &[u8]) -> io::Result<Vec<u8>> {
+    let nonce = random::<NONCE>()?;
+    let payload = Payload { msg, aad: about };
+    let sealed = cipher.encrypt(&nonce.into(), payload);
+    let sealed = sealed.map_err(|_| io::Error::other("it could not be encrypted"))?;
+    Ok([&nonce[..], &sealed].concat())
+}
+
+/// Encrypts files as gocryptfs does.
+pub struct Lock {
+    /// What `gocryptfs.conf` has.
+    pub settings: Vec<u8>,
+    cipher: Gcm,
+}
+
+impl Lock {
+    /// Another one each time, that this password opens.
+    pub fn new(password: &[u8]) -> io::Result<Self> {
+        // What it does by itself: 64 MiB for each try.
+        const COST: u8 = 16;
+        let salt = random::<32>()?;
+        let how = scrypt::Params::new(COST, 8, 1).map_err(|_| wrong("scrypt cannot be so"))?;
+        let mut first = [0; 32];
+        scrypt::scrypt(password, &salt, &how, &mut first)
+            .map_err(|_| wrong("scrypt cannot be so"))?;
+        let whole = random::<32>()?;
+        let sealed = seal_piece(&for_contents(&first)?, &whole, &[0; 8])?;
+        let settings = serde_json::json!({
+            "Creator": "silobox",
+            "EncryptedKey": BASE64_STANDARD.encode(sealed),
+            "ScryptObject": {
+                "Salt": BASE64_STANDARD.encode(salt), "N": 1 << COST, "R": 8, "P": 1, "KeyLen": 32,
+            },
+            "Version": 2,
+            "FeatureFlags": ["HKDF", "GCMIV128", "PlaintextNames"],
+        });
+        Ok(Self {
+            settings: serde_json::to_vec_pretty(&settings)?,
+            cipher: for_contents(&whole)?,
+        })
+    }
+
+    /// A file with what there is to read, encrypted.
+    pub fn lock<'a>(&'a self, from: impl Read + 'a) -> io::Result<impl Read + 'a> {
+        let id = random::<16>()?;
+        Ok(Locking {
+            cipher: &self.cipher,
+            from,
+            id,
+            number: 0,
+            ready: [&[0, 2], &id[..]].concat(),
+            given: 0,
+        })
+    }
+}
+
+struct Locking<'a, R> {
+    cipher: &'a Gcm,
+    from: R,
+    id: [u8; 16],
+    number: u64,
+    /// What is already encrypted, and how much of it has been read.
+    ready: Vec<u8>,
+    given: usize,
+}
+
+impl<R: Read> Read for Locking<'_, R> {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        if self.given == self.ready.len() {
+            let mut piece = Vec::with_capacity(PIECE);
+            self.from
+                .by_ref()
+                .take(PIECE as u64)
+                .read_to_end(&mut piece)?;
+            if piece.is_empty() {
+                return Ok(0);
+            }
+            let about = [&self.number.to_be_bytes()[..], &self.id].concat();
+            self.ready = seal_piece(self.cipher, &piece, &about)?;
+            self.given = 0;
+            self.number += 1;
+        }
+        let now = (&self.ready[self.given..]).read(to)?;
+        self.given += now;
+        Ok(now)
+    }
+}
+
 /// Writes what there is in a file of gocryptfs, whose settings are those of `gocryptfs.conf`.
 pub fn gocryptfs(
     settings: &[u8],
@@ -475,4 +608,33 @@ pub fn gocryptfs(
         to.write_all(&text.ok_or_else(|| wrong("its encrypted files are broken"))?)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_locked_is_opened_with_its_key_only() {
+        // Less than a piece, whole ones, and none.
+        for size in [0, 5, PIECE, 3 * PIECE + 7] {
+            let text: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let lock = Lock::new(b"a pass").unwrap();
+            let mut locked = Vec::new();
+            lock.lock(&text[..])
+                .unwrap()
+                .read_to_end(&mut locked)
+                .unwrap();
+            let open = |key: &[u8], locked: &[u8]| {
+                let mut out = Vec::new();
+                gocryptfs(&lock.settings, locked, key, &mut out).map(|()| out)
+            };
+            assert_eq!(open(b"a pass", &locked).unwrap(), text);
+            assert!(open(b"a pas", &locked).is_err());
+            if size > 0 {
+                *locked.last_mut().unwrap() ^= 1;
+                assert!(open(b"a pass", &locked).is_err());
+            }
+        }
+    }
 }

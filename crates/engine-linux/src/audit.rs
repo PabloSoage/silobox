@@ -453,7 +453,9 @@ pub fn served(number: u64, a: &[u64; 6], error: Option<i32>, from: [u64; 4]) {
             let is_long = (60..1 << 30).contains(&time);
             is_long.then(|| format!("sleeps for {time} seconds"))
         }
-        _ => path.and_then(|p| gives_away(&p).map(|why| format!("{why} ({p})"))),
+        _ => {
+            path.and_then(|p| silobox_audit::linux::watching(&p).map(|why| format!("{why} ({p})")))
+        }
     };
     if let Some(why) = why {
         leave_caller(&why, from);
@@ -502,35 +504,6 @@ fn is_of_host(path: &str) -> bool {
             found.is_ok_and(|id| k.tree.node(id).host.is_some())
         })
     })
-}
-
-/// What a program wants to know when it looks at some files.
-fn gives_away(path: &str) -> Option<&'static str> {
-    let starts = |all: &[&str]| all.iter().any(|s| path.starts_with(s));
-    if starts(&[
-        "/.dockerenv",
-        "/run/.containerenv",
-        "/proc/1/",
-        "/run/systemd/container",
-    ]) {
-        return Some("looks whether it is in a container");
-    }
-    if starts(&[
-        "/sys/class/dmi/",
-        "/sys/devices/virtual/dmi/",
-        "/sys/hypervisor",
-        "/proc/xen",
-        "/sys/firmware/dmi",
-    ]) {
-        return Some("looks whether it is in a virtual machine");
-    }
-    starts(&[
-        "/proc/sys/kernel/yama",
-        "/proc/kallsyms",
-        "/sys/kernel/debug",
-        "/sys/kernel/tracing",
-    ])
-    .then_some("looks whether somebody traces it")
 }
 
 /// The path that a call takes. The program may have changed it since, so it is only a hint.
