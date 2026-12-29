@@ -96,5 +96,11 @@ for name in "d/e\\$deep${there#?:\\}\\new" "d/$there\\new"; do
     refused 'an image that is asked for a folder' built 'RUN --mount=from=evil:1,source=/d,target=/x test "$(cat /x/ok)" = ok'
 done
 "$s" rmi -f evil:1 >/dev/null 2>&1
+# The files of images that Docker wrote before version 25, which are the ones of Podman too.
+evil() { OLD=$1 "$(command -v python || command -v python3)" "$(dirname "$0")/evil.py" "$here/evil.tar"; "$s" load -q -i "$here/evil.tar" 2>&1; }
+case "$(evil 1)" in *evil:1*) echo 'ok   an image as they were before' ;; *) echo 'FAIL an image as they were before'; failed=1 ;; esac
+refused 'and it has its files' built 'RUN --mount=from=evil:1,source=/d,target=/x test "$(cat /x/ok)" = ok'
+"$s" rmi -f evil:1 >/dev/null 2>&1
+case "$(evil 2)" in *"not the ones of the image"*) echo 'ok   a layer that is not its own' ;; *) echo 'FAIL a layer that is not its own'; failed=1 ;; esac
 [ ! -e "$folder/outside/new" ] && echo 'ok   an image writes nothing outside' || { echo 'FAIL an image writes nothing outside'; failed=1; }
 exit $failed
