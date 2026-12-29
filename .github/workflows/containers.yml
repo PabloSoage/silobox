@@ -63,7 +63,7 @@ jobs:
           'packed' | Set-Content packed\sub\p.txt
           tar -czf context\pack.tgz -C packed sub
           @'
-          # escape=^
+          # escape=`
           FROM IMAGE AS one
           USER ContainerAdministrator
           RUN mkdir C:\src\sub && echo deep> C:\src\sub\deep.txt && mklink C:\src\link.txt sub\deep.txt
