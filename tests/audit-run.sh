@@ -17,6 +17,7 @@ audit() { # OPTIONS AND PROGRAM
     sudo rm -rf "$here"/out*
     timeout 60 sudo "$silobox" audit --run "$here/out" "$@" > "$here/said" 2>&1
     code=$?
+    mode=$(stat -c %a out.plain 2>/dev/null)
     sudo chmod -R a+rX "$here"/out*
     "$silobox" audit --all "$here/out" > "$here/report"
     check "a report of $*" $?
@@ -181,6 +182,44 @@ if sudo modprobe scsi_debug dev_size_mb=8 lbpu=1; then
     fi
 else
     echo "(no scsi_debug here)"
+fi
+
+echo "--- what is said encrypted"
+if command -v openssl > /dev/null && command -v curl > /dev/null && command -v wget > /dev/null; then
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 2 -subj /CN=localhost \
+        -addext subjectAltName=DNS:localhost 2>/dev/null
+    python3 devices.py web cert.pem key.pem & running="$running $!"
+    sleep 1
+    seq 100000 > large.txt
+    audit --open-tls sh -c 'curl -sS --cacert cert.pem -d "secret=of-curl" https://localhost:4443/by-curl
+        python3 devices.py ask cert.pem https://localhost:4443/by-python
+        wget -qO- --ca-certificate=cert.pem https://localhost:4443/by-wget
+        curl -sS --cacert cert.pem --data-binary @large.txt https://localhost:4443/large'
+    check "it could be looked at" $?
+    [ "$mode" = 700 ]; check "only for its owner" $?
+    tells "curl" 'localhost:4443: asks POST /by-curl \(read before it was encrypted\)'
+    tells "python" 'localhost:4443: asks GET /by-python \(read'
+    tells "wget, of GnuTLS" 'localhost:4443: asks GET /by-wget \(read'
+    grep -qa "secret=of-curl" out.plain/*-sends.bin; check "what it sent" $?
+    grep -qa "answer to /by-python" out.plain/*-gets.bin; check "what it got" $?
+    grep -qa "answer to /by-wget" out.plain/*-gets.bin; check "what wget got" $?
+    # The file whole, with nothing lost nor twice.
+    python3 - <<'END'
+import glob
+whole = open("large.txt", "rb").read()
+raise SystemExit(not any(whole in open(f, "rb").read() for f in glob.glob("out.plain/*-sends.bin")))
+END
+    check "a large file, whole" $?
+    # What others say meanwhile is not looked at.
+    (sleep 1; curl -sS --cacert cert.pem https://localhost:4443/by-another > /dev/null) &
+    audit --open-tls sleep 3
+    silent "nothing of others" 'by-another'
+    ! ls out.plain >/dev/null 2>&1; check "nor kept" $?
+    audit curl -sS --cacert cert.pem https://localhost:4443/closed
+    silent "not without asking for it" 'read before it was encrypted'
+    [ "$(sudo cat /sys/kernel/debug/uprobes/profile 2>/dev/null | wc -l)" = 0 ]; check "no probe is left" $?
+else
+    echo "(no openssl, curl nor wget here)"
 fi
 
 echo "--- USB"

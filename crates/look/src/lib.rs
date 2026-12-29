@@ -32,6 +32,8 @@ pub struct Look {
     pub is_closed: bool,
     /// The devices that it can write in, even so. Only in Linux: in Windows it is their drivers who say it.
     pub devices: Vec<PathBuf>,
+    /// Whether to tell also what it says encrypted, before it is. Only in Linux.
+    pub is_open: bool,
     /// Whether it gets the rights of an administrator.
     pub is_elevated: bool,
 }

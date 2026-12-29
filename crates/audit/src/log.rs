@@ -12,6 +12,7 @@ use silobox_profile::Frame;
 
 use crate::flows::Flows;
 use crate::pcap::Pcap;
+use crate::plain::Side;
 use crate::radio::Radio;
 use crate::usb::Devices;
 use crate::{Event, Kind, Level, Record, Use, names, plain};
@@ -22,6 +23,8 @@ const DIFFERENT: usize = 20_000;
 /// The most bytes and files of the code that programs write: those that translate others write a lot.
 const CODE: usize = 64 << 20;
 const CODES: usize = 500;
+/// The most bytes that are kept of what was read before it was encrypted.
+const PLAIN: usize = 512 << 20;
 /// How often what has come is left in the files, for others to read it.
 const PAUSE: Duration = Duration::from_millis(500);
 
@@ -129,9 +132,30 @@ pub fn packets_of(path: &Path) -> PathBuf {
 
 /// Where the code that programs write goes, for a file of events.
 pub fn code_of(path: &Path) -> PathBuf {
+    beside(path, ".code")
+}
+
+/// Makes a folder that only its owner can look into, as there may be passwords in it.
+fn private(path: &Path) -> Result<()> {
+    let mut how = std::fs::DirBuilder::new();
+    how.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut how, 0o700);
+    how.create(path)
+}
+
+fn beside(path: &Path, end: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(".code");
+    name.push(end);
     name.into()
+}
+
+/// Something that is said in both senses, of which it is known what it was before it was encrypted.
+struct Open {
+    sides: [Side; 2],
+    /// Where each one is written.
+    files: [Option<File>; 2],
+    number: usize,
 }
 
 /// What a container does, as it is written.
@@ -148,6 +172,10 @@ pub struct Log {
     scrambled: u64,
     /// The folder for the code that programs write, and how many bytes and files it has.
     code: (PathBuf, usize, usize),
+    /// What was read before it was encrypted, by its process and which connection; its folder, and how many bytes
+    open: HashMap<(u32, u64), Open>,
+    /// and conversations it has.
+    plain: (PathBuf, usize, usize),
     flushed: Instant,
 }
 
@@ -184,6 +212,8 @@ impl Log {
             lost: 0,
             scrambled: 0,
             code: (code_of(path), 0, 0),
+            open: HashMap::new(),
+            plain: (beside(path, ".plain"), 0, 0),
             flushed: Instant::now(),
         })
     }
@@ -349,12 +379,64 @@ impl Log {
                 said.who = program;
                 out.say(said, bytes.len() as u64)?;
             }
+            Record::Plain(process, id, goes) => self.plain(process, id, goes, bytes)?,
             Record::Blind(what) => out.say(Said::new(Level::Care, Kind::Blind, "", what), 0)?,
         }
         if self.flushed.elapsed() > PAUSE {
             self.flush()?;
         }
         Ok(())
+    }
+
+    /// What could be read before it was encrypted, or after.
+    fn plain(&mut self, process: u32, id: u64, goes: bool, bytes: &[u8]) -> Result<()> {
+        // It is over: another one may have the same place in memory.
+        if bytes.is_empty() {
+            self.open.remove(&(process, id));
+            return Ok(());
+        }
+        if self.plain.2 >= DIFFERENT && !self.open.contains_key(&(process, id)) {
+            return Ok(());
+        }
+        let count = &mut self.plain.2;
+        let one = self.open.entry((process, id)).or_insert_with(|| {
+            *count += 1;
+            Open {
+                sides: Default::default(),
+                files: [None, None],
+                number: *count,
+            }
+        });
+        let who = self.programs.get(&process).cloned().unwrap_or_default();
+        let name = format!("{}-{}.bin", one.number, if goes { "sends" } else { "gets" });
+        let side = usize::from(!goes);
+        if one.files[side].is_none() {
+            private(&self.plain.0)?;
+            one.files[side] = Some(File::create(self.plain.0.join(&name))?);
+        }
+        if self.plain.1 >= PLAIN {
+            let what = "what it says encrypted is not kept any more: it is too much";
+            let said = Said::new(Level::Care, Kind::Blind, "", what);
+            self.out.say(said, 0)?;
+        } else if let Some(file) = &mut one.files[side] {
+            self.plain.1 += bytes.len();
+            file.write_all(bytes)?;
+        }
+        let about = format!("conversation {}, encrypted", one.number);
+        let what = match goes {
+            true => format!("sends what is in {name}"),
+            false => format!("gets what is in {name}"),
+        };
+        let asked = one.sides[side].take(bytes);
+        for (what, host) in asked.into_iter().filter(|_| goes) {
+            let what = format!("asks {what} (read before it was encrypted)");
+            let mut said = Said::new(Level::Note, Kind::Network, &host, what);
+            said.who.clone_from(&who);
+            self.out.say(said, 0)?;
+        }
+        let mut said = Said::new(Level::Note, Kind::Network, &about, what);
+        said.who = who;
+        self.out.say(said, bytes.len() as u64)
     }
 
     fn flush(&mut self) -> Result<()> {

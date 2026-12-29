@@ -13,6 +13,7 @@ mod log;
 mod names;
 mod orders;
 mod pcap;
+mod plain;
 mod radio;
 mod report;
 mod usb;
@@ -195,6 +196,10 @@ pub enum Record {
     Calls(u32, String, Vec<Frame>),
     /// Code that a process has written in its memory, and where. The bytes are the code.
     Code(u32, u64),
+    /// What a process says or is told through a connection, before it is encrypted or once it is not: its number,
+    /// which connection of it, and whether it is the one who says it. The bytes are what is said, and
+    /// none if it is over.
+    Plain(u32, u64, bool),
     /// A file has something that people can read, or at least that is not random.
     Readable(String),
     /// A packet of the network from its IP header on, and whether the program sends it.

@@ -3675,6 +3675,7 @@ name = "silobox-look"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "object 0.41.1",
  "silobox-audit",
  "silobox-common",
  "silobox-engine-windows",

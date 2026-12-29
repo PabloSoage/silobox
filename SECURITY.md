@@ -32,6 +32,8 @@ last version gets corrections.
   Ending what looks at it is told as a danger. What Windows does not tell is not in the report: what a program asks to a service
   is only seen in what is left when it ends.
   In Linux it is the same, by the probes of the kernel. A program that gets to be root, because you let it or by a fault, can take them away.
+  What `--open-tls` leaves in `FILE.plain` has the passwords that the program sent: keep it as such. While it lasts, those who use OpenSSL or GnuTLS in the
+  computer go through the probes too, though only what the program says is kept.
   With `--sandbox`, a way to write in a file that is not its own, to use a device that was not given with `--device`, or to have another program
   do it, is a vulnerability; the network of the computer, with what listens in `127.0.0.1`, is within its reach.
 - With `--usb-only-read`, a way to change a device.

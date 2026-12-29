@@ -120,10 +120,13 @@ pub fn new_key() -> io::Result<String> {
     Ok(crate::pgp::hex(&random::<32>()?))
 }
 
-fn random<const N: usize>() -> io::Result<[u8; N]> {
-    let mut out = [0; N];
-    rand::fill(&mut out).map_err(|_| io::Error::other("the system gives no random numbers"))?;
-    Ok(out)
+fn random<const N: usize>() -> io::Result<[u8; N]>
+where
+    [u8; N]: rand::RandomlyConstructable,
+{
+    let out = rand::generate(&rand::SystemRandom::new());
+    let out = out.map_err(|_| io::Error::other("the system gives no random numbers"))?;
+    Ok(out.expose())
 }
 
 /// What is said beside some files for who has the private key of this public one of RSA, in PEM, to get theirs.
@@ -619,7 +622,9 @@ mod tests {
         // Less than a piece, whole ones, and none.
         for size in [0, 5, PIECE, 3 * PIECE + 7] {
             let text: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-            let lock = Lock::new(b"a pass").unwrap();
+            let pass = new_key().unwrap();
+            let pass = pass.as_bytes();
+            let lock = Lock::new(pass).unwrap();
             let mut locked = Vec::new();
             lock.lock(&text[..])
                 .unwrap()
@@ -629,11 +634,11 @@ mod tests {
                 let mut out = Vec::new();
                 gocryptfs(&lock.settings, locked, key, &mut out).map(|()| out)
             };
-            assert_eq!(open(b"a pass", &locked).unwrap(), text);
-            assert!(open(b"a pas", &locked).is_err());
+            assert_eq!(open(pass, &locked).unwrap(), text);
+            assert!(open(&pass[1..], &locked).is_err());
             if size > 0 {
                 *locked.last_mut().unwrap() ^= 1;
-                assert!(open(b"a pass", &locked).is_err());
+                assert!(open(pass, &locked).is_err());
             }
         }
     }

@@ -127,6 +127,8 @@ them, nor images for x86-64.
   With `--sandbox` it writes only in files that go away with it, cannot speak with your other programs, and gets only the
   devices that `--device PATH` says. It needs a kernel with BTF, as those of all the large distributions, and Linux 6.2 for `--sandbox`. Opening
   a file costs 1.4 µs more, and what does not touch the system, nothing ([test](tests/audit-run.sh), with a simulated disk, USB and Bluetooth adapter).
+  With `--open-tls` it also tells what goes encrypted by OpenSSL or GnuTLS, before it is: which pages it asks for, also in HTTP/2, and in the folder
+  `FILE.plain` all that was said. Programs with a library of their own and without its names, such as browsers and those in Go or with rustls, are not seen so.
 - **USB**: `--usb all`, `--usb 0403:6001` (its kind, and `:SERIAL` for only one) or `--usb 1-4` (where it is plugged)
   gives a device to a container, also if it is plugged in later. `silobox usb` lists them, with what a container would get of each.
   In Linux containers, `libusb`, `hidraw`, `/dev/ttyUSB0` and `/dev/ttyACM0` work on every system, and

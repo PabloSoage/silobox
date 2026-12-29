@@ -9,6 +9,7 @@ mod left;
 mod names;
 mod net;
 mod perf;
+mod plain;
 mod probes;
 mod start;
 mod watcher;
@@ -26,6 +27,7 @@ use crate::{Error, Look};
 use buses::{Radio, Usb};
 use group::Group;
 use perf::{Listener, Whom};
+use plain::Plain;
 use probes::Probes;
 use start::User;
 use watcher::Watcher;
@@ -66,6 +68,7 @@ struct All {
     packets: Option<net::Packets>,
     usb: Usb,
     radio: Radio,
+    plain: Option<Plain>,
     ports: Ports,
     watcher: Watcher,
     log: Log,
@@ -87,6 +90,14 @@ impl All {
             self.watcher.take(time, moment, &mut self.ports);
         }
         self.watcher.look(now());
+        let new = std::mem::take(&mut self.watcher.loaded);
+        if let Some(plain) = &mut self.plain {
+            new.iter().for_each(|path| plain.look(path));
+            for one in plain.said() {
+                let record = Record::Plain(one.process, one.conversation, one.goes);
+                said.push((now(), record, one.bytes));
+            }
+        }
         for (time, device, is_block) in std::mem::take(&mut self.watcher.opened) {
             if let Some(why) = self.usb.opened(device, is_block, &mut said, time) {
                 said.push((time, Record::Blind(why.into()), Vec::new()));
@@ -147,6 +158,16 @@ impl All {
                 "Linux did not have room to tell {} things",
                 self.listener.lost
             );
+            self.note(Record::Blind(what))?;
+        }
+        let cut = self.plain.as_ref().map_or(0, |plain| plain.cut);
+        if cut > 0 {
+            let what = format!("{cut} bytes that it said encrypted were too many at once");
+            self.note(Record::Blind(what))?;
+        }
+        let lost = self.plain.as_ref().map_or(0, Plain::lost);
+        if lost > 0 {
+            let what = format!("{lost} pieces of what it said encrypted could not be read");
             self.note(Record::Blind(what))?;
         }
         let lost = self.packets.as_ref().map_or(0, net::Packets::lost);
@@ -224,6 +245,16 @@ pub fn run(look: &Look, stop: impl Fn() -> bool) -> Result<u32, Error> {
         Ok(group)
     });
     let group = group.map_err(|e| error("what Linux tells of programs", &e))?;
+    let mut plain = match look.is_open {
+        true => {
+            let plain = group.open().and_then(|group| Plain::new(&group));
+            Some(plain.map_err(|e| error("--open-tls", &e))?)
+        }
+        false => None,
+    };
+    if let Some(plain) = &mut plain {
+        plain.look(program);
+    }
     let packets = net::Packets::listen();
     let clocks = now().saturating_sub(perf::clock(libc::CLOCK_MONOTONIC) / 1000);
     let mut all = All {
@@ -231,6 +262,7 @@ pub fn run(look: &Look, stop: impl Fn() -> bool) -> Result<u32, Error> {
         packets: packets.ok(),
         usb: Usb::listen(),
         radio: Radio::listen(),
+        plain,
         ports: Ports::new(net::addresses()),
         watcher: Watcher::new(process),
         log,

@@ -11,7 +11,8 @@ use crate::quote;
 
 pub const USAGE: &str = "\
 Usage: silobox run --audit FILE [OPTIONS] IMAGE [COMMAND]
-       silobox audit --run FILE [--sandbox [--device PATH] | --elevated] PROGRAM [ARGUMENTS]
+       silobox audit --run FILE [--sandbox [--device PATH] | --elevated] [--open-tls]
+                     PROGRAM [ARGUMENTS]
        silobox audit [--all] [--html PAGE] FILE
 
 With --audit, `run` writes in FILE all that the programs of the container do with
@@ -32,6 +33,9 @@ program gets only the rights that it would have if you opened it:
               does have the network
   --device PATH  With --sandbox in Linux, a device that it can use even so, as
               /dev/ttyUSB0 or one of /dev/bus/usb. Can be repeated
+  --open-tls  In Linux, also what it sends and gets encrypted by OpenSSL or GnuTLS,
+              before it is. The kernel changes a byte of those libraries in its
+              memory, and a program that looks for it would know
   --elevated  It gets the rights of an administrator or root, as installers
               ask for
 
@@ -73,6 +77,7 @@ struct Asked<'a> {
     file: &'a str,
     is_closed: bool,
     is_elevated: bool,
+    is_open: bool,
     devices: Vec<&'a str>,
     program: &'a [String],
 }
@@ -80,6 +85,7 @@ struct Asked<'a> {
 impl<'a> Asked<'a> {
     fn parse(mut rest: &'a [String]) -> Result<Option<Self>, UsageError> {
         let (mut file, mut is_closed, mut is_elevated) = (None, false, false);
+        let mut is_open = false;
         let mut devices = Vec::new();
         while let Some((first, more)) = rest.split_first() {
             match first.as_str() {
@@ -96,6 +102,7 @@ impl<'a> Asked<'a> {
                 }
                 "--sandbox" => is_closed = true,
                 "--elevated" => is_elevated = true,
+                "--open-tls" => is_open = true,
                 "--" => {
                     rest = more;
                     break;
@@ -114,6 +121,10 @@ impl<'a> Asked<'a> {
         if is_closed && is_elevated {
             return Err(UsageError("--sandbox does not go with --elevated".into()));
         }
+        if is_open && cfg!(not(target_os = "linux")) {
+            let why = "--open-tls is only for Linux: in Windows, what goes through its own libraries is always told";
+            return Err(UsageError(why.into()));
+        }
         if !devices.is_empty() && (cfg!(not(target_os = "linux")) || !is_closed) {
             let why = "--device is for --sandbox in Linux: without it, a program has all those of the user";
             return Err(UsageError(why.into()));
@@ -125,6 +136,7 @@ impl<'a> Asked<'a> {
             file,
             is_closed,
             is_elevated,
+            is_open,
             devices,
             program: rest,
         }))
@@ -199,6 +211,7 @@ fn run(asked: &Asked) -> Result<ExitCode, Failure> {
         program: path.to_string_lossy().into_owned(),
         is_closed: asked.is_closed,
         is_elevated: asked.is_elevated,
+        is_open: asked.is_open,
         devices: asked.devices.iter().map(Into::into).collect(),
     };
     silobox_engine_windows::catch_interrupts()?;

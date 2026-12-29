@@ -1,6 +1,7 @@
 //! The packets of the network of the computer.
 
 use std::io;
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
@@ -81,13 +82,14 @@ impl Packets {
 
 /// The addresses of this computer.
 pub fn addresses() -> Vec<IpAddr> {
-    let mut first = std::ptr::null_mut();
+    let mut first = MaybeUninit::uninit();
     let mut out = Vec::new();
     // SAFETY: it gives a list, that is read to its end and given back.
     unsafe {
-        if libc::getifaddrs(&mut first) != 0 {
+        if libc::getifaddrs(first.as_mut_ptr()) != 0 {
             return out;
         }
+        let first = first.assume_init();
         let mut one = first;
         while let Some(card) = one.as_ref() {
             if let Some(address) = card.ifa_addr.as_ref() {

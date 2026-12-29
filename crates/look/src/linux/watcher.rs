@@ -15,6 +15,7 @@ use silobox_audit::{Kind, Level, Record, Use};
 use super::code::{self, Code};
 use super::names::{Names, title};
 use super::perf::{Event, Moment, Place, Told};
+use super::plain::Plain;
 use super::probes::WORDS;
 use crate::ports::{ICMP, ICMP6, Ports, TCP, UDP};
 
@@ -56,6 +57,8 @@ pub struct Watcher {
     devices: HashMap<(u32, bool), String>,
     /// Those that were opened since the last time, with when.
     pub opened: Vec<(u64, u32, bool)>,
+    /// Files with code that may encrypt, or that are other programs, since the last time.
+    pub loaded: Vec<PathBuf>,
     /// What the program has written.
     written: HashSet<String>,
     /// What the program has made.
@@ -82,6 +85,7 @@ impl Watcher {
             asked: HashMap::new(),
             devices: HashMap::new(),
             opened: Vec::new(),
+            loaded: Vec::new(),
             written: HashSet::new(),
             made: HashSet::new(),
             writers: HashSet::new(),
@@ -174,7 +178,12 @@ impl Watcher {
                 self.code.forget(process);
                 self.writers.remove(&process);
             }
-            Told::Has(at, size, offset, path) => self.code.add(process, (at, size, offset), path),
+            Told::Has(at, size, offset, path) => {
+                if Plain::is_likely(&path) {
+                    self.loaded.push(path.clone().into());
+                }
+                self.code.add(process, (at, size, offset), path);
+            }
             Told::Event(event) => {
                 let now = Now {
                     time,
@@ -354,6 +363,7 @@ impl Watcher {
         if count > WORDS {
             words.push("…".into());
         }
+        self.loaded.push(path.clone().into());
         self.say(now, Record::Is(now.process, path.clone()));
         self.say(now, Record::Runs(now.process, path, words));
     }

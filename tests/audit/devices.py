@@ -1,6 +1,7 @@
 """What a program that is not to be trusted would ask to devices, for audit-run.sh.
 
     python devices.py disk PATH | usb VENDOR PRODUCT | adapter | radio
+    python devices.py web CERTIFICATE KEY | ask CERTIFICATE URL
 """
 
 import ctypes
@@ -80,6 +81,40 @@ def radio():
     for number in range(4):
         tries("starts", lambda number=number: fcntl.ioctl(end, 0x400448C9, number))
     time.sleep(1)
+
+
+def web(certificate, key):
+    """A server that says what it was asked for, encrypted."""
+    import http.server
+    import ssl
+
+    class Answers(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            said = f"answer to {self.path}\n".encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(said)))
+            self.end_headers()
+            self.wfile.write(said)
+
+        do_POST = do_GET
+
+        def log_message(self, *_):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 4443), Answers)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate, key)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server.serve_forever()
+
+
+def ask(certificate, url):
+    import ssl
+    import urllib.request
+
+    context = ssl.create_default_context(cafile=certificate)
+    print(urllib.request.urlopen(url, context=context).read().decode(), end="")
 
 
 if __name__ == "__main__":
