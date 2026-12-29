@@ -29,6 +29,16 @@ pub fn key<T>(of: &Common<T>) -> Key {
     Key::Pipe(Rc::as_ptr(of).cast::<()>() as usize)
 }
 
+/// The same, for who only writes there.
+pub fn room<T>(of: &Common<T>) -> Key {
+    Key::Room(Rc::as_ptr(of).cast::<()>() as usize)
+}
+
+/// The same, to tell that there is more to read.
+pub fn data<T>(of: &Common<T>) -> Key {
+    Key::Data(Rc::as_ptr(of).cast::<()>() as usize)
+}
+
 /// Address of a socket.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Address {

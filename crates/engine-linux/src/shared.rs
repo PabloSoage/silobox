@@ -37,6 +37,8 @@ struct Shared {
     lock: AtomicU32,
     /// The process that has it, once it has said so. 0 if none.
     owner: AtomicU32,
+    /// Nothing, for those who wait for the lock not to be in the way of what follows.
+    _apart: [u32; 30],
     /// What the system needs.
     ground: Ground,
     /// Whether the thread of each event waits.
@@ -219,8 +221,10 @@ fn lock() {
     let owner = unsafe { &(*shared()).owner };
     let me = std::process::id();
     for _ in 0..2000 {
-        let free = state.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed);
-        if free.is_ok() {
+        // Only looking first, as trying to take it takes the memory away from who has it.
+        let is_free = state.load(Ordering::Relaxed) == 0;
+        let take = || state.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed);
+        if is_free && take().is_ok() {
             owner.store(me, Ordering::Relaxed);
             return;
         }
@@ -424,6 +428,7 @@ unsafe fn begin(ground: Ground) {
         shared().write(Shared {
             lock: AtomicU32::new(0),
             owner: AtomicU32::new(0),
+            _apart: [0; 30],
             ground,
             asleep: [const { AtomicBool::new(false) }; EVENTS],
             next: BASE + size_of::<Shared>(),

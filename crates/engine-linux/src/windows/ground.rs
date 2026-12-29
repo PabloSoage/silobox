@@ -31,6 +31,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::{EVENTS, READY, SIZE, STEP, begin, is_first, mistake, privately, shared};
 use crate::data::{FILES, STORE_SIZE};
+use crate::kernel::SUPERVISOR;
 
 /// Where the state is.
 pub const BASE: usize = 0x6000_0000_0000;
@@ -50,6 +51,9 @@ pub struct Ground {
     /// The section of the files.
     pages: HANDLE,
     events: [HANDLE; EVENTS],
+    /// How each of them is: [`QUIET`], [`TOLD`] or [`SLEEPS`]. Windows only has to know of an event
+    /// if its thread is asleep.
+    states: [AtomicU32; EVENTS],
     /// The layers of the image: their sections, where they are after [`STORE`] and their size.
     layers: [(HANDLE, usize, usize); LAYERS],
     layers_used: usize,
@@ -150,10 +154,48 @@ pub fn event(slot: usize) -> HANDLE {
     unsafe { (&raw const (*ground()).events[slot]).read() }
 }
 
+/// Nobody has told it anything, and its thread does something else.
+const QUIET: u32 = 0;
+/// Its thread has to look again.
+const TOLD: u32 = 1;
+/// Its thread is asleep, or about to be.
+const SLEEPS: u32 = 2;
+
+fn state(slot: usize) -> &'static AtomicU32 {
+    // SAFETY: the memory lasts as long as the process, and this part is only changed as atomics.
+    unsafe { &(*ground()).states[slot] }
+}
+
 /// Wakes the thread of an event.
 pub fn wake(slot: usize) {
-    // SAFETY: the handle is never closed.
-    unsafe { SetEvent(event(slot)) };
+    // Several may wait for that one, if there are no more events.
+    let is_shared = slot == SUPERVISOR;
+    if state(slot).swap(TOLD, Ordering::SeqCst) == SLEEPS || is_shared {
+        // SAFETY: the handle is never closed.
+        unsafe { SetEvent(event(slot)) };
+    }
+}
+
+/// Whether somebody has told something to this thread, which then is over.
+pub fn is_told(slot: usize) -> bool {
+    state(slot).load(Ordering::Relaxed) == TOLD && state(slot).swap(QUIET, Ordering::SeqCst) == TOLD
+}
+
+/// To be called before waiting for the handle of an event. `false` if there is no need to.
+pub fn falls_asleep(slot: usize) -> bool {
+    let state = state(slot);
+    let before = state.compare_exchange(QUIET, SLEEPS, Ordering::SeqCst, Ordering::SeqCst);
+    if before == Err(TOLD) {
+        state.swap(QUIET, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+/// The opposite. If it was told at the last moment, its handle may still say so the next time, and
+/// the thread will look once more than needed.
+pub fn is_awake(slot: usize) {
+    state(slot).swap(QUIET, Ordering::SeqCst);
 }
 
 /// The section of the files.
@@ -471,6 +513,7 @@ pub fn start(handles: &Handles) -> Result<(), String> {
             port: handles.port as HANDLE,
             pages: handles.pages as HANDLE,
             events,
+            states: [const { AtomicU32::new(QUIET) }; EVENTS],
             layers: [(null_mut(), 0, 0); LAYERS],
             layers_used: 0,
         });

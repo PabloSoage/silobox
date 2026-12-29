@@ -7,7 +7,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext, ReadProcessMemory, WriteProcessMemory,
 };
@@ -128,17 +130,59 @@ pub fn use_processors(which: Option<u64>) {
     }
 }
 
-/// Waits for an event, or until the time comes.
+/// Waits for an event, or until the time comes. It may come back before for no reason.
 pub fn sleep_until(event: usize, until: Option<Instant>) {
-    let event = shared::event(event);
+    /// For how long it looks before it sleeps, if the last time it was soon. Windows needs some
+    /// microseconds to wake a thread, and those who talk to each other answer before.
+    const LOOKS: Duration = Duration::from_micros(15);
+    /// What is soon.
+    const SOON: Duration = Duration::from_micros(40);
+    thread_local! {
+        static WAS_SOON: Cell<bool> = const { Cell::new(false) };
+    }
+    let start = Instant::now();
+    if WAS_SOON.get() {
+        loop {
+            for _ in 0..32 {
+                if shared::is_told(event) {
+                    return;
+                }
+                std::hint::spin_loop();
+            }
+            if start.elapsed() > LOOKS {
+                break;
+            }
+        }
+    }
+    if !shared::falls_asleep(event) {
+        return;
+    }
+    wait_for(shared::event(event), start, until);
+    shared::is_awake(event);
+    WAS_SOON.set(start.elapsed() < SOON);
+}
+
+/// The same, with the handle.
+fn wait_for(event: HANDLE, start: Instant, until: Option<Instant>) {
+    /// How much later than asked Windows may come back, in milliseconds, and some more.
+    const LATE: u128 = 32;
     let Some(until) = until else {
         // SAFETY: the handle is never closed.
         unsafe { WaitForSingleObject(event, INFINITE) };
         return;
     };
-    let left = until.saturating_duration_since(Instant::now());
+    let mut left = until.saturating_duration_since(start);
     if left.is_zero() {
         return;
+    }
+    // Most of the time somebody comes long before, and a clock would be one more thing to ask for.
+    if left.as_millis() > 2 * LATE {
+        let time = u32::try_from(left.as_millis() - LATE).unwrap_or(INFINITE - 1);
+        // SAFETY: as above.
+        if unsafe { WaitForSingleObject(event, time) } != WAIT_TIMEOUT {
+            return;
+        }
+        left = until.saturating_duration_since(Instant::now());
     }
     if TIMER.get() == 0 {
         // SAFETY: takes no pointers. The normal wait is only right to some 15 ms.

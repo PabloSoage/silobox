@@ -1,9 +1,9 @@
 //! Waiting for several things at once: `poll`, `select`, `epoll`, and what only exists to be
 //! waited for.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::rc::Weak;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::calls::{Call, Structure};
@@ -96,14 +96,154 @@ struct Item {
     data: u64,
     /// The last changes that it told, for those that only want to know once.
     told: Option<u64>,
+    /// What would change it, as it is in [`Interests`].
+    keys: Vec<Key>,
+    /// Whether it is in the queue of its list.
+    queued: bool,
 }
 
+/// An item of a list: the number that it was added with, and where its open file is.
+type Place = (u32, usize);
+
 /// A list of open files to wait for: `epoll`.
+///
+/// Programs have thousands of connections in one, and hardly any of them has changed each time that
+/// they ask. So it only looks at those that may be ready: the ones that were the last time, and the
+/// ones that somebody has [told](Interests::tell) about since then. While there are only a
+/// [few](FEW) it looks at them all, as telling costs more each time that something is written.
 #[derive(Debug, Default)]
 pub struct List {
-    items: BTreeMap<(u32, usize), Item>,
-    /// Where to start looking, for the first ones not to be always first.
+    items: BTreeMap<Place, Item>,
+    /// The ones to look at, in turns. Only with many.
+    queue: VecDeque<Place>,
+    /// Whether it has had many.
+    has_many: bool,
+    /// With few, where to start looking, for the first ones not to be always first.
     turn: usize,
+    /// Whether somebody may be waiting for it.
+    awaited: Cell<bool>,
+}
+
+/// The most items to look at each time. With 50 that always have something, telling made Redis
+/// some 10 % slower.
+const FEW: usize = 64;
+
+impl List {
+    fn enqueue(&mut self, place: Place) {
+        if !self.has_many {
+            if self.items.len() <= FEW {
+                return;
+            }
+            self.has_many = true;
+            for (place, item) in &mut self.items {
+                item.queued = true;
+                self.queue.push_back(*place);
+            }
+        }
+        if let Some(item) = self.items.get_mut(&place)
+            && !std::mem::replace(&mut item.queued, true)
+        {
+            self.queue.push_back(place);
+        }
+    }
+
+    fn take_out(&mut self, place: Place) -> Option<Item> {
+        let item = self.items.remove(&place)?;
+        if item.queued {
+            self.queue.retain(|p| *p != place);
+        }
+        Some(item)
+    }
+
+    /// Whether there is something to tell of what nobody has told about.
+    #[cfg(debug_assertions)]
+    fn has_missed(&self, signals: u64) -> bool {
+        let quiet = self.items.values().filter(|i| !i.queued);
+        quiet.filter(|_| self.has_many).any(|item| {
+            let mut waits = Waits {
+                signals,
+                ..Waits::default()
+            };
+            let item = Item {
+                open: item.open.clone(),
+                keys: Vec::new(),
+                ..*item
+            };
+            look(&mut { item }, &mut waits, &mut Structure::default()) == Some(true)
+        })
+    }
+}
+
+/// Which items of which lists depend on what.
+#[derive(Debug, Default)]
+pub struct Interests(BTreeMap<Key, Vec<Interest>>);
+
+type Interest = (Weak<RefCell<List>>, Place);
+
+impl Interests {
+    /// To be called with all that changes. Returns what changes because of it: the lists where it
+    /// is.
+    pub fn tell(&mut self, keys: &[Key]) -> Vec<Key> {
+        let mut more = Vec::new();
+        if self.0.is_empty() {
+            return more;
+        }
+        for told in keys {
+            self.tell_one(*told, &mut more);
+        }
+        // One may be in another.
+        let mut next = 0;
+        while let Some(told) = more.get(next).copied() {
+            next += 1;
+            self.tell_one(told, &mut more);
+        }
+        more
+    }
+
+    fn tell_one(&mut self, told: Key, more: &mut Vec<Key>) {
+        // The ones that this one reaches.
+        let also = match told {
+            Key::Pipe(at) => [Some(told), Some(Key::Room(at))],
+            Key::Data(at) => [Some(Key::Pipe(at)), None],
+            _ => [Some(told), None],
+        };
+        for told in also.into_iter().flatten() {
+            let Some(all) = self.0.get_mut(&told) else {
+                continue;
+            };
+            all.retain(|(list, place)| {
+                let Some(list) = list.upgrade() else {
+                    return false;
+                };
+                let mut l = list.borrow_mut();
+                l.enqueue(*place);
+                if l.awaited.take() {
+                    more.push(key(&list));
+                }
+                true
+            });
+            if all.is_empty() {
+                self.0.remove(&told);
+            }
+        }
+    }
+
+    fn add(&mut self, key: Key, list: &Common<List>, place: Place) {
+        let all = self.0.entry(key).or_default();
+        all.retain(|(l, _)| l.strong_count() > 0);
+        all.push((Rc::downgrade(list), place));
+    }
+
+    fn remove(&mut self, keys: &[Key], list: &Common<List>, place: Place) {
+        for key in keys {
+            if let Some(all) = self.0.get_mut(key) {
+                all.retain(|(l, p)| *p != place || l.as_ptr() != Rc::as_ptr(list));
+                if all.is_empty() {
+                    self.0.remove(key);
+                }
+            }
+        }
+    }
 }
 
 /// How an open file is. Leaves in `waits` what would change it.
@@ -146,7 +286,7 @@ pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
             }
         }
         What::Writer(pipe) => {
-            waits.keys.push(key(pipe));
+            waits.keys.push(crate::pipe::room(pipe));
             let p = pipe.borrow();
             let mut events = if p.can_write() { OUT } else { 0 };
             if p.readers == 0 {
@@ -216,6 +356,7 @@ pub fn ready(open: &Open, waits: &mut Waits) -> Ready {
         What::List(list) => {
             waits.keys.push(key(list));
             let l = list.borrow();
+            l.awaited.set(true);
             let any = l.items.values().any(|item| {
                 let Some(open) = item.open.upgrade() else {
                     return false;
@@ -317,33 +458,49 @@ impl Call<'_> {
         let open = self.files.open_file(descriptor)?;
         match &open.borrow().what {
             What::Node(_) | What::Text(..) => return Err(Errno::PERM),
-            What::List(other) if std::rc::Rc::ptr_eq(other, &list) => return Err(Errno::INVAL),
+            What::List(other) if Rc::ptr_eq(other, &list) => return Err(Errno::INVAL),
             What::List(other) if what == 1 && depth(other, &list)? >= DEEPEST => {
                 return Err(Errno::INVAL);
             }
             _ => {}
         }
-        let place = (descriptor as u32, std::rc::Rc::as_ptr(&open) as usize);
+        let place = (descriptor as u32, Rc::as_ptr(&open) as usize);
         let mut l = list.borrow_mut();
-        l.items.retain(|_, item| item.open.strong_count() > 0);
+        // The file that there was is closed, and this one is in the same place.
+        let is_old = l
+            .items
+            .get(&place)
+            .is_some_and(|i| i.open.strong_count() == 0);
+        if is_old && let Some(old) = l.take_out(place) {
+            self.lists.remove(&old.keys, &list, place);
+        }
         // 2: take it out.
         if what == 2 {
-            return l.items.remove(&place).map(|_| 0).ok_or(Errno::NOENT);
+            let old = l.take_out(place).ok_or(Errno::NOENT)?;
+            self.lists.remove(&old.keys, &list, place);
+            return Ok(0);
         }
         let bytes = self.memory.read(event, BEFORE_DATA + 8)?;
         let events = u32::from_le_bytes(*bytes.first_chunk().ok_or(Errno::FAULT)?);
-        let item = Item {
-            open: std::rc::Rc::downgrade(&open),
-            events,
-            data: self.memory.number(event + BEFORE_DATA)?,
-            told: None,
-        };
-        match (what, l.items.contains_key(&place)) {
-            (1, true) => return Err(Errno::EXIST),
-            (3, false) => return Err(Errno::NOENT),
-            (1 | 3, _) => l.items.insert(place, item),
+        let data = self.memory.number(event + BEFORE_DATA)?;
+        match (what, l.items.get_mut(&place)) {
+            (1, Some(_)) => return Err(Errno::EXIST),
+            (3, None) => return Err(Errno::NOENT),
+            (3, Some(item)) => (item.events, item.data, item.told) = (events, data, None),
+            (1, None) => {
+                let item = Item {
+                    open: Rc::downgrade(&open),
+                    events,
+                    data,
+                    told: None,
+                    keys: Vec::new(),
+                    queued: false,
+                };
+                l.items.insert(place, item);
+            }
             _ => return Err(Errno::INVAL),
-        };
+        }
+        l.enqueue(place);
         drop(l);
         // Another thread may be waiting for this list already.
         self.files.wakes.push(key(&list));
@@ -362,25 +519,74 @@ impl Call<'_> {
         let mut l = list.borrow_mut();
         let mut out = Structure::default();
         let mut found = 0;
-        let count = l.items.len();
-        let turn = l.turn % count.max(1);
-        // The first ones are not always the first.
-        let (before, after): (Vec<_>, Vec<_>) = l
-            .items
-            .values_mut()
-            .enumerate()
-            .partition(|(i, _)| *i < turn);
-        for (_, item) in after.into_iter().chain(before) {
+        if !l.has_many {
+            l.items.retain(|_, item| item.open.strong_count() > 0);
+            let count = l.items.len();
+            let turn = l.turn % count.max(1);
+            for (from, to) in [(turn, count), (0, turn)] {
+                for item in l.items.values_mut().take(to).skip(from) {
+                    if found < most {
+                        let is_ready = look(item, &mut self.files.waits, &mut out);
+                        found += u64::from(is_ready == Some(true));
+                    }
+                }
+            }
+            if found == 0 {
+                return Err(Errno::WAIT);
+            }
+            if found == most {
+                l.turn = turn + found as usize;
+            }
+            self.memory.put(events, &out.0)?;
+            return Ok(found);
+        }
+        let mut waits = Waits {
+            signals: self.files.waits.signals,
+            ..Waits::default()
+        };
+        for _ in 0..l.queue.len() {
             if found == most {
                 break;
             }
-            found += u64::from(look(item, &mut self.files.waits, &mut out));
+            let Some(place) = l.queue.pop_front() else {
+                break;
+            };
+            let Some(item) = l.items.get_mut(&place) else {
+                continue;
+            };
+            item.queued = false;
+            waits.keys.clear();
+            let Some(is_ready) = look(item, &mut waits, &mut out) else {
+                // It has been closed.
+                if let Some(old) = l.take_out(place) {
+                    self.lists.remove(&old.keys, &list, place);
+                }
+                continue;
+            };
+            if item.keys != waits.keys {
+                self.lists.remove(&item.keys, &list, place);
+                for (i, key) in waits.keys.iter().enumerate() {
+                    if !waits.keys[..i].contains(key) {
+                        self.lists.add(*key, &list, place);
+                    }
+                }
+                item.keys.clone_from(&waits.keys);
+            }
+            found += u64::from(is_ready);
+            if is_ready || !item.is_told() {
+                l.enqueue(place);
+            }
+        }
+        #[cfg(debug_assertions)]
+        if found == 0 && l.has_missed(waits.signals) {
+            eprintln!("silobox: epoll has missed something: {l:?}");
+            std::process::abort();
         }
         if found == 0 {
+            let old = self.files.waits.until;
+            self.files.waits.until = [old, waits.until].into_iter().flatten().min();
+            l.awaited.set(true);
             return Err(Errno::WAIT);
-        }
-        if found == most {
-            l.turn = turn + found as usize;
         }
         self.memory.put(events, &out.0)?;
         Ok(found)
@@ -463,7 +669,7 @@ const DEEPEST: usize = 5;
 
 /// How many lists there are one in another, starting with this one. Fails if `looked` is there.
 fn depth(list: &Common<List>, looked: &Common<List>) -> Result<usize, Errno> {
-    if std::rc::Rc::ptr_eq(list, looked) {
+    if Rc::ptr_eq(list, looked) {
         return Err(Errno::LOOP);
     }
     let mut most = 0;
@@ -481,18 +687,30 @@ fn depth(list: &Common<List>, looked: &Common<List>) -> Result<usize, Errno> {
 /// no holes.
 const BEFORE_DATA: u64 = if cfg!(target_arch = "x86_64") { 4 } else { 8 };
 
-/// Adds an item to what `epoll_wait` tells, if there is something to tell.
-fn look(item: &mut Item, waits: &mut Waits, out: &mut Structure) -> bool {
-    let Some(open) = item.open.upgrade() else {
-        return false;
-    };
+impl Item {
+    /// Whether somebody tells of all that changes it. Not of the time, nor of the signals.
+    fn is_told(&self) -> bool {
+        self.open.upgrade().is_none_or(|open| {
+            use What::{Both, Counter, Queue, Reader, Socket, Writer};
+            let open = open.borrow();
+            matches!(
+                open.what,
+                Reader(_) | Writer(_) | Both(_) | Socket(_) | Counter(_) | Queue(_)
+            )
+        })
+    }
+}
+
+/// Adds an item to what `epoll_wait` tells, if there is something to tell. `None` if it is closed.
+fn look(item: &mut Item, waits: &mut Waits, out: &mut Structure) -> Option<bool> {
+    let open = item.open.upgrade()?;
     if item.events & !(EDGE | ONE_SHOT) == 0 {
-        return false;
+        return Some(false);
     }
     let ready = ready(&open.borrow(), waits);
     let events = ready.events & (item.events | ERROR | CLOSED);
     if events == 0 || item.events & EDGE != 0 && item.told == Some(ready.changes) {
-        return false;
+        return Some(false);
     }
     item.told = Some(ready.changes);
     if item.events & ONE_SHOT != 0 {
@@ -500,7 +718,7 @@ fn look(item: &mut Item, waits: &mut Waits, out: &mut Structure) -> bool {
     }
     let start = out.0.len() + BEFORE_DATA as usize;
     *out = std::mem::take(out).u32(events).zeros(start).u64(item.data);
-    true
+    Some(true)
 }
 
 /// Reads from a counter, a timer or `inotify`.

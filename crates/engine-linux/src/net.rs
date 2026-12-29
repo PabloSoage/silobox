@@ -983,7 +983,7 @@ impl Socket {
         }
         match &self.output {
             Some(output) => {
-                waits.keys.push(key(output));
+                waits.keys.push(crate::pipe::room(output));
                 let p = output.borrow();
                 out.changes += p.freed;
                 if p.can_write() || self.write_shut {
@@ -2006,7 +2006,7 @@ impl Call<'_> {
                         Flow { local, remote }.packet(true, bytes, &mut self.files.wakes);
                     }
                 }
-                self.files.wakes.push(key(&output));
+                self.files.wakes.push(crate::pipe::data(&output));
                 self.files.wakes.extend(output.borrow().bridge_keys());
                 let sent = before + size;
                 if sent == whole {
@@ -2188,6 +2188,7 @@ impl Call<'_> {
         }
         if pipe.size() == 0 && std::mem::take(&mut pipe.reset) {
             s.knows = true;
+            self.files.wakes.push(key(&input));
             return Err(Errno::CONNRESET);
         }
         let mut temporary = Vec::new();
@@ -2593,6 +2594,12 @@ impl Call<'_> {
 
     /// The system calls about sockets. `None` if it is another one.
     pub fn net(&mut self, number: u64, a: [u64; 6]) -> Option<Answer> {
+        // connect, shutdown and listen: it is another thing for those who look at it from now on.
+        if matches!(number, 42 | 48 | 50)
+            && let Ok(socket) = self.socket(a[0])
+        {
+            self.files.wakes.push(key(&socket));
+        }
         Some(match number {
             41 => self.new_socket(a[0], a[1], a[2]).and_then(|s| {
                 let is_raw = s.echo.is_some_and(|e| e.raw);

@@ -974,7 +974,7 @@ impl Files {
                 let given = pipe.borrow_mut().give(part, Address::None, Vec::new());
                 let answer = match given {
                     Ok(()) => {
-                        self.wakes.push(key(pipe));
+                        self.wakes.push(crate::pipe::data(pipe));
                         Ok(size as u64)
                     }
                     Err(error) => {

@@ -18,7 +18,7 @@ use crate::locks::Locks;
 use crate::memory::{Memory, PAGE, Rights};
 use crate::net::Net;
 use crate::pipe::{Common, Pipe, common};
-use crate::poll::{List, Timer};
+use crate::poll::{Interests, List, Timer};
 use crate::processes::{self, me};
 use crate::queues::Queues;
 use crate::rewrite::Codes;
@@ -367,6 +367,7 @@ fn answer(block: &mut Block, number: u64, a: [u64; 6]) -> Answer {
                     segments: &mut k.segments,
                     counters: &mut k.counters,
                     queues: &mut k.queues,
+                    lists: &mut k.lists,
                     codes: &mut k.codes,
                     signals: &mut process.signals,
                     mask: &mut thread.mask,
@@ -777,6 +778,8 @@ pub struct Call<'a> {
     pub counters: &'a mut Counters,
     /// Messages by name.
     pub queues: &'a mut Queues,
+    /// Which lists of open files depend on what.
+    pub lists: &'a mut Interests,
     codes: &'a mut Codes,
     /// What it does with signals.
     pub signals: &'a mut Signals,

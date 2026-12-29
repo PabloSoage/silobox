@@ -13,6 +13,7 @@ use crate::locks::{Locks, Owner};
 use crate::memory::{Memory, Snapshot};
 use crate::net::Net;
 use crate::pipe::{Common, key};
+use crate::poll::Interests;
 use crate::proc::Info;
 use crate::processes;
 use crate::queues::Queues;
@@ -32,10 +33,14 @@ pub const SUPERVISOR: usize = 0;
 pub const SPARE: usize = 4;
 
 /// Something that a process may wait for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
     /// Something to read or room to write in the pipe at this address.
     Pipe(usize),
+    /// The same, for who only writes in it.
+    Room(usize),
+    /// Only to tell it: that there is something to read, which is nothing new for who writes.
+    Data(usize),
     /// A child of this process to end.
     Child(u32),
     /// A process of Windows with nothing to do.
@@ -64,6 +69,17 @@ pub enum Key {
     Ports,
     /// What this thread has asked to one.
     Transfer(u32),
+}
+
+impl Key {
+    /// Whether who waits for `other` has to know of this.
+    pub fn reaches(self, other: Self) -> bool {
+        self == other
+            || match (self, other) {
+                (Self::Pipe(a), Self::Room(b)) | (Self::Data(a), Self::Pipe(b)) => a == b,
+                _ => false,
+            }
+    }
 }
 
 /// What tells others about a process, even when it is not there any more: `pidfd`.
@@ -253,6 +269,8 @@ pub struct Kernel {
     pub counters: Counters,
     /// Messages by name.
     pub queues: Queues,
+    /// Which lists of open files depend on what.
+    pub lists: Interests,
     /// Locks on files.
     pub locks: Locks,
     /// The processes.
@@ -299,19 +317,31 @@ impl Kernel {
         if !told.is_empty() {
             return self.wake(&[keys, &told].concat());
         }
+        let lists = self.lists.tell(keys);
+        if !lists.is_empty() {
+            return self.wake_all(&[keys, &lists].concat());
+        }
+        self.wake_all(keys);
+    }
+
+    fn wake_all(&mut self, keys: &[Key]) {
         for key in keys {
             if let Key::Bridge(id) = key {
                 bridge::kick(&mut self.net, *id);
             }
         }
         for (event, wanted) in &self.watchers {
-            if wanted.iter().any(|k| keys.contains(k)) {
+            if wanted.iter().any(|w| keys.iter().any(|k| k.reaches(*w))) {
                 shared::wake(*event);
             }
         }
         for process in self.processes.values() {
             for thread in process.threads.values() {
-                if thread.waits.iter().any(|k| keys.contains(k)) {
+                if thread
+                    .waits
+                    .iter()
+                    .any(|w| keys.iter().any(|k| k.reaches(*w)))
+                {
                     shared::wake(thread.event);
                 }
             }
