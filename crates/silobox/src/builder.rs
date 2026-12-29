@@ -20,9 +20,9 @@ use silobox_oci::{Descriptor, Digest, Hashing, Image, Manifest, Reference, RunCo
 use crate::Failure;
 use crate::attach::{Output, attend};
 use crate::build_linux;
-use crate::build_linux::extract;
+use crate::build_linux::{Temporary, archive, extract, fetch, name_of};
 use crate::container::{ADMINISTRATOR, LONGEST_START, new_id, shell_line};
-use crate::context::{Ignored, Plan, absolute, plan};
+use crate::context::{Gather, Ignored, PLAN, Plan, absolute, plan, taken_out};
 use crate::dockerfile::{Copy, Instruction, Line, Step, escape_of, expand, parse};
 use crate::git::Repository;
 use crate::given::Given;
@@ -584,7 +584,8 @@ impl<'a> Builder<'a> {
                 };
                 made.config.working_dir = path.clone();
                 layer = Some(self.layer(made, &["workdir", &path], |builder, layers| {
-                    builder.place(layers, &plan, None)
+                    let handed = Handed::new(&builder.home, &plan)?;
+                    builder.place(layers, &handed, None)
                 })?);
             }
             Instruction::Run {
@@ -651,7 +652,6 @@ impl<'a> Builder<'a> {
                     made.note(&step.text, layer);
                     return Ok(());
                 }
-                refuse(&copy)?;
                 let Copy {
                     from,
                     sources,
@@ -660,14 +660,7 @@ impl<'a> Builder<'a> {
                 } = &copy;
                 let target = absolute(&made.config.working_dir, target);
                 layer = Some(match from {
-                    None => {
-                        let mut plan = plan(&self.context, sources, &target, &self.ignored)?;
-                        plan.from = PathBuf::from(r"C:\").join(CONTEXT);
-                        let files = self.fingerprint(&plan)?;
-                        self.layer(made, &["copy", &files], |builder, layers| {
-                            builder.place(layers, &plan, Some(&builder.context))
-                        })?
-                    }
+                    None => self.copy_here(made, &copy, &target)?,
                     Some(name) => {
                         let other = self.start(name, stage)?;
                         let on = [
@@ -770,15 +763,84 @@ impl<'a> Builder<'a> {
         Ok(Digest::of(all.as_bytes()).to_string())
     }
 
-    /// Does what `plan` says in a container over `layers`. `context` is the folder it copies
-    /// from, if any.
+    /// `COPY` and `ADD` of what is out of the images, into a Windows one.
+    fn copy_here(&self, made: &mut Stand, copy: &Copy, target: &str) -> Result<Made, Failure> {
+        let is_address = |s: &&String| copy.adds && s.contains("://");
+        let (urls, files): (Vec<_>, Vec<_>) = copy.sources.iter().partition(is_address);
+        if copy.sum.is_some() && (urls.len() != 1 || !files.is_empty()) {
+            return Err("ADD --checksum is of only one address".into());
+        }
+        let count = urls.len() + files.len() + copy.texts.len();
+        let is_folder = target.ends_with('\\');
+        if count > 1 && !is_folder {
+            return Err(format!("{target}: with several files it has to end in \\").into());
+        }
+        // What is not in the context goes in a folder of its own, by its number.
+        let own = Temporary::new(&self.home)?;
+        let mut on = vec!["copy".to_owned()];
+        let mut more = Vec::new();
+        for url in urls {
+            let (name, path) = (name_of(url)?, own.0.join(more.len().to_string()));
+            let digest = fetch(url, &path, copy.sum.as_deref())?;
+            on.push(format!("{name} {digest}"));
+            more.push(name);
+        }
+        for text in &copy.texts {
+            fs::write(own.0.join(more.len().to_string()), &text.text)?;
+            on.push(serde_json::to_string(&(&text.name, &text.text))?);
+            more.push(text.name.clone());
+        }
+        let files: Vec<_> = files.into_iter().cloned().collect();
+        let mut plan = match files[..] {
+            [] => Plan::default(),
+            _ => plan(&self.context, &files, target, &self.ignored)?,
+        };
+        on.push(self.fingerprint(&plan)?);
+        plan.from = PathBuf::from(r"C:\").join(CONTEXT);
+        if copy.adds {
+            let mut kept = Vec::new();
+            for file in plan.files {
+                if file.is_named && archive(&self.context.join(&file.from))?.is_some() {
+                    on.push(format!("unpack {}", file.from.display()));
+                    // It is what it has that goes there.
+                    plan.archives
+                        .push((plan.from.join(&file.from), target.into()));
+                } else {
+                    kept.push(file);
+                }
+            }
+            plan.files = kept;
+        }
+        let given = PathBuf::from(r"C:\").join(HANDED).join("given");
+        for (i, name) in more.iter().enumerate() {
+            let to = PathBuf::from(target);
+            plan.files.push(crate::context::Copy {
+                from: given.join(i.to_string()),
+                to: if is_folder { to.join(name) } else { to },
+                ..crate::context::Copy::default()
+            });
+        }
+        on.push(target.to_owned());
+        let on: Vec<_> = on.iter().map(String::as_str).collect();
+        self.layer(made, &on, |builder, layers| {
+            let handed = Handed::new(&builder.home, &plan)?;
+            fs::create_dir(handed.0.join("given"))?;
+            for i in 0..more.len() {
+                let i = i.to_string();
+                fs::copy(own.0.join(&i), handed.0.join("given").join(&i))?;
+            }
+            builder.place(layers, &handed, Some(&builder.context))
+        })
+    }
+
+    /// Does what the plan of `handed` says in a container over `layers`. `context` is the folder it
+    /// copies from, if any.
     fn place(
         &self,
         layers: &[PathBuf],
-        plan: &Plan,
+        handed: &Handed,
         context: Option<&Path>,
     ) -> Result<Made, Failure> {
-        let handed = Handed::new(&self.home, plan)?;
         let mut folders = vec![shared(&handed.0, HANDED, true)?];
         if let Some(context) = context {
             folders.push(shared(context, CONTEXT, true)?);
@@ -796,23 +858,32 @@ impl<'a> Builder<'a> {
     ) -> Result<Made, Failure> {
         let from = self.home.layers(&other.layers)?;
         let root = PathBuf::from(r"C:\");
+        let gather = Gather {
+            sources: sources.to_vec(),
+            target: target.into(),
+            to: root.join(CONTEXT),
+        };
         let handed = Handed::new(
             &self.home,
             &Plan {
                 from: root.clone(),
-                gather: sources.to_vec(),
-                to: root.join(HANDED).join("files"),
+                gather: Some(gather),
                 ..Plan::default()
             },
         )?;
-        let files = handed.0.join("files");
-        fs::create_dir(&files)?;
+        // A folder with nothing else: what runs there could put a link in place of any other.
+        let files = Temporary::new(&self.home)?;
         let container = Container::new(&self.home, &from)?;
-        container.run(&placer(), false, vec![shared(&handed.0, HANDED, false)?])?;
+        let folders = vec![
+            shared(&handed.0, HANDED, true)?,
+            shared(&files.0, CONTEXT, false)?,
+        ];
+        container.run(&placer(), false, folders)?;
         drop(container);
-        let mut plan = plan(&files, sources, target, &Ignored::default())?;
+        let mut plan = taken_out(&files.0, target)?;
         plan.from = root.join(CONTEXT);
-        self.place(layers, &plan, Some(&files))
+        let handed = Handed::new(&self.home, &plan)?;
+        self.place(layers, &handed, Some(&files.0))
     }
 
     /// Runs a program in a container over `layers`, and makes a layer of what it changes.
@@ -879,7 +950,7 @@ impl Handed {
         let handed = Self(home.build(&new_id()));
         fs::create_dir(&handed.0)?;
         fs::copy(std::env::current_exe()?, handed.0.join("silobox.exe"))?;
-        fs::write(handed.0.join("plan.json"), serde_json::to_vec(plan)?)?;
+        fs::write(handed.0.join(PLAN), serde_json::to_vec(plan)?)?;
         Ok(handed)
     }
 }
@@ -951,25 +1022,6 @@ impl<'a> Container<'a> {
         system.shut_down(Duration::from_secs(120))?;
         Ok(())
     }
-}
-
-/// Fails if a copy asks for what cannot be done with Windows images.
-fn refuse(copy: &Copy) -> Result<(), Failure> {
-    let is_archive = |name: &str| {
-        let name = name.to_ascii_lowercase();
-        let ends = [".tar", ".tgz", ".tbz2", ".txz"];
-        ends.iter().any(|end| name.ends_with(end)) || name.contains(".tar.")
-    };
-    if !copy.texts.is_empty() {
-        return Err("here-documents are not supported with Windows images".into());
-    }
-    if copy.adds && copy.sources.iter().any(|s| s.contains("://")) {
-        return Err("ADD does not download into Windows images; use RUN curl.exe".into());
-    }
-    if copy.adds && copy.sources.iter().any(|s| is_archive(s)) {
-        return Err("ADD does not unpack archives into Windows images; use RUN tar.exe".into());
-    }
-    Ok(())
 }
 
 /// Whether two variables are the same one. For Windows, capital letters do not matter.

@@ -166,8 +166,31 @@ pub fn absolute(current: &str, path: &str) -> String {
     format!("/{}{end}", parts.join("/"))
 }
 
+/// What the file of an address is called.
+pub fn name_of(url: &str) -> Result<String, Failure> {
+    let name = url.split(['?', '#']).next().unwrap_or(url);
+    if name.ends_with(".git") || !url.starts_with("http") {
+        return Err(format!("ADD {url}: only addresses of http and https").into());
+    }
+    let name = name.rsplit('/').next();
+    let name = name.filter(|n| !["", ".", ".."].contains(n) && !n.contains(['\\', ':']));
+    let name = name.ok_or_else(|| format!("{url}: it has no name of a file"))?;
+    Ok(name.to_owned())
+}
+
+/// Brings what is at an address to a file, and checks that it is what was expected.
+pub fn fetch(url: &str, path: &Path, sum: Option<&str>) -> Result<Digest, Failure> {
+    let mut hash = Hashing::new(File::create(path)?);
+    std::io::copy(&mut download(url)?, &mut hash)?;
+    let digest = hash.finish().1;
+    if sum.is_some_and(|sum| digest.hex() != sum) {
+        return Err(format!("{url} has come as {digest}, and that is not --checksum").into());
+    }
+    Ok(digest)
+}
+
 /// Opens an archive for `ADD`, if it is one.
-fn archive(path: &Path) -> Result<Option<Box<dyn Read>>, Failure> {
+pub fn archive(path: &Path) -> Result<Option<Box<dyn Read>>, Failure> {
     let is_tar = |from: &mut dyn Read| {
         let mut first = Vec::new();
         let read = from.take(512).read_to_end(&mut first);
@@ -232,7 +255,7 @@ fn from_context<'a>(folder: &Path, plan: &Plan, adds: bool) -> Result<Vec<Placin
             });
             continue;
         }
-        let unpacked = if adds && !to.contains('/') {
+        let unpacked = if adds && file.is_named {
             archive(&path)?
         } else {
             None
@@ -504,24 +527,11 @@ impl Builder<'_> {
                     trees.push((tree, path));
                     continue;
                 }
-                let name = url.split(['?', '#']).next().unwrap_or(url);
-                if name.ends_with(".git") || !url.starts_with("http") {
-                    return Err(format!("ADD {url}: only addresses of http and https").into());
-                }
-                let name = name.rsplit('/').next();
-                let name = name.filter(|n| !["", ".", ".."].contains(n) && !n.contains('\\'));
-                let name = name.ok_or_else(|| format!("{url}: it has no name of a file"))?;
+                let name = name_of(url)?;
                 let path = folder.0.join(format!("download-{}", downloads.len()));
-                let mut hash = Hashing::new(File::create(&path)?);
-                std::io::copy(&mut download(url)?, &mut hash)?;
-                let digest = hash.finish().1;
-                if copy.sum.as_ref().is_some_and(|sum| digest.hex() != sum) {
-                    return Err(
-                        format!("{url} has come as {digest}, and that is not --checksum").into(),
-                    );
-                }
+                let digest = fetch(url, &path, copy.sum.as_deref())?;
                 on.push(format!("{name} {digest}"));
-                downloads.push((name.to_owned(), path));
+                downloads.push((name, path));
             }
             let files: Vec<_> = copy
                 .sources

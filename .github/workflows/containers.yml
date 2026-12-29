@@ -58,10 +58,33 @@ jobs:
           sb rm -f one
           New-Item -ItemType Directory context | Out-Null
           'copied' | Set-Content context\file.txt
-          "FROM $image`nCOPY file.txt C:\file.txt`nUSER ContainerAdministrator`nRUN echo made> C:\made.txt`nCMD type C:\file.txt C:\made.txt" | Set-Content context\Dockerfile
+          New-Item -ItemType SymbolicLink context\link.txt -Target file.txt | Out-Null
+          New-Item -ItemType Directory packed\sub | Out-Null
+          'packed' | Set-Content packed\sub\p.txt
+          tar -czf context\pack.tgz -C packed sub
+          @'
+          # escape=^
+          FROM IMAGE AS one
+          USER ContainerAdministrator
+          RUN mkdir C:\src\sub && echo deep> C:\src\sub\deep.txt && mklink C:\src\link.txt sub\deep.txt
+          FROM IMAGE
+          COPY file.txt C:\file.txt
+          USER ContainerAdministrator
+          RUN echo made> C:\made.txt
+          ADD pack.tgz C:\pack\
+          ADD https://raw.githubusercontent.com/PabloSoage/silobox/main/LICENSE C:\web\
+          COPY <<here.txt C:\here\
+          written
+          here.txt
+          COPY link.txt C:\linked.txt
+          COPY --from=one C:\src C:\src
+          CMD type C:\file.txt C:\linked.txt C:\made.txt C:\pack\sub\p.txt C:\here\here.txt C:\src\link.txt & dir C:\src | findstr SYMLINK & findstr GNU C:\web\LICENSE
+          '@.Replace('IMAGE', $image) | Set-Content context\Dockerfile
           sb build -t test context
           $text = (sb run --network none test) -join ' '
-          if ($text -notmatch 'copied' -or $text -notmatch 'made') { throw $text }
+          foreach ($word in 'copied.*copied', 'made', 'packed', 'written', 'deep', 'SYMLINK', 'GNU GENERAL') {
+            if ($text -notmatch $word) { throw "build, $word`: $text" }
+          }
           sb tag test other:1
           sb save -o images.tar test other:1
           sb rmi test other:1

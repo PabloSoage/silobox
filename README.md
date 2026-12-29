@@ -283,7 +283,6 @@ options. Some things differ from Docker:
 - **Published ports** open on every address of the computer. For Linux images, `-p 127.0.0.1:8080:80`
   opens one only there.
 - **`--cpus` is approximate** below one processor: Windows may give less than what is asked.
-- **In Windows images, `COPY` does not follow links**, and `ADD` neither downloads nor unpacks.
 - **Over SSH**, on Windows, Linux containers work as in a window, also with `--gpus`.
 
 Linux images and containers are kept in `%LOCALAPPDATA%\silobox`, and Windows ones in
