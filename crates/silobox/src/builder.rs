@@ -119,6 +119,11 @@ impl Stand {
         self.document["architecture"] == processor
     }
 
+    /// The processor it is for.
+    pub fn processor(&self) -> &str {
+        self.document["architecture"].as_str().unwrap_or_default()
+    }
+
     /// Says who made it.
     pub fn sign(&mut self, author: &str) {
         self.document["author"] = json!(author);

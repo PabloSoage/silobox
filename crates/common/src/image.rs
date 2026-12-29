@@ -1,6 +1,8 @@
 //! The files of an image, looked at and added to without running anything in it.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -159,6 +161,9 @@ impl Image {
     /// what is inside.
     pub fn write_part(&self, path: &str, name: &str, to: impl Write) -> std::io::Result<()> {
         let mut tar = tar::Builder::new(to);
+        // Of all the files, those that are another name of one say so.
+        let is_whole = path.is_empty() && name.is_empty();
+        let mut written = HashMap::new();
         for (at, item) in &self.below {
             let rest = match path {
                 "" => at,
@@ -174,6 +179,13 @@ impl Image {
             }
             let mut item = item.clone();
             item.path = place.into();
+            if is_whole && let Piece::File(at, 1..) = item.what {
+                let same = (at, item.mode, item.user, item.group);
+                match written.entry(same) {
+                    Entry::Occupied(first) => item.what = Piece::Name(String::clone(first.get())),
+                    Entry::Vacant(free) => drop(free.insert(item.path.clone())),
+                }
+            }
             write_item(&mut tar, &item, |at, size| {
                 let pack = self.packs.get((at >> LAYER) as usize);
                 let pack = pack.ok_or(std::io::ErrorKind::NotFound)?;

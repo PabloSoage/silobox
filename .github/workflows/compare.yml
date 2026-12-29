@@ -121,6 +121,8 @@ jobs:
           curl -fsSLo apptainer.deb "https://github.com/apptainer/apptainer/releases/download/v1.6.1/apptainer_1.6.1$a.deb"
           echo "$sum  apptainer.deb" | sha256sum -c; sudo apt-get install -qy ./apptainer.deb; apptainer --version
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Images of each in the other
+        run: bash tests/sif.sh ./silobox apptainer
       - name: Where many people share many computers
         run: |
           export XDG_RUNTIME_DIR=/run/user/$(id -u)

@@ -43,6 +43,8 @@ mod resources;
 mod rpm;
 mod scan;
 mod screen;
+mod sif;
+mod squash;
 mod startup;
 mod template;
 mod trust;
@@ -428,7 +430,10 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             return dispatch(what, rest);
         }
         "create" => {
-            let run = parse_run(rest)?;
+            let mut run = parse_run(rest)?;
+            if let Some(name) = sif::as_image(&run.request.image)? {
+                run.request.image = name;
+            }
             if run.behind {
                 return Err(UsageError("create has no -d".into()).into());
             }
@@ -436,7 +441,10 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             print_line(&home.create(&run.request)?);
         }
         "run" => {
-            let run = parse_run(rest)?;
+            let mut run = parse_run(rest)?;
+            if let Some(name) = sif::as_image(&run.request.image)? {
+                run.request.image = name;
+            }
             let reference = run.request.image.parse()?;
             let home = Home::for_image(&reference, run.platform)?;
             if !run.behind {
@@ -724,7 +732,15 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 .value("-o")
                 .ok_or_else(|| UsageError("save needs a file: -o FILE".into()))?;
             let names = options.names(1..=usize::MAX)?;
-            Home::having_image(&names[0].parse()?)?.save(names, file.as_ref())?;
+            let home = Home::having_image(&names[0].parse()?)?;
+            if file.ends_with(".sif") {
+                let [name] = names else {
+                    return Err(UsageError("a .sif has only one image".into()).into());
+                };
+                home.save_sif(name, file.as_ref())?;
+            } else {
+                home.save(names, file.as_ref())?;
+            }
         }
         "load" => {
             // -i, as in Docker, or the file alone.
@@ -735,6 +751,10 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
                 .or(options.value("--input"))
                 .or(names.first().map(String::as_str))
                 .ok_or_else(|| UsageError("load needs a file".into()))?;
+            if sif::is_sif(file.as_ref()) {
+                print_line(&sif::load_file(file.as_ref())?);
+                return Ok(ExitCode::SUCCESS);
+            }
             for name in Home::load(file.as_ref())? {
                 print_line(&name);
             }

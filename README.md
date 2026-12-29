@@ -43,6 +43,8 @@ them, nor images for x86-64.
 
 - **Images**: `pull`, `push`, `tag`, `images`, `history`, `rmi`, with downloads that resume; `login` for private
   registries, with the password kept by the system; `save` and `load` for files that Docker reads too, and those of Podman.
+  Files `.sif` of Apptainer and SingularityCE are run as they are, in every system (`silobox run tool.sif`), and `save -o tool.sif`
+  makes them from any image. Encrypted ones are not read, and the signatures of the others are not checked ([test](tests/sif.sh)).
   `scan` looks for known flaws (CVE) in what an image has of Alpine, Debian, Ubuntu, Red Hat, Rocky, Alma and openSUSE, and in its packages of
   Python, npm, Java (Maven), Go, and Rust if built with `cargo auditable`. It asks [osv.dev](https://osv.dev), which is told the names and versions of the packages, and only when you run it.
   `--fail-on high` makes a script stop. Of distributions that are no longer looked after nobody tells ([test](tests/scan.sh)).
