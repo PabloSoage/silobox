@@ -1085,6 +1085,7 @@ fn exec_in(
     // Mistakes in the file are to be found while the old program is still there.
     elf::check(tree, &path)?;
     // From here on nothing of `/proc` is needed, so this is not going to be done twice.
+    #[cfg(windows)]
     let is_traced = split(process).0.traced.is_some();
     #[cfg(windows)]
     let known = match is_traced || elf::reads_code(&path) {

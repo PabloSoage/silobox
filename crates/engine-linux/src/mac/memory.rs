@@ -215,8 +215,8 @@ pub enum Kept {}
 
 impl Kept {
     /// Never.
-    pub fn new(memory: Memory) -> Result<Self, Memory> {
-        Err(memory)
+    pub fn new(_memory: &mut Memory) -> Option<Self> {
+        None
     }
 
     /// There is none.

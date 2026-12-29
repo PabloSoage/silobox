@@ -166,13 +166,12 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
             }
             memory
         });
-        if let Some(memory) = left {
+        if let Some(mut memory) = left {
             // One that is as when it began: there may well be another soon.
-            let mut memory = match memory.is_as_born() {
-                true => Kept::new(memory).map(|new| kept = Some(new)),
-                false => Err(memory),
-            };
-            if let Err(memory) = &mut memory {
+            if memory.is_as_born() {
+                kept = Kept::new(&mut memory);
+            }
+            if kept.is_none() {
                 memory.clear().map_err(|_| CANNOT_CLEAR)?;
             }
         }

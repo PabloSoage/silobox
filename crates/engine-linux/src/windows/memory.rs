@@ -702,24 +702,23 @@ impl Kept {
     /// The most that is worth filling with zeros.
     const MOST: u64 = 2 << 20;
 
-    /// What there is to do for the memory of a program to be kept. `None` if it is not worth it, or
-    /// there is something that has to go. Then some of the memory may have lost its contents.
-    pub fn new(memory: Memory) -> Result<Self, Memory> {
-        let Some(shape) = memory.shape() else {
-            return Err(memory);
-        };
+    /// Takes the memory of a program that has ended. `None` if it is not worth keeping it, or there
+    /// is something that has to go: then it stays there, but it may have lost its contents.
+    pub fn new(memory: &mut Memory) -> Option<Self> {
+        let shape = memory.shape()?;
+        let empty = memory.empty();
         let mut kept = Self {
             shape,
             private: Vec::new(),
             views: Vec::new(),
-            memory,
+            memory: std::mem::replace(memory, empty),
         };
-        match kept.empty() {
-            Ok(()) => Ok(kept),
-            Err(_) => Err(kept.memory),
+        if kept.empty().is_ok() {
+            return Some(kept);
         }
+        *memory = kept.memory;
+        None
     }
-
     fn empty(&mut self) -> Result<(), Errno> {
         let mut size = 0;
         for (&start, (end, kind)) in &self.memory.pieces {
@@ -1403,20 +1402,13 @@ impl Memory {
         kept: Option<Kept>,
     ) -> Result<(), Errno> {
         let mut old = std::mem::replace(self, other.clone());
-        let kept = match kept {
-            Some(kept) => Some(kept),
-            None if old.shape() == snapshot.shape => match Kept::new(old) {
-                Ok(kept) => Some(kept),
-                Err(mut old) => {
-                    old.clear()?;
-                    None
-                }
-            },
-            None => {
-                old.clear()?;
-                None
-            }
-        };
+        let kept = kept.or_else(|| {
+            let is_same = old.shape() == snapshot.shape;
+            is_same.then(|| Kept::new(&mut old)).flatten()
+        });
+        if kept.is_none() {
+            old.clear()?;
+        }
         snapshot.load(kept)
     }
 

@@ -573,7 +573,7 @@ impl Loaded {
 
     /// Puts one of them in memory, instead of what there is.
     pub fn again(
-        all: &mut Vec<Self>,
+        all: &mut [Self],
         known: &Known,
         memory: &mut Memory,
         kept: &mut Option<Kept>,
