@@ -10,9 +10,10 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::thread;
 
+use serde::Deserialize;
 use serde_json::Value;
 use silobox_engine_linux::Image;
-use silobox_oci::{Digest, Reference, RunConfig};
+use silobox_oci::{Digest, Hashing, Key, Reference, RunConfig, signed_text};
 
 use crate::Failure;
 use crate::build_linux::Temporary;
@@ -21,6 +22,7 @@ use crate::container::new_id;
 use crate::home::{Home, Os};
 use crate::record::now;
 use crate::squash::{Maker, Squash};
+use crate::trust;
 
 const LAUNCH: &[u8] = b"#!/usr/bin/env run-singularity\n";
 const MAGIC: &[u8] = b"SIF_MAGIC\0";
@@ -53,6 +55,12 @@ pub const RUN: &str = "/.singularity.d/runscript";
 
 struct Part {
     kind: i32,
+    number: u32,
+    /// Those that go together, and what it is about if it is a signature.
+    group: u32,
+    about: u32,
+    /// What a signature protects of what is told of it, but for its number.
+    told: Vec<u8>,
     name: String,
     offset: u64,
     size: u64,
@@ -90,6 +98,10 @@ fn parts(file: &mut File, head: &[u8; HEADER]) -> Result<Vec<Part>, Failure> {
         let name = part[73..201].split(|b| *b == 0).next().unwrap_or(&[]);
         out.push(Part {
             kind: i32::from_le_bytes(number(part, 0)),
+            number: u32::from_le_bytes(number(part, 5)),
+            group: u32::from_le_bytes(number(part, 9)),
+            about: u32::from_le_bytes(number(part, 13)),
+            told: [&part[13..17], &part[25..33], &part[41..49], &part[57..]].concat(),
             name: String::from_utf8_lossy(name).into_owned(),
             offset: u64::try_from(i64::from_le_bytes(number(part, 17)))?,
             size: u64::try_from(i64::from_le_bytes(number(part, 25)))?,
@@ -140,6 +152,8 @@ pub fn as_image(asked: &str) -> Result<Option<String>, Failure> {
     );
     let mut key = text.into_bytes();
     key.extend(head);
+    // One that was loaded before somebody was trusted has not been checked.
+    key.extend(trust::told_of_files()?.as_bytes());
     let key = Digest::of(&key);
     let reference: Reference = format!("{}:{}", name_of(path), &key.hex()[..16]).parse()?;
     if Home::having_image(&reference).is_err() {
@@ -174,12 +188,122 @@ pub fn load_file(path: &Path) -> Result<String, Failure> {
     Ok(reference.to_string())
 }
 
+/// What a signature says that it has seen.
+#[derive(Deserialize)]
+struct Seen {
+    version: u32,
+    header: SeenHead,
+    objects: Vec<SeenPart>,
+}
+
+#[derive(Deserialize)]
+struct SeenHead {
+    digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeenPart {
+    relative_id: u32,
+    descriptor_digest: String,
+    object_digest: String,
+}
+
+/// Checks that one of `keys` has signed what is run of a file, and all that goes with it.
+fn check(
+    file: &mut File,
+    head: &[u8; HEADER],
+    parts: &[Part],
+    keys: &[Key],
+) -> Result<(), Failure> {
+    /// What says that a number is that of a group.
+    const GROUP: u32 = 0xf000_0000;
+    let main = parts.iter().find(|p| p.kind == FILES && p.purpose == MAIN);
+    let group = main.ok_or("it has no files")?.group;
+    let all: Vec<_> = parts.iter().filter(|p| p.group == group).collect();
+    let first = all.iter().map(|p| p.number).min().unwrap_or_default();
+    let signatures = parts
+        .iter()
+        .filter(|p| p.kind == SIGNATURE && p.about == group && group & GROUP == GROUP);
+    let mut why = "it is not signed";
+    for part in signatures.filter(|p| p.size <= DOCUMENT) {
+        why = "nobody trusted has signed it";
+        let mut text = Vec::new();
+        file.seek(SeekFrom::Start(part.offset))?;
+        (&mut *file).take(part.size).read_to_end(&mut text)?;
+        let Some(text) = signed_text(keys, &text, now()) else {
+            continue;
+        };
+        let Ok(seen) = serde_json::from_slice::<Seen>(&text) else {
+            why = "its signature is of the older kind, that does not protect all of it";
+            continue;
+        };
+        why = "it is not as it was when it was signed";
+        let is_same = |wanted: &str, from: &mut dyn Read| -> io::Result<bool> {
+            // Of a longer sum there is no need: it is what Apptainer uses.
+            let Some(wanted) = wanted.strip_prefix("sha256:") else {
+                return Ok(false);
+            };
+            let mut sum = Hashing::new(io::sink());
+            io::copy(from, &mut sum)?;
+            Ok(sum.finish().1.hex() == wanted)
+        };
+        let start = [&head[..45], &head[48..64]].concat();
+        let mut is_good = seen.version == 1
+            && seen.objects.len() == all.len()
+            && is_same(&seen.header.digest, &mut &start[..])?;
+        for part in &all {
+            let number = part.number - first;
+            let one = seen.objects.iter().find(|o| o.relative_id == number);
+            let Some(one) = one.filter(|_| is_good) else {
+                is_good = false;
+                break;
+            };
+            let kind = part.kind.to_le_bytes();
+            let told = [&kind[..], &[1], &number.to_le_bytes(), &part.told].concat();
+            file.seek(SeekFrom::Start(part.offset))?;
+            is_good = is_same(&one.descriptor_digest, &mut &told[..])?
+                && is_same(&one.object_digest, &mut (&mut *file).take(part.size))?;
+        }
+        if is_good {
+            return Ok(());
+        }
+    }
+    Err(why.into())
+}
+
+/// `silobox verify` of one of these files.
+pub fn verify(path: &Path, keys: &[Key]) -> Result<(), Failure> {
+    let shown = path.display();
+    let mut file = File::open(path).map_err(|e| format!("{shown}: {e}"))?;
+    let head = head(&mut file)?.ok_or_else(|| format!("{shown} is not an image of Apptainer"))?;
+    let done = parts(&mut file, &head).and_then(|parts| check(&mut file, &head, &parts, keys));
+    done.map_err(|e| format!("{shown}: {e}").into())
+}
+
 /// Brings the image in a file with this name.
 pub fn load(path: &Path, reference: &Reference) -> Result<(), Failure> {
     let shown = path.display();
     let mut file = File::open(path).map_err(|e| format!("{shown}: {e}"))?;
+    let home = Home::linux()?;
+    let _using = home.using()?;
+    let folder = Temporary::new(&home)?;
+    let keys = trust::keys_of_files()?;
+    if !keys.is_empty() {
+        // Whoever can write in the file is not to change it once it has been checked.
+        let own = folder.0.join("checked.sif");
+        io::copy(&mut file, &mut File::create(&own)?)?;
+        file = File::open(&own)?;
+    }
     let head = head(&mut file)?.ok_or_else(|| format!("{shown} is not an image of Apptainer"))?;
-    let parts = parts(&mut file, &head).map_err(|e| format!("{shown}: {e}"))?;
+    let mut parts = parts(&mut file, &head).map_err(|e| format!("{shown}: {e}"))?;
+    if !keys.is_empty() {
+        check(&mut file, &head, &parts, &keys).map_err(|e| format!("{shown}: {e}"))?;
+        // Anything else could have been added by anybody.
+        let main = parts.iter().find(|p| p.kind == FILES && p.purpose == MAIN);
+        let group = main.map(|p| p.group);
+        parts.retain(|p| Some(p.group) == group);
+    }
     let main = parts.iter().find(|p| p.kind == FILES && p.purpose == MAIN);
     let main = main.ok_or_else(|| format!("{shown} has no files"))?;
     if main.system == ENCRYPTED {
@@ -189,7 +313,9 @@ pub fn load(path: &Path, reference: &Reference) -> Result<(), Failure> {
         return Err(format!("{shown}: its files are not in a squashfs").into());
     }
     if parts.iter().any(|p| p.kind == SIGNATURE) {
-        eprintln!("silobox: {shown} is signed, but its signature is not checked");
+        eprintln!(
+            "silobox: {shown} is signed, and nobody is trusted for it: see `silobox trust add .sif`"
+        );
     }
     if parts
         .iter()
@@ -224,9 +350,6 @@ pub fn load(path: &Path, reference: &Reference) -> Result<(), Failure> {
         None => configure(&mut squash, given.unwrap_or_default())?,
     };
 
-    let home = Home::linux()?;
-    let _using = home.using()?;
-    let folder = Temporary::new(&home)?;
     let pack = folder.0.join("layer");
     pipe(
         |to| squash.write_tar(to),

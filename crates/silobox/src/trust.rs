@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use silobox_oci::{Error, Key, Reference};
@@ -14,6 +14,7 @@ use crate::Failure;
 use crate::arguments::{Options, UsageError, parse_platform};
 use crate::home::{Home, Os, architecture, own_folder, platform, registry};
 use crate::manage::print_line;
+use crate::sif;
 
 /// Images whose name starts with `prefix` need the signature of `key`, or of another with the same.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +23,9 @@ struct Rule {
     /// The file as it was, in PEM.
     key: String,
 }
+
+/// The rule for the files of Apptainer, wherever they are.
+const FILES: &str = ".sif";
 
 fn place() -> Result<PathBuf, Failure> {
     Ok(own_folder()?.join("trust.json"))
@@ -52,6 +56,9 @@ fn change<T>(how: impl FnOnce(&mut Vec<Rule>) -> T) -> Result<T, Failure> {
 /// The start of the names of images that somebody means, whole: the registry, and what follows if
 /// there is something. With a bar at the end it is a folder of images, and so is a registry alone.
 fn whole(prefix: &str) -> Result<String, UsageError> {
+    if prefix == FILES {
+        return Ok(prefix.into());
+    }
     let folder = prefix.trim_end_matches('/');
     let host = folder.split(':').next().unwrap_or_default();
     let is_registry = !folder.contains('/') && (host == "localhost" || host.contains('.'));
@@ -94,6 +101,20 @@ pub fn keys(image: &Reference) -> Result<Vec<Key>, Failure> {
     Ok(keys.collect::<Result<_, Error>>()?)
 }
 
+/// The keys for the files of Apptainer, as they were given.
+pub fn told_of_files() -> Result<String, Failure> {
+    let all = rules()?.into_iter().filter(|r| r.prefix == FILES);
+    Ok(all.map(|r| r.key).collect())
+}
+
+/// Those that a file of Apptainer needs one of, in the same way.
+pub fn keys_of_files() -> Result<Vec<Key>, Failure> {
+    let all = rules()?;
+    let all = all.iter().filter(|r| r.prefix == FILES);
+    let keys = all.map(|r| Key::read(&r.key));
+    Ok(keys.collect::<Result<_, Error>>()?)
+}
+
 fn read(path: &str) -> Result<String, Failure> {
     let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     Key::read(&text).map_err(|e| format!("{path}: {e}"))?;
@@ -111,6 +132,11 @@ pub fn trust(arguments: &[String]) -> Result<(), Failure> {
             let prefix = whole(&options.names(1..=1)?[0])?;
             let key = options.value("--key");
             let key = read(key.ok_or_else(|| UsageError("trust add needs --key FILE".into()))?)?;
+            if prefix != FILES && Key::read(&key)?.print().is_some() {
+                let why =
+                    "keys of OpenPGP are only for the files of Apptainer: silobox trust add .sif";
+                return Err(UsageError(why.into()).into());
+            }
             let rule = Rule { prefix, key };
             let name = rule.prefix.clone();
             change(|all| {
@@ -123,6 +149,10 @@ pub fn trust(arguments: &[String]) -> Result<(), Failure> {
         "ls" => {
             Options::parse(rest, &[], &[])?.names(0..=0)?;
             for rule in rules()? {
+                if let Some(print) = Key::read(&rule.key)?.print() {
+                    print_line(&format!("{}  {print}", rule.prefix));
+                    continue;
+                }
                 let lines = rule.key.lines().filter(|l| !l.starts_with('-'));
                 let key: String = lines.map(str::trim).collect();
                 print_line(&format!("{}  {key}", rule.prefix));
@@ -151,7 +181,23 @@ pub fn trust(arguments: &[String]) -> Result<(), Failure> {
 /// `silobox verify`.
 pub fn verify(arguments: &[String]) -> Result<(), Failure> {
     let options = Options::parse(arguments, &[], &["--key", "--platform"])?;
-    let image: Reference = options.names(1..=1)?[0].parse()?;
+    let name = &options.names(1..=1)?[0];
+    let path = Path::new(name);
+    if name.ends_with(FILES) && path.is_file() {
+        let keys = match options.value("--key") {
+            Some(key) => vec![Key::read(&read(key)?)?],
+            None => keys_of_files()?,
+        };
+        if keys.is_empty() {
+            let why =
+                "nobody is trusted for these files: use --key FILE, or silobox trust add .sif";
+            return Err(format!("{name}: {why}").into());
+        }
+        sif::verify(path, &keys)?;
+        print_line(name);
+        return Ok(());
+    }
+    let image: Reference = name.parse()?;
     let keys = match options.value("--key") {
         Some(path) => vec![Key::read(&read(path)?)?],
         None => keys(&image)?,

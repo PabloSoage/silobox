@@ -18,6 +18,7 @@ use base64::prelude::BASE64_STANDARD;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::pgp;
 use crate::{Descriptor, Digest, Error, Reference, Registry};
 
 /// How each kind of key signs. A key is only good for its own kind.
@@ -44,12 +45,25 @@ const ONE: &str = "application/vnd.oci.image.manifest.v1+json, \
 
 /// The public key of somebody.
 #[derive(Debug)]
-pub struct Key(Vec<ParsedPublicKey>);
+pub struct Key {
+    /// Of a PEM file, in each way that it can sign.
+    ways: Vec<ParsedPublicKey>,
+    /// Of OpenPGP. Images in a registry are not signed with these.
+    pgp: Option<pgp::Key>,
+}
 
 impl Key {
-    /// Reads the PEM file that `cosign generate-key-pair` and `openssl pkey -pubout` make.
+    /// Reads the PEM file that `cosign generate-key-pair` and `openssl pkey -pubout` make, or a key of
+    /// OpenPGP as `gpg --armor --export` writes it.
     pub fn read(text: &str) -> Result<Self, Error> {
         let wrong = |why: &str| Error::Key(why.into());
+        if pgp::is_key(text) {
+            let key = pgp::Key::read(text).map_err(wrong)?;
+            return Ok(Self {
+                ways: Vec::new(),
+                pgp: Some(key),
+            });
+        }
         let start = "-----BEGIN PUBLIC KEY-----";
         let (_, rest) = text
             .split_once(start)
@@ -73,11 +87,21 @@ impl Key {
                 "only ECDSA, Ed25519 and RSA from 2048 bits are known",
             ));
         }
-        Ok(Self(good))
+        Ok(Self {
+            ways: good,
+            pgp: None,
+        })
+    }
+
+    /// The number of a key of OpenPGP, if it is one.
+    pub fn print(&self) -> Option<&str> {
+        self.pgp.as_ref().map(pgp::Key::print)
     }
 
     fn has_signed(&self, text: &[u8], signature: &[u8]) -> bool {
-        self.0.iter().any(|k| k.verify_sig(text, signature).is_ok())
+        self.ways
+            .iter()
+            .any(|k| k.verify_sig(text, signature).is_ok())
     }
 }
 
@@ -114,14 +138,9 @@ struct Signature {
     sig: String,
 }
 
-/// Whether one of `keys` has signed a bundle about `digest`.
-fn is_bundle(keys: &[Key], digest: &Digest, bundle: &[u8]) -> bool {
-    let Ok(Bundle { dsse_envelope: e }) = serde_json::from_slice(bundle) else {
-        return false;
-    };
-    let Ok(text) = BASE64_STANDARD.decode(&e.payload) else {
-        return false;
-    };
+/// The text in an envelope, if it is of that kind and one of `keys` has signed it.
+fn opened(keys: &[Key], e: &Envelope, wanted: &str) -> Option<Vec<u8>> {
+    let text = BASE64_STANDARD.decode(&e.payload).ok()?;
     // What is signed has the kind of the text too, each with its size.
     let kind = &e.payload_type;
     let mut signed = format!("DSSEv1 {} {kind} {} ", kind.len(), text.len()).into_bytes();
@@ -130,9 +149,28 @@ fn is_bundle(keys: &[Key], digest: &Digest, bundle: &[u8]) -> bool {
         let signature = BASE64_STANDARD.decode(&s.sig).unwrap_or_default();
         keys.iter().any(|k| k.has_signed(&signed, &signature))
     });
-    if !is_good || kind != "application/vnd.in-toto+json" {
-        return false;
+    (is_good && kind == wanted).then_some(text)
+}
+
+/// What a signature in an image of Apptainer says, if one of `keys` has made it. It can be of OpenPGP, or an
+/// envelope as those of cosign.
+pub fn signed_text(keys: &[Key], signature: &[u8], now: u64) -> Option<Vec<u8>> {
+    if pgp::is_signed(signature) {
+        let keys: Vec<_> = keys.iter().filter_map(|k| k.pgp.as_ref()).collect();
+        return pgp::opened(&keys, signature, now).map(String::into_bytes);
     }
+    let envelope = serde_json::from_slice(signature).ok()?;
+    opened(keys, &envelope, "application/vnd.sylabs.sif-metadata+json")
+}
+
+/// Whether one of `keys` has signed a bundle about `digest`.
+fn is_bundle(keys: &[Key], digest: &Digest, bundle: &[u8]) -> bool {
+    let Ok(Bundle { dsse_envelope: e }) = serde_json::from_slice(bundle) else {
+        return false;
+    };
+    let Some(text) = opened(keys, &e, "application/vnd.in-toto+json") else {
+        return false;
+    };
     let text: Value = serde_json::from_slice(&text).unwrap_or_default();
     let subjects = text["subject"].as_array();
     text["predicateType"] == STATEMENT
