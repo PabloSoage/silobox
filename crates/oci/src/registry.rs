@@ -21,6 +21,10 @@ const DOCUMENT_LIMIT: u64 = 8 << 20;
 const DOWNLOADS: usize = 3;
 /// How many times a download is taken up again after a cut.
 const RETRIES: u32 = 4;
+/// How many times something is asked for again if the registry has a trouble that may pass soon, and
+/// how long to wait before the first of them.
+const TIMES: u32 = 3;
+const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
 /// How long a connection may give nothing, before trying with another one.
 const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 
@@ -341,18 +345,25 @@ impl Registry {
         );
         let mut headers = vec![("Accept", accept.to_owned())];
         headers.extend(range.map(|range| ("Range", range.to_owned())));
-        let response = self.send(
-            &image.registry,
-            Call {
-                method: Method::GET,
-                url: &url,
-                headers,
-                scope: &image.repository,
-                actions: "pull",
-            },
-            None,
-        )?;
-        succeed(response, &url)
+        let mut attempt = 0;
+        loop {
+            let response = self.send(
+                &image.registry,
+                Call {
+                    method: Method::GET,
+                    url: &url,
+                    headers: headers.clone(),
+                    scope: &image.repository,
+                    actions: "pull",
+                },
+                None,
+            )?;
+            if attempt == TIMES || !is_passing(response.status().as_u16()) {
+                return succeed(response, &url);
+            }
+            std::thread::sleep(PAUSE * (1 << attempt));
+            attempt += 1;
+        }
     }
 
     /// Sends a request, signing in if the registry asks for it.
@@ -470,6 +481,11 @@ fn basic((user, password): &(String, String)) -> String {
     format!("Basic {text}")
 }
 
+/// Whether the server says that it is not the question that is wrong, but how it is now.
+fn is_passing(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504)
+}
+
 fn succeed(response: Response, url: &str) -> Result<Response, Error> {
     if response.status().is_success() {
         return Ok(response);
@@ -585,7 +601,8 @@ mod tests {
     }
 
     /// A registry in this computer that takes and gives images, asks for a password, and cuts
-    /// each download the first time, the long ones without telling.
+    /// each download the first time, the long ones without telling. The first manifest is not there
+    /// at once.
     fn serve(listener: std::net::TcpListener) {
         use std::io::{BufRead, BufReader, Write};
         let blobs = Mutex::new(HashMap::<String, Vec<u8>>::new());
@@ -637,6 +654,12 @@ mod tests {
                 }
                 (_, None) => answer("404 Not here", "", b"", 0),
                 ("HEAD", Some(blob)) => answer("200 OK", "", b"", blob.len()),
+                // It has a bad moment.
+                _ if path.contains("/manifests/")
+                    && cut.lock().unwrap().insert("moment".into(), ()).is_none() =>
+                {
+                    answer("502 Bad Gateway", "", b"", 0);
+                }
                 (_, Some(blob)) => match header("range") {
                     Some(range) => {
                         let start = range["bytes=".len()..range.len() - 1].parse().unwrap();
