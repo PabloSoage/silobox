@@ -346,6 +346,16 @@ print(seen > 25, good)
     Test 'nothing left by other programs' '^nothing left$' $text
     $text = sb run --rm -v "$PSScriptRoot\kills.sh:/k.sh:ro" alpine sh /k.sh
     Test 'programs ended while they make others' '^still running: 0$' ($text | Select-Object -Last 1)
+    # The first program, as if it had another one before: with no signal of its own, and nothing left.
+    $left = foreach ($first in @(), @('--init')) {
+        sb run -d --name test-init @first alpine sh -c '(sleep 0.2 &); exec sleep 60' | Out-Null
+        Start-Sleep -Milliseconds 700
+        sb exec test-init sh -c 'ps | grep -c "\[sleep\]"'
+        sb rm -f test-init | Out-Null
+    }
+    Test 'init' '^1 0$' "$left"
+    sb run --rm --init alpine sh -c '(sleep 0.3; kill 1) & sleep 5; echo not ended' | Out-Null
+    Test 'init and a signal' '^143$' $LASTEXITCODE
     $where = 1..2 | ForEach-Object { (sb run --rm alpine grep -E 'stack|heap|busybox' /proc/self/maps) -replace '-.*' }
     Test 'programs are never in the same place' '^0$' @($where | Group-Object | Where-Object Count -gt 1).Count
     $text = sb run --rm -v "$PSScriptRoot\overflow.c:/overflow.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -O1 -pthread -o /overflow /overflow.c && /overflow'

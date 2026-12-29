@@ -225,6 +225,8 @@ with the same exit code.
   --isolation kernel   Its programs do not reach the kernel of this computer: silobox
                        serves their system calls. Slower. In Windows and macOS it
                        is always so (Linux images)
+  --init               Its first program ends with the signals that end any other,
+                       and what others leave is taken care of (Linux images)
   --read-only          Nobody can change its files, but for volumes and --tmpfs
   --pids-limit N       The most processes it may have, counting their threads
   --security-opt no-new-privileges
@@ -263,8 +265,6 @@ Only when silobox runs in Linux:
                        not the one of this computer, if you are not
   --security-opt seccomp=unconfined
                        Let it ask its kernel for anything
-  --init               Put a small program first, that ends well and takes care
-                       of what others leave
   --device PATH[:PATH] Give it a device of this computer, or a folder of them
   --hardware KIND[=NAME,...]
                        Give it all that there is of a kind, or only some: fpga,

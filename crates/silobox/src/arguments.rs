@@ -332,9 +332,10 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
             "--usb" => add_extra(&mut settings.extra, "usb", reader.value()?)?,
             "--hardware" => add_extra(&mut settings.extra, "hardware", reader.value()?)?,
             "--read-only" => settings.extra.read_only = true,
-            name @ ("--init" | "--privileged") => {
+            "--init" => settings.extra.first = true,
+            "--privileged" => {
                 if cfg!(any(target_os = "linux", target_os = "android")) {
-                    add_extra(&mut settings.extra, &name[2..], "true")?;
+                    settings.extra.privileged = true;
                 } else {
                     reader.leave_out();
                 }

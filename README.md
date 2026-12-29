@@ -220,13 +220,13 @@ options. Some things differ from Docker:
   rights; and 512 processes at most. `x-sandbox: true` in a Compose file. It is not a virtual machine: the kernel is still
   shared ([test](tests/sandbox.sh), [ways out that are tried](tests/escape.c)). With Windows images it is the same, but that they
   have no networks at all, and get folders of the computer only with `:ro` ([test](.github/workflows/containers.yml)). Parts of it go alone too: `--read-only`, `--pids-limit` and
-  `--security-opt no-new-privileges`, with Linux images.
+  `--security-opt no-new-privileges`, with Linux images. So does `--init`.
 - **`--isolation kernel`**, on Linux with an x86-64 processor, goes further: the programs of the container do not reach
   the kernel. Their system calls are served by silobox, with the engine that runs Linux images where there is no Linux, in
   processes that can hardly do anything. There is still no virtual machine. It takes no devices, graphics cards, programs of
   32 bits nor `--network host`; pipes, new processes and files in shared folders go slower ([test](tests/linux.sh), with
   `ISOLATION=kernel`). It needs the silobox for `x86_64-unknown-linux-musl`, which is the one that is published.
-- **On Linux**, `run` also takes the other `--cap-add`, `--cap-drop`, `--privileged`, `--init`, `--device`,
+- **On Linux**, `run` also takes the other `--cap-add`, `--cap-drop`, `--privileged`, `--device`,
   `--ulimit`, `--shm-size`, `--sysctl`, `--network host` and others of Docker. On Windows they do nothing
   and it is said. As root it also works, with its files in `/var/lib/silobox`. `--gpus` has been tried with
   NVIDIA, in WSL and, without namespaces, in a cluster.

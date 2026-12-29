@@ -1224,6 +1224,9 @@ fn read_extra(fields: &mut Fields, extra: &mut Extra) -> Result<(), Failure> {
     if fields.take("read_only") == Some(&Value::Bool(true)) {
         add_extra(extra, "read-only", "true")?;
     }
+    if fields.take("init") == Some(&Value::Bool(true)) {
+        add_extra(extra, "init", "true")?;
+    }
     if !is_linux {
         for (name, option) in [
             ("cap_add", "cap-add"),
@@ -1243,10 +1246,8 @@ fn read_extra(fields: &mut Fields, extra: &mut Extra) -> Result<(), Failure> {
         }
         return Ok(());
     }
-    for name in ["init", "privileged"] {
-        if fields.take(name) == Some(&Value::Bool(true)) {
-            add_extra(extra, name, "true")?;
-        }
+    if fields.take("privileged") == Some(&Value::Bool(true)) {
+        add_extra(extra, "privileged", "true")?;
     }
     for (name, option) in [
         ("cap_add", "cap-add"),

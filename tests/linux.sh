@@ -90,6 +90,7 @@ check same-network "$(ls /sys/class/net | tr '\n' ' ')" "$($s run --network host
 check first "1 0" "$($s run --init alpine sh -c 'sh -c "sleep 0.1 & exit" ; sleep 0.4; echo $(ps | grep -c "^ *1 root") $(ps | grep -c "\[sleep\]")')"
 check first-code 7 "$($s run --init alpine sh -c 'exit 7'; echo $?)"
 $s run -d --init --name nt1 alpine sleep 1000 >/dev/null; $s stop nt1 >/dev/null; check first-stop 143 "$($s wait nt1)"; $s rm nt1
+check first-signal 143 "$($s run --rm --init alpine sh -c '(sleep 0.3; kill 1) & sleep 5; echo no'; echo $?)"
 # A file put in a folder leaves the folder as it was.
 mkdir -p /tmp/nt-into; echo x > /tmp/nt-into/f
 printf 'FROM alpine\nRUN adduser -D me; chown me:me /srv\nCOPY f /tmp/f\nCOPY f /srv/f\n' > /tmp/nt-into/Dockerfile

@@ -194,6 +194,8 @@ pub struct Process {
     pub info: Rc<Info>,
     /// The process that has to know when it ends.
     pub parent: u32,
+    /// Whether it lost its parent, and nobody waits for it: see [`Kernel::reaps`].
+    pub is_left: bool,
     /// Its process group.
     pub group: u32,
     /// Its session.
@@ -591,7 +593,7 @@ impl Kernel {
         for thread in threads {
             keys.extend(self.tree.usb.gives_up(thread));
         }
-        let parent = process.parent;
+        let (parent, is_left) = (process.parent, process.is_left);
         keys.extend([Key::Child(parent), Key::Released(number)]);
         let handle = process.handle.clone();
         if let Some(parent) = self.processes.get_mut(&parent)
@@ -622,6 +624,7 @@ impl Kernel {
         for (&child, process) in &mut self.processes {
             if process.parent == number {
                 process.parent = heir;
+                process.is_left = self.reaps && heir == 1;
                 if process.user.at_end != 0 {
                     told.push((child, process.user.at_end));
                 }
@@ -639,10 +642,9 @@ impl Kernel {
         if !orphans.is_empty() {
             keys.push(Key::Child(heir));
         }
-        let ignored = self
-            .processes
-            .get(&parent)
-            .is_none_or(|p| p.ended.is_some() || p.signals.forgets_children());
+        let parent_now = self.processes.get(&parent);
+        let ignored =
+            is_left || parent_now.is_none_or(|p| p.ended.is_some() || p.signals.forgets_children());
         for by in watchers {
             keys.push(Key::Child(by));
             self.explain_child(by, number, end);

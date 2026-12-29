@@ -7,7 +7,7 @@ use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::errno::Errno;
@@ -142,6 +142,7 @@ impl Jail {
         let new = Prisoner {
             child: Mutex::new(child),
             leads,
+            is_over: AtomicBool::new(false),
             channel: own,
         };
         limits::keep(new.hold().id())?;
@@ -157,6 +158,8 @@ pub struct Prisoner {
     child: Mutex<Child>,
     /// Whether its group goes with it.
     leads: bool,
+    /// Its group has gone already.
+    is_over: AtomicBool,
     /// Where the guard gives it files.
     channel: OwnedFd,
 }
@@ -182,10 +185,35 @@ impl Prisoner {
         self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Ends its group if it leads it and has ended, or after waiting for that. Before anybody is told of
+    /// its end, as its number could be of another group later.
+    fn end_group(&self, child: &Child, waits: bool) {
+        if !self.leads || self.is_over.load(Ordering::Relaxed) {
+            return;
+        }
+        let number = child.id();
+        let how = libc::WEXITED | libc::WNOWAIT | if waits { 0 } else { libc::WNOHANG };
+        // SAFETY: zeros are right for it, Linux writes in it, and nobody has waited for the process.
+        unsafe {
+            let mut facts: libc::siginfo_t = std::mem::zeroed();
+            while libc::waitid(libc::P_PID, number, &mut facts, how) == -1 {
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    return;
+                }
+            }
+            if facts.si_pid() != 0 {
+                libc::killpg(number.cast_signed(), libc::SIGKILL);
+                self.is_over.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// How it ended, if it has.
     pub fn status(&self) -> Option<u32> {
         use std::os::unix::process::ExitStatusExt;
-        let status = self.hold().try_wait();
+        let mut child = self.hold();
+        self.end_group(&child, false);
+        let status = child.try_wait();
         match status {
             Ok(None) => None,
             Ok(Some(status)) => Some(status.into_raw().cast_unsigned()),
@@ -195,7 +223,9 @@ impl Prisoner {
 
     /// Waits for it to end.
     pub fn wait(&self) {
-        let _ = self.hold().wait();
+        let mut child = self.hold();
+        self.end_group(&child, true);
+        let _ = child.wait();
     }
 
     /// Ends it, and all its group if it leads it.

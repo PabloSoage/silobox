@@ -632,6 +632,7 @@ pub fn fork(block: &mut Block, number: u64, mut a: [u64; 6]) -> Answer {
             news: None,
             handle: None,
             told_first: None,
+            is_left: false,
             borrowed: false,
         });
         let new = k.processes.entry(child).or_insert(new);
@@ -784,6 +785,7 @@ fn lend(
                 news: None,
                 handle: None,
                 told_first: None,
+                is_left: false,
                 borrowed: true,
             }
         });
@@ -1555,7 +1557,8 @@ fn wait_for(
         }
         for (&number, process) in &k.processes {
             let is_told_first = process.told_first.is_some();
-            let is_mine = process.told_first.unwrap_or(process.parent) == mine;
+            let parent = (!process.is_left).then_some(process.parent);
+            let is_mine = process.told_first.or(parent) == Some(mine);
             if found.is_some() || number == mine || !wanted(number, process.group) {
                 continue;
             }
@@ -1713,10 +1716,13 @@ pub fn signal(k: &mut Kernel, number: u32, thread: Option<u32>, signal: u32) {
         .threads
         .iter()
         .any(|(&n, t)| thread.is_none_or(|w| w == n) && process.signals.ends_with(&t.mask, signal));
-    // The first process only gets the signals it has a handler for.
+    // The first process only gets the signals it has a handler for, unless it is as if it had
+    // another one before.
+    let ends_first = ends && (!k.reaps || signal == signals::KILL);
     let is_told = trace::is_told(process, thread, signal);
-    let first =
-        number == 1 && !is_told && (ends || signal != 0 && process.signals.stops_with(signal));
+    let first = number == 1
+        && !is_told
+        && (ends_first || signal != 0 && process.signals.stops_with(signal));
     if signal == 0 || process.ended.is_some() || first {
         return;
     }

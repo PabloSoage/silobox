@@ -23,6 +23,24 @@ fn all(k: &Kernel) -> Vec<(usize, u32)> {
     shared::privately(|| all.filter(|s| s.0 >= MOTHER && s.1 != 0).collect())
 }
 
+/// Ends them. With the lock none is in the middle of a change, but one may be making another, which
+/// would wait for ever for something to do.
+fn end_all(k: &mut Kernel) {
+    let all = all(k);
+    for &(_, process) in &all {
+        send(process, libc::SIGKILL);
+    }
+    // Until they are over they could still take the lock, and end with it.
+    for &(_, process) in &all {
+        while !shared::is_over(process) {
+            std::thread::yield_now();
+        }
+    }
+    for &(slot, _) in &all {
+        k.leave_unborn(slot);
+    }
+}
+
 fn send(process: u32, signal: i32) -> bool {
     // SAFETY: takes no pointers.
     unsafe { libc::kill(process.cast_signed(), signal) == 0 }
@@ -111,20 +129,7 @@ impl Workers {
     /// Ends all the processes, and closes what they had open.
     pub fn end(&mut self) {
         kernel(|k| {
-            // With the lock, none of them is in the middle of a change, nor makes another.
-            let all = all(k);
-            for &(_, process) in &all {
-                send(process, libc::SIGKILL);
-            }
-            // Until they are over they could still take the lock, and end with it.
-            for &(_, process) in &all {
-                while !shared::is_over(process) {
-                    std::thread::yield_now();
-                }
-            }
-            for &(slot, _) in &all {
-                k.leave_unborn(slot);
-            }
+            end_all(k);
             for number in k.processes.keys().copied().collect::<Vec<_>>() {
                 k.end(number, End::Signal(9));
             }
@@ -134,8 +139,6 @@ impl Workers {
 
 impl Drop for Workers {
     fn drop(&mut self) {
-        for (_, process) in kernel(|k| all(k)) {
-            send(process, libc::SIGKILL);
-        }
+        kernel(end_all);
     }
 }

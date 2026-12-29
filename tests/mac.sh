@@ -27,6 +27,7 @@ $s pull alpine 2>&1
 $s run alpine true
 check hello 'Linux aarch64 0' '$s run alpine sh -c "echo \$(uname) \$(uname -m) \$(id -u)"'
 check code 7 '$s run alpine sh -c "exit 7"; echo $?'
+check init 143 '$s run --rm --init alpine sh -c "(sleep 0.3; kill 1) & sleep 5; echo no" 2>/dev/null; echo $?'
 check signal 137 '$s run alpine sh -c "sh -c \"kill -9 \\\$\\\$\"; exit \$?" 2>/dev/null; echo $?'
 check missing "*not found*127" '$s run alpine nothing-like-this; echo $?'
 check forbidden "*126" '$s run alpine /etc/passwd; echo $?'
