@@ -569,7 +569,7 @@ impl<'a> Session<'a> {
         let near = self.around()?.1;
         // Before it runs, for it to never reach the others.
         if let (Some(connection), Some(near)) = (&connection, &near) {
-            connection.fence(&addresses(near), inside)?;
+            connection.fence(Some(&addresses(near)), inside)?;
         }
         let mut resources = settings.resources.clone();
         let _handed = if resources.gpus {
@@ -641,9 +641,7 @@ impl<'a> Session<'a> {
             if let Some(health) = health {
                 scope.spawn(|| self.check_windows(&system, health, &over));
             }
-            if let Some(connection) = &connection
-                && known.1.is_some()
-            {
+            if let Some(connection) = &connection {
                 scope.spawn(|| self.follow_group(&system, connection, known, inside, &over));
             }
             let result = attend(
@@ -722,19 +720,24 @@ impl<'a> Session<'a> {
             if std::mem::replace(&mut last, now) == now {
                 continue;
             }
-            let Ok((hosts, Some(near))) = self.around() else {
+            let moved = self.take_networks();
+            let Ok((hosts, near)) = self.around() else {
                 last = None;
                 continue;
             };
-            if known.1.as_ref() != Some(&near) {
-                if connection.fence(&addresses(&near), inside).is_ok() {
-                    known.1 = Some(near);
-                } else {
+            if known.1 != near {
+                let near_ones = near.as_deref().map(addresses);
+                if connection.fence(near_ones.as_deref(), inside).is_err() {
                     last = None;
+                    continue;
                 }
+                known.1 = near;
             }
             if hosts != known.0 && write_hosts(system, &hosts).is_ok() {
                 known.0 = hosts;
+            }
+            if moved {
+                self.networks_are_done();
             }
         }
     }

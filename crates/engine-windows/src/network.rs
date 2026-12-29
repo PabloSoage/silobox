@@ -302,16 +302,18 @@ impl Connection {
         Ok(self.place()?.0)
     }
 
-    /// Only lets these others of the network reach it, and it them. If `inside`, it does not reach
-    /// anything else either: neither this computer nor what there is out of it.
-    pub fn fence(&self, near: &[Ipv4Addr], inside: bool) -> Result<(), Error> {
+    /// Only lets these others of the network reach it, and it them, or all those that let it if there
+    /// is no list. If `inside`, it does not reach anything else either: neither this computer nor what
+    /// there is out of it.
+    pub fn fence(&self, near: Option<&[Ipv4Addr]>, inside: bool) -> Result<(), Error> {
         let (address, length) = self.place()?;
         let subnet = Subnet { address, length };
+        let rules = near.map_or_else(Vec::new, |near| fence(subnet, near, inside));
         let request = json!({
             "ResourceType": "Policy",
             // In the place of all those of this kind that there are.
             "RequestType": "Update",
-            "Settings": {"Policies": fence(subnet, near, inside)},
+            "Settings": {"Policies": rules},
         });
         let mut handle = null_mut();
         // SAFETY: the identifier and the two pointers are valid.

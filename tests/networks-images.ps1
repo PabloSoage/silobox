@@ -69,6 +69,25 @@ try {
     Test 'whom 1 reaches now' '^\[1/1 6/6\]$' (Get-Reached 1)
     Test 'whom 6 reaches' '^\[1/1 6/6\]$' (Get-Reached 6)
     Test 'whom 2 reaches now' '^\[2/2\]$' (Get-Reached 2)
+    # And one that changes, also from the network that all have.
+    sb network connect wnet-b wnet-1 | Out-Null
+    Start-Sleep 1
+    Test 'whom 1 reaches in one more' '^\[1/1 2/2 6/6\]$' (Get-Reached 1)
+    Test 'by its new name' '^1$' (sb exec wnet-2 curl.exe -s --http0.9 -m 5 http://wnet-1/)
+    sb network disconnect wnet-a wnet-1 | Out-Null
+    Start-Sleep 1
+    Test 'and in one less' '^\[1/1 2/2\]$' (Get-Reached 1)
+    Test 'nor it is reached' '^\[6/6\]$' (Get-Reached 6)
+    sb network connect wnet-a wnet-0 | Out-Null
+    sb network disconnect nat wnet-0 | Out-Null
+    Start-Sleep 1
+    Test 'the first one, moved' '^\[0/0 6/6\]$' (Get-Reached 0)
+    Test 'and not reached now' '^\[5/5\]$' (Get-Reached 5)
+    sb network connect nat wnet-0 | Out-Null
+    sb network disconnect wnet-a wnet-0 | Out-Null
+    Start-Sleep 1
+    Test 'and back' '^\[0/0 5/5\]$' (Get-Reached 0)
+    Test 'an internal one is not opened' 'stop it first' (sb network connect nat wnet-3)
 } finally { Clear-All }
 "$failed failed"
 exit $failed

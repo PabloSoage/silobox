@@ -16,7 +16,7 @@ use silobox_engine_linux::Near;
 use crate::Failure;
 use crate::container::Session;
 use crate::control;
-use crate::home::{Home, Os, is_attended, is_name, lock_container};
+use crate::home::{Home, is_attended, is_name, lock_container};
 use crate::lan::{self, Card};
 use crate::record::{Record, Settings};
 
@@ -242,9 +242,6 @@ impl Home {
         record: &Record,
         change: impl FnOnce(&mut Vec<String>) -> Result<Vec<String>, Failure>,
     ) -> Result<(), Failure> {
-        if self.os() == Os::Windows {
-            return Err("the network of a container of a Windows image cannot change".into());
-        }
         let mut settings = record.settings.clone();
         let before = settings.networks().join(" ");
         settings.networks = settings.networks().into_iter().map(String::from).collect();
