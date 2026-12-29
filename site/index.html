@@ -59,7 +59,7 @@
 
   <section id="speed" aria-labelledby="speed-title">
     <h2 id="speed-title">Nothing to start first</h2>
-    <p class="intro">Next to Docker on the same Linux machine of GitHub (Ubuntu 24.04), where Docker needs no virtual machine either. Medians of 20, in milliseconds: less is better. <a href="https://github.com/PabloSoage/silobox/blob/main/tests/speed.sh">The test</a> runs at every change.</p>
+    <p class="intro">Next to Docker on the same Linux machine of GitHub (Ubuntu 26.04), where Docker needs no virtual machine either. Medians of 20, in milliseconds: less is better. <a href="https://github.com/PabloSoage/silobox/blob/main/tests/speed.sh">The test</a> runs at every change.</p>
     <div class="chart" id="chart">
       <p class="legend"><span><i class="a"></i>silobox</span><span><i class="b"></i>Docker</span></p>
       <div class="rows" id="bars"></div>
@@ -67,13 +67,22 @@
     </div>
     <details><summary>As a table, with the rest</summary>
       <div class="scroll"><table>
-        <thead><tr><th>Ubuntu 24.04</th><th>silobox</th><th>Docker</th></tr></thead>
+        <thead><tr><th>Ubuntu 26.04</th><th>silobox</th><th>Docker</th><th>silobox, isolated</th></tr></thead>
         <tbody>
-          <tr><td>Run a program and delete the container, with network</td><td>34 ms</td><td>251 ms</td></tr>
-          <tr><td>The same without network</td><td>27 ms</td><td>172 ms</td></tr>
-          <tr><td>Another program in a container that is up</td><td>14 ms</td><td>50 ms</td></tr>
-          <tr><td><code>iperf3</code> to a published port</td><td>42 Gbit/s</td><td>33 Gbit/s</td></tr>
-          <tr><td>20,000 small files</td><td>1.51 s</td><td>1.53 s</td></tr>
+          <tr><td>Run a program and delete the container, with network</td><td>31 ms</td><td>179 ms</td><td>25 ms</td></tr>
+          <tr><td>The same, without network</td><td>24 ms</td><td>119 ms</td><td>25 ms</td></tr>
+          <tr><td>Another program in a container that is up (<code>exec</code>)</td><td>4 ms</td><td>35 ms</td><td>3 ms</td></tr>
+          <tr><td>End a container that does not heed</td><td>156 ms</td><td>253 ms</td><td>104 ms</td></tr>
+          <tr><td>1 M reads and 1 M writes of a byte (<code>dd</code>)</td><td>0.66 s</td><td>0.65 s</td><td>0.93 s</td></tr>
+          <tr><td>500 programs</td><td>0.11 s</td><td>0.10 s</td><td>0.10 s</td></tr>
+          <tr><td>500 <code>fork</code></td><td>0.06 s</td><td>0.06 s</td><td>0.13 s</td></tr>
+          <tr><td>200 pipelines of three</td><td>0.10 s</td><td>0.09 s</td><td>0.26 s</td></tr>
+          <tr><td>2,000 files: write, read and delete</td><td>0.15 s</td><td>0.16 s</td><td>0.04 s</td></tr>
+          <tr><td>The same in a folder of the computer</td><td>0.11 s</td><td>0.12 s</td><td>0.26 s</td></tr>
+          <tr><td>Redis, <code>SET</code> / <code>GET</code> a second</td><td>102,000 / 101,000</td><td>104,000 / 102,000</td><td>213,000 / 207,000</td></tr>
+          <tr><td>Redis, 16 at a time</td><td>1.14 M / 1.41 M</td><td>1.08 M / 1.31 M</td><td>1.34 M / 1.71 M</td></tr>
+          <tr><td><code>iperf3</code> to a published port</td><td>45 Gbit/s</td><td>41 Gbit/s</td><td>50 Gbit/s</td></tr>
+          <tr><td>Only calculating</td><td>1.07 s</td><td>1.04 s</td><td>1.04 s</td></tr>
         </tbody>
       </table></div>
     </details>

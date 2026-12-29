@@ -152,9 +152,9 @@ new IntersectionObserver((seen, eye) => {
 
 // The three times that are on the same scale.
 const times = [
-  ['Run a program, with network', 34, 251],
-  ['The same without network', 27, 172],
-  ['Another in one that is up', 14, 50],
+  ['Run a program, with network', 31, 179],
+  ['The same without network', 24, 119],
+  ['Another in one that is up', 4, 35],
 ];
 for (const [name, ours, theirs] of times) {
   const row = make('div');
@@ -163,7 +163,7 @@ for (const [name, ours, theirs] of times) {
     const bar = make('button');
     const fill = make('i', undefined, look);
     // The number needs its room too.
-    fill.style.width = `calc((100% - 4.5rem) * ${time / 251})`;
+    fill.style.width = `calc((100% - 4.5rem) * ${time / 179})`;
     bar.append(fill, `${time} ms`);
     bar.setAttribute('aria-label', `${name}, ${who}: ${time} ms`);
     bar.onmouseenter = bar.onfocus = () => { $('tip').textContent = `${name}: ${who} takes ${time} ms. Docker takes ${(theirs / ours).toFixed(1)} times as long as silobox.`; };
