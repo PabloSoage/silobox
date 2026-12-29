@@ -47,7 +47,8 @@ them, nor images for x86-64.
   Python, npm, Java (Maven), Go, and Rust if built with `cargo auditable`. It asks [osv.dev](https://osv.dev), which is told the names and versions of the packages, and only when you run it.
   `--fail-on high` makes a script stop. Of distributions that are no longer looked after nobody tells ([test](tests/scan.sh)).
   `build` also takes `ADD` of repositories of git, `https://.../name.git#branch:folder`, and all a build can be in one:
-  `build -t app https://.../name.git#branch:folder`. They are cloned in a container with the image `alpine/git`.
+  `build -t app https://.../name.git#branch:folder`. They are cloned in a container with the image `alpine/git`,
+  and `--keep-git-dir` leaves the history too. `ADD --checksum` stops the build if what comes is not that file or that commit.
   `trust add ghcr.io/me --key cosign.pub` only lets in images from there that are signed with that key by
   [cosign](https://github.com/sigstore/cosign), and `verify` tells whether one is ([test](tests/trust.sh)).
 - **Containers**: in the foreground, with a terminal (`-it`) or in the background (`-d`); `create`, `ps`,
@@ -108,7 +109,8 @@ them, nor images for x86-64.
   WinUSB, is whole. `silobox usb take DEVICE` has the system leave one for the containers to have all of it, and `usb give` gives it
   back; they need an administrator, and in macOS so does the container. Windows images get all the devices of the same class, as
   Windows does it. In Android it is the user who lets silobox use each device, and there are no serial ports. Tried with
-  simulated devices ([Windows](tests/usb.ps1), [Linux](tests/usb.sh), [macOS](tests/usb-mac.sh)): cameras and sound have not been.
+  simulated devices ([Windows](tests/usb.ps1), [Linux](tests/usb.sh), [macOS](tests/usb-mac.sh)) and, of the real ones, with
+  a disk on Linux, only reading it. Cameras and sound have not been.
 - **`--hardware`** (Linux) gives a container the hardware that is not USB, by its kind: `fpga` (Alveo cards, with the XRT of the
   computer if the image has none), `uio` (AXI of Zynq and Versal), `jtag`, `gpio`, `i2c`, `spi`, `serial`, `pwm`, `iio` and `vfio`, or only one of
   them with `gpio=gpiochip0`. `silobox hardware` lists what there is, and `x-hardware: [uio, gpio]` is the same in a Compose file. No root is
@@ -252,6 +254,7 @@ options. Some things differ from Docker:
   opens one only there.
 - **`--cpus` is approximate** below one processor: Windows may give less than what is asked.
 - **In Windows images, `COPY` does not follow links**, and `ADD` neither downloads nor unpacks.
+- **Over SSH**, on Windows, Linux containers work as in a window, also with `--gpus`.
 
 Linux images and containers are kept in `%LOCALAPPDATA%\silobox`, and Windows ones in
 `%ProgramData%\silobox`. On Linux, in `~/.local/share/silobox`, and on macOS in
