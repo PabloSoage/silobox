@@ -67,8 +67,13 @@ impl<'a> Repository<'a> {
             return Ok(commit.to_ascii_lowercase());
         }
         let list = format!("{}/info/refs?service=git-upload-pack", self.url);
-        let mut text = Vec::new();
-        download(&list)?.take(MOST).read_to_end(&mut text)?;
+        let ask = || -> Result<Vec<u8>, Failure> {
+            let mut text = Vec::new();
+            download(&list)?.take(MOST).read_to_end(&mut text)?;
+            Ok(text)
+        };
+        // Now and then a connection is cut.
+        let text = ask().or_else(|_| ask())?;
         find(&text, self.reference).ok_or_else(|| {
             let wanted = self.reference.unwrap_or("HEAD");
             format!(

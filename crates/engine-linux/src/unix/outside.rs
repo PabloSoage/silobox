@@ -22,17 +22,27 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 /// The servers of names that this computer uses.
 pub fn name_servers() -> Vec<String> {
-    let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    let all = text.lines().filter_map(|line| {
-        let server = line.strip_prefix("nameserver")?.trim();
-        match server.parse().ok()? {
-            // One in this same computer.
-            std::net::IpAddr::V4(ip) if ip.is_loopback() => Some(HOST.to_string()),
-            std::net::IpAddr::V6(ip) if ip.is_loopback() => Some(HOST.to_string()),
-            _ => Some(server.to_owned()),
+    let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+    let own = read("/etc/resolv.conf");
+    // One that is only of this computer, such as that of systemd, cannot be reached from a container. It
+    // leaves there the ones that it asks.
+    for text in [&own, &read("/run/systemd/resolve/resolv.conf")] {
+        let mut all = servers(text);
+        all.retain(|server| !server.is_loopback());
+        if !all.is_empty() {
+            return all.iter().map(ToString::to_string).collect();
         }
-    });
-    all.collect()
+    }
+    match servers(&own)[..] {
+        [] => Vec::new(),
+        _ => vec![HOST.to_string()],
+    }
+}
+
+fn servers(text: &str) -> Vec<std::net::IpAddr> {
+    let all = text.lines().filter_map(|l| l.strip_prefix("nameserver"));
+    all.filter_map(|server| server.trim().parse().ok())
+        .collect()
 }
 
 #[cfg(target_os = "macos")]

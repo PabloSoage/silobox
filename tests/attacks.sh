@@ -62,7 +62,7 @@ try: socket.socket(38, 5, 0); print("open")
 except OSError as e: print(e.errno, "refused")')"
 # The same for programs of 32 bits of Intel, that ask for sockets in another way. WSL already uses what
 # this needs in all its processes, and Linux only has one.
-if [ "$(uname -m)" = x86_64 ] && ! grep -qi microsoft /proc/version; then
+if [ "$(uname -m)" = x86_64 ] && [ "${ISOLATION:-}" != kernel ] && ! grep -qi microsoft /proc/version; then
     here=$(cd "$(dirname "$0")" && pwd)
     for user in 0 1000; do
         [ $user = 0 ] && raw=raw || raw='not raw'
