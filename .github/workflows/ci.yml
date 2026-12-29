@@ -208,13 +208,40 @@ jobs:
           ram-size: 4096M
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -dns-server 8.8.8.8,1.1.1.1
           script: bash tests/android/run.sh target/android/silobox-v*.apk
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        if: matrix.version == 35
+        with: {name: apk, path: target/android/*.apk, retention-days: 3}
+
+  # The same in an Android for ARM, that runs over the Linux of the machine, without an emulator.
+  phone:
+    needs: android
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env: {ANDROID_SERIAL: 'localhost:5600'}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with: {name: apk, path: apk}
+      - name: Start Android
+        run: |
+          sudo apt-get update -q; sudo apt-get install -qy adb
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"
+          docker run -d --privileged --name phone -v phone:/data -p 127.0.0.1:5600:5555 \
+            redroid/redroid:14.0.0_64only-latest@sha256:cda8aecf98597ca487d6567ee0e1e5eacec615e7bfcd100937c4fdff0ef5006d
+          for _ in $(seq 60); do
+            adb connect "$ANDROID_SERIAL" >/dev/null 2>&1 || true
+            [ "$(adb shell getprop sys.boot_completed 2>/dev/null)" = 1 ] && break
+            sleep 2
+          done
+          adb devices
+      - run: bash tests/android/run.sh apk/silobox-v*.apk
 
   # The one that the rules of `main` ask for: all the others of Linux.
   linux:
     if: always()
-    needs: [linux-containers, android]
+    needs: [linux-containers, android, phone]
     runs-on: ubuntu-latest
     steps:
-      - run: test "$RESULT" = "success success"
+      - run: test "$RESULT" = "success success success"
         env:
-          RESULT: ${{ needs.linux-containers.result }} ${{ needs.android.result }}
+          RESULT: ${{ needs.linux-containers.result }} ${{ needs.android.result }} ${{ needs.phone.result }}
