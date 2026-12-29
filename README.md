@@ -43,7 +43,7 @@ them, nor images for x86-64.
 
 - **Images**: `pull`, `push`, `tag`, `images`, `history`, `rmi`, with downloads that resume; `login` for private
   registries, with the password kept by the system; `save` and `load` for files that Docker reads too.
-  `scan` looks for known flaws (CVE) in what an image has of Alpine, Debian, Ubuntu, Rocky, Alma and openSUSE, and in its packages of
+  `scan` looks for known flaws (CVE) in what an image has of Alpine, Debian, Ubuntu, Red Hat, Rocky, Alma and openSUSE, and in its packages of
   Python, npm and Go. It asks [osv.dev](https://osv.dev), which is told the names and versions of the packages, and only when you run it.
   `--fail-on high` makes a script stop. Of distributions that are no longer looked after nobody tells ([test](tests/scan.sh)).
   `trust add ghcr.io/me --key cosign.pub` only lets in images from there that are signed with that key by

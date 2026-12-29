@@ -23,12 +23,31 @@ const MOST: u64 = 64 << 20;
 /// A package, as OSV knows it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Package {
-    /// Who has it, such as `Debian:13` or `npm`.
+    /// Who has it, such as `Debian:13`, `npm`, or `Red Hat:9.4`, that OSV has in several parts.
     pub ecosystem: String,
     /// Its name.
     pub name: String,
     /// Its version.
     pub version: String,
+}
+
+impl Package {
+    /// All that OSV calls who has it.
+    fn ecosystems(&self) -> Vec<String> {
+        let Some(version) = self.ecosystem.strip_prefix("Red Hat:") else {
+            return vec![self.ecosystem.clone()];
+        };
+        let major = version.split('.').next().unwrap_or_default();
+        let all = |rest: String| format!("Red Hat:enterprise_linux:{major}{rest}");
+        if matches!(major, "8" | "9") {
+            return ["baseos", "appstream"]
+                .map(|part| all(format!("::{part}")))
+                .into();
+        }
+        // Each one tells only of what was mended in it, so those that came later count too. There are
+        // eleven of each.
+        (0..=10).map(|m| all(format!(".{m}"))).collect()
+    }
 }
 
 /// How bad a flaw is.
@@ -87,14 +106,17 @@ pub fn known(packages: &BTreeSet<Package>) -> Result<Vec<Flaw>, Error> {
         .build()
         .into();
     let mut found: BTreeMap<String, Vec<&Package>> = BTreeMap::new();
-    let all: Vec<_> = packages.iter().collect();
+    let all: Vec<(&Package, String, Option<String>)> = packages
+        .iter()
+        .flat_map(|p| p.ecosystems().into_iter().map(move |e| (p, e, None)))
+        .collect();
     for part in all.chunks(AT_ONCE) {
-        let mut left: Vec<(&Package, Option<String>)> = part.iter().map(|p| (*p, None)).collect();
+        let mut left = part.to_vec();
         while !left.is_empty() {
             let queries: Vec<_> = left
                 .iter()
-                .map(|(p, page)| {
-                    let package = json!({"name": p.name, "ecosystem": p.ecosystem});
+                .map(|(p, ecosystem, page)| {
+                    let package = json!({"name": p.name, "ecosystem": ecosystem});
                     let mut query = json!({"package": package, "version": p.version});
                     if let Some(page) = page {
                         query["page_token"] = page.as_str().into();
@@ -110,12 +132,15 @@ pub fn known(packages: &BTreeSet<Package>) -> Result<Vec<Flaw>, Error> {
                 return Err(Error::Release("osv.dev answered something else".into()));
             }
             let mut next = Vec::new();
-            for ((package, _), answer) in left.into_iter().zip(answers.results) {
+            for ((package, ecosystem, _), answer) in left.into_iter().zip(answers.results) {
                 for flaw in answer.vulns {
-                    found.entry(flaw.id).or_default().push(package);
+                    let all = found.entry(flaw.id).or_default();
+                    if !all.contains(&package) {
+                        all.push(package);
+                    }
                 }
                 if let Some(page) = answer.next_page_token {
-                    next.push((package, Some(page)));
+                    next.push((package, ecosystem, Some(page)));
                 }
             }
             left = next;
@@ -181,11 +206,12 @@ fn flaw(package: &Package, about: &Value) -> Option<Flaw> {
     if !names.contains(&id) {
         names.push(id);
     }
+    let ecosystems = package.ecosystems();
     let affected = about["affected"].as_array().into_iter().flatten();
     let own: Vec<_> = affected
         .filter(|a| {
-            let is = |name: &str, own: &str| a["package"][name].as_str() == Some(own);
-            is("name", &package.name) && is("ecosystem", &package.ecosystem)
+            let field = |name: &str| a["package"][name].as_str().unwrap_or_default();
+            field("name") == package.name && ecosystems.iter().any(|e| e == field("ecosystem"))
         })
         .collect();
     let mut fixed = Vec::new();
@@ -346,6 +372,24 @@ fn together(all: Vec<Flaw>) -> Vec<Flaw> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn those_of_red_hat_are_in_parts() {
+        let of = |ecosystem: &str| {
+            let package = Package {
+                ecosystem: ecosystem.into(),
+                name: "bash".into(),
+                version: "5".into(),
+            };
+            package.ecosystems().join(" ")
+        };
+        assert_eq!(of("Debian:12"), "Debian:12");
+        let nine = "Red Hat:enterprise_linux:9::baseos Red Hat:enterprise_linux:9::appstream";
+        assert_eq!(of("Red Hat:9.4"), nine);
+        let ten = of("Red Hat:10.1");
+        assert!(ten.starts_with("Red Hat:enterprise_linux:10.0 Red Hat:enterprise_linux:10.1 "));
+        assert!(ten.ends_with(" Red Hat:enterprise_linux:10.10"));
+    }
 
     #[test]
     fn scores_are_those_of_the_specification() {

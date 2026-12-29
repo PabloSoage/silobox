@@ -23,4 +23,12 @@ check "of Python" "*jinja2*CVE-2019-10906*2.10.1*" "$(grep CVE-2019-10906 <<< "$
 "$s" scan --fail-on critical scan-me >/dev/null 2>&1
 check "it can stop a script" 1 $?
 check "as JSON" "*\"severity\": \"critical\"*" "$("$s" scan --json --severity critical scan-me 2>/dev/null)"
+# What RPM left there before it used SQLite, next to what RPM itself says.
+for old in rockylinux:8 opensuse/leap:15.6; do
+    "$s" run --rm "$old" rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE}\n' 2>/dev/null | tr -d '\r' | grep -v gpg-pubkey | sort -u > "$folder/wanted"
+    "$s" scan --packages "$old" 2>/dev/null | grep -E "Rocky|openSUSE" | grep -v gpg-pubkey | awk '{print $1, $2}' | sed 's/ [0-9]*:/ /' | sort -u > "$folder/got"
+    test "$(wc -l < "$folder/wanted")" -gt 100 && cmp "$folder/wanted" "$folder/got"
+    check "the packages of $old" 0 $?
+done
+check "of Red Hat" "*CVE-2024-3596*el8*" "$("$s" run --rm registry.access.redhat.com/ubi8/ubi-minimal:8.6 true 2>/dev/null; "$s" scan registry.access.redhat.com/ubi8/ubi-minimal:8.6 2>/dev/null | grep krb5-libs)"
 exit $failed

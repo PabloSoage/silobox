@@ -27,13 +27,12 @@ pub struct Found {
 const RELEASES: [&str; 2] = ["etc/os-release", "usr/lib/os-release"];
 const APK: [&str; 2] = ["lib/apk/db/installed", "usr/lib/apk/db/installed"];
 const DPKG: &str = "var/lib/dpkg/status";
-const RPM: [&str; 2] = [
+const RPM: [&str; 6] = [
     "var/lib/rpm/rpmdb.sqlite",
     "usr/lib/sysimage/rpm/rpmdb.sqlite",
-];
-/// Those of before, that are not understood.
-const OLD_RPM: [&str; 3] = [
+    // Those of before `SQLite`, and of SUSE.
     "var/lib/rpm/Packages",
+    "usr/lib/sysimage/rpm/Packages",
     "var/lib/rpm/Packages.db",
     "usr/lib/sysimage/rpm/Packages.db",
 ];
@@ -100,8 +99,6 @@ impl Found {
                 if !made_of.is_empty() {
                     go.insert(path, made_of);
                 }
-            } else if OLD_RPM.contains(&path.as_str()) {
-                texts.insert(path, Vec::new());
             }
         }
         self.texts.extend(texts);
@@ -150,8 +147,6 @@ impl Found {
                     Some(all) => of_system.extend(all.into_iter().map(|p| (p.name, p.version))),
                     None => unknown.push(format!("{path} is not understood")),
                 }
-            } else if OLD_RPM.contains(&path.as_str()) {
-                unknown.push(format!("{path} is of an RPM from before SQLite"));
             } else if path.ends_with(".dist-info/METADATA") {
                 let text = String::from_utf8_lossy(bytes);
                 let head = text.split("\n\n").next().unwrap_or_default();
@@ -191,6 +186,7 @@ fn ecosystem(id: &str, version: &str, whole: Option<&str>) -> Option<String> {
         "debian" if !first.is_empty() => format!("Debian:{first}"),
         "ubuntu" if is_long => format!("Ubuntu:{version}:LTS"),
         "ubuntu" => format!("Ubuntu:{version}"),
+        "rhel" if !first.is_empty() => format!("Red Hat:{version}"),
         "rocky" => format!("Rocky Linux:{first}"),
         "almalinux" => format!("AlmaLinux:{first}"),
         "opensuse-leap" => format!("openSUSE:Leap {version}"),
