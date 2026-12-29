@@ -118,7 +118,13 @@ pub fn network(rest: &[String]) -> Result<(), Failure> {
     }
     let flags = ["-q", "--quiet", "-f", "--force", "--internal"];
     let values = ["-d", "--driver", "--alias", "--network-alias"];
-    let options = Options::parse(rest, &flags, &values)?;
+    let ranges = ["--subnet", "--gateway", "--ip-range"];
+    let options = Options::parse(rest, &flags, &[&values[..], &ranges].concat())?;
+    if let Some(range) = ranges.iter().find(|r| options.value(r).is_some()) {
+        let why = "the addresses of all the networks are of 172.30.0.0/24, and what separates them is not \
+            the address: run --ip chooses one";
+        return Err(UsageError(format!("{range}: {why}")).into());
+    }
     let driver = options.value("-d").or(options.value("--driver"));
     if let Some(driver) = driver.filter(|d| !matches!(*d, "nat" | "bridge")) {
         let why = format!("--driver {driver}: silobox has only its own network, which is `bridge`");
