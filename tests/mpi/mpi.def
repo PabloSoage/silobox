@@ -1,5 +1,7 @@
 Bootstrap: docker
-From: debian:bookworm-slim
+From: debian:{{ debian }}-slim
+%arguments
+    debian=bookworm
 %files
     ring.c /opt/ring.c
 %post

@@ -7,7 +7,9 @@ work=$(mktemp -d "${WORK:-$HOME}/mpi.XXXXXX"); trap 'rm -rf "$work"' EXIT
 check() { if [[ $3 == $2 ]]; then good=$((good+1)); echo "ok   $1"; else bad=$((bad+1)); echo "BAD  $1: wanted <$2>, got <$3>"; fi; }
 if [ -z "$IMAGE" ]; then
     IMAGE=$work/mpi.sif
-    "$s" build -q -t mpi-test "$here/mpi/mpi.def" > "$work/log" 2>&1 && "$s" save -o "$IMAGE" mpi-test || { cat "$work/log"; exit 1; }
+    # The one that starts the others and the one of the image have to be of the same version: 4 or 5.
+    mpirun --version 2>&1 | grep -q 'MPI) 4' && debian=bookworm || debian=trixie
+    "$s" build -q --build-arg debian=$debian -t mpi-test "$here/mpi/mpi.def" > "$work/log" 2>&1 && "$s" save -o "$IMAGE" mpi-test || { cat "$work/log"; exit 1; }
     check "inside one container" "*4 ranks in 1 nodes*allreduce*" "$("$s" run --rm --shm-size 256m mpi-test mpirun --allow-run-as-root --oversubscribe -n 4 /opt/ring 2>&1)"
 fi
 "$s" run --mine "$IMAGE" true >/dev/null 2>&1

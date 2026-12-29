@@ -7,7 +7,7 @@ use silobox_engine_linux::Mine;
 use silobox_engine_windows::Folder;
 
 use crate::Failure;
-use crate::arguments::UsageError;
+use crate::arguments::{UsageError, parse_host};
 use crate::container::Request;
 
 /// What programs that run in many computers at once, and those that start them, say with variables.
@@ -66,12 +66,11 @@ pub fn apply(request: &mut Request) -> Result<(), Failure> {
     if let Some((to, true)) = &directory {
         share(&here, to)?;
     }
-    if let Some(server) =
-        std::env::var_os("PMIX_SERVER_TMPDIR").filter(|_| cfg!(target_os = "linux"))
-    {
-        // Programs of MPI find there who started them, and in the other one those that are beside them.
-        for folder in [Path::new(&server), Path::new("/dev/shm")] {
-            share(folder, &folder.to_string_lossy())?;
+    if cfg!(target_os = "linux") {
+        // Programs of MPI find here those that are beside them, and there who started them.
+        share(Path::new("/dev/shm"), "/dev/shm")?;
+        if let Some(server) = std::env::var_os("PMIX_SERVER_TMPDIR") {
+            share(Path::new(&server), &server.to_string_lossy())?;
         }
     }
     if request.directory.is_none() {
@@ -101,6 +100,14 @@ pub fn apply(request: &mut Request) -> Result<(), Failure> {
             settings.extra.same_network = !settings.extra.no_host;
         }
         settings.extra.mine = Some(who);
+        // Another one is the first process, for this one to have the number that it has outside.
+        settings.extra.first = true;
+        if settings.host_name.is_empty()
+            && let Ok(name) = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            && let Ok(name) = parse_host(name.trim())
+        {
+            settings.host_name = name;
+        }
         // And not as the one that the image says.
         request.user = Some("0".into());
     } else {

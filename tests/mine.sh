@@ -17,6 +17,7 @@ check 'where' "$HOME/a b" "$(run --mine alpine pwd)"
 check 'files' "mine $me" "$(run --mine alpine sh -c 'echo $(cat f) $(stat -c %U f)')"
 run --mine alpine sh -c 'echo new > made; mkdir -m 700 d; ln -s f l; echo x > ~/up' >/dev/null
 check 'made' "new $user $user $user" "$(cat made) $(stat -c %u made d "$HOME/up" | xargs)"
+check 'the same computer' "$(uname -n) yes" "$(run --mine alpine sh -c 'echo $(uname -n) $([ $$ -gt 1 ] && echo yes)')"
 check 'variables' "$HOME $me 3" "$(SLURM_PROCID=3 run --mine alpine sh -c 'echo $HOME $USER $SLURM_PROCID')"
 check 'for Apptainer' 'yes' "$(APPTAINERENV_THIS=yes run --mine alpine sh -c 'echo $THIS')"
 check 'no rights' '0000000000000000 0000000000000000' "$(run --mine alpine sh -c 'grep -E "Cap(Prm|Eff)" /proc/self/status | cut -f2 | xargs')"

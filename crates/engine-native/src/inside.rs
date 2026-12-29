@@ -85,6 +85,11 @@ fn begin(line: &UnixStream, start: &Start, translator: Option<&OwnedFd>) -> Resu
     if start.bare && program.alone {
         sys::start_loopback().map_err(about("its network"))?;
     }
+    // Its number out of here, which can only be seen in the files of the computer.
+    let number = extra.mine.as_ref().and_then(|_| {
+        let link = fs::read_link("/proc/self").ok()?;
+        link.to_str()?.parse::<i32>().ok()
+    });
     // What is mounted here from now on is only for here. What the computer mounts can still come.
     sys::mount(None, c"/", None, libc::MS_REC | libc::MS_SLAVE, None)
         .map_err(about("the files"))?;
@@ -124,6 +129,11 @@ fn begin(line: &UnixStream, start: &Start, translator: Option<&OwnedFd>) -> Resu
     for (name, value) in &extra.settings {
         let path = format!("/proc/sys/{}", name.replace('.', "/"));
         fs::write(path, value).map_err(about(name))?;
+    }
+    if let Some(number) = number {
+        // The program, which is the next one, gets the same number. Those of MPI that share memory know with
+        // it who has made it, and otherwise all of them would be the first process. An old Linux may refuse.
+        let _ = fs::write("/proc/sys/kernel/ns_last_pid", (number - 1).to_string());
     }
     let name = &start.name;
     // SAFETY: the name has the length that is said.

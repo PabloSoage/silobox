@@ -257,7 +257,7 @@ options. Some things differ from Docker:
   get folders of the computer only with `:ro`, and Windows does not let them `ping`, though the rest of the network goes ([test](.github/workflows/containers.yml)). Parts of it go alone too: `--read-only`, `--pids-limit` and
   `--security-opt no-new-privileges`, with Linux images. So does `--init`.
 - **`--mine`** is the other end, for programs you do trust and want close: they run as you, in the folder where you are, with
-  your own folder and, on Linux, the network of the computer and the variables of Slurm and MPI. It is what Apptainer does by
+  your own folder and, on Linux, the network, the name and `/dev/shm` of the computer and the variables of Slurm and MPI. It is what Apptainer does by
   itself: `silobox run --mine tool.sif` ([test](tests/mine.sh)).
 - **`--isolation kernel`**, on Linux with an x86-64 processor, goes further: the programs of the container do not reach
   the kernel. Their system calls are served by silobox, with the engine that runs Linux images where there is no Linux, in

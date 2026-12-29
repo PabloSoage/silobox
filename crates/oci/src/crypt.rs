@@ -406,13 +406,13 @@ const PROOF: usize = 16;
 /// The key for the contents that is made from another.
 fn for_contents(key: &[u8]) -> io::Result<Gcm> {
     let info = [&b"AES-GCM file content encryption"[..]];
-    let mut out = [0; 32];
+    let mut key: [u8; 32] = key.try_into().map_err(|_| wrong("a key of another size"))?;
     hkdf::Salt::new(hkdf::HKDF_SHA256, &[])
-        .extract(key)
+        .extract(&key)
         .expand(&info, hkdf::HKDF_SHA256)
-        .and_then(|made| made.fill(&mut out))
+        .and_then(|made| made.fill(&mut key))
         .map_err(|_| wrong("no key could be made"))?;
-    Gcm::new_from_slice(&out).map_err(|_| wrong("no key could be made"))
+    Gcm::new_from_slice(&key).map_err(|_| wrong("no key could be made"))
 }
 
 fn open_piece(cipher: &Gcm, piece: &[u8], about: &[u8]) -> Option<Vec<u8>> {

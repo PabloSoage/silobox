@@ -3,12 +3,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+// The clock of MPI can be another one before it starts.
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 int main(int c, char **v) {
-    double at = MPI_Wtime(); MPI_Init(&c, &v); int me, all, n, nodes = 0; char host[MPI_MAX_PROCESSOR_NAME];
+    double at = now(); MPI_Init(&c, &v); int me, all, n, nodes = 0; char host[MPI_MAX_PROCESSOR_NAME];
     MPI_Comm_rank(MPI_COMM_WORLD, &me); MPI_Comm_size(MPI_COMM_WORLD, &all); MPI_Get_processor_name(host, &n);
     MPI_Comm near; MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, me, MPI_INFO_NULL, &near);
     int first, one; MPI_Comm_rank(near, &first); one = !first; MPI_Allreduce(&one, &nodes, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    double ready = MPI_Wtime() - at, most; MPI_Reduce(&ready, &most, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    double ready = now() - at, most; MPI_Reduce(&ready, &most, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     char *b = calloc(1, 4 << 20); double small = 0, big = 0, sum;
     int to[2] = {all - 1, 1}; const char *what[2] = {"last", "next"};
     if (!me) printf("%d ranks in %d nodes, ready in %.3f s\n", all, nodes, most);
