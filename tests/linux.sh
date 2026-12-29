@@ -36,7 +36,7 @@ check settings "*ead-only*" "$($s run alpine sh -c 'echo 1 > /proc/sys/kernel/pa
 check sysrq "*ead-only*" "$($s run alpine sh -c 'echo h > /proc/sysrq-trigger' 2>&1)"
 check keys "" "$($s run alpine cat /proc/keys 2>&1)"
 check devices "" "$($s run alpine sh -c 'ls /dev | grep -E "^(sd|loop|kmsg|mem|dxg)"')"
-check processes 3 "$($s run alpine sh -c 'ls /proc | grep -c "^[0-9]"')"
+check processes 2 "$($s run alpine sh -c 'ls /proc > /tmp/all; grep -c "^[0-9]" /tmp/all')"
 check reads-image "*denied*" "$($s run -u 1000 alpine sh -c 'cat /etc/shadow' 2>&1)"
 # Folders and volumes.
 mkdir "$work/d"; echo one > "$work/d/f"

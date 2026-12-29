@@ -29,6 +29,7 @@ mod hub;
 mod inside;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod isolated;
+mod near;
 mod net;
 mod plain;
 mod sampler;
@@ -82,6 +83,7 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
         [what] if what == hub::NAME => hub::run(),
         [what] if what == cards::NAME => cards::run(),
         [what] if what == inside::NAME => inside::run(),
+        [what, layer, to] if what == near::NAME => near::run(layer, to),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         _ => isolated::worker(arguments),
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]

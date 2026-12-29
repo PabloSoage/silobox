@@ -39,6 +39,8 @@ pub struct Root {
     root: OwnedFd,
     /// What has been made for something to be mounted there.
     pub made: Vec<String>,
+    /// The folders of the image that are in memory for something else to be in them: see [`Root::bare`].
+    pub covered: Vec<String>,
 }
 
 pub fn open(path: &Path) -> io::Result<OwnedFd> {
@@ -58,6 +60,9 @@ impl Root {
     /// Puts the layers one over another.
     pub fn new(start: &Start) -> io::Result<Self> {
         let files = start.changes.join(FILES);
+        if start.bare {
+            return Self::bare(start);
+        }
         let nothing = start.changes.join("nothing");
         let mut layers = Vec::new();
         for layer in &start.layers {
@@ -82,6 +87,24 @@ impl Root {
         Ok(Self {
             root: open(&files)?,
             made: Vec::new(),
+            covered: Vec::new(),
+        })
+    }
+
+    /// The files of an image that cannot be changed, where Linux is too old to put others over them. What
+    /// has to be in them is put in folders that are only in memory, with what the image has there.
+    fn bare(start: &Start) -> io::Result<Self> {
+        let place = open(&start.changes.join(FILES))?;
+        let layer = start.layers.first();
+        let layer = layer.ok_or_else(|| io::Error::other("the image has nothing"))?;
+        // What is taken from there afterwards is as closed as this.
+        let flags = crate::bionic::MOUNT_ATTR_NODEV | crate::bionic::MOUNT_ATTR_RDONLY;
+        sys::put_tree(&sys::copy_tree(&open(layer)?, true, flags)?, &place)?;
+        let place = open(&start.changes.join(FILES))?;
+        Ok(Self {
+            root: over(&place, &place, 0o755)?,
+            made: Vec::new(),
+            covered: Vec::new(),
         })
     }
 
@@ -90,11 +113,12 @@ impl Root {
         Ok(Self {
             root: open(Path::new("/"))?,
             made: Vec::new(),
+            covered: Vec::new(),
         })
     }
 
     /// Puts the copy of a file of the computer at a path.
-    pub fn put(&mut self, tree: &OwnedFd, path: &str) -> io::Result<()> {
+    pub fn put(&mut self, tree: &sys::Tree, path: &str) -> io::Result<()> {
         let over = self.place(path, true)?;
         sys::put_tree(tree, &over)
     }
@@ -156,6 +180,11 @@ impl Root {
             at = match found {
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
                     let name = c(part)?;
+                    if Self::is_closed(&at)? {
+                        let mode = status(at.as_raw_fd(), c"")?.st_mode & 0o7777;
+                        at = over(&at, &at, mode)?;
+                        self.covered.push(parts[..i].join("/"));
+                    }
                     if is_file && i + 1 == parts.len() {
                         let how = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY;
                         sys::open_at(at.as_raw_fd(), &name, how, 0o644)?;
@@ -170,6 +199,19 @@ impl Root {
             };
         }
         Ok(at)
+    }
+
+    /// Whether a folder is one of the image that cannot be changed: see [`Root::bare`].
+    fn is_closed(folder: &OwnedFd) -> io::Result<bool> {
+        if !crate::is_plain() {
+            return Ok(false);
+        }
+        // SAFETY: zero is good for the structure, which is the one of this call.
+        unsafe {
+            let mut found: libc::statvfs = std::mem::zeroed();
+            sys::check(libc::fstatvfs(folder.as_raw_fd(), &mut found))?;
+            Ok(found.f_flag & libc::ST_RDONLY != 0)
+        }
     }
 
     /// One of the directories of the system. It has to be so: a link would take what is there
@@ -283,7 +325,7 @@ impl Root {
     pub fn bind_devices(&mut self, from: &Path, to: &str) -> io::Result<()> {
         let from = open(from)?;
         let over = self.place_for(to, !fs::metadata(path(&from))?.is_dir())?;
-        sys::put_tree(&sys::copy_tree(&from, c"", true)?, &over)
+        sys::put_tree(&sys::copy_tree(&from, true, 0)?, &over)
     }
 
     fn bind_open(&mut self, from: &OwnedFd, to: &str, read_only: bool) -> io::Result<()> {
@@ -294,7 +336,6 @@ impl Root {
         };
         let is_folder = fs::metadata(path(from))?.is_dir();
         let over = self.place_for(to, !is_folder)?;
-        let tree = sys::copy_tree(from, c"", true)?;
         let mut flags = if is_device {
             0
         } else {
@@ -303,10 +344,7 @@ impl Root {
         if read_only {
             flags |= crate::bionic::MOUNT_ATTR_RDONLY;
         }
-        if flags != 0 {
-            sys::restrict(&tree, flags, true)?;
-        }
-        sys::put_tree(&tree, &over)
+        sys::put_tree(&sys::copy_tree(from, true, flags)?, &over)
     }
 
     /// Puts one of the folders of the user.
@@ -340,6 +378,57 @@ impl Root {
     }
 }
 
+/// Mounts in `at` a folder in memory that has what `from` has, which is mounted so that it can only be
+/// read, and opens it.
+fn over(from: &OwnedFd, at: &OwnedFd, mode: u32) -> io::Result<OwnedFd> {
+    let kind = Some(c"tmpfs");
+    let place = fs::read_link(path(at))?;
+    let options = c(&format!("mode={mode:o},size=4m"))?;
+    sys::mount(
+        kind,
+        &sys::path_of(at),
+        kind,
+        libc::MS_NODEV,
+        Some(&options),
+    )?;
+    // What is mounted there is now that.
+    let to = open(&place)?;
+    for name in names(from)? {
+        let found = status(from.as_raw_fd(), &name)?;
+        let own = sys::open_at(from.as_raw_fd(), &name, libc::O_PATH | libc::O_NOFOLLOW, 0)?;
+        match found.st_mode & libc::S_IFMT {
+            libc::S_IFLNK => {
+                let target = fs::read_link(format!(
+                    "{}/{}",
+                    path(from),
+                    std::ffi::OsStr::from_bytes(name.to_bytes()).display()
+                ))?;
+                let target = sys::text(target.as_os_str().as_bytes())?;
+                // SAFETY: the texts end in NUL.
+                sys::check(unsafe {
+                    libc::symlinkat(target.as_ptr(), to.as_raw_fd(), name.as_ptr())
+                })?;
+                continue;
+            }
+            libc::S_IFDIR => {
+                // SAFETY: the text ends in NUL.
+                sys::check(unsafe { libc::mkdirat(to.as_raw_fd(), name.as_ptr(), 0o755) })
+                    .map(drop)?
+            }
+            _ => sys::open_at(
+                to.as_raw_fd(),
+                &name,
+                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
+                0o644,
+            )
+            .map(drop)?,
+        }
+        let there = sys::open_at(to.as_raw_fd(), &name, libc::O_PATH | libc::O_NOFOLLOW, 0)?;
+        sys::put_tree(&sys::copy_tree(&own, true, 0)?, &there)?;
+    }
+    Ok(to)
+}
+
 fn path(file: &impl AsRawFd) -> String {
     format!("/proc/self/fd/{}", file.as_raw_fd())
 }
@@ -348,7 +437,7 @@ fn path(file: &impl AsRawFd) -> String {
 fn put_device(dev: &OwnedFd, name: &CStr, from: &CStr) -> io::Result<()> {
     let over = sys::open_at(dev.as_raw_fd(), name, libc::O_CREAT, 0o666)?;
     let from = sys::open_at(libc::AT_FDCWD, from, libc::O_PATH, 0)?;
-    sys::put_tree(&sys::copy_tree(&from, c"", false)?, &over)
+    sys::put_tree(&sys::copy_tree(&from, false, 0)?, &over)
 }
 
 /// Puts the terminal of the program where programs look for the one of the computer.
@@ -359,7 +448,7 @@ pub fn put_console(terminal: &OwnedFd) -> io::Result<()> {
     let name = fs::read_link(path(terminal))?;
     let name = sys::text(name.as_os_str().as_bytes())?;
     let from = sys::open_at(libc::AT_FDCWD, &name, libc::O_PATH, 0)?;
-    sys::put_tree(&sys::copy_tree(&from, c"", false)?, &over)
+    sys::put_tree(&sys::copy_tree(&from, false, 0)?, &over)
 }
 
 /// Lets anybody in the container use the low ports and `ping`, as Docker does: the network is
@@ -410,21 +499,27 @@ pub fn hide() -> io::Result<()> {
             let flags = CLOSED | libc::MS_RDONLY;
             sys::mount(kind, &sys::path_of(&over), kind, flags, Some(c"size=0k"))?;
         } else {
-            sys::put_tree(&sys::copy_tree(&null, c"", false)?, &over)?;
+            sys::put_tree(&sys::copy_tree(&null, false, 0)?, &over)?;
         }
     }
     for name in ONLY_READ {
         let Some(over) = open(name) else { continue };
-        let tree = sys::copy_tree(&over, c"", true)?;
-        sys::restrict(&tree, crate::bionic::MOUNT_ATTR_RDONLY, true)?;
+        let tree = sys::copy_tree(&over, true, crate::bionic::MOUNT_ATTR_RDONLY)?;
         sys::put_tree(&tree, &over)?;
     }
     Ok(())
 }
 
 /// Lets nobody change the files of the image. What is mounted over them stays as it is.
-pub fn close_root() -> io::Result<()> {
+pub fn close_root(covered: &[String]) -> io::Result<()> {
     let root = sys::open_at(libc::AT_FDCWD, c"/", libc::O_PATH, 0)?;
+    if crate::is_plain() {
+        for path in covered {
+            let folder = sys::open_in(&root, &c(path)?, DIRECTORY)?;
+            sys::restrict_there(&sys::path_of(&folder), libc::MS_RDONLY, false)?;
+        }
+        return sys::restrict_there(&sys::path_of(&root), libc::MS_RDONLY, false);
+    }
     sys::restrict(&root, crate::bionic::MOUNT_ATTR_RDONLY, false)
 }
 

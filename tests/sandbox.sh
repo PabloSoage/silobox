@@ -27,7 +27,8 @@ if [ -z "$SILOBOX_PLAIN" ]; then
     check "few processes" "*fork*" "$(run --pids-limit 5 alpine sh -c 'for i in 1 2 3 4 5 6 7 8; do sleep 1 & done; wait')"
     check "no more rights" "*NoNewPrivs:*1*" "$(run --security-opt no-new-privileges alpine grep NoNewPrivs /proc/self/status)"
 else
-    check "only read, alone" "*only --sandbox*" "$(run --read-only alpine true)"
+    # Who is not root cannot be alone.
+    check "only read, alone" "*only --sandbox*" "$(run --read-only -u 1000 alpine true)"
 fi
 # All of it.
 check "sandbox: files" "the rest works" "$(run --sandbox alpine sh -c "$changes")"

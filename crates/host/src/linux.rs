@@ -113,13 +113,14 @@ impl Host {
             needed.extend(["newuidmap", "newgidmap"]);
         }
         needed.retain(|program| !is_there(program));
+        // Android does not let it be read in `/proc`.
+        let kernel = rustix::system::uname();
+        let kernel = kernel.release().to_string_lossy().into_owned();
         Self {
-            // Android does not let it be read in `/proc`.
-            kernel: rustix::system::uname()
-                .release()
-                .to_string_lossy()
-                .into_owned(),
-            plain: cfg!(target_os = "android") || std::env::var_os("SILOBOX_PLAIN").is_some(),
+            plain: cfg!(target_os = "android")
+                || std::env::var_os("SILOBOX_PLAIN").is_some()
+                || version(&kernel) < (5, 12),
+            kernel,
             root,
             user_namespaces: read("/proc/sys/user/max_user_namespaces") != "0"
                 && read("/proc/sys/kernel/unprivileged_userns_clone") != "0",
@@ -142,9 +143,13 @@ impl Host {
 
     /// The version of Linux as two numbers.
     fn version(&self) -> (u32, u32) {
-        let mut numbers = self.kernel.split(['.', '-']).map_while(|n| n.parse().ok());
-        (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0))
+        version(&self.kernel)
     }
+}
+
+fn version(kernel: &str) -> (u32, u32) {
+    let mut numbers = kernel.split(['.', '-']).map_while(|n| n.parse().ok());
+    (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0))
 }
 
 /// The memory of the computer, in bytes, or 0 if Linux does not tell.
@@ -195,7 +200,12 @@ pub fn checks(host: &Host) -> Vec<Check> {
         add(
             "isolation",
             Verdict::Warn,
-            "containers are not closed: their programs can do all that silobox can".into(),
+            if !cfg!(target_os = "android") && host.user_namespaces {
+                "only containers with --read-only are closed: the programs of others can do all that silobox can"
+            } else {
+                "containers are not closed: their programs can do all that silobox can"
+            }
+            .into(),
         );
         return out;
     }

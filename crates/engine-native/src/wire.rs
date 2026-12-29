@@ -44,6 +44,8 @@ pub struct Start {
     pub name: String,
     /// What loads its programs, if it has no namespaces.
     pub guest: Option<PathBuf>,
+    /// Whether nothing can be put over its image, which can only be read.
+    pub bare: bool,
     /// The layers of its image, nearest first.
     pub layers: Vec<PathBuf>,
     /// The one that it changes.

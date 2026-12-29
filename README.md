@@ -171,11 +171,24 @@ You need Linux for x86-64 or arm64 with kernel 5.13 or later, systemd, and two p
 `target/release/silobox` in your `PATH`. `silobox doctor` tells what is missing. Ubuntu 24.04 and later do not let
 programs without a profile make containers without being root, and `doctor` prints the profile to add.
 
-Where nobody can have namespaces, or Linux is older, `SILOBOX_PLAIN=1` makes containers without them, as on Android, and
-nothing has to be installed. It needs `silobox-guest` beside `silobox`: `cargo build --release` in `crates/guest`. They
-are not closed, as [SECURITY.md](SECURITY.md) says. That is how it has been tried in a cluster with Linux 4.18 and
-without being root: with `--gpus all`, NCCL between the A100 of two nodes goes over InfiniBand as fast as outside
-the containers, 11.6 GB/s.
+With an older Linux, from 4.18 on, nothing has to be installed, and `run --read-only` makes closed containers, which can
+write in their volumes and in `--tmpfs`, and use the network of the computer. The others are made without namespaces, as on
+Android, and are not closed, as [SECURITY.md](SECURITY.md) says. They need `silobox-guest` beside `silobox`:
+`cargo build --release` in `crates/guest`. `SILOBOX_PLAIN=1` does the same where nobody can have namespaces. That is how it
+has been tried in a cluster, without being root: with `--gpus all`, NCCL between the A100 of two nodes goes over InfiniBand
+as fast as outside the containers, 11.6 GB/s.
+
+Where your folder is in a disk of the network, as in clusters, the first container of an image has it copied to `$TMPDIR` of
+that computer, for the next ones to open its files quickly. `SILOBOX_NEAR` is another place for them, and `0` is none.
+
+In a node of that cluster, against SingularityCE 4.2.2, with images that can only be read:
+
+| | silobox | SingularityCE |
+|---|---|---|
+| Start and end | 115 ms | 539 ms |
+| Python that imports many modules | 647 ms | 1,112 ms |
+| 32 containers at once | 1.0 s | 4.4 s |
+| Reading 1,244 files of the image | 19 ms | 18 ms |
 
 For images of 32 bits on ARM, put `silobox-arm` there too: `cargo build --release` in `crates/arm`.
 

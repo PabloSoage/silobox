@@ -19,7 +19,7 @@ use silobox_profile::{Profile, Session};
 
 use crate::groups::Group;
 use crate::wire::{Order, Plug, Reply, Start, receive, send};
-use crate::{WORKER, fpga, gpu, inside, net, plain, sampler, sys};
+use crate::{WORKER, fpga, gpu, inside, near, net, plain, sampler, sys};
 
 /// The files of a container, before it starts.
 #[derive(Default)]
@@ -276,6 +276,9 @@ impl Coming {
             .args([WORKER, inside::NAME])
             .env_clear()
             .current_dir("/");
+        if plain::is_on() {
+            process.env(plain::ASKED, "1");
+        }
         let carriers = Carriers::new(streams, terminal, &mut process).map_err(bad)?;
         let number = theirs.as_raw_fd();
         // SAFETY: only copies a file to where the other one looks for it, with calls that are
@@ -1041,22 +1044,38 @@ pub fn run(
         fs::write(own.join(name), text).map_err(bad)?;
         mounts.push((own.join(name), format!("etc/{name}")));
     }
-    let is_plain = plain::is_on();
-    if is_plain && program.inside {
+    // What can only read its image needs little of Linux, and there it can be closed.
+    let is_bare = plain::can_close(&program);
+    let is_plain = plain::is_on() && !is_bare;
+    if is_bare && !program.alone {
+        program.extra.same_network = true;
+    }
+    if plain::is_on() && program.inside {
         let why = "without namespaces nothing closes an internal network; see silobox doctor";
         return Err(why.to_owned());
     }
+    if is_plain && plain::is_old_alone() {
+        eprintln!(
+            "silobox: this Linux is too old to close this container; with --read-only it can. See silobox doctor"
+        );
+    }
     if is_plain && program.extra.read_only && !program.extra.sandbox {
-        let why = "without namespaces only --sandbox closes the files; see silobox doctor";
+        let why =
+            "without namespaces only --sandbox closes the files, or root alone; see silobox doctor";
         return Err(why.to_owned());
     }
-    if !is_plain && sys::is_old() {
-        return Err("this Linux is too old for containers; see silobox doctor".into());
-    }
+    let mut used = None;
+    let mut whole = || {
+        let (files, held) = near::nearest(plain::together(&setup.layers)?);
+        used = held;
+        Ok::<_, String>(vec![files])
+    };
     let layers = if is_plain {
         // Those that lose the one that started them come here.
         sys::process_control(libc::PR_SET_CHILD_SUBREAPER, 1).map_err(|e| e.to_string())?;
-        vec![plain::together(&setup.layers)?]
+        whole()?
+    } else if is_bare {
+        whole()?
     } else {
         setup.layers.iter().rev().cloned().collect()
     };
@@ -1064,6 +1083,7 @@ pub fn run(
         program: program.clone(),
         name: setup.name.clone(),
         guest: is_plain.then(plain::guest).transpose()?,
+        bare: is_bare,
         layers,
         changes: changes.clone(),
         own: mounts,
@@ -1078,7 +1098,7 @@ pub fn run(
     let start = || {
         // While it mounts its files, it gets its network and its group.
         let (group, network) = thread::scope(|scope| {
-            if is_plain {
+            if is_plain || is_bare {
                 plain::share_ports(&program);
                 let group = Group::new(first, &unit, &program);
                 return (
@@ -1097,7 +1117,7 @@ pub fn run(
             || program.processor.is_some()
             || program.extra.processes.is_some();
         let group = match group {
-            Err(why) if limited && !is_plain => return Err(Problem::Ours(why)),
+            Err(why) if limited && !is_plain && !is_bare => return Err(Problem::Ours(why)),
             Err(why) if limited => {
                 eprintln!("silobox: nothing limits what this container uses: {why}");
                 None
@@ -1173,5 +1193,6 @@ pub fn run(
         }
     }
     let _ = fs::remove_dir_all(changes.join(WORK));
+    drop(used);
     code
 }

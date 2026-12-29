@@ -44,6 +44,61 @@ pub fn setns(file: &impl AsRawFd, what: c_int) -> Result {
     check(unsafe { libc::setns(file.as_raw_fd(), what) }).map(drop)
 }
 
+/// Goes to these namespaces of a process, and to who is root in it.
+pub fn enter_all(process: i32, what: c_int) -> Result {
+    let all = [
+        (libc::CLONE_NEWUSER, "user"),
+        (libc::CLONE_NEWIPC, "ipc"),
+        (libc::CLONE_NEWUTS, "uts"),
+        (libc::CLONE_NEWNET, "net"),
+        (libc::CLONE_NEWPID, "pid"),
+        (libc::CLONE_NEWCGROUP, "cgroup"),
+        (libc::CLONE_NEWNS, "mnt"),
+    ];
+    let wanted = all
+        .iter()
+        .filter(|(kind, _)| (what | libc::CLONE_NEWUSER) & kind != 0);
+    // All of them before entering any, as from there these paths are others.
+    let open = |(kind, name): &(c_int, &str)| {
+        Ok((File::open(format!("/proc/{process}/ns/{name}"))?, *kind))
+    };
+    let files: Vec<_> = wanted.map(open).collect::<Result<_>>()?;
+    files.iter().try_for_each(|(file, kind)| setns(file, *kind))
+}
+
+/// Becomes root of new namespaces where nobody else is anybody.
+pub fn be_root_alone() -> Result {
+    // SAFETY: take no arguments.
+    let (user, group) = unsafe { (libc::geteuid(), libc::getegid()) };
+    unshare(libc::CLONE_NEWUSER)?;
+    std::fs::write("/proc/self/setgroups", "deny")?;
+    std::fs::write("/proc/self/uid_map", format!("0 {user} 1\n"))?;
+    std::fs::write("/proc/self/gid_map", format!("0 {group} 1\n"))
+}
+
+/// Has a network with only this computer in it.
+pub fn start_loopback() -> Result {
+    // SAFETY: zero is good for the structure, which is the one of these calls.
+    unsafe {
+        let socket = owned(libc::socket(
+            libc::AF_INET,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            0,
+        ))?;
+        let mut card: libc::ifreq = std::mem::zeroed();
+        for (to, from) in card.ifr_name.iter_mut().zip(b"lo") {
+            *to = *from as _;
+        }
+        card.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as _;
+        check(libc::ioctl(
+            socket.as_raw_fd(),
+            libc::SIOCSIFFLAGS as _,
+            &card,
+        ))
+        .map(drop)
+    }
+}
+
 /// Makes a process that goes on from here, in new namespaces, and whose parent is the one of this
 /// process. Returns its number, and nothing in the new one.
 ///
@@ -80,17 +135,43 @@ pub fn mount(
     .map(drop)
 }
 
-/// A copy of what there is in a path, with all that is mounted below it, to be put elsewhere.
-pub fn copy_tree(at: &impl AsRawFd, path: &CStr, whole: bool) -> Result<OwnedFd> {
-    let mut flags = libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC;
+/// What is in a path, to be put elsewhere.
+pub struct Tree {
+    file: OwnedFd,
+    /// Where Linux cannot copy it alone, how it has to be once it is put.
+    later: Option<libc::c_ulong>,
+}
+
+/// A copy of what an open file is, with all that is mounted below it, to be put elsewhere with less
+/// than it has if `flags`, `MOUNT_ATTR_*`, say so.
+pub fn copy_tree(at: &OwnedFd, whole: bool, flags: u64) -> Result<Tree> {
+    if crate::is_plain() {
+        let mut later = 0;
+        for (new, old) in [
+            (crate::bionic::MOUNT_ATTR_RDONLY, libc::MS_RDONLY),
+            (crate::bionic::MOUNT_ATTR_NODEV, libc::MS_NODEV),
+        ] {
+            later |= if flags & new == 0 { 0 } else { old };
+        }
+        let file = at.try_clone()?;
+        let later = Some(later);
+        return Ok(Tree { file, later });
+    }
+    let file = clone_tree(at, whole)?;
+    if flags != 0 {
+        restrict(&file, flags, true)?;
+    }
+    Ok(Tree { file, later: None })
+}
+
+fn clone_tree(at: &OwnedFd, whole: bool) -> Result<OwnedFd> {
+    let empty = libc::AT_EMPTY_PATH as u32;
+    let mut flags = libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC | empty;
     if whole {
         flags |= libc::AT_RECURSIVE as u32;
     }
-    if path.is_empty() {
-        flags |= libc::AT_EMPTY_PATH as u32;
-    }
     // SAFETY: the text ends in NUL.
-    owned(unsafe { libc::syscall(libc::SYS_open_tree, at.as_raw_fd(), path.as_ptr(), flags) })
+    owned(unsafe { libc::syscall(libc::SYS_open_tree, at.as_raw_fd(), c"".as_ptr(), flags) })
 }
 
 /// Takes from what is mounted, and `whole` for what is below too, what `flags` say:
@@ -115,7 +196,23 @@ pub fn restrict(tree: &OwnedFd, flags: u64, whole: bool) -> Result {
 }
 
 /// Puts a copied tree over a file or a directory that is open.
-pub fn put_tree(tree: &OwnedFd, over: &OwnedFd) -> Result {
+pub fn put_tree(tree: &Tree, over: &OwnedFd) -> Result {
+    if let Some(flags) = tree.later {
+        // Before Linux 5.2. Nothing of the container runs yet, so its paths stay as they are.
+        let over = path_of(over);
+        let how = libc::MS_BIND | libc::MS_REC;
+        mount(Some(&path_of(&tree.file)), &over, None, how, None)?;
+        return restrict_there(&over, flags, true).inspect_err(|_| {
+            // Better nothing than something that can be changed.
+            if let Ok(place) = std::fs::read_link(OsStr::from_bytes(over.to_bytes()))
+                && let Ok(place) = text(place.as_os_str().as_bytes())
+            {
+                // SAFETY: the text ends in NUL.
+                unsafe { libc::umount2(place.as_ptr(), libc::MNT_DETACH) };
+            }
+        });
+    }
+    let tree = &tree.file;
     /// The two empty texts are for the files themselves.
     const EMPTY: u32 = 0x04 | 0x40;
     // SAFETY: the texts end in NUL.
@@ -130,6 +227,83 @@ pub fn put_tree(tree: &OwnedFd, over: &OwnedFd) -> Result {
         )
     })
     .map(drop)
+}
+
+/// [`restrict`] before Linux 5.12, for what is mounted at what is open as `place`.
+pub fn restrict_there(place: &CStr, flags: libc::c_ulong, whole: bool) -> Result {
+    if flags == 0 {
+        return Ok(());
+    }
+    let place = std::fs::read_link(OsStr::from_bytes(place.to_bytes()))?;
+    let all = std::fs::read("/proc/self/mountinfo")?;
+    // Of several in the same place, only the last one can be seen.
+    let mut mounted = std::collections::BTreeMap::new();
+    for line in all.split(|b| *b == b'\n') {
+        // Its numbers, the one above, the disk, what is of it, where it is, and how.
+        let mut parts = line.split(|b| *b == b' ').skip(4);
+        let (Some(path), Some(how)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let path = std::path::PathBuf::from(OsStr::from_bytes(&unescape(path)));
+        if path == place || whole && path.starts_with(&place) {
+            mounted.insert(path, how);
+        }
+    }
+    if !mounted.contains_key(&place) {
+        // It would stay open without anybody knowing.
+        return Err(io::Error::other("what has been mounted is not there"));
+    }
+    for (path, how) in mounted {
+        // Linux does not let what somebody else has said be taken away.
+        let mut kept = libc::MS_REMOUNT | libc::MS_BIND | flags;
+        for word in how.split(|b| *b == b',') {
+            kept |= match word {
+                b"ro" => libc::MS_RDONLY,
+                b"nosuid" => libc::MS_NOSUID,
+                b"nodev" => libc::MS_NODEV,
+                b"noexec" => libc::MS_NOEXEC,
+                b"noatime" => libc::MS_NOATIME,
+                b"nodiratime" => libc::MS_NODIRATIME,
+                b"relatime" => libc::MS_RELATIME,
+                _ => 0,
+            };
+        }
+        match mount(None, &text(path.as_os_str().as_bytes())?, None, kept, None) {
+            // It is in a folder where this user cannot go, or under something else, where nobody sees it.
+            // Nor can anybody of the container, who is the same one.
+            Err(e)
+                if path != place
+                    && matches!(
+                        e.raw_os_error(),
+                        Some(libc::EACCES | libc::ENOENT | libc::EINVAL)
+                    ) => {}
+            done => done?,
+        }
+    }
+    Ok(())
+}
+
+/// A path of `/proc/self/mountinfo`, where spaces and the like are `\040`.
+fn unescape(path: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = path;
+    while let Some((byte, after)) = rest.split_first() {
+        let digits = after
+            .get(..3)
+            .filter(|d| d.iter().all(|b| matches!(b, b'0'..=b'7')));
+        if let (b'\\', Some(digits)) = (byte, digits) {
+            out.push(
+                digits
+                    .iter()
+                    .fold(0_u8, |n, b| n.wrapping_mul(8) + (b - b'0')),
+            );
+            rest = &after[3..];
+        } else {
+            out.push(*byte);
+            rest = after;
+        }
+    }
+    out
 }
 
 pub fn open_at(at: RawFd, path: &CStr, flags: c_int, mode: u32) -> Result<OwnedFd> {

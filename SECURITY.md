@@ -17,7 +17,8 @@ last version gets corrections.
   that its container was not given is a vulnerability. So is a file written outside its place by an image or an archive.
 - On Linux, so is a way for a program in a container to act as anybody but the users of its container, to see the files
   of others, or to have capabilities outside. With `--privileged` only the last part of this holds, and as root nothing.
-- On Android, and on Linux with `SILOBOX_PLAIN`, containers are **not closed at all**: what they see is made up inside
+- On Android, and on Linux with `SILOBOX_PLAIN` or older than 5.12, containers are **not closed at all**, but on Linux those
+  with `--read-only` whose user is root, which have namespaces: what they see is made up inside
   their own processes, and a program that wants to can get around it and do what silobox can do. In Android that is what
   the application can: its own files and the network, but nothing of the other applications.
   With `--sandbox` they are closed: Linux stops each of their calls that names a file, another process or a connection, and silobox, in

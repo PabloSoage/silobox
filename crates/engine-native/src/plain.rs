@@ -22,7 +22,7 @@ use crate::sys;
 use crate::wire::Start;
 
 /// What asks for it, where Linux has something better.
-const ASKED: &str = "SILOBOX_PLAIN";
+pub const ASKED: &str = "SILOBOX_PLAIN";
 /// What the program is called: alone, and in an application of Android, that only gets to run what
 /// looks like a library.
 const NAMES: [&str; 2] = ["silobox-guest", "libsilobox-guest.so"];
@@ -30,7 +30,38 @@ const NAMES: [&str; 2] = ["silobox-guest", "libsilobox-guest.so"];
 /// Whether containers are of this kind.
 pub fn is_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(target_os = "android") || std::env::var_os(ASKED).is_some())
+    *ON.get_or_init(|| {
+        cfg!(target_os = "android") || std::env::var_os(ASKED).is_some() || crate::sys::is_old()
+    })
+}
+
+/// Whether nobody has asked for it, and it is Linux that is too old.
+pub fn is_old_alone() -> bool {
+    is_on() && cfg!(not(target_os = "android")) && std::env::var_os(ASKED).is_none()
+}
+
+/// Whether a container can have namespaces even so: the one that only reads its image, with nobody
+/// but root in it.
+pub fn can_close(program: &Program) -> bool {
+    let extra = &program.extra;
+    let user = program.user.split(':').next().unwrap_or_default();
+    is_on()
+        && cfg!(not(target_os = "android"))
+        && extra.read_only
+        && !extra.sandbox
+        && matches!(user, "" | "0" | "root")
+        && {
+            // As a test, in a process that ends.
+            // SAFETY: between them it only makes calls of Linux.
+            unsafe {
+                let child = libc::fork();
+                if child == 0 {
+                    let done = libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS);
+                    libc::_exit(i32::from(done != 0));
+                }
+                crate::sys::wait_for(child).is_ok_and(|code| code == 0)
+            }
+        }
 }
 
 /// The same for the one that runs programs for ARM of 32 bits.

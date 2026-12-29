@@ -78,7 +78,13 @@ fn begin(line: &UnixStream, start: &Start, translator: Option<&OwnedFd>) -> Resu
     if !extra.same_network {
         namespaces |= libc::CLONE_NEWNET;
     }
+    if start.bare {
+        sys::be_root_alone().map_err(about("its own users"))?;
+    }
     go_on(line, namespaces)?;
+    if start.bare && program.alone {
+        sys::start_loopback().map_err(about("its network"))?;
+    }
     // What is mounted here from now on is only for here. What the computer mounts can still come.
     sys::mount(None, c"/", None, libc::MS_REC | libc::MS_SLAVE, None)
         .map_err(about("the files"))?;
@@ -110,6 +116,7 @@ fn begin(line: &UnixStream, start: &Start, translator: Option<&OwnedFd>) -> Resu
             .map_err(about(folder.path.display()))?;
     }
     let made = std::mem::take(&mut root.made);
+    let covered = std::mem::take(&mut root.covered);
     root.enter().map_err(about("the files of the container"))?;
     if !extra.same_network {
         files::set_network();
@@ -134,7 +141,7 @@ fn begin(line: &UnixStream, start: &Start, translator: Option<&OwnedFd>) -> Resu
         let _ = fs::create_dir_all(&program.directory);
     }
     if extra.read_only {
-        files::close_root().map_err(about("its files"))?;
+        files::close_root(&covered).map_err(about("its files"))?;
     }
     let master = terminal.as_ref().map(|t| &t.0);
     send(line, &Reply::Ready(made), master).map_err(about("what looks after it"))?;
@@ -156,7 +163,7 @@ fn change(line: &UnixStream, plug: &Plug) -> Result<(), Failure> {
     });
     let files = files.collect::<Result<Vec<_>, _>>()?;
     let trees = files.iter().map(|(node, file)| {
-        let tree = sys::copy_tree(file, c"", false).map_err(about(node))?;
+        let tree = sys::copy_tree(file, false, 0).map_err(about(node))?;
         Ok::<_, Failure>((node, tree))
     });
     let trees = trees.collect::<Result<Vec<_>, _>>()?;
@@ -276,7 +283,11 @@ fn join(
     }
     // From here on its programs see this process. Until it is one of them, none can look inside it.
     let _ = sys::process_control(libc::PR_SET_DUMPABLE, 0);
-    sys::setns(&container, all).map_err(gone)?;
+    if crate::is_plain() {
+        sys::enter_all(first, all).map_err(gone)?;
+    } else {
+        sys::setns(&container, all).map_err(gone)?;
+    }
     go_on(line, 0)?;
     let terminal = program
         .terminal
