@@ -10,7 +10,7 @@ pub mod seal;
 mod signature;
 mod store;
 
-pub use crypt::{gocryptfs, key_in_message, luks};
+pub use crypt::{gocryptfs, key_in_message, luks, mark};
 pub use flaws::{Flaw, Package, Severity, known};
 pub use reference::Reference;
 pub use registry::{Platform, Registry, download};

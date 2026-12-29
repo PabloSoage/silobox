@@ -35,6 +35,16 @@ fn decode(text: &str) -> io::Result<Vec<u8>> {
     decoded.map_err(|_| wrong("something is not base64"))
 }
 
+/// Something that tells a password from others, and from which nobody can find it by trying them quickly.
+pub fn mark(password: &[u8], about: &[u8]) -> io::Result<[u8; 32]> {
+    let mut out = [0; 32];
+    scrypt::Params::new(15, 8, 1)
+        .ok()
+        .and_then(|how| scrypt::scrypt(password, about, &how, &mut out).ok())
+        .ok_or_else(|| wrong("scrypt cannot be so"))?;
+    Ok(out)
+}
+
 /// What there is between the lines of a PEM file of this kind.
 fn pem(text: &str, kind: &str) -> Option<Vec<u8>> {
     let (_, rest) = text.split_once(&format!("-----BEGIN {kind}-----"))?;

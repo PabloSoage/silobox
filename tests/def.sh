@@ -72,7 +72,8 @@ if [ -n "$a" ]; then
     check 'Apptainer runs what silobox made' "it's \"here\"|from post|a  b c" "$($a run "$here/t.sif" 'a  b' c 2>/dev/null)"
     check 'and its test' '*it is tried*' "$($a test "$here/t.sif" 2>/dev/null)"
     check 'and shows its help' '*How to use it.*' "$($a run-help "$here/t.sif" 2>/dev/null)"
-    $a build "$here/theirs.sif" "$here/tool.def" >/dev/null 2>&1
+    # It looks for the files from the current folder.
+    (cd "$folder" && $a build theirs.sif tool.def > log 2>&1) || tail -n 15 "$folder/log"
     check 'Apptainer makes the same files' "$files" "$($a exec "$here/theirs.sif" sh -c "$list" 2>/dev/null)"
     check 'which silobox runs the same' "it's \"here\"|from post|d" "$($s run --rm "$here/theirs.sif" /.singularity.d/runscript d 2>/dev/null)"
 fi

@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use silobox_engine_linux::Image;
 use silobox_oci::{
-    Digest, Hashing, Key, Reference, RunConfig, gocryptfs, key_in_message, luks, signed_text,
+    Digest, Hashing, Key, Reference, RunConfig, gocryptfs, key_in_message, luks, mark, signed_text,
 };
 
 use crate::Failure;
@@ -160,6 +160,13 @@ pub fn as_image(asked: &str) -> Result<Option<String>, Failure> {
     key.extend(head);
     // One that was loaded before somebody was trusted has not been checked.
     key.extend(trust::told_of_files()?.as_bytes());
+    let parts = parts(&mut file, &head)?;
+    let main = parts.iter().find(|p| p.kind == FILES && p.purpose == MAIN);
+    if main.is_some_and(|p| p.system != SQUASH) {
+        // What was read once with its key is not for who does not have it.
+        let settings = ["PEM_DATA", "PEM_PATH", "PASSPHRASE"].map(setting);
+        key.extend(mark(&serde_json::to_vec(&settings)?, &head)?);
+    }
     let key = Digest::of(&key);
     let reference: Reference = format!("{}:{}", name_of(path), &key.hex()[..16]).parse()?;
     if Home::having_image(&reference).is_err() {
