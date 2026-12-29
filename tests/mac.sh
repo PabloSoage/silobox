@@ -148,6 +148,7 @@ for how in "" "-static -no-pie"; do export how
 done
 check zeros "zeros ok" '$s run -v "$here/zeros.c:/z.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -O2 -pthread -o /z /z.c && /z"'
 check holes "good" '$s run -v "$here/holes.c:/h.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -O2 -o /h /h.c && /h"'
+check leftovers "nothing left" '$s run -v "$here/leftovers.c:/l.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -O1 -o /l /l.c && /l"'
 check overflow "*recovered 3 times the child, 3 the threads, 12 without a handler, signal 11" '$s run -v "$here/overflow.c:/overflow.c:ro" alpine sh -c "apk add -q gcc musl-dev && gcc -O1 -pthread -o /overflow /overflow.c && echo \$(/overflow)"'
 check nginx "*Welcome to nginx*" '$s run -d --name nt4 -p 18082:80 nginx:alpine >/dev/null; for i in $(seq 100); do curl -s localhost:18082 && break; sleep 0.1; done; $s rm -f nt4 >/dev/null'
 check redis "*PONG*" '$s run -d --name nt4 redis:alpine >/dev/null; for i in $(seq 50); do $s exec nt4 redis-cli ping 2>&1 && break; sleep 0.2; done; $s logs nt4 | tail -5; $s rm -f nt4 >/dev/null'

@@ -69,9 +69,10 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
         let (job, has_to_clear) = kernel(|k| {
             let job = k.slots[slot].job.take();
             if job.is_some() {
-                k.slots[slot].taken = false;
+                (k.slots[slot].taken, k.slots[slot].ends) = (false, false);
             } else if !k.slots[slot].taken && !k.idle.contains(&slot) {
                 k.idle.push(slot);
+                k.slots[slot].ends = false;
                 k.wake(&[Key::Worker]);
                 shared::wake(SUPERVISOR);
             }

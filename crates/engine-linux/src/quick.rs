@@ -5,6 +5,7 @@
 //! (crate::calls::Call). If not, nothing has changed, and they go the usual way.
 
 use crate::Answer;
+use crate::data::has_moved;
 use crate::errno::Errno;
 use crate::files::{LASTS, What};
 use crate::kernel::Key;
@@ -38,6 +39,7 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
         let files = &mut process.files;
         let size = a[2];
         let mut socket = None;
+        let mut is_file = false;
         {
             let open = files.open_file(a[0]).ok()?;
             let open = open.borrow();
@@ -50,7 +52,7 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
                     socket = Some((writes, s.borrow().quick(writes, size)?.clone()));
                 }
                 _ if matches!(number, SEND | RECEIVE) => return None,
-                What::Node(_) => {}
+                What::Node(_) => is_file = true,
                 What::Reader(pipe) if number == READ => {
                     let pipe = pipe.borrow();
                     if pipe.size() == 0 {
@@ -89,6 +91,12 @@ pub fn serve(number: u64, a: [u64; 6]) -> Option<Answer> {
             // The usual way asks for it again, and waits.
             k.tree.asked.borrow_mut().take();
             return None;
+        }
+        if let Ok(size) = answer
+            && is_file
+            && number != SEEK
+        {
+            has_moved(size);
         }
         let wakes = std::mem::take(&mut files.wakes);
         processes::looked(process);

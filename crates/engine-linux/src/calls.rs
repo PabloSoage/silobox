@@ -1410,6 +1410,7 @@ impl Call<'_> {
         let Kind::File(contents) = &mut self.tree.node_mut(id).kind else {
             return Err(Errno::NODEV);
         };
+        contents.be_for_programs()?;
         // Libraries ask for more than there is in the file, for what they put after it.
         if let Some(pages) = contents.pages().filter(|p| p.is_fixed())
             && let Some(left) = pages.room().checked_sub(offset)

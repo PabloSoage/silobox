@@ -449,16 +449,36 @@ fn copy_between(writes: bool, a: [u64; 6]) -> Answer {
 /// A process of the system with nothing to do, better if it has kept what is told. There is always
 /// one soon.
 fn take_worker(kept: Option<u64>) -> Result<usize, Errno> {
+    /// The most to wait for the one that ran the last child, if it is worth it.
+    const PATIENCE: Duration = Duration::from_millis(2);
+    let mut late = false;
     loop {
-        let slot = wait(None, Ok(0), |k| match k.take_idle(kept) {
-            Some(slot) => Ok(slot as u64),
-            None if k.slots.iter().skip(1).all(|s| s.taken) => Err(Errno::AGAIN),
-            None => {
-                set_waits(k, vec![Key::Worker]);
-                Err(Errno::WAIT)
+        let until = (!late).then(|| Instant::now() + PATIENCE);
+        let slot = wait(until, Err(Errno::TIMEDOUT), |k| {
+            // Between `vfork` and `exec`, who asks is the child.
+            let (parent, last) = me(k, |p| (p.borrowed.then_some(p.parent), p.last));
+            let last = match parent {
+                Some(parent) => k.processes.get(&parent).and_then(|p| p.last),
+                None => last,
+            };
+            let last = last.filter(|_| !late);
+            let warm = last.map_or(Ok(None), |last| k.take_warm(last));
+            let found = match warm {
+                Ok(None) => k.take_idle(kept),
+                Ok(found) => found,
+                Err(_) => None,
+            };
+            match found {
+                Some(slot) => Ok(slot as u64),
+                None if k.slots.iter().skip(1).all(|s| s.taken) => Err(Errno::AGAIN),
+                None => {
+                    set_waits(k, vec![Key::Worker]);
+                    Err(Errno::WAIT)
+                }
             }
         });
         match slot {
+            Err(Errno::TIMEDOUT) => late = true,
             // On Linux no signal makes these calls fail. It is dealt with when they end.
             Err(Errno::INTR) => {
                 let is_killed = kernel(|k| {
@@ -584,6 +604,7 @@ pub fn fork(block: &mut Block, number: u64, mut a: [u64; 6]) -> Answer {
             group: p.group,
             session: p.session,
             slot,
+            last: None,
             threads: BTreeMap::from([(
                 child,
                 Thread {
@@ -744,6 +765,7 @@ fn lend(
                 group: p.group,
                 session: p.session,
                 slot: p.slot,
+                last: None,
                 threads: BTreeMap::from([(child, new)]),
                 first: p.first,
                 usage: Usage::default(),

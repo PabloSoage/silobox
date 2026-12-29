@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::ops::{Deref, Range};
 use std::rc::Rc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::calls::MAP_FROM;
 use crate::errno::Errno;
@@ -14,6 +14,12 @@ use crate::shared;
 pub use crate::shared::STORE;
 /// How many bytes of addresses they have. Windows only gives memory for what is used.
 pub const STORE_SIZE: usize = 256 << 30;
+/// Where the pages of large files start, after [`STORE`]. There are as many as of the others, but
+/// no program can have them in its memory: before that they are moved. Windows gives memory for them
+/// much more quickly, because nobody can run them.
+pub const LARGE_FROM: u64 = 1 << 39;
+/// From this size on, one that grows is likely to go on growing.
+const LARGE: u64 = 4 << 20;
 /// Files up to this size are not in pages of their own.
 pub const SMALL: usize = 256 << 10;
 /// Room for a file that programs have in memory: it cannot move while they do.
@@ -29,10 +35,26 @@ pub const FILES: u64 = 1 << 41;
 #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
 const FILES_END: u64 = 1 << 44;
 
+/// How many bytes this process has moved to and from large files for its program.
+static MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// Takes note of some more.
+pub fn has_moved(bytes: u64) {
+    if bytes >= PAGE {
+        MOVED.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Whether its last program has moved many. Starts again for the next one.
+pub fn has_moved_much() -> bool {
+    MOVED.swap(0, Ordering::Relaxed) >= 16 << 20
+}
+
 /// Which pages are free.
 #[derive(Debug, Default)]
 pub struct Store {
-    next: u32,
+    /// The first ones that nobody has had: those for all, and those for large files.
+    next: [u32; 2],
     stamps: u64,
     /// The next place for a file of Windows, and the places that nobody uses any more.
     #[cfg_attr(target_os = "macos", expect(dead_code, reason = "only for Windows"))]
@@ -41,7 +63,7 @@ pub struct Store {
     /// How many pages have memory. They keep it when they are free.
     given: u64,
     /// By size, as powers of two: where they start, and how many already have memory.
-    free: [Vec<(u32, u32)>; 27],
+    free: [[Vec<(u32, u32)>; 27]; 2],
 }
 
 impl Store {
@@ -51,8 +73,8 @@ impl Store {
     }
 
     /// Whether most of the addresses have never been used.
-    fn has_plenty(&self) -> bool {
-        u64::from(self.next) < STORE_SIZE as u64 / PAGE / 4
+    fn has_plenty(&self, is_large: bool) -> bool {
+        u64::from(self.next[usize::from(is_large)]) < STORE_SIZE as u64 / PAGE / 4
     }
 
     fn stamp(&mut self) -> u64 {
@@ -97,20 +119,29 @@ pub struct Pages {
 impl Pages {
     /// Room for `size` bytes, with nothing in it.
     pub fn new(size: u64) -> Result<Rc<Self>, Errno> {
+        Self::among(size, false)
+    }
+
+    /// The same, but maybe among those that no program can have in its memory.
+    fn among(size: u64, is_large: bool) -> Result<Rc<Self>, Errno> {
+        let (which, first) = match is_large {
+            true => (1, (LARGE_FROM / PAGE) as u32),
+            false => (0, 0),
+        };
         let count = size.div_ceil(PAGE).max(1).next_power_of_two();
         let class = count.ilog2() as usize;
         let store = shared::store();
-        let list = store.free.get_mut(class).ok_or(Errno::NOSPC)?;
+        let list = store.free[which].get_mut(class).ok_or(Errno::NOSPC)?;
         let (start, given) = match list.pop() {
             Some(found) => found,
             None => {
-                let start = store.next;
+                let start = store.next[which];
                 let end = u64::from(start) + count;
                 if end > STORE_SIZE as u64 / PAGE {
                     return Err(Errno::NOSPC);
                 }
-                store.next = end as u32;
-                (start, 0)
+                store.next[which] = end as u32;
+                (first + start, 0)
             }
         };
         Ok(Rc::new(Self {
@@ -187,6 +218,11 @@ impl Pages {
     /// Whether they are of the file of an image, or of Windows. They cannot be changed.
     pub fn is_fixed(&self) -> bool {
         self.class >= THERE
+    }
+
+    /// Whether no program can have them in its memory.
+    fn is_large(&self) -> bool {
+        !self.is_fixed() && self.offset() >= LARGE_FROM
     }
 
     /// How many bytes fit.
@@ -338,7 +374,8 @@ impl Drop for Pages {
         if self.is_fixed() {
             return;
         }
-        shared::store().free[usize::from(self.class)].push((self.start, self.given.get()));
+        let free = &mut shared::store().free[usize::from(self.is_large())];
+        free[usize::from(self.class)].push((self.start, self.given.get()));
     }
 }
 
@@ -458,8 +495,8 @@ impl Data {
         Ok(())
     }
 
-    fn move_to_pages(&mut self, room: u64) -> Result<&Rc<Pages>, Errno> {
-        let new = Pages::new(room.max(self.len() as u64))?;
+    fn move_to_pages(&mut self, room: u64, is_large: bool) -> Result<&Rc<Pages>, Errno> {
+        let new = Pages::among(room.max(self.len() as u64), is_large)?;
         new.set_size_but(self.len() as u64, 0..self.len() as u64)?;
         new.write(0, self);
         *self = Self::Pages(new);
@@ -469,6 +506,18 @@ impl Data {
         }
     }
 
+    /// How much room to take for one of this size that grows. Each time that it does not fit, all of
+    /// it has to be copied, and it cannot be if programs share it. Only addresses are taken, and
+    /// while there are many, it is better to take more.
+    fn room_for(size: u64, is_large: bool) -> u64 {
+        let times = if size >= LARGE && shared::store().has_plenty(is_large) {
+            16
+        } else {
+            2
+        };
+        size.saturating_mul(times).min(size.saturating_add(1 << 30))
+    }
+
     /// Changes the size. What is new are zeros.
     pub fn resize(&mut self, size: u64) -> Result<(), Errno> {
         self.resize_but(size, 0..0)
@@ -476,8 +525,6 @@ impl Data {
 
     /// The same, but some bytes may have anything, because they are going to be written now.
     fn resize_but(&mut self, size: u64, but: Range<u64>) -> Result<(), Errno> {
-        /// From this size on, one that grows is likely to go on growing.
-        const LARGE: u64 = 4 << 20;
         self.own(size)?;
         match self {
             Self::Bytes(bytes) if size <= SMALL as u64 => {
@@ -491,15 +538,14 @@ impl Data {
             Self::Away(_) => return Err(Errno::IO),
             _ => {}
         }
-        // Each time that it does not fit, all of it has to be copied. Only addresses are taken, and
-        // while there are many, it is better to do it few times.
-        let times = if size >= LARGE && shared::store().has_plenty() {
-            16
-        } else {
-            2
-        };
-        let room = size.saturating_mul(times);
-        self.move_to_pages(room.min(size.saturating_add(1 << 30)))?
+        // One that has been given a size at once may be for programs to share it, and a program is
+        // to be run.
+        let is_large = shared::HAS_LARGE
+            && size >= LARGE
+            && !but.is_empty()
+            && !self.is_empty()
+            && !self.starts_with(b"\x7fELF");
+        self.move_to_pages(Self::room_for(size, is_large), is_large)?
             .set_size_but(size, but)
     }
 
@@ -522,19 +568,39 @@ impl Data {
     pub fn share(&mut self, size: u64) -> Result<Rc<Pages>, Errno> {
         self.own(u64::MAX)?;
         let pages = match self {
-            Self::Pages(pages) if pages.mapped.get() || size <= pages.room() => pages,
-            _ => self.move_to_pages(size.max(ROOM))?,
+            Self::Pages(pages)
+                if !pages.is_large() && (pages.mapped.get() || size <= pages.room()) =>
+            {
+                pages
+            }
+            Self::Pages(pages) if pages.is_large() => {
+                let room = Self::room_for(size.max(pages.size()), false);
+                self.move_to_pages(room, false)?
+            }
+            _ => self.move_to_pages(size.max(ROOM), false)?,
         };
         pages.prepare(size)?;
         pages.mapped.set(true);
         Ok(pages.clone())
     }
 
-    /// The pages, if it is in some, for a program to have a copy of its own.
+    /// Gets it ready for programs to have it in their memory.
+    pub fn be_for_programs(&mut self) -> Result<(), Errno> {
+        if let Self::Pages(pages) = self
+            && pages.is_large()
+        {
+            let room = Self::room_for(pages.size(), false);
+            self.move_to_pages(room, false)?;
+        }
+        Ok(())
+    }
+
+    /// The pages, if it is in some that programs can have in their memory: here, for one to have a
+    /// copy of its own.
     pub fn pages(&self) -> Option<&Rc<Pages>> {
         match self {
             Self::Bytes(_) | Self::Fixed(..) | Self::Away(_) => None,
-            Self::Pages(pages) => Some(pages),
+            Self::Pages(pages) => Some(pages).filter(|p| !p.is_large()),
         }
     }
 }
