@@ -7,7 +7,7 @@ use std::os::windows::io::FromRawHandle;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -188,6 +188,21 @@ impl System {
         })
     }
 
+    /// Ends what there is of the container `id` when its silobox was killed. Windows does it by
+    /// itself, but takes its time, and one made with the same name and disk meanwhile never starts.
+    pub fn end_abandoned(id: &str) {
+        let limit = Instant::now() + Duration::from_secs(60);
+        // It cannot be opened once it is gone.
+        while let Ok(system) = Self::open(id)
+            && Instant::now() < limit
+        {
+            system.terminate_within(limit.saturating_duration_since(Instant::now()));
+            drop(system);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        mark("end_abandoned");
+    }
+
     /// Asks everything in the container to end, and waits up to `timeout`. Fails if something
     /// is still running then.
     pub fn shut_down(&self, timeout: Duration) -> Result<(), Error> {
@@ -217,8 +232,7 @@ impl System {
         operation.finish("HcsGetComputeSystemProperties", code)
     }
 
-    /// Starts it. Windows sometimes never does, after another one with the same name has just been
-    /// killed. Then, after `longest`, it is stopped, and there has to be a new one: `Error::Stuck`.
+    /// Starts it. If it takes longer than `longest`, it is stopped, and this is `Error::Stuck`.
     pub fn start(&self, longest: Duration) -> Result<(), Error> {
         let operation = Operation::new()?;
         // SAFETY: both handles are live.

@@ -309,17 +309,9 @@ impl Home {
             scratch.keep();
         }
         let mut wait = FIRST_WAIT;
-        let mut stuck = 0;
         loop {
             let began = Instant::now();
-            let turn = match session.turn(&scratch) {
-                Err(e) if stuck < 3 && !session.stop_asked() && is_stuck(&e) => {
-                    stuck += 1;
-                    eprintln!("silobox: {e}, so it is made again");
-                    continue;
-                }
-                turn => turn?,
-            };
+            let turn = session.turn(&scratch)?;
             let again = session.goes_again(turn.exit.code != 0, turn.stopped);
             // The next turn needs the ports free.
             drop(turn);
@@ -889,14 +881,7 @@ fn write_hosts(system: &System, hosts: &[(String, String)]) -> Result<(), Failur
 }
 
 /// How long Windows may take to start a container. Some hundreds of milliseconds are usual.
-pub const LONGEST_START: Duration = Duration::from_secs(45);
-
-fn is_stuck(error: &Failure) -> bool {
-    matches!(
-        error.downcast_ref(),
-        Some(silobox_engine_windows::Error::Stuck)
-    )
-}
+pub const LONGEST_START: Duration = Duration::from_secs(180);
 
 /// Starts another silobox with no window, which goes on when this one ends.
 fn start_hidden(arguments: &[&str]) -> std::io::Result<Child> {

@@ -169,6 +169,22 @@ jobs:
           sb volume rm closed
           Test-Text 'nothing left' '^$' (sb ps -a -q)
           exit $bad
+      - name: Started again as soon as its silobox is killed
+        run: |
+          $x = "$pwd\target\release\silobox.exe"; $image = 'mcr.microsoft.com/windows/nanoserver:ltsc2025'; $bad = 0
+          foreach ($i in 1..12) {
+            & $x run -d --name again $image cmd /c 'ping -t 127.0.0.1 >nul' | Out-Null
+            & $x exec -u ContainerAdministrator again cmd /c "echo it is $i.>C:\kept.txt"
+            Start-Sleep -Milliseconds (200 * $i)
+            Get-Process silobox | Where-Object Path -eq $x | Stop-Process -Force
+            $time = [Diagnostics.Stopwatch]::StartNew(); & $x start again; $time = $time.ElapsedMilliseconds
+            $kept = "$(& $x exec again cmd /c 'type C:\kept.txt' 2>&1)".Trim()
+            if ($kept -ne "it is $i." -or $time -gt 30000) { "FAIL $i, after $time ms: $kept"; $bad = 1 } else { "ok   $i, after $time ms" }
+            Get-Process silobox | Where-Object Path -eq $x | Stop-Process -Force
+            & $x rm -f again
+            if (& $x ps -aq) { "FAIL $i, it is not deleted"; $bad = 1 }
+          }
+          exit $bad
       - name: Networks closed to each other
         run: |
           rustc --edition 2024 -O -C target-feature=+crt-static -o target\meet.exe tests\meet.rs

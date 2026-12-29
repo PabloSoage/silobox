@@ -10,7 +10,7 @@ use std::time::Duration;
 use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use silobox_engine_windows::{
-    Staged, create_private_dir, create_volume_dir, delete_network, destroy_layer,
+    Staged, System, create_private_dir, create_volume_dir, delete_network, destroy_layer,
     discard_abandoned, discard_connection, enable_layer_privileges, import, unmount_abandoned,
 };
 use silobox_host::{Credentials, Host, forget, hold, is_held};
@@ -554,6 +554,7 @@ impl Home {
                     forget(id);
                     return Ok(fs::remove_dir_all(&path)?);
                 }
+                System::end_abandoned(id);
                 discard_connection(number(id)?)?;
                 Ok(discard_abandoned(&path)?)
             })?;
@@ -589,6 +590,7 @@ impl Home {
 
     /// Unmounts what a silobox that was killed left of a container to be kept.
     pub fn recover(&self, id: &str) -> Result<(), Failure> {
+        System::end_abandoned(id);
         insist(|| Ok(discard_connection(number(id)?)?))?;
         unmount_abandoned(&self.container(id));
         Ok(())

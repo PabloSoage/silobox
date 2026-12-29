@@ -128,6 +128,8 @@ impl System {
     ) -> Result<Self, Error> {
         no()
     }
+    /// Ends one whose silobox was killed.
+    pub fn end_abandoned(_: &str) {}
     /// Opens one that there is.
     pub fn open(_: &str) -> Result<Self, Error> {
         no()
