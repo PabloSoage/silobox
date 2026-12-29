@@ -179,6 +179,12 @@ impl Registers {
         }
     }
 
+    /// Where it was when it made a call: the next instruction, its stack, its frame, and in ARM where
+    /// its function goes back to.
+    pub fn caller(&self) -> [u64; 4] {
+        [self.place(), self.rsp, self.rbp, 0]
+    }
+
     /// The stack of the program.
     pub fn stack(&self) -> u64 {
         self.rsp

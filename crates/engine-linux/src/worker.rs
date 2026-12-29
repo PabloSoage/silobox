@@ -107,6 +107,7 @@ pub fn serve(slot: usize) -> Result<(), String> {
     // What is left of the last program, that is given back if nobody wants it soon.
     let mut kept: Option<Kept> = None;
     let mut until = None;
+    crate::audit::join();
     loop {
         #[cfg(target_os = "linux")]
         let mut leaves = false;

@@ -48,6 +48,8 @@ jobs:
           cp target/aarch64-unknown-linux-musl/release/silobox-debug ../../target/release/
       - name: Containers
         run: tests/mac.sh target/release/silobox
+      - name: What a program does is told
+        run: tests/audit.sh target/release/silobox
       - name: How long things take
         if: always()
         run: sysctl -i kern.hv_support hw.model machdep.cpu.brand_string; perl -e "alarm 600; exec @ARGV" tests/speed.sh target/release/silobox

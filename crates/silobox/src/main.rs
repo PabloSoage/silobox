@@ -8,6 +8,7 @@ mod app;
 mod archive;
 mod arguments;
 mod attach;
+mod audit;
 mod build_linux;
 mod builder;
 mod cards;
@@ -121,6 +122,9 @@ Containers:
            also those of this computer, with one of its addresses as NAME
   profile  Tell where the programs of a container spend their time (Linux):
            profile [-t SECONDS] [-o FILE] NAME. See help profile
+  audit    Tell what a container of `run --audit FILE` did with the network, the
+           devices and the files of the computer (Linux): audit FILE. See help
+           audit
   debug    Let gdb or lldb look at a program of a container, instruction by
            instruction (Linux): debug NAME [NUMBER]. See help debug
 
@@ -251,11 +255,16 @@ with the same exit code.
   --usb DEVICE         Give it a device of USB: all of them, a kind (0403:6001, and
                        :SERIAL for only one) or what is in a place (1-4), as
                        `silobox usb` tells. It can be plugged in later
+  --usb-only-read      Those devices can only be asked and read: what would change
+                       them, or is not known, does not reach them (Linux images,
+                       in Windows and macOS)
   --restart POLICY     When its program ends: no (default), always, on-failure,
                        or on-failure:TIMES
   --stop-signal NAME   The signal that asks its program to end (Linux)
   --profile FILE       When it ends, write there where its time went; see
                        help profile (Linux)
+  --audit FILE         Write there all that it does with the network, the devices
+                       and the files of this computer; see help audit (Linux)
   --stop-timeout N     Seconds that it has then, instead of 10
   --health-cmd LINE    Check that it is well with this command
   --health-interval, --health-timeout, --health-start-period TIME
@@ -710,6 +719,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             pcap::capture(&names[0], options.value("-w").unwrap_or("-"))?;
         }
         "profile" => profile::profile(rest)?,
+        "audit" => audit::audit(rest)?,
         "debug" => return debug::debug(rest),
         "pull" => {
             let options = Options::parse(rest, &[], &["--platform"])?;
@@ -888,6 +898,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
             Some("linux") => distro::USAGE,
             Some("exec") => EXEC_USAGE,
             Some("profile") => PROFILE_USAGE,
+            Some("audit") => audit::USAGE,
             Some("debug") => DEBUG_USAGE,
             Some("build") => BUILD_USAGE,
             Some("compose") => COMPOSE_USAGE,

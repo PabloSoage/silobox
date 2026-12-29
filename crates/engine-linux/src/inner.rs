@@ -18,8 +18,8 @@ use crate::shared::{self, EVENTS, SLOTS, kernel};
 use crate::tree::{Kind, Node, Tree};
 use crate::wire::{self, Command, Order, Reply, Start, Want};
 use crate::{
-    Near, Program, bridge, changes, folders, gpu, memory, net, pack, plug, processes, sampler,
-    serial, thread, timers, vulkan, wires,
+    Near, Program, audit, bridge, changes, folders, gpu, memory, net, pack, plug, processes,
+    sampler, serial, thread, timers, vulkan, wires,
 };
 
 #[cfg_attr(not(target_os = "linux"), path = "workers.rs")]
@@ -61,6 +61,9 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         return Err("there are no random numbers".into());
     }
     let canary = u64::from_le_bytes(canary);
+    if start.audit != 0 {
+        audit::start(wire::take(start.audit));
+    }
     kernel(|k| {
         k.slots.resize_with(SLOTS, Slot::default);
         k.thread_slots = thread::slot_numbers();
@@ -139,7 +142,8 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         }
     });
     std::thread::spawn(bridge::run);
-    std::thread::spawn(plug::run);
+    let only_read = program.extra.usb_only_read;
+    std::thread::spawn(move || plug::run(only_read));
     std::thread::spawn(wires::run);
     workers.look_after()?;
     while kernel(|k| k.idle.is_empty()) {
@@ -173,6 +177,7 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
             if program.save.is_some() {
                 changes::save(false).map_err(|e| format!("the changes cannot be kept: {e}"))?;
             }
+            audit::finish();
             return Ok(end.code());
         }
         let mut until = Instant::now() + Duration::from_millis(50);

@@ -113,6 +113,21 @@ fn waits() -> &'static [u64] {
     })
 }
 
+fn read_of(process: HANDLE, at: u64, to: &mut [u8]) -> usize {
+    let mut size = 0;
+    // SAFETY: only writes there, no more than that.
+    unsafe {
+        ReadProcessMemory(
+            process,
+            at as _,
+            to.as_mut_ptr().cast(),
+            to.len(),
+            &mut size,
+        );
+    }
+    size
+}
+
 impl Probe {
     pub fn open(known: &Known) -> Option<Self> {
         let process = shared::open_process(known.process, PROCESS_DUP_HANDLE | PROCESS_VM_READ);
@@ -152,18 +167,7 @@ impl Probe {
     }
 
     fn read(&self, at: u64, to: &mut [u8]) -> usize {
-        let mut size = 0;
-        // SAFETY: only writes there, no more than that.
-        unsafe {
-            ReadProcessMemory(
-                self.process,
-                at as _,
-                to.as_mut_ptr().cast(),
-                to.len(),
-                &mut size,
-            );
-        }
-        size
+        read_of(self.process, at, to)
     }
 
     /// Stops the thread for as long as it takes to see where it is and to copy its stack. `room` tells
@@ -249,26 +253,37 @@ impl Probe {
     /// Where the program would be if this engine had not moved some of its instructions to `at`:
     /// where it goes back from there. `is_ours` tells whether an address is of what it has put.
     pub fn real(&self, at: u64, is_ours: impl Fn(u64) -> bool) -> u64 {
-        let mut code = [0; 256];
-        let mut size = self.read(at, &mut code);
-        if size == 0 {
-            let end = (4096 - at as usize % 4096).min(code.len());
-            size = self.read(at, &mut code[..end]);
-        }
-        let mut decoder = Decoder::with_ip(64, &code[..size], at, DecoderOptions::NONE);
-        while decoder.can_decode() {
-            let one = decoder.decode();
-            if one.flow_control() == FlowControl::UnconditionalBranch
-                && !is_ours(one.near_branch_target())
-            {
-                return one.near_branch_target();
-            }
-            if one.is_invalid() {
-                break;
-            }
-        }
-        at
+        real(at, is_ours, |to| self.read(at, to))
     }
+}
+
+/// The same for the process that asks.
+pub fn real_here(at: u64, is_ours: impl Fn(u64) -> bool) -> u64 {
+    // SAFETY: it stands for this process, and always works.
+    let process = unsafe { GetCurrentProcess() };
+    real(at, is_ours, |to| read_of(process, at, to))
+}
+
+fn real(at: u64, is_ours: impl Fn(u64) -> bool, read: impl Fn(&mut [u8]) -> usize) -> u64 {
+    let mut code = [0; 256];
+    let mut size = read(&mut code);
+    if size == 0 {
+        let end = (4096 - at as usize % 4096).min(code.len());
+        size = read(&mut code[..end]);
+    }
+    let mut decoder = Decoder::with_ip(64, &code[..size], at, DecoderOptions::NONE);
+    while decoder.can_decode() {
+        let one = decoder.decode();
+        if one.flow_control() == FlowControl::UnconditionalBranch
+            && !is_ours(one.near_branch_target())
+        {
+            return one.near_branch_target();
+        }
+        if one.is_invalid() {
+            break;
+        }
+    }
+    at
 }
 
 impl Drop for Probe {

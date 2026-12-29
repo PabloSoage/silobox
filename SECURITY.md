@@ -26,6 +26,9 @@ last version gets corrections.
   other processes of the same user can still be seen.
 - `--hardware` and `--device` give real hardware, and with it what that hardware can do: a card that reads the memory of the computer by itself can
   read all of it, unless the computer has an IOMMU that stops it. They do not go with `--sandbox`.
+- With `--audit`, a way for a program to use the network, a device or a file of the computer without it being told, unless it first
+  breaks silobox itself; and a way for a program to make the report do something when it is read.
+- With `--usb-only-read`, a way to change a device.
 - With `--sandbox`, a way for a Linux container to change its image, to use any network that is not internal, or to get
   rights is a vulnerability too, in all the systems.
 - Linux containers find the computer at `host.docker.internal`, and with it what only listens in `127.0.0.1`, as in Docker

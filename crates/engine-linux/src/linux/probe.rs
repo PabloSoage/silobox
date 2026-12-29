@@ -169,3 +169,8 @@ impl Probe {
         at
     }
 }
+
+/// The same for the process that asks.
+pub fn real_here(at: u64, _is_ours: impl Fn(u64) -> bool) -> u64 {
+    at
+}

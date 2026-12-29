@@ -1134,7 +1134,7 @@ struct Message {
 }
 
 /// Reads an address as programs write them.
-fn parse(bytes: &[u8]) -> Result<Address, Errno> {
+pub fn parse(bytes: &[u8]) -> Result<Address, Errno> {
     let family = u16::from_le_bytes(*bytes.first_chunk().ok_or(Errno::INVAL)?);
     let port = |b: &[u8]| u16::from_be_bytes([b[2], b[3]]);
     match family {

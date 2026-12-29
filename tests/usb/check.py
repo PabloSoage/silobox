@@ -51,6 +51,30 @@ def present(product, vendor=0x1209):
     return usb.core.find(idVendor=vendor, idProduct=product, backend=backend)
 
 
+def order(*what):
+    """An order for a disk, as those of USB get them."""
+    return (b"USBC" + struct.pack("<IIBBB", 1, 0, 0, 0, len(what)) + bytes(what)).ljust(31, b"\0")
+
+
+def orders():
+    """What a program that is not to be trusted would do with a disk."""
+    device = find(1)
+    device.set_configuration()
+    for what in ((0x28, 0, 0, 0, 0, 9, 0, 0, 1, 0), (0x3B, 5, 0, 0, 0, 0, 0, 2, 0, 0), (0x48, 2)):
+        device.write(1, order(*what))
+        check("it gets there", bytes(device.read(0x81, 512)) == order(*what))
+
+
+def closed():
+    """The same, when it can only be read."""
+    device = find(1)
+    device.set_configuration()
+    check("its name", device.product == "Loop", device.product)
+    refuses("an order", errno.EPIPE, lambda: device.write(1, order(0x3B, 5)))
+    refuses("something of its maker", errno.EPIPE, lambda: device.ctrl_transfer(0x40, 1, 0, 0, b"no"))
+    refuses("nothing got there", errno.ETIMEDOUT, lambda: device.read(0x81, 512, 200))
+
+
 def loop():
     device = find(1)
     check("its name", device.product == "Loop", device.product)

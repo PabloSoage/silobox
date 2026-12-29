@@ -395,9 +395,21 @@ impl Session<'_> {
         let address = has_own.then(|| self.take_address()).transpose()?;
         let (hosts, near) = self.around()?;
         let mut usb = Plugged::new(&settings.extra.usb)?;
+        if let Some(file) = &settings.extra.audit {
+            let folders = settings.resources.folders.iter();
+            let folders = folders
+                .filter(|f| !f.read_only)
+                .map(|f| Path::new(&f.host_path));
+            if crate::audit::is_exposed(file, folders) {
+                return Err(
+                    "--audit: the file is in a folder that the container can change".into(),
+                );
+            }
+        }
         let mut extra = settings.extra.clone();
         crate::hardware::find(&mut extra)?;
         let program = Program {
+            title: format!("{} ({})", record.title(), record.image),
             tool: None,
             arguments: linux.arguments,
             environment: linux.environment,

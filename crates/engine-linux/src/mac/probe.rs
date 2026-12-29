@@ -218,23 +218,38 @@ impl Probe {
     /// Where the program would be if this engine had not moved some of its instructions to `at`:
     /// where it goes back from there. `is_ours` tells whether an address is of what it has put.
     pub fn real(&self, at: u64, is_ours: impl Fn(u64) -> bool) -> u64 {
-        let mut code = [0; 256];
-        let mut size = self.read(at, &mut code);
-        if size == 0 {
-            let end = (4096 - at as usize % 4096).min(code.len());
-            size = self.read(at, &mut code[..end]);
-        }
-        for (i, word) in code[..size].as_chunks::<4>().0.iter().enumerate() {
-            let word = u32::from_le_bytes(*word);
-            if low::is_jump(word) {
-                let to = rewrite::target(at + i as u64 * 4, word);
-                if !is_ours(to) {
-                    return low::to_other(to);
-                }
+        real(at, is_ours, |to| self.read(at, to))
+    }
+}
+
+/// The same for the process that asks.
+pub fn real_here(at: u64, is_ours: impl Fn(u64) -> bool) -> u64 {
+    // A detour never goes on in the next page without saying so with a jump.
+    real(at, is_ours, |to| {
+        let size = to.len().min(4096 - at as usize % 4096);
+        // SAFETY: whoever asks knows that there is code of this process there.
+        to[..size].copy_from_slice(unsafe { std::slice::from_raw_parts(at as *const u8, size) });
+        size
+    })
+}
+
+fn real(at: u64, is_ours: impl Fn(u64) -> bool, read: impl Fn(&mut [u8]) -> usize) -> u64 {
+    let mut code = [0; 256];
+    let mut size = read(&mut code);
+    if size == 0 {
+        let end = (4096 - at as usize % 4096).min(code.len());
+        size = read(&mut code[..end]);
+    }
+    for (i, word) in code[..size].as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_le_bytes(*word);
+        if low::is_jump(word) {
+            let to = rewrite::target(at + i as u64 * 4, word);
+            if !is_ours(to) {
+                return low::to_other(to);
             }
         }
-        at
     }
+    at
 }
 
 impl Drop for Probe {

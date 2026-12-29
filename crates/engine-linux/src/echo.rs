@@ -131,6 +131,7 @@ fn leave(socket: &Common<Socket>, answer: &Answer, bytes: &[u8], wakes: &mut Vec
 /// Asks, in the supervisor and without making it wait.
 pub fn send(question: Question) {
     static GOING: AtomicUsize = AtomicUsize::new(0);
+    crate::audit::tell(&silobox_audit::Record::Ping(question.to.into()), &[]);
     let done = |question: Question, answer: Option<Answer>| {
         kernel(|k| {
             if let (Some(answer), Some(socket)) = (&answer, question.socket.upgrade()) {

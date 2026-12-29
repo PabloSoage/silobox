@@ -131,6 +131,8 @@ pub struct Extra {
     pub devices: Vec<(PathBuf, String)>,
     /// Which devices of USB it gets, as [`crate::UsbWanted`] reads them.
     pub usb: Vec<String>,
+    /// Whether those can only be asked and read: nothing that changes them, or that is not known.
+    pub usb_only_read: bool,
     /// What else of the computer it gets, such as `gpio` or `fpga=0`.
     pub hardware: Vec<String>,
     /// Folders of `/sys` that it can change. They are found out at each start.
@@ -160,6 +162,8 @@ pub struct Extra {
     pub no_host: bool,
     /// Where to tell, when it ends, what its programs did with their time.
     pub profile: Option<PathBuf>,
+    /// Where to tell all that it does with the network, the devices and the files of the computer.
+    pub audit: Option<PathBuf>,
     /// Who its programs are, if they are who runs it and not a root of its own.
     pub mine: Option<Mine>,
 }

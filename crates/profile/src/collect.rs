@@ -6,6 +6,9 @@ use std::sync::Arc;
 
 use framehop::{CacheNative, FrameAddress, UnwindRegsNative, UnwinderNative};
 
+use serde::{Deserialize, Serialize};
+
+use crate::code::{around, ends_with_call, slot, target, through};
 use crate::elf::{File, Names};
 use crate::{Counter, DEEPEST, Profile, Thread};
 
@@ -64,6 +67,21 @@ struct Process {
     unwinder: UnwinderNative<Arc<[u8]>>,
     cache: CacheNative,
     is_narrow: bool,
+}
+
+/// A function that was running, or had called another one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Frame {
+    /// The file that it is in.
+    pub file: String,
+    /// Its name, if it is known.
+    pub function: String,
+    /// Where it goes on, as the file tells its addresses.
+    pub address: u64,
+    /// Whether it is only likely that it was there: something that looks so was in the stack.
+    pub is_guess: bool,
+    /// The instructions around, for the first one that is not of the system.
+    pub code: Vec<String>,
 }
 
 /// Puts numbers to things.
@@ -283,11 +301,87 @@ impl Collector {
         }
     }
 
+    /// The functions that a thread was in when it made a call, from the innermost. Every address has to
+    /// be where the code was before anybody moved it.
+    pub fn who(
+        &mut self,
+        maps: Vec<Map>,
+        is_narrow: bool,
+        registers: Registers,
+        stack: &[u8],
+    ) -> Vec<Frame> {
+        const NOBODY: u64 = u64::MAX;
+        self.set_maps(NOBODY, maps, is_narrow);
+        self.current.remove(&NOBODY);
+        let Some(process) = self.processes.len().checked_sub(1) else {
+            return Vec::new();
+        };
+        let stack = self.processes[process].search(&mut self.known, registers, stack);
+        let mut has_code = false;
+        let mut frames = Vec::with_capacity(stack.len());
+        for (at, is_guess) in stack {
+            let (file, function) = self.name(process, at.wrapping_sub(1));
+            let base = file.rsplit('/').next().unwrap_or_default();
+            // What all programs use to call the system says nothing.
+            let is_of_all = [
+                "libc.",
+                "libc-",
+                "ld-",
+                "ld.",
+                "libpthread",
+                "[vdso]",
+                "[silobox]",
+            ]
+            .iter()
+            .any(|s| base.starts_with(s));
+            let (mut address, mut code) = (at, Vec::new());
+            let map = self.processes[process].find(at.wrapping_sub(1));
+            if let Some((map, &Place::File(number, offset))) = map.map(|m| (m, &m.place))
+                && let Some(known) = self.known.get(&number)
+            {
+                let place = (at - map.range.start).wrapping_add(offset);
+                address = known.how.address(place - 1).map_or(place, |a| a + 1);
+                if !is_of_all && !has_code {
+                    const BEFORE: u64 = 96;
+                    let first = place.saturating_sub(BEFORE);
+                    let last = (place + BEFORE).min(known.bytes.len() as u64);
+                    let bytes = known.bytes.get(first as usize..last as usize);
+                    let start = address.wrapping_sub(place - first);
+                    code = around(
+                        bytes.unwrap_or_default(),
+                        start,
+                        (place - first) as usize,
+                        is_narrow,
+                    );
+                    has_code = true;
+                }
+            }
+            frames.push(Frame {
+                file,
+                function: function.unwrap_or_default(),
+                address,
+                is_guess,
+                code,
+            });
+        }
+        // Nothing of it is needed any more.
+        self.processes.pop();
+        frames
+    }
+
     /// The number of the function at an address.
     fn function(&mut self, process: usize, at: u64) -> u32 {
+        let (file, name) = self.name(process, at);
+        let file = self.files.of(file);
+        self.functions
+            .of((name.unwrap_or_else(|| "[unknown]".into()), file))
+    }
+
+    /// The file and the function at an address.
+    fn name(&mut self, process: usize, at: u64) -> (String, Option<String>) {
         let known = &self.processes[process];
         let map = known.find(at);
-        let (file, name) = match map.map(|m| (m, &m.place)) {
+        match map.map(|m| (m, &m.place)) {
             Some((map, &Place::File(number, offset))) => match self.known.get_mut(&number) {
                 Some(file) => {
                     let names = file.names.get_or_insert_with(|| Names::read(&file.bytes));
@@ -310,10 +404,7 @@ impl Collector {
                 ("[written by the program]".into(), name.map(|w| w.2.clone()))
             }
             None => ("[unknown]".into(), None),
-        };
-        let file = self.files.of(file);
-        self.functions
-            .of((name.unwrap_or_else(|| "[unknown]".into()), file))
+        }
     }
 
     /// The profile of all that has been seen, that took `time` microseconds.
@@ -357,6 +448,80 @@ impl Collector {
     }
 }
 
+/// Whether something may have called a function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fits {
+    /// It is the one that it calls.
+    Yes,
+    /// Nobody knows which one it calls.
+    Maybe,
+    /// It calls another one, which may have left its place to this.
+    No,
+}
+
+/// Whether what is before a place of a file may have called the function that has the other one. Each is
+/// the number of the file, and where it is there.
+fn calls(files: &mut HashMap<u64, Known>, caller: (u64, u64), callee: Option<(u64, u64)>) -> Fits {
+    /// The most that a function is supposed to have, if nobody knows where it starts.
+    const LONG: u64 = 32 << 10;
+    let Some(callee) = callee else {
+        return Fits::Maybe;
+    };
+    let (address, start) = {
+        let Some(file) = files.get_mut(&callee.0) else {
+            return Fits::Maybe;
+        };
+        let names = file.names.get_or_insert_with(|| Names::read(&file.bytes));
+        let Some(address) = file.how.address(callee.1 - 1) else {
+            return Fits::Maybe;
+        };
+        (address, names.start(address))
+    };
+    let Some(file) = files.get_mut(&caller.0) else {
+        return Fits::Maybe;
+    };
+    let names = file.names.get_or_insert_with(|| Names::read(&file.bytes));
+    let Some(after) = file.how.address(caller.1 - 1).map(|a| a + 1) else {
+        return Fits::Maybe;
+    };
+    let before = &file.bytes[caller.1.saturating_sub(8) as usize..caller.1 as usize];
+    let mut name = through(before, after).and_then(|slot| names.at_slot(slot).map(str::to_owned));
+    // It may go through a register, and then nobody knows where.
+    let to = match target(before, after) {
+        Some(to) => to,
+        None if name.is_some() => 0,
+        None => return Fits::Maybe,
+    };
+    if name.is_none() && names.is_link(to) {
+        let code = file
+            .bytes
+            .get((caller.1.wrapping_add(to).wrapping_sub(after)) as usize..);
+        name = code
+            .and_then(|code| slot(code, to))
+            .and_then(|slot| names.at_slot(slot))
+            .map(str::to_owned);
+        if name.is_none() {
+            return Fits::Maybe;
+        }
+    }
+    let to = match name {
+        Some(name) => {
+            let names = files.get(&callee.0).and_then(|f| f.names.as_ref());
+            match names.and_then(|n| n.place(&name)) {
+                Some(to) => to,
+                None => return Fits::No,
+            }
+        }
+        None if caller.0 != callee.0 => return Fits::No,
+        None => to,
+    };
+    let fits = match start {
+        Some(start) => start == to,
+        None => (address.saturating_sub(LONG)..=address).contains(&to),
+    };
+    if fits { Fits::Yes } else { Fits::No }
+}
+
 impl Process {
     fn find(&self, at: u64) -> Option<&Map> {
         self.maps.iter().find(|m| m.range.contains(&at))
@@ -398,6 +563,115 @@ impl Process {
             match next {
                 Ok(Some(next)) => address = next,
                 _ => break,
+            }
+        }
+        out
+    }
+
+    /// The same as [`Self::unwind`] when all the code is where it was. Where nothing tells who called, it
+    /// looks in the stack for what seems to be where a call goes back to, and says so.
+    fn search(
+        &mut self,
+        files: &mut HashMap<u64, Known>,
+        from: Registers,
+        stack: &[u8],
+    ) -> Vec<(u64, bool)> {
+        /// How far it looks, in words, and how many it finds so at most.
+        const FAR: usize = 2048;
+        const GUESSES: usize = 24;
+        let size = if self.is_narrow { 4 } else { 8 };
+        let word = |at: u64| -> Result<u64, ()> {
+            let start = usize::try_from(at.wrapping_sub(from.stack)).map_err(|_| ())?;
+            let bytes = stack.get(start..).and_then(|s| s.get(..size)).ok_or(())?;
+            let mut all = [0; 8];
+            all[..size].copy_from_slice(bytes);
+            Ok(u64::from_le_bytes(all))
+        };
+        let file = |at: u64| {
+            let map = self
+                .maps
+                .iter()
+                .find(|m| m.range.contains(&at.wrapping_sub(1)))?;
+            let Place::File(number, offset) = map.place else {
+                return Some((map, None));
+            };
+            let place = (at - map.range.start).wrapping_add(offset);
+            Some((map, Some((number, place))))
+        };
+        #[cfg(target_arch = "x86_64")]
+        let mut registers = UnwindRegsNative::new(from.at, from.stack, from.frame);
+        #[cfg(target_arch = "aarch64")]
+        let mut registers = UnwindRegsNative::new(from.link, from.stack, from.frame);
+        let mut address = FrameAddress::from_instruction_pointer(from.at);
+        let (mut out, mut guesses) = (vec![(from.at, false)], 0);
+        while out.len() < DEEPEST {
+            let here = address.address();
+            let known = file(here).and_then(|f| files.get(&f.1?.0));
+            if known.is_some_and(|f| f.how.tells_frames()) {
+                let next = self.unwinder.unwind_frame(
+                    address,
+                    &mut registers,
+                    &mut self.cache,
+                    &mut |at| word(at),
+                );
+                match next {
+                    // It is the last one.
+                    Ok(None) => break,
+                    Ok(Some(next)) if file(next.address()).is_some() => {
+                        address = next;
+                        out.push((next.address(), false));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            guesses += 1;
+            if guesses > GUESSES {
+                break;
+            }
+            // In ARM the innermost one may not have left it in the stack.
+            let is_link = |at: u64| match file(at) {
+                Some((_, Some((number, place)))) => files.get(&number).is_some_and(|f| {
+                    let before = f
+                        .bytes
+                        .get(place.saturating_sub(8) as usize..place as usize);
+                    before.is_some_and(ends_with_call)
+                }),
+                _ => false,
+            };
+            #[cfg(target_arch = "aarch64")]
+            if out.len() == 1 && is_link(from.link) {
+                out.push((from.link, true));
+                address = FrameAddress::from_instruction_pointer(from.link);
+                continue;
+            }
+            let start = registers.sp().next_multiple_of(size as u64);
+            let places = (0..FAR).map(|i| start + (i * size) as u64);
+            let all = places.map_while(|at| Some((at, word(at).ok()?)));
+            let all: Vec<_> = all.filter(|&(_, value)| is_link(value)).collect();
+            // What is left of calls that are over says that it called something else.
+            let callee = file(here).and_then(|f| f.1);
+            let mut how = |sure| {
+                all.iter().find(|&&(_, value)| {
+                    let caller = file(value).and_then(|f| f.1);
+                    let fits = caller.map(|caller| calls(files, caller, callee));
+                    fits == Some(sure)
+                })
+            };
+            let found = how(Fits::Yes).or_else(|| how(Fits::Maybe)).or(all.first());
+            let Some(&(at, value)) = found else { break };
+            out.push((value, true));
+            let Some(next) = FrameAddress::from_return_address(value) else {
+                break;
+            };
+            address = next;
+            #[cfg(target_arch = "x86_64")]
+            {
+                registers = UnwindRegsNative::new(value, at + size as u64, registers.bp());
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                registers = UnwindRegsNative::new(value, at + size as u64, registers.fp());
             }
         }
         out

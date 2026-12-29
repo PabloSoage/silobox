@@ -24,6 +24,7 @@ use crate::wire;
 mod probe;
 
 use probe::Probe;
+pub use probe::real_here;
 
 /// The most of a stack that is copied.
 const STACK: usize = 64 << 10;

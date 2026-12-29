@@ -126,6 +126,17 @@ impl Registers {
         (self.place, self.tail) = (place, 0);
     }
 
+    /// Where it was when it made a call: the next instruction, its stack, its frame, and in ARM where
+    /// its function goes back to.
+    pub fn caller(&self) -> [u64; 4] {
+        [
+            self.place(),
+            self.stack,
+            self.x[29],
+            low::to_program(self.x[30]),
+        ]
+    }
+
     /// The stack of the program.
     pub fn stack(&self) -> u64 {
         self.stack

@@ -39,6 +39,21 @@ try {
     Check '1209:0002' reports
     Check '1209:0004' taken
     Check '1209:0001' speed
+    '--- what it does is told'
+    $report = "$env:TEMP\usb.jsonl"
+    foreach ($more in @(), @('--sandbox')) {
+        sb run --rm @more --audit $report --usb 1209:0001 -v "$PSScriptRoot\usb:/tests:ro" test-usb python /tests/check.py orders
+        Test "orders $more" ($LASTEXITCODE -eq 0) $LASTEXITCODE
+        $text = sb audit --all $report | Out-String
+        foreach ($line in '(?m)^!! .*Loop 1209:0001: changes its firmware', '(?m)^!! .*erases all of it', 'Loop 1209:0001: reads blocks') {
+            Test $line ($text -match $line) $text
+        }
+        Test 'the bytes are there' ([Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("$report.pcapng")) -match 'USBC') 'no'
+    }
+    sb run --rm --usb-only-read --audit $report --usb 1209:0001 -v "$PSScriptRoot\usb:/tests:ro" test-usb python /tests/check.py closed
+    Test 'only read' ($LASTEXITCODE -eq 0) $LASTEXITCODE
+    $text = sb audit --all $report | Out-String
+    Test 'what was not sent' ($text -match 'was not sent') $text
     '--- a program of 32 bits'
     sb build -q --platform linux/386 -t test-usb32 -f "$env:TEMP\usb.dockerfile" $PSScriptRoot\usb
     sb run --rm --platform linux/386 --usb 1209:0001 -v "$PSScriptRoot\usb:/tests:ro" test-usb32 python /tests/check.py loop

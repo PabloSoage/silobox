@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use crate::audit;
 use crate::counters::Counters;
 use crate::data::{Data, Pages};
 use crate::errno::Errno;
@@ -142,6 +143,9 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
             }
             return;
         }
+        if !is_narrow && audit::is_on() {
+            audit::before(number, &a, block.registers.caller());
+        }
         let answer = match is_narrow {
             true => frame::narrow_answer(block, number, a),
             false => match quick::serve(number, a) {
@@ -192,6 +196,15 @@ pub unsafe extern "C" fn serve(block: *mut Block) {
                 // At once, for those of several processes not to be mixed.
                 let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
             }
+        }
+        // Those of 32 bits are told where they are changed for these.
+        if !is_narrow && audit::is_on() {
+            audit::served(
+                number,
+                &a,
+                answer.err().map(|e| e.0),
+                block.registers.caller(),
+            );
         }
         if block.is_set() {
             return;

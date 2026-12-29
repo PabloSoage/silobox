@@ -176,6 +176,8 @@ pub struct Start {
     pub line: (usize, usize),
     pub streams: [usize; 3],
     pub answer: usize,
+    /// Where to tell what the container does. Zero for nowhere.
+    pub audit: usize,
 }
 
 /// Sends a piece.

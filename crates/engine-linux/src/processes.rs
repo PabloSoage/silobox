@@ -1125,6 +1125,9 @@ pub fn exec(
         k.tree.root = ROOT;
         start
     })?;
+    if crate::audit::is_on() {
+        crate::audit::runs(path, arguments);
+    }
     if kernel(|k| me(k, |p| p.memory.is_deep())) {
         be_watched();
     }

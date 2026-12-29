@@ -9,6 +9,7 @@ use std::cell::Cell;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crate::audit::Left;
 use crate::data::Store;
 use crate::kernel::Kernel;
 use crate::packets::Taps;
@@ -55,6 +56,7 @@ struct Shared {
     free: [usize; 256],
     store: Store,
     taps: Taps,
+    left: Left,
     /// What went wrong in the engine.
     message: [u8; 256],
     kernel: Option<Kernel>,
@@ -454,6 +456,15 @@ pub fn taps() -> &'static mut Taps {
     unsafe { &mut (*shared()).taps }
 }
 
+/// What is left for those who look at what the container does. Only with the lock.
+pub fn left() -> &'static mut Left {
+    if !locked() {
+        std::process::abort();
+    }
+    // SAFETY: as in `store`.
+    unsafe { &mut (*shared()).left }
+}
+
 /// Makes the state of a new container, where the system has just given the first [`STEP`] bytes.
 ///
 /// # Safety
@@ -474,6 +485,7 @@ unsafe fn begin(ground: Ground) {
             free: [0; 256],
             store: Store::default(),
             taps: Taps::default(),
+            left: Left::default(),
             message: [0; 256],
             kernel: Some(Kernel::default()),
         });

@@ -333,6 +333,16 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 let path = std::path::absolute(file).map_err(|e| format!("{file}: {e}"))?;
                 settings.extra.profile = Some(path);
             }
+            "--audit" => {
+                let file = reader.value()?;
+                let path = std::path::absolute(file).map_err(|e| format!("{file}: {e}"))?;
+                settings.extra.audit = Some(path);
+            }
+            "--usb-only-read" if cfg!(any(target_os = "linux", target_os = "android")) => {
+                let why = "--usb-only-read is not in Linux yet: there programs talk to its kernel";
+                return Err(UsageError(why.into()));
+            }
+            "--usb-only-read" => settings.extra.usb_only_read = true,
             "--usb" => add_extra(&mut settings.extra, "usb", reader.value()?)?,
             "--hardware" => add_extra(&mut settings.extra, "hardware", reader.value()?)?,
             "--read-only" => settings.extra.read_only = true,
@@ -592,6 +602,10 @@ pub fn settle_extra(settings: &mut Settings) -> Result<(), UsageError> {
         let why = "--no-host cannot be with the network of the computer, nor in Android";
         return Err(UsageError(why.into()));
     }
+    if extra.audit.is_some() && cfg!(any(target_os = "linux", target_os = "android")) {
+        // It is who serves its calls that sees all that it does.
+        extra.isolated = true;
+    }
     if extra.isolated && cfg!(any(target_os = "linux", target_os = "android")) {
         let opens = extra.same_network
             || !extra.devices.is_empty()
@@ -610,7 +624,8 @@ pub fn settle_extra(settings: &mut Settings) -> Result<(), UsageError> {
             || extra.same_network
             || !extra.add.is_empty()
             || !extra.devices.is_empty()
-            || !extra.usb.is_empty()
+            // Elsewhere silobox is who talks with the device, and the program only gets that.
+            || !extra.usb.is_empty() && cfg!(any(target_os = "linux", target_os = "android"))
             || !extra.hardware.is_empty()
             || settings.resources.gpus;
         if opens {

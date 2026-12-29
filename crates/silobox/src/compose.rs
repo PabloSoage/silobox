@@ -1473,7 +1473,7 @@ networks:
             r"volumes: ['data:C:\data']",
             "deploy: {replicas: 2}",
             "network_mode: other",
-            "x-sandbox: true, x-usb: [all]",
+            "x-sandbox: true, cap_add: [SYS_ADMIN]",
             "x-sandbox: true, ports: ['80:80']",
             "healthcheck: {interval: 5s}",
             "restart: sometimes",

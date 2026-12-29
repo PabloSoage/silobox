@@ -8,6 +8,7 @@
 //!
 //! Only the supervisor touches the disk.
 
+use silobox_audit::Record;
 use silobox_common::Folder;
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
@@ -19,6 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::audit::shown;
 use crate::data::{Data, Pages, SMALL};
 use crate::disk::{self, Changes, Entry, Owner, SEPARATOR, SEPARATOR_TEXT, What};
 use crate::errno::Errno;
@@ -1560,6 +1562,13 @@ fn write_so(id: Id, number: u64, hurry: Hurry) -> Result<(), Errno> {
     } else {
         open_to_change(&plan, lasts).and_then(|file| disk::change_file(&plan.path, &file, &changes))
     };
+    if crate::audit::is_on() && plan.kind == disk::FILE && result.is_ok() {
+        let size = changes.parts.iter().map(|p| p.1.len() as u64).sum();
+        let first = changes.parts.first().map_or(&[][..], |p| p.1);
+        let scrambled = silobox_audit::is_scrambled(first);
+        let record = Record::Wrote(shown(&plan.path), size, scrambled);
+        crate::audit::tell(&record, &[]);
+    }
     drop(changes);
     plan.using = None;
     let (pages, path) = (plan.pages, plan.path);
@@ -1605,7 +1614,7 @@ fn write_so(id: Id, number: u64, hurry: Hurry) -> Result<(), Errno> {
     });
     USED.1.notify_all();
     if let Err(error) = result {
-        eprintln!("silobox: {}: cannot be written: {error:?}", &path[4..]);
+        eprintln!("silobox: {}: cannot be written: {error:?}", shown(&path));
     }
     result
 }

@@ -1,0 +1,19 @@
+[package]
+name = "silobox-audit"
+description = "Tells what a program does with the network, the devices and the files of the computer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+silobox-common.workspace = true
+silobox-profile.workspace = true
+
+[lints]
+workspace = true

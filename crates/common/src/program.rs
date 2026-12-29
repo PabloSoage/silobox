@@ -68,6 +68,9 @@ pub struct Program {
     /// A program of this computer to run in it, as the image does not have it. The arguments are for it.
     #[serde(default)]
     pub tool: Option<PathBuf>,
+    /// What people call the container, and its image.
+    #[serde(default)]
+    pub title: String,
     /// Folders and files of this computer that it uses.
     pub folders: Vec<Folder>,
     /// What only Linux itself can do.

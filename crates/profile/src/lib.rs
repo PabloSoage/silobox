@@ -9,6 +9,7 @@
 //! is trusted.
 
 mod calls;
+mod code;
 mod collect;
 mod elf;
 mod report;
@@ -17,7 +18,7 @@ mod session;
 use serde::{Deserialize, Serialize};
 
 pub use calls::call_name;
-pub use collect::{Collector, Map, Place, Registers};
+pub use collect::{Collector, Frame, Map, Place, Registers};
 pub use report::{Format, compare, summary, write};
 
 pub use session::Session;

@@ -16,6 +16,7 @@ use windows_sys::Win32::System::IO::{
     CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
 };
 
+use crate::audit;
 use crate::doors::{self, Kind, Known};
 use crate::echo;
 use crate::errno::Errno;
@@ -69,6 +70,8 @@ struct Connection {
     near: Option<(Ipv4Addr, Known)>,
     /// The port of this computer where it is, for those.
     real: u16,
+    /// To whom the last packet went.
+    to: Option<SocketAddr>,
 }
 
 /// An address as Windows has it.
@@ -315,6 +318,13 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
             ),
         }
     };
+    audit::opens(id, work, |socket| {
+        let mut address = SOCKADDR_STORAGE::default();
+        let mut size = size_of_val(&address) as i32;
+        // SAFETY: it says how much room there is.
+        let done = unsafe { getpeername(socket as SOCKET, (&raw mut address).cast(), &mut size) };
+        (done == 0).then(|| seen(load(&address)))
+    });
     let mut c = Box::new(Connection {
         socket,
         packets,
@@ -329,6 +339,7 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
         closed: false,
         near: None,
         real: 0,
+        to: None,
     });
     // SAFETY: the socket is ours, and the options are numbers.
     let failure = unsafe {
@@ -380,6 +391,7 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
         } else {
             connected(id, Err(error(number)));
         }
+        audit::closes(id, true);
         c.closed = true;
         // SAFETY: only this had it.
         unsafe { closesocket(socket) };
@@ -445,15 +457,21 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
     }
     if std::ptr::eq(state, &raw const c.sending.state) {
         c.sending.going = false;
+        if failure == 0 && !c.connecting {
+            let size = size.min(c.sending.buffer.len());
+            audit::moves(id, true, c.to, &c.sending.buffer[..size]);
+        }
         if c.connecting {
             c.connecting = false;
             if failure != 0 {
                 connected(id, Err(error(failure)));
+                audit::closes(id, true);
                 (c.ended, c.shut) = (true, true);
                 return;
             }
             // SAFETY: the option has no value.
             unsafe { setsockopt(c.socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, null(), 0) };
+            audit::meets(id);
             connected(id, Ok(SocketAddr::from(([0; 4], 0))));
         } else if failure != 0 && !c.packets {
             broken(c, id);
@@ -475,6 +493,7 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
             && let Some(from) = from
         {
             let bytes = &c.receiving.buffer[..size];
+            audit::moves(id, false, Some(from), bytes);
             kernel(|k| {
                 let Some(outside) = k.net.outside.get(&id) else {
                     return;
@@ -497,6 +516,9 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
     } else {
         c.ended = size == 0;
         let bytes = &c.receiving.buffer[..size];
+        if size > 0 {
+            audit::moves(id, false, None, bytes);
+        }
         with(id, |o, keys| {
             show(o, bytes, keys);
             let mut input = o.input.borrow_mut();
@@ -567,6 +589,7 @@ fn advance(all: &mut HashMap<u32, Box<Connection>>, id: u32) {
         unsafe { closesocket(c.socket) };
     }
     if c.closed && !c.sending.going && !c.receiving.going {
+        audit::closes(id, false);
         all.remove(&id);
         kernel(|k| {
             // Here, and not outside of the lock: what it has is shared.
@@ -604,6 +627,10 @@ fn send(c: &mut Connection, id: u32) -> bool {
         unsafe { shutdown(c.socket, SD_SEND) };
         return false;
     }
+    c.to = match &to {
+        Address::Net(to) => Some(*to),
+        _ => None,
+    };
     if let (Some((own, known)), Address::Net(at)) = (&mut c.near, &mut to) {
         match known.change(*own, Kind::Packets, *at) {
             Some(there) => *at = there,

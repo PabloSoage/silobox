@@ -434,7 +434,15 @@ impl Program for Desk<'_> {
     }
 
     fn call(&mut self, number: u64, a: [u64; 6]) -> Answer {
-        calls::ask(self.block, number, a)
+        if crate::audit::is_on() {
+            crate::audit::before(number, &a, self.block.registers.caller());
+        }
+        let answer = calls::ask(self.block, number, a);
+        if crate::audit::is_on() {
+            let from = self.block.registers.caller();
+            crate::audit::served(number, &a, answer.err().map(|e| e.0), from);
+        }
+        answer
     }
 
     fn segment(&mut self, which: u32, start: u32) -> Result<u32, Errno> {

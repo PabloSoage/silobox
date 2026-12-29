@@ -1,6 +1,7 @@
 //! What is needed of the files of the programs: where they go in memory, how to find who called, and
 //! the names of their functions.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -58,6 +59,11 @@ impl File {
         }
     }
 
+    /// Whether it tells how to find who called.
+    pub fn tells_frames(&self) -> bool {
+        self.is_wide && (self.info.eh_frame.is_some() || self.info.debug_frame.is_some())
+    }
+
     /// The address that the file gives to what is at `offset` in it.
     pub fn address(&self, offset: u64) -> Option<u64> {
         let part = self.parts.iter().find(|p| {
@@ -89,10 +95,14 @@ impl File {
 pub struct Names {
     /// Where each starts and ends, by its start.
     all: Vec<(u64, u64, String)>,
-    /// Where there are functions without a name.
-    starts: Vec<u64>,
+    /// Where functions start and end, also those without a name.
+    starts: Vec<(u64, u64)>,
     /// The code that only leads to other files.
     links: Vec<Range<u64>>,
+    /// The names of what they lead to, by the place that has its address.
+    slots: HashMap<u64, String>,
+    /// Where each name is.
+    places: HashMap<String, u64>,
 }
 
 impl Names {
@@ -102,6 +112,7 @@ impl Names {
             return Self::default();
         };
         let mut all = Vec::new();
+        let mut places = HashMap::new();
         for symbol in file.symbols().chain(file.dynamic_symbols()) {
             if symbol.kind() != SymbolKind::Text || symbol.is_undefined() {
                 continue;
@@ -115,6 +126,7 @@ impl Names {
                 object::Architecture::Arm => symbol.address() & !1,
                 _ => symbol.address(),
             };
+            places.insert(name.to_owned(), start);
             all.push((start, start.saturating_add(symbol.size()), name.to_owned()));
         }
         // Of several names for the same place, the one that says how large it is, and the shortest.
@@ -130,20 +142,48 @@ impl Names {
             all,
             starts: starts(&file).unwrap_or_default(),
             links: links.collect(),
+            slots: slots(&file),
+            places,
         }
+    }
+
+    /// Where the function at an address starts, if it is known.
+    pub fn start(&self, address: u64) -> Option<u64> {
+        let after = self.all.partition_point(|a| a.0 <= address);
+        let known = after.checked_sub(1).map(|i| &self.all[i]);
+        let known = known.filter(|a| address < a.1).map(|a| a.0);
+        let after = self.starts.partition_point(|&s| s.0 <= address);
+        let start = after.checked_sub(1).map(|i| self.starts[i]);
+        known.or(start.filter(|s| address < s.1).map(|s| s.0))
+    }
+
+    /// Whether an address is one of a link to another file.
+    pub fn is_link(&self, address: u64) -> bool {
+        self.links.iter().any(|l| l.contains(&address))
+    }
+
+    /// What is called through a place.
+    pub fn at_slot(&self, slot: u64) -> Option<&str> {
+        self.slots.get(&slot).map(String::as_str)
+    }
+
+    /// Where the function with a name starts.
+    pub fn place(&self, name: &str) -> Option<u64> {
+        self.places.get(name).copied()
     }
 
     /// The function at an address of the file, as a person would write it.
     pub fn find(&self, address: u64) -> Option<String> {
-        if self.links.iter().any(|l| l.contains(&address)) {
+        if self.is_link(address) {
             return Some("[link to another file]".into());
         }
         let after = self.all.partition_point(|a| a.0 <= address);
         let known = after.checked_sub(1).map(|i| &self.all[i]);
         // One of assembler may not say where it ends.
         let known = known.filter(|a| address < a.1 || a.0 == a.1);
-        let after = self.starts.partition_point(|&s| s <= address);
+        let after = self.starts.partition_point(|&s| s.0 <= address);
         let start = after.checked_sub(1).map(|i| self.starts[i]);
+        let start = start.filter(|s| address < s.1).map(|s| s.0);
         match known {
             Some(a) if address < a.1 || start.is_none_or(|s| s <= a.0) => Some(plain(&a.2)),
             _ => start.map(|s| format!("[0x{s:x}]")),
@@ -151,8 +191,25 @@ impl Names {
     }
 }
 
+/// What the links to other files lead to.
+fn slots(file: &object::File<'_>) -> HashMap<u64, String> {
+    use object::{ObjectSymbolTable, RelocationTarget};
+
+    let (Some(all), Some(names)) = (file.dynamic_relocations(), file.dynamic_symbol_table()) else {
+        return HashMap::new();
+    };
+    let one = |(at, what): (u64, object::Relocation)| {
+        let RelocationTarget::Symbol(symbol) = what.target() else {
+            return None;
+        };
+        let name = names.symbol_by_index(symbol).ok()?.name().ok()?;
+        (!name.is_empty() && name.len() <= LONGEST).then(|| (at, name.to_owned()))
+    };
+    all.filter_map(one).collect()
+}
+
 /// Where the functions that `.eh_frame_hdr` tells about start.
-fn starts(file: &object::File<'_>) -> Option<Vec<u64>> {
+fn starts(file: &object::File<'_>) -> Option<Vec<(u64, u64)>> {
     let section = file.section_by_name(".eh_frame_hdr")?;
     let data = section.data().ok()?;
     let number = |at: usize| Some(i32::from_le_bytes(*data.get(at..)?.first_chunk()?));
@@ -161,14 +218,18 @@ fn starts(file: &object::File<'_>) -> Option<Vec<u64>> {
         return None;
     }
     let count = (number(8)? as u32 as usize).min(data.len() / 8);
+    let frames = file.section_by_name(".eh_frame")?;
+    let entries = frames.data().ok()?;
+    let from = |to: i32| section.address().wrapping_add_signed(to.into());
     let one = |i: usize| {
-        Some(
-            section
-                .address()
-                .wrapping_add_signed(number(12 + i * 8)?.into()),
-        )
+        let start = from(number(12 + i * 8)?);
+        // Its size, after its length, whose it is and where it starts.
+        let entry = from(number(16 + i * 8)?).wrapping_sub(frames.address());
+        let size = entries.get(usize::try_from(entry).ok()?.checked_add(12)?..);
+        let size = u32::from_le_bytes(*size?.first_chunk()?);
+        Some((start, start.saturating_add(size.into())))
     };
-    let mut all: Vec<u64> = (0..count).map_while(one).collect();
+    let mut all: Vec<(u64, u64)> = (0..count).map_while(one).collect();
     all.sort_unstable();
     Some(all)
 }
@@ -213,8 +274,9 @@ mod tests {
     fn the_function_of_an_address() {
         let names = Names {
             all: vec![(100, 120, "a".into()), (200, 200, "b".into())],
-            starts: vec![100, 150, 300],
+            starts: vec![(100, 140), (150, 300), (300, 400)],
             links: std::iter::once(10..20).collect(),
+            ..Names::default()
         };
         let find = |at| names.find(at).unwrap_or_default();
         assert_eq!(find(15), "[link to another file]");

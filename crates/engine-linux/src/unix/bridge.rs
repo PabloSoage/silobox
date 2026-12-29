@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::time::Duration;
 
+use crate::audit;
 use crate::echo;
 use crate::errno::Errno;
 use crate::kernel::Key;
@@ -311,6 +312,16 @@ fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: &Queue
         libc::fcntl(socket, libc::F_SETFD, libc::FD_CLOEXEC);
         socket
     };
+    audit::opens(id, work, |socket| {
+        // SAFETY: zeros are right for a structure of numbers, and it says how much room there is.
+        unsafe {
+            let mut address: libc::sockaddr_storage = std::mem::zeroed();
+            let mut size = size_of_val(&address) as u32;
+            let place = (&raw mut address).cast();
+            let done = libc::getpeername(socket as RawFd, place, &mut size);
+            (done == 0).then(|| seen(load(&address)))
+        }
+    });
     // Those with other containers may be of any kind of socket.
     let is_named = near || matches!(work, Work::Accepted(_)) && is_unix(socket);
     if packets || is_named {
@@ -357,10 +368,12 @@ fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: &Queue
             }
             // SAFETY: only this had it.
             unsafe { libc::close(socket) };
+            audit::closes(id, true);
             return forget(id);
         }
     };
     if matches!(work, Work::Connect(_)) && !connecting {
+        audit::meets(id);
         connected(id, Ok(SocketAddr::from(any_four())));
     }
     queue.listen(socket, true, id as usize);
@@ -440,9 +453,11 @@ fn arrive(c: &mut Connection, id: u32) {
         libc::getsockopt(c.socket, libc::SOL_SOCKET, libc::SO_ERROR, to, &mut size);
     }
     if number == 0 {
+        audit::meets(id);
         connected(id, Ok(SocketAddr::from(any_four())));
     } else {
         connected(id, Err(error(number)));
+        audit::closes(id, true);
         (c.ended, c.shut) = (true, true);
     }
 }
@@ -498,6 +513,7 @@ fn advance(all: &mut HashMap<u32, Connection>, id: u32) {
         // SAFETY: only this had it.
         unsafe { libc::close(c.socket) };
         all.remove(&id);
+        audit::closes(id, false);
         forget(id);
     }
 }
@@ -569,6 +585,11 @@ fn send(c: &mut Connection, id: u32) -> bool {
         }
         return false;
     };
+    let with = match to {
+        Address::Net(to) => Some(*to),
+        _ => None,
+    };
+    audit::moves(id, true, with, &part[..sent.min(part.len())]);
     kernel(|k| note(&k.net, sent, |p| &mut p.sent));
     *start += sent;
     if c.packets || *start >= c.buffer.len() {
@@ -604,9 +625,14 @@ fn receive(c: &mut Connection, id: u32, buffer: &mut Vec<u8>) {
     };
     let bytes = &buffer[..size];
     if c.packets {
-        return receive_packet(id, bytes, seen(load(&from)));
+        let from = seen(load(&from));
+        audit::moves(id, false, Some(from), bytes);
+        return receive_packet(id, bytes, from);
     }
     c.ended = size == 0;
+    if size > 0 {
+        audit::moves(id, false, None, bytes);
+    }
     with(id, |net, o, keys| {
         if size > 0 {
             note(net, size, |p| &mut p.received);

@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use silobox_common::UsbWay;
 use silobox_profile::Profile;
 
+use crate::audit::Book;
 use crate::codes::Spot;
 use crate::disk::{self, SEPARATOR};
 use crate::errno::Errno;
@@ -191,6 +192,8 @@ struct Guard {
     ports: Vec<String>,
     /// Whether the container has no network.
     alone: bool,
+    /// Where to write what it does, if somebody wants it.
+    book: Option<Arc<Book>>,
     /// No program has run yet. Until then the folders that are only to be read can be filled.
     fills: AtomicBool,
 }
@@ -231,6 +234,11 @@ impl Guard {
                 ($what:expr) => {
                     wire::send(&mut to, &$what)
                 };
+            }
+            if let Some(book) = &self.book {
+                book.wants(&want, |path, writes| {
+                    self.check(path, writes, false).is_err()
+                });
             }
             let sent = match want {
                 Want::Line => answer!(self.line()),
@@ -515,6 +523,13 @@ fn tell(order: Order) {
     }
 }
 
+/// Ends the container at once.
+pub fn cut() {
+    if let Ok(running) = running() {
+        running.guard.inner.kill();
+    }
+}
+
 /// A program that has been started in the container.
 pub struct Started {
     /// Its number.
@@ -776,7 +791,20 @@ pub fn run(
 
     let (given, carriers) = carry(streams, &inner).map_err(bad)?;
     let (mut answers, their_answers) = wire::pipe().map_err(bad)?;
+    let audit = program.extra.audit.as_deref();
+    let book = audit.map(|path| Book::new(&program, path)).transpose()?;
+    let book = book.map(Arc::new);
+    let (told, their_told) = wire::pipe().map_err(bad)?;
+    let audit = match &book {
+        Some(_) => wire::give(inner.handle(), &their_told).map_err(bad)?,
+        None => 0,
+    };
+    drop(their_told);
+    let follower = book
+        .clone()
+        .map(|book| std::thread::spawn(move || book.follow(told)));
     let start = Start {
+        audit,
         answer: wire::give(inner.handle(), &their_answers).map_err(bad)?,
         steps: std::mem::take(&mut setup.steps),
         streams: given,
@@ -800,6 +828,7 @@ pub fn run(
         usb: Mutex::new(program.usb.clone()),
         ports: serial::ports_of(&program).map(|(from, _)| from).collect(),
         alone: program.alone,
+        book: book.clone(),
         fills: AtomicBool::new(true),
     });
     let sent = wire::send(&mut orders, &start);
@@ -851,6 +880,13 @@ pub fn run(
     // Nor may any of the others stay, not even one that was only starting.
     hold(&guard.children).clear();
     let _ = errors.join();
+    if let (Some(book), Some(follower)) = (book, follower) {
+        let _ = follower.join();
+        book.finish(&match &end {
+            Ok(code) => format!("It ended with code {code}"),
+            Err(error) => format!("It could not go on: {error}"),
+        });
+    }
     end
 }
 

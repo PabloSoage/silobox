@@ -12,9 +12,11 @@
 
 mod again;
 mod aio;
+mod audit;
 #[cfg_attr(windows, path = "windows/bridge.rs")]
 #[cfg_attr(unix, path = "unix/bridge.rs")]
 mod bridge;
+mod caller;
 mod calls;
 mod changes;
 #[cfg_attr(

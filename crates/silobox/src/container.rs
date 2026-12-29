@@ -397,6 +397,9 @@ impl Home {
             if !record.settings.empty.is_empty() {
                 return Err("--tmpfs is only for Linux images".into());
             }
+            if record.settings.extra.audit.is_some() {
+                return Err("--audit is only for Linux images".into());
+            }
             if record.settings.extra.profile.is_some() {
                 return Err("--profile is only for Linux images".into());
             }
