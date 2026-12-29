@@ -225,6 +225,10 @@ pub struct Slot {
     pub job: Option<(u32, Job)>,
     /// The memory of the program that has just ended, to take it back.
     pub left: Option<Memory>,
+    /// What it still has in its memory, if it has something: see [`Kept`](crate::memory::Kept).
+    pub kept: Option<u64>,
+    /// Somebody waits for it to have nothing.
+    pub has_to_clear: bool,
     /// Somebody takes care of its [exceptions](crate::deep).
     pub watched: bool,
     /// The events of the threads that it had when its program ended. They may still be asleep in
@@ -380,9 +384,18 @@ impl Kernel {
         }
     }
 
-    /// Takes a process of Windows that has nothing to do, and asks for more if few are left.
-    pub fn take_idle(&mut self) -> Option<usize> {
-        let slot = self.idle.pop();
+    /// Takes a process of Windows that has nothing to do, and asks for more if few are left. Better
+    /// one that has kept what is told, or else one that has nothing.
+    pub fn take_idle(&mut self, kept: Option<u64>) -> Option<usize> {
+        let find = |what| {
+            let mut all = self.idle.iter();
+            all.rposition(|&slot| self.slots[slot].kept == what)
+        };
+        let which = kept.and_then(|_| find(kept)).or_else(|| find(None));
+        let slot = match which {
+            Some(which) => Some(self.idle.remove(which)),
+            None => self.idle.pop(),
+        };
         if let Some(slot) = slot {
             self.slots[slot].taken = true;
         }

@@ -270,11 +270,15 @@ pub fn make(block: &Block) -> Result<Made, Errno> {
 /// With an error, tells whether it is only of the process that was going to be the child.
 fn try_to_make(block: &Block) -> Result<Made, (Errno, bool)> {
     let other = |e: Errno| (e, false);
-    let slot = take_worker().map_err(other)?;
+    let shape = kernel(|k| me(k, |p| p.memory.shape()));
+    let slot = take_worker(shape).map_err(other)?;
     let (process, has_more) = kernel(|k| {
         let process = k.slots[slot].process;
         (process, me(k, |p| p.memory.has_more()))
     });
+    if has_more {
+        clean(slot).map_err(other)?;
+    }
     // It may ask for memory, so not when the others are stopped.
     let to = has_more.then(|| open(slot, process)).transpose();
     let to = to.map_err(other)?;
@@ -289,8 +293,11 @@ fn try_to_make(block: &Block) -> Result<Made, (Errno, bool)> {
                 Ok(memory) => memory.parts(block.registers.stack()),
                 Err(_) => Vec::new(),
             };
+            // The stacks tell there when they overflow only from when a thread uses them.
+            let memory = memory.map(Memory::without_watched);
             // The quick way: the child puts everything in its place while this one goes on.
-            (Snapshot::new(parts).map(Box::new), memory, others)
+            let snapshot = Snapshot::new(parts, shape).map(Box::new);
+            (snapshot, memory, others)
         })
     });
     let (parts, snapshot) = match parts {
@@ -302,7 +309,9 @@ fn try_to_make(block: &Block) -> Result<Made, (Errno, bool)> {
     let copied = if parts.is_empty() {
         Ok(())
     } else {
-        open(slot, process).and_then(|to| parts.iter().try_for_each(|part| part.copy(to)))
+        clean(slot)
+            .and_then(|()| open(slot, process))
+            .and_then(|to| parts.iter().try_for_each(|part| part.copy(to)))
     };
     let_go(&others);
     // They count who has the pages of the files.
@@ -329,6 +338,30 @@ fn try_to_make(block: &Block) -> Result<Made, (Errno, bool)> {
         memory,
         snapshot,
     })
+}
+
+/// Waits until a process that has been taken has nothing in its memory. Asks for no memory.
+fn clean(slot: usize) -> Result<(), Errno> {
+    const LONGEST: Duration = Duration::from_secs(5);
+    let is_clean = || {
+        kernel(|k| {
+            let slot = &mut k.slots[slot];
+            slot.has_to_clear = slot.kept.is_some();
+            !slot.has_to_clear
+        })
+    };
+    if is_clean() {
+        return Ok(());
+    }
+    shared::wake(slot);
+    let start = Instant::now();
+    while !is_clean() {
+        if start.elapsed() > LONGEST {
+            return Err(Errno::NOMEM);
+        }
+        std::thread::yield_now();
+    }
+    Ok(())
 }
 
 /// Makes sure that somebody takes care of the [exceptions](crate::deep) of this process.

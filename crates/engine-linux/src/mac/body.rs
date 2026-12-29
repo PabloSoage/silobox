@@ -254,7 +254,7 @@ pub struct Made {
 
 /// Gets a process ready for a child, with the memory of this one.
 pub fn make(_block: &Block) -> Result<Made, Errno> {
-    let slot = super::take_worker()?;
+    let slot = super::take_worker(None)?;
     let process = kernel(|k| k.slots[slot].process);
     let memory = open(slot, process)
         // With the lock no other thread changes what there is, though it may write in it.

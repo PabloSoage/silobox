@@ -1,7 +1,10 @@
 //! A process that runs programs: one after another, as the system takes long to make them.
 
+use std::time::{Duration, Instant};
+
 use crate::errno::Errno;
 use crate::kernel::{End, Job, Kernel, Key, SUPERVISOR};
+use crate::memory::Kept;
 #[cfg(target_os = "macos")]
 use crate::ports;
 use crate::shared::kernel;
@@ -9,6 +12,10 @@ use crate::wire::HANDLE;
 use crate::{again, folders, inner, jail, memory, processes, rewrite, shared, thread};
 #[cfg(windows)]
 use crate::{gpu, vulkan};
+
+const CANNOT_CLEAR: &str = "the memory of a program cannot be taken back";
+/// How long what is left of a program waits for another.
+const KEEP: Duration = Duration::from_millis(50);
 
 /// Runs programs of the container that started this process, until it is ended. The arguments
 /// are the ones after [`WORKER`].
@@ -55,8 +62,11 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
         k.starting = k.starting.saturating_sub(1);
         k.slots[slot].process = process;
     });
+    // What is left of the last program, that is given back if nobody wants it soon.
+    let mut kept: Option<Kept> = None;
+    let mut until = None;
     loop {
-        let job = kernel(|k| {
+        let (job, has_to_clear) = kernel(|k| {
             let job = k.slots[slot].job.take();
             if job.is_some() {
                 k.slots[slot].taken = false;
@@ -65,12 +75,24 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
                 k.wake(&[Key::Worker]);
                 shared::wake(SUPERVISOR);
             }
-            job
+            (job, k.slots[slot].has_to_clear)
         });
+        let is_late = until.is_some_and(|until| until <= Instant::now());
+        let starts = matches!(job, Some((_, Job::Exec { .. })));
+        if starts || job.is_none() && (has_to_clear || is_late) {
+            until = None;
+            if let Some(kept) = kept.take() {
+                kept.clear().map_err(|_| CANNOT_CLEAR)?;
+            }
+            kernel(|k| (k.slots[slot].kept, k.slots[slot].has_to_clear) = (None, false));
+        }
         let Some((number, job)) = job else {
-            processes::sleep_until(slot, None);
+            if !has_to_clear {
+                processes::sleep_until(slot, until);
+            }
             continue;
         };
+        let mut shape = None;
         processes::set_current(number);
         kernel(|k| {
             if let Some(process) = k.processes.get_mut(&number) {
@@ -110,7 +132,8 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
                 number: place,
             } => {
                 if let Some(snapshot) = memory {
-                    let loaded = snapshot.load();
+                    shape = snapshot.shape();
+                    let loaded = snapshot.load(kept.take());
                     // What it has is shared.
                     kernel(|_| drop(snapshot));
                     loaded.map_err(|_| "no memory for a new process")?;
@@ -146,11 +169,18 @@ pub fn worker(arguments: &[String]) -> Result<(), String> {
             }
             memory
         });
-        if let Some(mut memory) = left {
-            memory
-                .clear()
-                .map_err(|_| "the memory of a program cannot be taken back")?;
+        if let Some(memory) = left {
+            // One that is as when it began: its parent may well make another.
+            let mut memory = match memory.shape() {
+                Some(its) if shape == Some(its) => Kept::new(memory).map(|new| kept = Some(new)),
+                _ => Err(memory),
+            };
+            if let Err(memory) = &mut memory {
+                memory.clear().map_err(|_| CANNOT_CLEAR)?;
+            }
         }
+        until = kept.is_some().then(|| Instant::now() + KEEP);
+        kernel(|k| k.slots[slot].kept = kept.as_ref().map(Kept::shape));
         rewrite::set_traps(&[]);
     }
 }

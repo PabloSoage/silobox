@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -561,6 +562,8 @@ pub fn is_writable(process: HANDLE, range: Range<u64>) -> bool {
 
 /// What a child has to do to have the memory of its parent, and what it had.
 pub struct Snapshot {
+    /// What [`Memory::shape`] says of it.
+    shape: Option<u64>,
     parts: Vec<Part>,
     /// All the contents, one after another.
     contents: Rc<Pages>,
@@ -571,7 +574,7 @@ impl Snapshot {
     const MOST: u64 = 4 << 20;
 
     /// Takes one. `None` if it is too much, and has to be copied in the other way.
-    pub fn new(parts: Vec<Part>) -> Result<Self, Vec<Part>> {
+    pub fn new(parts: Vec<Part>, shape: Option<u64>) -> Result<Self, Vec<Part>> {
         let mut size = 0;
         for part in &parts {
             size += match part {
@@ -611,18 +614,45 @@ impl Snapshot {
                 at = at.add(bytes.len());
             }
         }
-        Ok(Self { parts, contents })
+        Ok(Self {
+            shape,
+            parts,
+            contents,
+        })
     }
 
-    /// Puts it in this process.
-    pub fn load(&self) -> Result<(), Errno> {
+    /// What tells which processes that have kept something are good for it.
+    pub fn shape(&self) -> Option<u64> {
+        self.shape
+    }
+
+    /// Puts it in this process, that has what is kept, or nothing.
+    pub fn load(&self, kept: Option<Kept>) -> Result<(), Errno> {
+        let kept = match kept {
+            Some(kept) if self.shape != Some(kept.shape) => {
+                kept.clear()?;
+                None
+            }
+            other => other,
+        };
+        if let Some(kept) = &kept {
+            kept.leave_only(&self.parts)?;
+        }
+        let has = |range: &Range<u64>| kept.as_ref().is_some_and(|k| k.has(range));
+        let is_ready = |range: &Range<u64>, rights: Rights| {
+            let mut views = kept.iter().flat_map(|k| &k.views);
+            views.any(|(r, its)| r == range && *its == rights)
+        };
         let me = own_process();
         let mut from = self.contents.address().cast_const();
         for part in &self.parts {
             match part {
                 Part::Private { range, rights, .. } if *rights != Rights::NONE => {
-                    commit(range, Rights::WRITE)?;
+                    if !has(range) {
+                        commit(range, Rights::WRITE)?;
+                    }
                 }
+                Part::Piece(..) if kept.is_some() => {}
                 Part::Piece(..) => part.copy(me)?,
                 Part::View { changed, own, .. } => {
                     for range in changed {
@@ -645,12 +675,147 @@ impl Snapshot {
                     set_rights(range, *rights, false)?;
                 }
                 Part::View {
-                    range, rights, own, ..
-                } => set_rights(range, *rights, *own)?,
+                    range,
+                    rights,
+                    own,
+                    changed,
+                } if !changed.is_empty() || !is_ready(range, *rights) => {
+                    set_rights(range, *rights, *own)?;
+                }
                 _ => {}
             }
         }
         Ok(())
+    }
+}
+
+/// The memory of a program that has ended, for a child of the same one that ran it: getting
+/// addresses, pages and rights from Windows takes much longer than copying what is there.
+pub struct Kept {
+    memory: Memory,
+    shape: u64,
+    /// The memory that is only of the process. It can be written, and has only zeros.
+    private: Vec<Range<u64>>,
+    /// The pages of files, all as in the file, and what can be done with them.
+    views: Vec<(Range<u64>, Rights)>,
+}
+
+impl Kept {
+    /// The most that is worth filling with zeros.
+    const MOST: u64 = 2 << 20;
+
+    /// What there is to do for the memory of a program to be kept. `None` if it is not worth it, or
+    /// there is something that has to go. Then some of the memory may have lost its contents.
+    pub fn new(memory: Memory) -> Result<Self, Memory> {
+        let Some(shape) = memory.shape() else {
+            return Err(memory);
+        };
+        let mut kept = Self {
+            shape,
+            private: Vec::new(),
+            views: Vec::new(),
+            memory,
+        };
+        match kept.empty() {
+            Ok(()) => Ok(kept),
+            Err(_) => Err(kept.memory),
+        }
+    }
+
+    fn empty(&mut self) -> Result<(), Errno> {
+        let mut size = 0;
+        for (&start, (end, kind)) in &self.memory.pieces {
+            let piece = start..*end;
+            if let Kind::View(view) = kind {
+                // With what is in the file again.
+                let is_new = view.own && view.written;
+                if is_new {
+                    leave(own_process(), &piece)?;
+                    view.map(own_process(), &piece)?;
+                }
+                for (at, region) in self.memory.overlapping(&piece) {
+                    let range = at.max(piece.start)..region.end.min(piece.end);
+                    if !is_new {
+                        self.views.push((range, region.rights));
+                    }
+                }
+                continue;
+            }
+            if matches!(kind, Kind::Hole) {
+                continue;
+            }
+            for (at, region) in self.memory.overlapping(&piece) {
+                let range = at.max(piece.start)..region.end.min(piece.end);
+                if region.rights == Rights::NONE {
+                    // The room under a stack, or what the program has forbidden after using it.
+                    if has_memory(&range) {
+                        decommit(&range)?;
+                    }
+                    continue;
+                }
+                if region.rights != Rights::WRITE {
+                    set_rights(&range, Rights::WRITE, false)?;
+                }
+                let mut used = Vec::new();
+                add_written(&range, &mut used);
+                for part in used {
+                    size += part.end - part.start;
+                    if size > Self::MOST {
+                        return Err(Errno::NOMEM);
+                    }
+                    // SAFETY: memory of the program, which has ended, and it can be written.
+                    unsafe { std::ptr::write_bytes(part.start as *mut u8, 0, length(&part)) };
+                }
+                match self.private.last_mut() {
+                    Some(last) if last.end == range.start && last.start >= piece.start => {
+                        last.end = range.end;
+                    }
+                    _ => self.private.push(range),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What tells which programs it is good for.
+    pub fn shape(&self) -> u64 {
+        self.shape
+    }
+
+    /// Whether there is memory in all of a range.
+    fn has(&self, range: &Range<u64>) -> bool {
+        self.private
+            .iter()
+            .any(|p| p.start <= range.start && range.end <= p.end)
+    }
+
+    /// Takes back what the next one does not have.
+    fn leave_only(&self, parts: &[Part]) -> Result<(), Errno> {
+        // Both in the order of their addresses in each piece, but the pieces may not be.
+        let wanted = parts.iter().filter_map(|part| match part {
+            Part::Private { range, rights, .. } if *rights != Rights::NONE => Some(range),
+            _ => None,
+        });
+        for range in &self.private {
+            let mut at = range.start;
+            while at < range.end {
+                let here = wanted.clone().find(|w| w.contains(&at));
+                if let Some(here) = here {
+                    at = here.end;
+                    continue;
+                }
+                let next = wanted.clone().map(|w| w.start).filter(|&s| s > at).min();
+                let end = next.unwrap_or(range.end).min(range.end);
+                decommit(&(at..end))?;
+                at = end;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes everything back.
+    pub fn clear(mut self) -> Result<(), Errno> {
+        self.memory.clear()
     }
 }
 
@@ -1221,6 +1386,21 @@ impl Memory {
         }
     }
 
+    /// Whether all that there is in a range is the room under a stack, where the program has nothing.
+    fn is_only_room(&self, range: &Range<u64>) -> bool {
+        let is_under = |stack: u64| range.end <= stack && range.start >= stack - UNDER_STACK;
+        // The first stack, those of threads, and those that tell when they overflow.
+        (self.stack.start != 0 && is_under(self.stack.start))
+            || self.with_room.contains(&range.end) && is_under(range.end)
+            || self.watched.contains(&(range.end - PAGE)) && is_under(range.end)
+    }
+
+    /// The same without stacks that tell when they overflow.
+    pub fn without_watched(mut self) -> Self {
+        self.watched.clear();
+        self
+    }
+
     /// Whether an address is in a page that tells that a stack has overflowed.
     pub fn is_under_stack(&self, address: u64) -> bool {
         self.watched.contains(&(address & !(PAGE - 1)))
@@ -1277,6 +1457,31 @@ impl Memory {
         Ok(())
     }
 
+    /// Something that is the same for two programs only if they have the same pieces. `None` if it
+    /// has something that is better not to keep when its program ends.
+    pub fn shape(&self) -> Option<u64> {
+        let is_odd = |r: &Region| matches!(r.kind, Contents::Later | Contents::Either);
+        let is_whole = self
+            .pieces
+            .get(&HIGH.start)
+            .is_some_and(|p| p.0 == HIGH.end);
+        if !is_whole || !self.more.is_empty() || self.is_deep() || self.regions.values().any(is_odd)
+        {
+            return None;
+        }
+        let mut hasher = std::hash::DefaultHasher::new();
+        for (start, (end, kind)) in &self.pieces {
+            match kind {
+                Kind::Hole => continue,
+                Kind::Private => (start, end).hash(&mut hasher),
+                // Windows would not let go of the file.
+                Kind::View(view) if view.offset >= FILES => return None,
+                Kind::View(view) => (start, end, view.offset, view.own).hash(&mut hasher),
+            }
+        }
+        Some(hasher.finish())
+    }
+
     /// Whether it has addresses that a new process of Windows does not have ready.
     pub fn has_more(&self) -> bool {
         !self.more.is_empty()
@@ -1314,6 +1519,9 @@ impl Memory {
                     Contents::Either => Rights::WRITE,
                     _ => region.rights,
                 };
+                if private && rights == Rights::NONE && self.is_only_room(&range) {
+                    continue;
+                }
                 if private {
                     let in_stack = self.stack.contains(&stack) && range.contains(&used);
                     let from = if in_stack { used } else { range.start };

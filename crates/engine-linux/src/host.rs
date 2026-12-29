@@ -127,7 +127,7 @@ pub fn launch(program: &Program, streams: Streams, low: bool) -> Result<Started,
     // What is in the folders of Windows has to be here, as the lock cannot wait for it.
     let _ = settle(|k| look_up(&k.tree, program));
     let watch = Watch::new();
-    let (number, ends, terminal) = watch.until(|k| match k.take_idle() {
+    let (number, ends, terminal) = watch.until(|k| match k.take_idle(None) {
         Some(slot) => Ok(start(k, slot, program, low).inspect_err(|_| {
             k.slots[slot].taken = false;
             k.idle.push(slot);

@@ -427,10 +427,11 @@ fn copy_between(writes: bool, a: [u64; 6]) -> Answer {
     })
 }
 
-/// A process of the system with nothing to do. There is always one soon.
-fn take_worker() -> Result<usize, Errno> {
+/// A process of the system with nothing to do, better if it has kept what is told. There is always
+/// one soon.
+fn take_worker(kept: Option<u64>) -> Result<usize, Errno> {
     loop {
-        let slot = wait(None, Ok(0), |k| match k.take_idle() {
+        let slot = wait(None, Ok(0), |k| match k.take_idle(kept) {
             Some(slot) => Ok(slot as u64),
             None if k.slots.iter().skip(1).all(|s| s.taken) => Err(Errno::AGAIN),
             None => {
@@ -1270,7 +1271,7 @@ fn exec_elsewhere(
             elf::check(&k.tree, &program)
         })
     })?;
-    let slot = take_worker()?;
+    let slot = take_worker(None)?;
     let guest = is_guest();
     if !guest {
         shared::be_the_last();

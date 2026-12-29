@@ -205,8 +205,28 @@ pub struct Snapshot;
 impl Snapshot {
     /// Nothing.
     #[allow(clippy::unnecessary_wraps, reason = "in other systems it can fail")]
-    pub fn load(&self) -> Result<(), Errno> {
+    pub fn load(&self, _kept: Option<Kept>) -> Result<(), Errno> {
         Ok(())
+    }
+}
+
+/// What is left of a program for the next: nothing here.
+pub enum Kept {}
+
+impl Kept {
+    /// Never.
+    pub fn new(memory: Memory) -> Result<Self, Memory> {
+        Err(memory)
+    }
+
+    /// There is none.
+    pub fn shape(&self) -> u64 {
+        match *self {}
+    }
+
+    /// There is none.
+    pub fn clear(self) -> Result<(), Errno> {
+        match self {}
     }
 }
 
