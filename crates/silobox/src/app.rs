@@ -168,19 +168,40 @@ ENV LD_PRELOAD=/usr/lib/libmore.so
 /// The image for the programs of macOS: Darling, with the libraries that it has written again. It is
 /// brought from where its authors publish it.
 const MAC: &str = "silobox-macos";
-const WITH_MAC: &str = "FROM ubuntu:24.04
+const WITH_MAC: &str = concat!(
+    r"FROM ubuntu:24.04 AS plain
 ADD https://github.com/darlinghq/darling/releases/download/v0.1.20260608/debs_20260608.zip /tmp/d.zip
-RUN echo '27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd  /tmp/d.zip' | sha256sum -c \\
-    && cd /tmp && apt-get update -qq && apt-get install -yqq unzip >/dev/null 2>&1 && unzip -q d.zip && cd debs_* \\
-    && apt-get install -yqq --no-install-recommends ./darling-core_*.deb ./darling-system_*.deb ./darling-cli_*.deb \\
-        ./darling-cli-gui-common_*.deb ./darling-cli-python2-common_*.deb >/dev/null 2>&1 \\
+RUN echo '27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd  /tmp/d.zip' | sha256sum -c \
+    && cd /tmp && apt-get update -qq && apt-get install -yqq unzip >/dev/null 2>&1 && unzip -q d.zip && cd debs_* \
+    && apt-get install -yqq --no-install-recommends ./darling-core_*.deb ./darling-system_*.deb ./darling-cli_*.deb \
+        ./darling-cli-gui-common_*.deb ./darling-cli-python2-common_*.deb ./darling-gui_*.deb ./darling-gui-stubs_*.deb \
+        ./darling-cli-devenv-gui-*.deb ./darling-io*.deb >/dev/null 2>&1 \
     && rm -rf /tmp/d* /var/lib/apt/lists/*
-";
+FROM plain AS made
+RUN apt-get update -qq && apt-get install -yqq --no-install-recommends clang lld >/dev/null 2>&1 \
+    && ln -s ../lib/llvm-18/bin/ld64.lld /usr/bin/
+COPY <<'END' /stack.c
+",
+    include_str!("darling/stack.c"),
+    "END\nCOPY <<'END' /appkit.m\n",
+    include_str!("darling/appkit.m"),
+    "END\nCOPY <<'END' /media.m\n",
+    include_str!("darling/media.m"),
+    "END\nCOPY <<'END' /make.sh\n",
+    include_str!("darling/make.sh"),
+    "END
+RUN sh /make.sh
+FROM plain
+COPY --from=made /made/ /usr/libexec/darling/
+ENV DYLD_INSERT_LIBRARIES=/usr/lib/libmore.dylib
+",
+);
 /// Where its programs see the files of the container.
 const FROM_MAC: &str = "/Volumes/SystemRoot";
 /// Starts it before, as then it complains of limits that nobody can change here.
 /// The first one starts all the rest, and only looks once each second whether it is there.
-const START_MAC: &str = "s=/root/.darling/var/run/shellspawn.sock
+const START_MAC: &str = "ulimit -s 16384 2>/dev/null
+s=/root/.darling/var/run/shellspawn.sock
 rm -f $s
 darling shell true >/dev/null 2>&1 &
 while [ ! -S $s ] && kill -0 $! 2>/dev/null; do sleep 0.01; done
@@ -312,7 +333,8 @@ fn kind(path: &Path) -> io::Result<Option<Kind>> {
             Some(&[a, b]) if start.get(8..11) == Some(b"AI\x02") => {
                 Kind::Package(Package::AppImage(u16::from_le_bytes([a, b])))
             }
-            Some(&[a, b]) => Kind::Linux(u16::from_le_bytes([a, b])),
+            // What the memory of one that crashed had is not a program.
+            Some(&[a, b]) if start.get(16) != Some(&4) => Kind::Linux(u16::from_le_bytes([a, b])),
             _ => return Ok(None),
         },
         ([0xcf, 0xfa, 0xed, 0xfe, a, b, c, d, ..], _) => {
@@ -339,9 +361,56 @@ fn kind(path: &Path) -> io::Result<Option<Kind>> {
             Kind::Package(Package::Debian)
         }
         (_, "msi" | "bat" | "cmd") => Kind::Windows(0),
-        ([b'#', b'!', ..], _) | (_, "sh") => Kind::Linux(0),
+        ([b'#', b'!', ..], _) | (_, "sh") => path
+            .parent()
+            .and_then(beside)
+            .filter(|kind| matches!(kind, Kind::Mac(_)))
+            .unwrap_or(Kind::Linux(0)),
         _ => return Ok(None),
     }))
+}
+
+/// How many files are looked at to know what a script starts.
+const MOST_BESIDE: u32 = 1000;
+
+/// What the first program or library near a script is for, as it does not say it.
+fn beside(folder: &Path) -> Option<Kind> {
+    let mut looked = 0;
+    let mut folders = vec![folder.to_owned()];
+    // The nearest first.
+    for _ in 0..4 {
+        let mut deeper = Vec::new();
+        for entry in folders.iter().filter_map(|f| std::fs::read_dir(f).ok()) {
+            for entry in entry.flatten() {
+                looked += 1;
+                if looked > MOST_BESIDE {
+                    return None;
+                }
+                let path = entry.path();
+                let what = entry.file_type().ok()?;
+                if what.is_dir() {
+                    deeper.push(path);
+                    continue;
+                }
+                let mut start = [0; 4];
+                let is_read = what.is_file()
+                    && File::open(&path).is_ok_and(|mut f| f.read_exact(&mut start).is_ok());
+                // Only these: another script would look here again.
+                let is_one = matches!(
+                    start,
+                    [0x7f, b'E', b'L', b'F'] | [0xcf, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe]
+                );
+                if is_read
+                    && is_one
+                    && let Ok(Some(kind)) = kind(&path)
+                {
+                    return Some(kind);
+                }
+            }
+        }
+        folders = deeper;
+    }
+    None
 }
 
 /// The images for the processor of this computer. Somebody may have one with the same name for another.
@@ -420,6 +489,16 @@ impl Folders {
         }
         self.0.push(folder.to_owned());
         format!("{root}/{}", self.0.len() - 1)
+    }
+
+    /// Puts where a program is installed, if it is in the `bin` of a folder that has a `lib` too: it looks
+    /// for what it needs there.
+    fn home_of(&mut self, path: &Path) {
+        let bin = path.parent().filter(|f| f.ends_with("bin"));
+        let home = bin.and_then(Path::parent);
+        if let Some(home) = home.filter(|h| h.join("lib").is_dir() && h.parent().is_some()) {
+            self.add(home);
+        }
     }
 
     /// Where the container has a file.
@@ -689,11 +768,17 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         "/files"
     };
     let mut folders = Folders(Vec::new(), root);
+    let here = whole(".").ok_or("the current folder is not there")?;
+    if path.starts_with(&here) {
+        // It is seen anyway, and so the program finds what is not below its own folder.
+        folders.add(&here);
+    } else if !is_installed {
+        folders.home_of(&path);
+    }
     let program = match is_installed {
         true => String::new(),
         false => folders.file(&path).ok_or("it is not a file")?,
     };
-    let here = whole(".").ok_or("the current folder is not there")?;
     let here = folders.add(&here);
     // The whole disk of Wine is the container.
     let named = |path: String| {
@@ -928,6 +1013,15 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             assert_eq!(kind(&path).unwrap(), wanted, "{name}");
         }
+        // A script is for the system of what it starts.
+        let deep = folder.join("tool/runtime/bin");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("java"), b"\xcf\xfa\xed\xfe\x07\0\0\x01").unwrap();
+        let path = folder.join("tool/start");
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        linux[16] = 4;
+        std::fs::write(folder.join("tool/core.1"), &linux).unwrap();
+        assert_eq!(kind(&path).unwrap(), Some(Kind::Mac(62)));
         // One with a library: what it is told at the end is enough.
         let name = b"lib/armeabi-v7a/a.so";
         let mut list = b"PK\x01\x02".to_vec();
