@@ -18,7 +18,18 @@ pub fn image() -> String {
 ///
 /// It says where it is and its keys, and ends when nobody has the other end of its input, which is
 /// also what happens when `silobox app` is killed.
-pub const HOW: &str = r#"FROM debian:testing-slim
+pub const HOW: &str = concat!(
+    r#"FROM debian:testing-slim AS made
+RUN --mount=type=tmpfs,target=/var/lib/apt/lists apt-get update -qq && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+    gcc libc6-dev libglvnd-dev >/var/lib/apt/lists/said 2>&1 || { tail -40 /var/lib/apt/lists/said; exit 1; }
+COPY <<'END' /egl.c
+"#,
+    include_str!("screen/egl.c"),
+    r#"END
+RUN gcc -shared -fPIC -O2 -s -nostdlib -fvisibility=hidden -Wl,-soname,silobox-egl.so -o /egl.so /egl.c
+FROM debian:testing-slim
+COPY --from=made /egl.so /usr/share/silobox-egl.so
 RUN --mount=type=tmpfs,target=/var/lib/apt/lists apt-get update -qq && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
     tigervnc-standalone-server libgl1-mesa-dri openbox x11-xkb-utils x11-xserver-utils fonts-dejavu-core \
@@ -46,7 +57,7 @@ echo "Xft.dpi: ${2:-96}" | xrdb -merge
 xsetroot -solid '#2e3440'
 openbox --config-file /etc/screen.xml >/dev/null 2>&1 &
 key() { od -An -v -tx1 "$1" | tr -d ' \n'; }
-echo "$(hostname -i | cut -d ' ' -f 1) $(key /run/key) $(key /run/sound-key)"
+echo "$(hostname -i | cut -d ' ' -f 1) $(key /run/key) $(key /run/sound-key) $(key /usr/share/silobox-egl.so)"
 exec cat >/dev/null
 END
 COPY <<'END' /bin/sound
@@ -90,13 +101,20 @@ COPY <<'END' /etc/screen.xml
 </openbox_config>
 END
 RUN chmod 755 /bin/screen /bin/sound
-"#;
+"#
+);
+
+/// Where the library for the programs that draw with EGL is for them.
+const EGL: &str = "/run/silobox-egl.so";
+/// The same as `libglvnd` wants to be told of it.
+const EGL_NOTE: &str = "/run/silobox-egl.json";
 
 /// The server of a screen, which is there until this is dropped, also if nobody looks at it.
 pub struct Server {
     /// What a program needs in its environment to be shown in it.
     pub environment: Vec<String>,
-    /// The files with its keys, and where they have to be: the first one, only to be read.
+    /// The files with its keys and its library, and where they have to be. Only the key of the sound
+    /// can be written.
     pub files: Vec<(PathBuf, String)>,
     child: Child,
     folder: PathBuf,
@@ -132,7 +150,7 @@ impl Server {
         };
         let mut line = String::new();
         if let Some(out) = server.child.stdout.take() {
-            BufReader::new(out.take(4096)).read_line(&mut line)?;
+            BufReader::new(out.take(1 << 20)).read_line(&mut line)?;
         }
         let (address, keys) = parse(&line).ok_or("the screen for its windows did not start")?;
         for (key, (file, to, name)) in keys.iter().zip([
@@ -146,6 +164,28 @@ impl Server {
             std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
             server.files.push((file, to.into()));
             server.environment.push(format!("{name}={to}"));
+        }
+        if !has_card {
+            let note = format!(
+                r#"{{"file_format_version": "1.0.0", "ICD": {{"library_path": "{EGL}"}}}}"#
+            );
+            for (name, to, what) in [
+                ("egl.so", EGL, &keys[2][..]),
+                ("egl.json", EGL_NOTE, note.as_bytes()),
+            ] {
+                let file = server.folder.join(name);
+                std::fs::write(&file, what)?;
+                #[cfg(unix)]
+                std::fs::set_permissions(
+                    &file,
+                    std::os::unix::fs::PermissionsExt::from_mode(0o644),
+                )?;
+                server.files.push((file, to.into()));
+            }
+            // If it cannot be used there, the usual one is.
+            let usual = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
+            let all = format!("__EGL_VENDOR_LIBRARY_FILENAMES={EGL_NOTE}:{usual}");
+            server.environment.push(all);
         }
         server.environment.push(format!("DISPLAY={address}:0"));
         let sound = format!("PULSE_SERVER=tcp:{address}:4713");
@@ -163,11 +203,7 @@ impl Server {
         let mut out = Vec::new();
         for (file, to) in &self.files {
             // The library of PulseAudio does not take a key in a place that is only for reading.
-            let how = if to.ends_with("xauthority") {
-                ":ro"
-            } else {
-                ""
-            };
+            let how = if to.ends_with("sound-key") { "" } else { ":ro" };
             out.extend(["-v".into(), format!("{}:{to}{how}", file.display())]);
         }
         for one in &self.environment {
@@ -245,8 +281,8 @@ fn layout(language: &str) -> Option<String> {
     })
 }
 
-/// Where the screen is, and the keys of its windows and of its sound.
-fn parse(line: &str) -> Option<(&str, [Vec<u8>; 2])> {
+/// Where the screen is, the keys of its windows and of its sound, and its library.
+fn parse(line: &str) -> Option<(&str, [Vec<u8>; 3])> {
     let mut words = line.trim().split(' ');
     let address = words.next()?;
     address.parse::<std::net::IpAddr>().ok()?;
@@ -258,7 +294,7 @@ fn parse(line: &str) -> Option<(&str, [Vec<u8>; 2])> {
         let key: Vec<u8> = pairs.iter().map(byte).collect::<Option<_>>()?;
         (!key.is_empty()).then_some(key)
     };
-    let keys = [key()?, key()?];
+    let keys = [key()?, key()?, key()?];
     words.next().is_none().then_some((address, keys))
 }
 
@@ -282,18 +318,18 @@ mod tests {
     #[test]
     fn what_a_screen_says_of_itself_is_looked_at() {
         assert_eq!(
-            parse("172.30.0.2 00ff10 0a\n"),
-            Some(("172.30.0.2", [vec![0, 255, 16], vec![10]]))
+            parse("172.30.0.2 00ff10 0a 7f45\n"),
+            Some(("172.30.0.2", [vec![0, 255, 16], vec![10], vec![0x7f, 0x45]]))
         );
         for bad in [
             "",
             "172.30.0.2",
-            "172.30.0.2  ",
-            "x 00 00",
-            "172.30.0.2 00",
-            "172.30.0.2 0 00",
-            "172.30.0.2 zz 00",
-            "172.30.0.2 00 00 00",
+            "172.30.0.2   ",
+            "x 00 00 00",
+            "172.30.0.2 00 00",
+            "172.30.0.2 0 00 00",
+            "172.30.0.2 zz 00 00",
+            "172.30.0.2 00 00 00 00",
         ] {
             assert_eq!(parse(bad), None, "{bad}");
         }
