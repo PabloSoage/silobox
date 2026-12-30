@@ -66,6 +66,7 @@ RUN WINEDLLOVERRIDES='mscoree,mshtml=' wineboot -i >/dev/null 2>&1 && wineserver
 
 /// For ARM64 it is the Wine of Hangover: programs for Intel are translated by FEX, that is a library of Windows there,
 /// and Wine itself, with all that is of Linux, is for this processor. So only the program is translated.
+/// FEX is ours, from `crates/arm/fex`, and goes faster when Windows calls the program.
 /// The one for this Ubuntu knows `ntsync`, and that of Debian 13 does not. Old mathematics of 32 bits have 64 bits, as nearly all
 /// programs ask for, and not 80: with those they take 30 times longer.
 #[cfg(target_arch = "aarch64")]
@@ -78,6 +79,9 @@ RUN apt-get update -qq && apt-get install -yqq --no-install-recommends wget ca-c
     && apt-get install -yqq --no-install-recommends ./*.deb \\
         fonts-dejavu-core libgl1 libgl1-mesa-dri libegl1 mesa-vulkan-drivers libvulkan1 libasound2-plugins \\
         libxcomposite1 libxcursor1 libxi6 libxinerama1 libxrandr2 libxxf86vm1 >/dev/null 2>&1 \\
+    && wget -q https://github.com/PabloSoage/silobox/releases/download/fex-2612.1-1/fex.tar.gz \\
+    && echo '4a0edfe56e2f59f78b36f8b61dc21abc69f4036d8633ca7ebb77d42941a7f16e *fex.tar.gz' | sha256sum -c >/dev/null \\
+    && tar xzf fex.tar.gz -C /usr/lib/wine/aarch64-windows --no-same-owner \\
     && { find /usr/lib/wine /usr/lib/*/wine /opt -path '*-windows/*' -type f 2>/dev/null | xargs -n 40 llvm-strip --strip-debug 2>/dev/null; true; } \\
     && apt-get purge -yqq --auto-remove llvm wget >/dev/null 2>&1 \\
     && cd / && rm -r /tmp/h
