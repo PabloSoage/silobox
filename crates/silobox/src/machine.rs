@@ -16,6 +16,10 @@ pub struct Files<'a> {
     /// What it had changed.
     pub changes: Option<&'a Path>,
     /// The folder of the container.
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", any(windows, target_os = "linux"))),
+        expect(dead_code)
+    )]
     pub folder: &'a Path,
     /// Its name.
     pub name: &'a str,
@@ -292,9 +296,9 @@ pub fn usage() -> Usage {
 /// Leaves at `path` what the container has changed until now.
 pub fn copy_changes(path: &Path) -> Result<(), String> {
     if is_on() {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         return engine::unflat(path, own::copy_changes);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         return own::copy_changes(path);
     }
     engine::copy_changes(path)
