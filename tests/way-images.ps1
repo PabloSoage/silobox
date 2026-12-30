@@ -59,7 +59,8 @@ try {
         Start-Sleep 2
         Test 'what it publishes' '^me$' (curl.exe -s --http0.9 -m 5 http://localhost:18095/)
         Test 'itself' '^me$' (one curl.exe -s --http0.9 -m 5 http://localhost/)
-        Test 'itself by its address' '^me$' (one cmd /c 'for /f "tokens=2 delims=:" %a in (''ipconfig ^| findstr IPv4'') do @curl.exe -s --http0.9 -m 5 http://%a/')
+        $own = "$(sb exec way-one ipconfig)" -match 'IPv4 Address[ .]+: ([\d.]+)' ? $Matches[1] : 'none'
+        Test 'itself by its address' '^me$' (one curl.exe -s --http0.9 -m 5 "http://$own/")
         sb rm -f way-one | Out-Null
         sb network create --internal way-inside | Out-Null
         Test 'an internal network stays closed' '000' (run @by --network way-inside $image curl.exe -m 5 @code http://only.the.proxy.knows/)
