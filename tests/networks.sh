@@ -27,13 +27,13 @@ for n in 0 1 2 3 4; do
     "$s" exec "net-$n" sh -c 'for _ in $(seq 40); do
         [ "$(nc -w 1 127.0.0.1 80 </dev/null 2>/dev/null)" ] && [ "$(echo | socat -t 1 - UDP:127.0.0.1:53 2>/dev/null)" ] && break
         sleep 0.5; done'
-    addresses+=" $("$s" exec "net-$n" sh -c 'hostname -i | tr " " "\n" | grep 172.30.0 | head -n 1')"
+    addresses+=" $("$s" exec "net-$n" sh -c 'hostname -i | tr " " "\n" | grep 172.30.0 | sed -n 1p')"
 done
 # Whom one can reach, by their addresses.
 reaches() {
     # shellcheck disable=SC2016
     "$s" exec "net-$1" sh -c 'for a in '"$addresses"'; do
-        t=$(nc -w 1 $a 80 </dev/null 2>/dev/null); u=$(echo | socat -t 2 - UDP:$a:53 2>/dev/null | head -n 1)
+        t=$(nc -w 1 $a 80 </dev/null 2>/dev/null); u=$(echo | socat -t 2 - UDP:$a:53 2>/dev/null | sed -n 1p)
         [ -n "$t$u" ] && printf "%s/%s " "$t" "$u"; done'
 }
 matrix() { for n in 0 1 2 3 4; do echo "$n: $(reaches $n)"; done; }
@@ -46,7 +46,7 @@ check "an internal one has no way out" "0" "$(way net-3)"
 check "nor to this computer" "1" "$("$s" exec net-3 sh -c 'nc -w 2 host.docker.internal 22 </dev/null >/dev/null 2>&1; echo $?')"
 check "what is in another one too does" "out*" "$(way net-4)"
 "$s" network connect net-b net-1
-check "connect" "2 2" "$(echo $("$s" exec net-1 nc -w 1 net-2 80 </dev/null; "$s" exec net-1 sh -c "echo | socat -t 3 - UDP:net-2:53 | head -n 1"))"
+check "connect" "2 2" "$(echo $("$s" exec net-1 nc -w 1 net-2 80 </dev/null; "$s" exec net-1 sh -c "echo | socat -t 3 - UDP:net-2:53 | sed -n 1p"))"
 "$s" exec -d net-2 socat TCP-LISTEN:81 "SYSTEM:while sleep 0.2; do echo x; done"
 "$s" exec -d net-1 sh -c "sleep 0.3; socat -u TCP:net-2:81 - > /long"
 sleep 1.5

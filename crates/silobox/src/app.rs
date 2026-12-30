@@ -62,6 +62,9 @@ ENV WINEDEBUG=-all WINEPREFIX=/root/.wine
 RUN WINEDLLOVERRIDES='mscoree,mshtml=' wineboot -i >/dev/null 2>&1 && wineserver -w
 ";
 
+/// Where any Java looks for more options.
+const JAVA: &str = "JAVA_TOOL_OPTIONS=";
+
 /// Tells Wine how many points there are in an inch, or nothing for what it had. It has no other
 /// place for it, and what somebody has chosen stays.
 ///
@@ -768,6 +771,10 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     if is_wine && cfg!(target_os = "linux") && File::open(NTSYNC).is_ok() {
         // With it threads of Windows wait for each other in the kernel, and not by asking another program.
         run.extend(["--device", NTSYNC].map(String::from));
+    }
+    if is_wine && !options.all("-e").iter().any(|v| v.starts_with(JAVA)) {
+        // Java keeps its classes in a file for the next time, that in Wine takes minutes to be made.
+        run.extend(["-e".into(), format!("{JAVA}-Xshare:off")]);
     }
     if let Some(language) = silobox_host::language()
         && (is_wine || is_android)

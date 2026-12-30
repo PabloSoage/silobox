@@ -98,6 +98,8 @@ struct Running {
     cables: Mutex<net::Cables>,
     /// Whether its image is for 32 bits.
     narrow: bool,
+    /// Which graphics cards it has, if any.
+    cards: Option<Vec<u32>>,
     /// The files of its devices of USB, and what Linux told of them.
     usb: Mutex<(BTreeSet<String>, Vec<UsbNews>)>,
     /// What it was started with, if it has no namespaces.
@@ -432,11 +434,15 @@ pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
         });
     }
     let running = running()?;
+    let mut program = program.clone();
+    if let Some(cards) = &running.cards {
+        program.cards.clone_from(cards);
+        gpu::tell(&mut program);
+    }
     let order = match &running.plain {
         None => {
-            let mut program = program.clone();
             program.narrow = running.narrow;
-            Order::Join(running.first, Box::new(program))
+            Order::Join(running.first, Box::new(program.clone()))
         }
         Some(start) => {
             let mut start = start.clone();
@@ -1205,6 +1211,7 @@ pub fn run(
             address,
             is_outside: program.lan.is_some(),
             cables: Mutex::new(cables),
+            cards: program.graphics.then(|| program.cards.clone()),
             narrow: program.narrow,
             usb: Mutex::new(all_of(&program.usb)),
             plain,

@@ -46,6 +46,41 @@ fn libraries(text: &str) -> Vec<(String, PathBuf)> {
     lines.collect()
 }
 
+/// Tells a program where the libraries are, and which cards it has.
+pub fn tell(program: &mut Program) {
+    let is_wsl = Path::new(WSL).is_dir();
+    let folder = if is_wsl {
+        "/usr/lib/wsl/lib"
+    } else {
+        LIBRARIES
+    };
+    let environment = &mut program.environment;
+    let name = "LD_LIBRARY_PATH=";
+    match environment.iter_mut().find(|v| v.starts_with(name)) {
+        Some(other) => *other = format!("{other}:{folder}"),
+        None => environment.push(format!("{name}{folder}")),
+    }
+    if !is_wsl {
+        return;
+    }
+    if let Some(path) = environment.iter_mut().find(|v| v.starts_with("PATH=")) {
+        // `nvidia-smi` is there too.
+        *path = format!("{path}:{folder}");
+    }
+    if !program.cards.is_empty() {
+        // Where the devices are not enough to tell which ones.
+        let numbers: Vec<_> = program.cards.iter().map(u32::to_string).collect();
+        for (name, value) in [
+            ("CUDA_DEVICE_ORDER", "PCI_BUS_ID".to_owned()),
+            ("CUDA_VISIBLE_DEVICES", numbers.join(",")),
+        ] {
+            if !environment.iter().any(|v| v.starts_with(name)) {
+                environment.push(format!("{name}={value}"));
+            }
+        }
+    }
+}
+
 /// What has to be put in the container, and where. The program gets the variables that it needs.
 pub fn files(program: &mut Program) -> Result<Vec<(PathBuf, String)>, String> {
     let mut all: Vec<(PathBuf, String)> = Vec::new();
@@ -53,7 +88,6 @@ pub fn files(program: &mut Program) -> Result<Vec<(PathBuf, String)>, String> {
         let to = path.to_string_lossy().into_owned();
         (path, to)
     };
-    let mut folder = LIBRARIES;
     let numbers: Vec<_> = program.cards.iter().map(u32::to_string).collect();
     for path in inside("/dev") {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -77,7 +111,6 @@ pub fn files(program: &mut Program) -> Result<Vec<(PathBuf, String)>, String> {
     }
     if Path::new(WSL).is_dir() {
         all.push(same(WSL.into()));
-        folder = "/usr/lib/wsl/lib";
     } else if is_nvidia {
         let known = ["/sbin/ldconfig", "/usr/sbin/ldconfig"]
             .iter()
@@ -98,29 +131,7 @@ pub fn files(program: &mut Program) -> Result<Vec<(PathBuf, String)>, String> {
             }
         }
     }
-    let environment = &mut program.environment;
-    let name = "LD_LIBRARY_PATH=";
-    match environment.iter_mut().find(|v| v.starts_with(name)) {
-        Some(other) => *other = format!("{other}:{folder}"),
-        None => environment.push(format!("{name}{folder}")),
-    }
-    if folder != LIBRARIES
-        && let Some(path) = environment.iter_mut().find(|v| v.starts_with("PATH="))
-    {
-        // `nvidia-smi` is there too.
-        *path = format!("{path}:{folder}");
-    }
-    if !numbers.is_empty() {
-        // Where the devices are not enough to tell which ones.
-        for (name, value) in [
-            ("CUDA_DEVICE_ORDER", "PCI_BUS_ID".to_owned()),
-            ("CUDA_VISIBLE_DEVICES", numbers.join(",")),
-        ] {
-            if folder != LIBRARIES && !environment.iter().any(|v| v.starts_with(name)) {
-                environment.push(format!("{name}={value}"));
-            }
-        }
-    }
+    tell(program);
     Ok(all)
 }
 
