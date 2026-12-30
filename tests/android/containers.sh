@@ -43,7 +43,7 @@ check layers $layers "$(ls ${XDG_DATA_HOME:-$HOME/.local/share}/silobox/layers |
 check python "4950 3" "$($s run --rm pt-build python3 -c 'import subprocess,threading;print(sum(range(100)),len(subprocess.run(["echo","ok"],capture_output=True).stdout))')"
 # Names, and a proxy, that programs do not know about.
 check rule "10.9.8.7*" "$($s run --rm --dns-rule '*.example=10.9.8.7' alpine getent hosts a.example)"
-echo 'import socket
+printf '%s\n' 'import socket
 l = socket.create_server(("127.0.0.1", 18999))
 while True:
     c = l.accept()[0]; asked = c.recv(4096)

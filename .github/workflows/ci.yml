@@ -66,6 +66,10 @@ jobs:
           cargo build --release --locked
           Copy-Item crates\debugger\target\x86_64-unknown-linux-musl\release\silobox-debug target\release
           tests\linux.ps1
+      - name: Names and proxies
+        if: runner.os == 'Windows'
+        shell: bash
+        run: AUDIT=1 tests/way.sh target/release/silobox.exe
       - name: What a program does is told
         shell: bash
         env:
