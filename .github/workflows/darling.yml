@@ -35,7 +35,7 @@ jobs:
           git submodule update -q --init --recursive --depth 1 --jobs 8
           test "$(git rev-parse HEAD)" = "$COMMIT"
           # Some of its files are kept elsewhere, and without them there is a note in their place.
-          ! grep -rIl --include='*.dat' --include='*.dylib' '^version https://git-lfs' src/external/icu src/external/swift
+          if grep -rIl --include='*.dat' --include='*.dylib' '^version https://git-lfs' src/external/icu src/external/swift; then exit 1; fi
           df -h . | tail -1
       - name: What it needs
         run: |

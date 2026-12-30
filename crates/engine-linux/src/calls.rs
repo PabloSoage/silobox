@@ -862,11 +862,11 @@ impl Call<'_> {
             if descriptor as i32 == HERE as i32 {
                 return Ok(Facts::of(self.tree, self.files.current));
             }
-            return Ok(match self.files.what_there(descriptor)? {
-                What::Node(id) | What::Text(id, _) => Facts::of(self.tree, id),
-                What::Terminal(terminal) => Facts::of(self.tree, terminal::node(&terminal)),
-                What::Usb(opened) => Facts::of(self.tree, opened.borrow().node),
-                What::Reports(reader) => Facts::of(self.tree, reader.borrow().node),
+            let what = self.files.what_there(descriptor)?;
+            if let Some(id) = self.node_behind(&what) {
+                return Ok(Facts::of(self.tree, id));
+            }
+            return Ok(match what {
                 What::Master(_) => Facts {
                     mode: 0o020_666,
                     device: Device::Multiplexer.numbers(),
@@ -877,24 +877,39 @@ impl Call<'_> {
                     number: crate::proc::number(crate::pipe::key(&socket)) as u64,
                     ..Facts::standard()
                 },
-                What::Reader(pipe) | What::Writer(pipe) | What::Both(pipe) => {
-                    let is_it = |id: &Id| match &self.tree.node(*id).kind {
-                        Kind::Fifo(there) => Rc::ptr_eq(there, &pipe),
-                        _ => false,
-                    };
-                    match pipe.borrow().node.filter(is_it) {
-                        Some(id) => Facts::of(self.tree, id),
-                        None => Facts {
-                            number: crate::proc::number(crate::pipe::key(&pipe)) as u64,
-                            ..Facts::standard()
-                        },
-                    }
-                }
+                What::Reader(pipe) | What::Writer(pipe) | What::Both(pipe) => Facts {
+                    number: crate::proc::number(crate::pipe::key(&pipe)) as u64,
+                    ..Facts::standard()
+                },
                 _ => Facts::standard(),
             });
         }
         let id = self.find_with(descriptor, path, flags)?;
         Ok(Facts::of(self.tree, id))
+    }
+
+    /// What has a name of what is open: also a device, or a pipe that has one.
+    fn node_behind(&self, what: &What) -> Option<Id> {
+        match what {
+            What::Node(id) | What::Text(id, _) => Some(*id),
+            What::Terminal(terminal) => Some(terminal::node(terminal)),
+            What::Usb(opened) => Some(opened.borrow().node),
+            What::Reports(reader) => Some(reader.borrow().node),
+            What::Reader(pipe) | What::Writer(pipe) | What::Both(pipe) => {
+                let is_it = |id: &Id| match &self.tree.node(*id).kind {
+                    Kind::Fifo(there) => Rc::ptr_eq(there, pipe),
+                    _ => false,
+                };
+                pipe.borrow().node.filter(is_it)
+            }
+            _ => None,
+        }
+    }
+
+    /// The same for a number, to change who can use it or its times.
+    fn to_change(&self, descriptor: u64) -> Result<Id, Errno> {
+        let what = self.files.what(descriptor)?;
+        self.node_behind(&what).ok_or(Errno::INVAL)
     }
 
     fn open(&mut self, from: u64, path: u64, flags: u64, mode: u64) -> Answer {
@@ -2098,7 +2113,7 @@ impl Call<'_> {
             90 | 91 | 268 | 452 => {
                 let (id, mode) = match number {
                     90 => (self.find(HERE, a[0], true)?, a[1]),
-                    91 => (self.files.node(a[0])?, a[1]),
+                    91 => (self.to_change(a[0])?, a[1]),
                     452 if a[3] & !0x1100 != 0 => return Err(Errno::INVAL),
                     452 => (self.find_with(a[0], a[1], a[3])?, a[2]),
                     _ => (self.find(a[0], a[1], true)?, a[2]),
@@ -2123,7 +2138,7 @@ impl Call<'_> {
                 self.change_owner(id, a[1], a[2])
             }
             93 => {
-                let id = self.files.node(a[0])?;
+                let id = self.to_change(a[0])?;
                 self.change_owner(id, a[1], a[2])
             }
             260 => {
@@ -2183,7 +2198,7 @@ impl Call<'_> {
             280 => {
                 only(a[3], 0x1100)?;
                 let id = if a[1] == 0 {
-                    self.files.node(a[0])?
+                    self.to_change(a[0])?
                 } else {
                     self.find_with(a[0], a[1], a[3])?
                 };
