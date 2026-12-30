@@ -25,7 +25,8 @@ check "it can stop a script" 1 $?
 check "as JSON" "*\"severity\": \"critical\"*" "$("$s" scan --json --severity critical scan-me 2>/dev/null)"
 mkdir "$folder/java"
 printf 'FROM alpine\nADD https://repo1.maven.org/maven2/org/apache/logging/log4j/log4j-core/2.14.1/log4j-core-2.14.1.jar /app/\nRUN apk add -q ripgrep\n' > "$folder/java/Dockerfile"
-"$s" build -q -t scan-java "$place/java" >/dev/null 2>&1
+# It brings two things of others: if it cannot, that is what has to be seen.
+"$s" build -q -t scan-java "$place/java" > "$folder/built" 2>&1 || tail -5 "$folder/built"
 check "of Java" "critical*log4j-core*2.14.1*CVE-2021-44228*" "$("$s" scan scan-java 2>/dev/null | grep CVE-2021-44228)"
 check "programs of Rust" "*aho-corasick*crates.io*" "$("$s" scan --packages scan-java | grep '^aho-corasick ')"
 # What RPM left there before it used SQLite, next to what RPM itself says.

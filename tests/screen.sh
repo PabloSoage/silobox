@@ -32,13 +32,17 @@ while at < len(data):
 rows, row = zlib.decompress(body), width * 3 + 1
 points = b"".join(rows[i * row + 1:(i + 1) * row] for i in range(height))
 color = bytes.fromhex(sys.argv[2])
+if len(sys.argv) > 4: # How much there is of what is much more red than the rest, in the lower half.
+    points = points[len(points) // 2 // 3 * 3:]
+    count = sum(points[i] > 2 * max(points[i + 1], points[i + 2], 20) for i in range(0, len(points), 3))
+    print(count); sys.exit(count < len(points) // 3 * float(sys.argv[3]))
 count = sum(points[i:i + 3] == color for i in range(0, len(points), 3))
 print(width, height, count)
 sys.exit(count < width * height * float(sys.argv[3]))
 END
-shows() { # COLOR PART [TARGET]
+shows() { # COLOR PART [TARGET [red]]
     for _ in $(seq 40); do
-        "$silobox" screen --shot shot.png "${3:-$name}" 2> said && python3 look.py shot.png "$1" "$2" > size && return 0
+        "$silobox" screen --shot shot.png "${3:-$name}" 2> said && python3 look.py shot.png "$1" "$2" $4 > size && return 0
         sleep 0.5
     done
     cat said size; return 1
@@ -52,6 +56,14 @@ own=screen-of-$(cut -c1-12 id)
 shows 123456 0.8; check "a picture, of a user that is not root" $?
 
 "$silobox" exec "$name" sh -c "glxinfo -B" > gl 2>&1; grep -q "OpenGL renderer string: llvmpipe" gl; check "OpenGL without a card" $?
+
+echo "--- one that draws with EGL"
+printf 'FROM debian:testing-slim\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends mesa-utils-extra libgl1-mesa-dri >/dev/null 2>&1; command -v es2gears_x11\n' > Gears
+"$silobox" build -q -t screen-gears -f Gears . > /dev/null; check "its image" $?
+"$silobox" run -d --name "$name-2" --screen screen-gears es2gears_x11 > /dev/null
+# Its window begins with 300 of height, and has all the screen at once. Its red wheel comes down to the end.
+shows 000000 0.1 "$name-2" red; check "its window is drawn whole" $?
+"$silobox" rm -f "$name-2" > /dev/null
 
 echo "--- in the terminal"
 cat > terminal.py <<'END'
