@@ -114,11 +114,19 @@ pub fn run<W: std::io::Write + Send>(plan: Plan, console: W) -> Result<(), Error
     }
     if !plan.layers.is_empty() {
         let layers = layers::Layers::open(&plan.layers)?;
-        devices.push(Box::new(fuse::Share::new("layers", layers)));
+        devices.push(Box::new(fuse::Share::new(
+            "layers",
+            layers,
+            plan.processors,
+        )));
     }
     if !plan.folders.is_empty() {
         let folders = folders::Folders::new(&plan.folders)?;
-        devices.push(Box::new(fuse::Share::new("folders", folders)));
+        devices.push(Box::new(fuse::Share::new(
+            "folders",
+            folders,
+            plan.processors,
+        )));
     }
     if let Some(network) = plan.network {
         devices.push(Box::new(net::Card::new(network)?));

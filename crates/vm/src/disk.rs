@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io;
 
-use crate::moves::{Move, read, write};
+use crate::moves::{self, Way};
 use crate::pci::Device;
 use crate::queue::{Chain, Piece};
 
@@ -19,6 +19,8 @@ pub struct Disk {
     size: u64,
     read_only: bool,
     about: [u8; 64],
+    /// Where to have what is in small pieces.
+    room: Vec<u8>,
 }
 
 impl Disk {
@@ -34,32 +36,23 @@ impl Disk {
             size,
             read_only,
             about,
+            room: Vec::new(),
         })
     }
 
     /// Reads or writes all the pieces from there on.
-    fn all(&self, sector: u64, pieces: &[Piece], how: Move) -> io::Result<u32> {
-        let mut at = sector
-            .checked_mul(SECTOR)
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        let from = at;
-        for piece in pieces {
-            let end = at.checked_add(piece.size as u64);
-            if end.is_none_or(|end| end > self.size) {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            let mut done = 0;
-            while done < piece.size {
-                // SAFETY: what is left of the piece, which is in the memory of the machine.
-                let now = unsafe { how(&self.file, piece.at.add(done), piece.size - done, at)? };
-                if now == 0 {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-                done += now;
-                at += now as u64;
-            }
+    fn all(&mut self, sector: u64, pieces: &[Piece], way: Way) -> io::Result<u32> {
+        let at = sector.checked_mul(SECTOR);
+        let size: usize = pieces.iter().map(|p| p.size).sum();
+        let end = at.and_then(|at| at.checked_add(size as u64));
+        let (Some(at), Some(..)) = (at, end.filter(|end| *end <= self.size)) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let pieces = pieces.iter().map(|p| (p.at, p.size));
+        match moves::carry(&self.file, pieces, at, way, &mut self.room)? {
+            done if done == size => Ok(size as u32),
+            _ => Err(io::ErrorKind::UnexpectedEof.into()),
         }
-        Ok((at - from) as u32)
     }
 }
 
@@ -101,14 +94,14 @@ impl Device for Disk {
             last.size = last.size.saturating_sub(1);
         }
         let done = match what {
-            0 => self.all(sector, &wanted, read),
+            0 => self.all(sector, &wanted, Way::FromFile),
             1 if !self.read_only => {
                 // The first piece is only the head for all that is known, but it does not have to be.
                 let mut given = chain.given.clone();
                 // SAFETY: it is at least of that size, as it has been read.
                 given[0].at = unsafe { given[0].at.add(16) };
                 given[0].size -= 16;
-                self.all(sector, &given, write).map(|_| 0)
+                self.all(sector, &given, Way::ToFile).map(|_| 0)
             }
             4 => self.file.sync_data().map(|()| 0),
             _ => {

@@ -5,6 +5,7 @@
 
 use std::ffi::c_void;
 use std::io::Write;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use windows_sys::Win32::System::Hypervisor::*;
 
@@ -14,6 +15,57 @@ use crate::pci::Interrupts;
 use crate::{Board, Error};
 
 struct Partition(WHV_PARTITION_HANDLE);
+
+/// How much memory a machine gets at once, when it uses something of it for the first time. If all is there from the start,
+/// Windows gives it page by page, and each one takes 8 us; so, less than a quarter of one, and only what is used is taken.
+const PIECE: u64 = 2 << 20;
+
+/// The memory that a machine is to have.
+struct Given {
+    base: *mut u8,
+    size: u64,
+    /// Which pieces it has already.
+    given: Mutex<Vec<bool>>,
+}
+
+// SAFETY: it only says where the memory is.
+unsafe impl Send for Given {}
+// SAFETY: the same.
+unsafe impl Sync for Given {}
+
+impl Given {
+    /// Gives the piece where something is. More than one processor can ask for the same.
+    fn give(&self, to: &Partition, at: u64) -> Result<(), Error> {
+        let which = at / PIECE;
+        let mut given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(one) = given.get_mut(which as usize).filter(|one| !**one) else {
+            return Ok(());
+        };
+        let range = WHV_MEMORY_RANGE_ENTRY {
+            GuestAddress: which * PIECE,
+            SizeInBytes: PIECE.min(self.size - which * PIECE),
+        };
+        let how = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute;
+        let all = WHV_ADVISE_GPA_RANGE_POPULATE {
+            AccessType: WHvMemoryAccessWrite,
+            ..Default::default()
+        };
+        // SAFETY: the piece is inside, and the memory lives more than the machine: `run` makes it before. The second only
+        // makes it faster, so if it does not know how there is nothing to do.
+        sure("its memory", unsafe {
+            let base = self.base.add(range.GuestAddress as usize).cast::<c_void>();
+            let done = WHvMapGpaRange(to.0, base, range.GuestAddress, range.SizeInBytes, how);
+            if done >= 0 {
+                let size = size_of_val(&all) as u32;
+                let what = WHvAdviseGpaRangeCodePopulate;
+                WHvAdviseGpaRange(to.0, &range, 1, what, (&raw const all).cast(), size);
+            }
+            done
+        })?;
+        *one = true;
+        Ok(())
+    }
+}
 
 // SAFETY: the calls of Windows for it can be made from any thread.
 unsafe impl Send for Partition {}
@@ -27,10 +79,11 @@ impl Drop for Partition {
     }
 }
 
-pub struct Machine(std::sync::Arc<Partition>);
+pub struct Machine(Arc<Partition>, Arc<Given>);
 
 pub struct Processor {
-    partition: std::sync::Arc<Partition>,
+    partition: Arc<Partition>,
+    memory: Arc<Given>,
     at: u32,
 }
 
@@ -100,13 +153,13 @@ impl Machine {
         )?;
         // SAFETY: it is the one of before.
         sure("setting it up", unsafe { WHvSetupPartition(handle) })?;
-        let how = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute;
-        // SAFETY: the memory lives more than the machine: `run` makes it before.
-        sure("its memory", unsafe {
-            let base = memory.base().cast::<c_void>();
-            WHvMapGpaRange(handle, base, 0, memory.size() as u64, how)
-        })?;
-        Ok(Self(std::sync::Arc::new(partition)))
+        let size = memory.size() as u64;
+        let memory = Given {
+            base: memory.base(),
+            size,
+            given: Mutex::new(vec![false; size.div_ceil(PIECE) as usize]),
+        };
+        Ok(Self(Arc::new(partition), Arc::new(memory)))
     }
 
     pub fn processor(&self, at: u32) -> Result<Processor, Error> {
@@ -116,6 +169,7 @@ impl Machine {
         })?;
         Ok(Processor {
             partition: self.0.clone(),
+            memory: self.1.clone(),
             at,
         })
     }
@@ -224,7 +278,11 @@ impl Processor {
                 WHvRunVpExitReasonMemoryAccess => {
                     // SAFETY: the same.
                     let access = unsafe { exit.Anonymous.MemoryAccess };
-                    self.memory(&access, context.Rip, board)?;
+                    if access.Gpa < self.memory.size {
+                        self.memory.give(&self.partition, access.Gpa)?;
+                    } else {
+                        self.memory(&access, context.Rip, board)?;
+                    }
                 }
                 WHvRunVpExitReasonUnrecoverableException => return Err("the machine broke".into()),
                 other => return Err(format!("the machine stopped: {other}").into()),

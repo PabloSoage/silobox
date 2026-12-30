@@ -27,6 +27,8 @@ impl Memory {
             if base == libc::MAP_FAILED {
                 return Err(std::io::Error::last_os_error().into());
             }
+            // In large pages if there are, that are given at once.
+            libc::madvise(base, size, libc::MADV_HUGEPAGE);
             base
         };
         #[cfg(windows)]

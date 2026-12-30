@@ -1,16 +1,16 @@
 //! What the layers of an image say, all together, for a machine to read it. They are never changed, so it can keep all that
 //! it sees.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io;
 use std::path::Path;
 
 use silobox_common::{Below, Item, Piece, encode, packed};
 
 use crate::Error;
 use crate::fuse::{ANSWERED, Answer, FOR_EVER, Facts, Folder, Question, What, error, list, sized};
-use crate::moves;
+use crate::moves::{self, Way};
 
 /// The number of the root in the questions.
 const ROOT: u64 = 1;
@@ -73,6 +73,8 @@ fn plain_folder() -> Item {
 pub struct Layers {
     nodes: Vec<Node>,
     files: Vec<File>,
+    /// Where to have what is in small pieces.
+    room: RefCell<Vec<u8>>,
 }
 
 impl Layers {
@@ -118,7 +120,11 @@ impl Layers {
             let name = name.to_owned();
             add(&mut nodes, &mut known, parent, (path, name), item);
         }
-        Self { nodes, files }
+        Self {
+            nodes,
+            files,
+            room: RefCell::default(),
+        }
     }
 
     fn node(&self, number: u64) -> Result<(usize, &Node), i32> {
@@ -157,23 +163,14 @@ impl Layers {
         let wanted = question.word(16).ok_or(error::INVAL)? as usize;
         let left = usize::try_from(size.saturating_sub(at)).unwrap_or(usize::MAX);
         let file = &self.files[(from / APART) as usize];
-        let mut place = from % APART + at;
-        let mut done = 0;
-        for (to, size) in question.chain.wanted_from(ANSWERED, wanted.min(left)) {
-            let mut here = 0;
-            while here < size {
-                // SAFETY: it is a piece of the memory of the machine.
-                let now = unsafe { moves::read(file, to.add(here), size - here, place) };
-                let now = now.map_err(|_: io::Error| error::IO)?;
-                if now == 0 {
-                    return Err(error::IO);
-                }
-                here += now;
-                place += now as u64;
-            }
-            done += here;
+        let wanted = wanted.min(left);
+        let to = question.chain.wanted_from(ANSWERED, wanted);
+        let room = &mut self.room.borrow_mut();
+        let done = moves::carry(file, to, from % APART + at, Way::FromFile, room);
+        match done {
+            Ok(done) if done == wanted.min(question.room()) => Ok(Answer::Written(done)),
+            _ => Err(error::IO),
         }
-        Ok(Answer::Written(done))
     }
 }
 

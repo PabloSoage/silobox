@@ -3,6 +3,7 @@
 //!
 //! What the machine says is not trusted: names have only one part, and nothing out of what is lent is ever opened.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::time::SystemTime;
@@ -12,7 +13,7 @@ use silobox_engine_linux::disk::{self, Changes, Entry, NEVER, Owner, SEPARATOR, 
 use silobox_engine_linux::errno::Errno;
 
 use crate::fuse::{ANSWERED, Answer, FOR_EVER, Facts, Folder, Question, What, error, list, sized};
-use crate::moves;
+use crate::moves::{self, Way};
 
 /// The number of the root, that has each folder with its number as its name.
 const ROOT: u64 = 1;
@@ -72,6 +73,8 @@ pub struct Folders {
     by_index: HashMap<(usize, u64), u64>,
     open: HashMap<u64, Open>,
     next: u64,
+    /// Where to have what is in small pieces.
+    room: RefCell<Vec<u8>>,
 }
 
 fn number(e: Errno) -> i32 {
@@ -144,6 +147,7 @@ impl Folders {
             by_index: HashMap::new(),
             open: HashMap::new(),
             next: ROOT + 1,
+            room: RefCell::default(),
         })
     }
 
@@ -802,49 +806,22 @@ impl Folders {
 
     /// What is asked for of a file goes to the memory of the machine, or comes from it.
     fn carry(&self, question: &Question, writes: bool) -> Result<Answer, i32> {
+        let mut room = self.room.borrow_mut();
         let long = |at| question.long(at).ok_or(error::INVAL);
         let (_, file, changes) = self.file(long(0)?)?;
         let (start, size) = (long(8)?, question.word(16).ok_or(error::INVAL)? as usize);
         if writes && !changes {
             return Err(error::BADF);
         }
-        let mut done = 0;
-        let mut each = |at: *mut u8, size: usize| -> Result<bool, i32> {
-            let mut here = 0;
-            while here < size {
-                let place = start.checked_add(done as u64).ok_or(error::INVAL)?;
-                // SAFETY: it is a piece of the memory of the machine.
-                let now = unsafe {
-                    let at = at.add(here);
-                    if writes {
-                        moves::write(file, at, size - here, place)
-                    } else {
-                        moves::read(file, at, size - here, place)
-                    }
-                };
-                let now = now.map_err(failed)?;
-                if now == 0 {
-                    return Ok(false);
-                }
-                here += now;
-                done += now;
-            }
-            Ok(true)
-        };
         if writes {
-            for (at, size) in question.contents(40, size) {
-                if !each(at, size)? {
-                    break;
-                }
-            }
+            let from = question.contents(40, size);
+            let done = moves::carry(file, from, start, Way::ToFile, &mut room);
+            let done = done.map_err(failed)?;
             return Ok(Answer::Bytes((done as u64).to_le_bytes().to_vec()));
         }
-        for (at, size) in question.chain.wanted_from(ANSWERED, size) {
-            if !each(at, size)? {
-                break;
-            }
-        }
-        Ok(Answer::Written(done))
+        let to = question.chain.wanted_from(ANSWERED, size);
+        let done = moves::carry(file, to, start, Way::FromFile, &mut room);
+        Ok(Answer::Written(done.map_err(failed)?))
     }
 
     fn release(&mut self, handle: u64) {

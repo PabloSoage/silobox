@@ -1,13 +1,10 @@
-//! Between files and the memory of a machine, without another copy.
+//! Between files and the memory of a machine, that the machine can be using too, so it is never a slice.
 
 use std::fs::File;
 use std::io;
 
-/// Moves something between a file and memory, that the machine can be using too, so it is never a slice.
-pub type Move = unsafe fn(&File, *mut u8, usize, u64) -> io::Result<usize>;
-
 #[cfg(target_os = "linux")]
-pub unsafe fn read(file: &File, to: *mut u8, size: usize, at: u64) -> io::Result<usize> {
+unsafe fn read(file: &File, to: *mut u8, size: usize, at: u64) -> io::Result<usize> {
     use std::os::fd::AsRawFd;
     // SAFETY: who calls it says that there is place.
     match unsafe { libc::pread64(file.as_raw_fd(), to.cast(), size, at as i64) } {
@@ -17,7 +14,7 @@ pub unsafe fn read(file: &File, to: *mut u8, size: usize, at: u64) -> io::Result
 }
 
 #[cfg(target_os = "linux")]
-pub unsafe fn write(file: &File, from: *mut u8, size: usize, at: u64) -> io::Result<usize> {
+unsafe fn write(file: &File, from: *mut u8, size: usize, at: u64) -> io::Result<usize> {
     use std::os::fd::AsRawFd;
     // SAFETY: who calls it says that it can be read.
     match unsafe { libc::pwrite64(file.as_raw_fd(), from.cast(), size, at as i64) } {
@@ -35,7 +32,7 @@ fn place(at: u64) -> windows_sys::Win32::System::IO::OVERLAPPED {
 }
 
 #[cfg(windows)]
-pub unsafe fn read(file: &File, to: *mut u8, size: usize, at: u64) -> io::Result<usize> {
+unsafe fn read(file: &File, to: *mut u8, size: usize, at: u64) -> io::Result<usize> {
     use std::os::windows::io::AsRawHandle;
     let (mut done, size) = (0, size.min(1 << 30) as u32);
     // SAFETY: who calls it says that there is place, and it has ended when it comes back, as the file is a usual one.
@@ -61,7 +58,7 @@ pub unsafe fn read(file: &File, to: *mut u8, size: usize, at: u64) -> io::Result
 }
 
 #[cfg(windows)]
-pub unsafe fn write(file: &File, from: *mut u8, size: usize, at: u64) -> io::Result<usize> {
+unsafe fn write(file: &File, from: *mut u8, size: usize, at: u64) -> io::Result<usize> {
     use std::os::windows::io::AsRawHandle;
     let (mut done, size) = (0, size.min(1 << 30) as u32);
     // SAFETY: the same, but it is read.
@@ -78,6 +75,105 @@ pub unsafe fn write(file: &File, from: *mut u8, size: usize, at: u64) -> io::Res
         return Err(io::Error::last_os_error());
     }
     Ok(done as usize)
+}
+
+/// Whether something goes to a file or comes from it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    ToFile,
+    FromFile,
+}
+
+/// Moves many pieces at once, that are one after another in the file. It says how much: less than all if the file ends before.
+///
+/// Memory comes in pieces as small as a page, and to ask the system for each one costs much more than one copy more.
+pub fn carry(
+    file: &File,
+    pieces: impl Iterator<Item = (*mut u8, usize)>,
+    start: u64,
+    way: Way,
+    room: &mut Vec<u8>,
+) -> io::Result<usize> {
+    /// From this size on, they go straight.
+    const LARGE: usize = 128 << 10;
+    /// The most that is copied at once.
+    const MOST: usize = 1 << 20;
+    // Those that are together are one.
+    let mut all: Vec<(*mut u8, usize)> = Vec::new();
+    for (at, size) in pieces {
+        match all.last_mut() {
+            Some(last) if last.0.wrapping_add(last.1) == at => last.1 += size,
+            _ => all.push((at, size)),
+        }
+    }
+    let mut done = 0;
+    let one = |at: *mut u8, size: usize, done: &mut usize| -> io::Result<bool> {
+        let mut here = 0;
+        while here < size {
+            let place = start.checked_add(*done as u64);
+            let place = place.ok_or(io::ErrorKind::InvalidInput)?;
+            // SAFETY: who calls it gives places that are good, and what is left of this one is.
+            let now = unsafe {
+                match way {
+                    Way::ToFile => write(file, at.add(here), size - here, place)?,
+                    Way::FromFile => read(file, at.add(here), size - here, place)?,
+                }
+            };
+            if now == 0 {
+                return Ok(false);
+            }
+            here += now;
+            *done += now;
+        }
+        Ok(true)
+    };
+    let mut rest = &all[..];
+    while let [first, ..] = rest {
+        // As many small ones as fit.
+        let mut size = 0;
+        let small = rest.iter().take_while(|(_, now)| {
+            size += now;
+            *now < LARGE && size <= MOST
+        });
+        let count = small.count();
+        if count < 2 {
+            if !one(first.0, first.1, &mut done)? {
+                break;
+            }
+            rest = &rest[1..];
+            continue;
+        }
+        let (now, after) = rest.split_at(count);
+        rest = after;
+        let size = now.iter().map(|p| p.1).sum();
+        if room.len() < size {
+            room.resize(size, 0);
+        }
+        // SAFETY: the pieces are good, and all of them fit in the room.
+        let copy = |room: *mut u8, most: usize| unsafe {
+            let mut at = 0;
+            for &(piece, size) in now {
+                let size = size.min(most - at);
+                match way {
+                    Way::ToFile => std::ptr::copy(piece, room.add(at), size),
+                    Way::FromFile => std::ptr::copy(room.add(at), piece, size),
+                }
+                at += size;
+            }
+        };
+        if way == Way::ToFile {
+            copy(room.as_mut_ptr(), size);
+        }
+        let before = done;
+        let is_whole = one(room.as_mut_ptr(), size, &mut done)?;
+        if way == Way::FromFile {
+            copy(room.as_mut_ptr(), done - before);
+        }
+        if !is_whole {
+            break;
+        }
+    }
+    Ok(done)
 }
 
 /// How much there is in the disk where something is, and how much is free.

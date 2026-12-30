@@ -213,12 +213,12 @@ pub struct Share<F> {
 
 impl<F: Folder> Share<F> {
     /// The name is for who mounts it.
-    pub fn new(name: &str, folder: F) -> Self {
+    pub fn new(name: &str, folder: F, processors: u32) -> Self {
         let mut about = [0; 40];
         let size = name.len().min(36);
         about[..size].copy_from_slice(&name.as_bytes()[..size]);
-        // One queue for what is asked for, besides the one of what cannot wait.
-        about[36] = 1;
+        // A queue for each processor, so that the answer comes to who has asked, besides the one of what cannot wait.
+        about[36] = processors.clamp(1, 60) as u8;
         Self { folder, about }
     }
 
@@ -351,7 +351,7 @@ impl<F: Folder> Device for Share<F> {
     }
 
     fn queues(&self) -> usize {
-        2
+        1 + usize::from(self.about[36])
     }
 
     fn about(&self) -> &[u8] {
