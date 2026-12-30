@@ -368,8 +368,12 @@ print(seen > 25, good)
     Test 'processes that end while their threads start' 'done$' ($text -join ' ')
     $text = sb run --rm -v "$PSScriptRoot\first.c:/first.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -o /first /first.c && /first'
     Test 'first stack and clocks' '^stack 1 1 child 1 1 clock 0: 0 clock 1: 0 clock 7: 0 clock 2: 0 clock 3: 0$' ($text -join ' ')
-    $text = sb run --rm -v "$PSScriptRoot\newer.c:/newer.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -pthread -o /newer /newer.c && /newer'
-    Test 'newer calls' "^$([regex]::Escape((Get-Content "$PSScriptRoot\newer.txt") -join ' '))$" ($text -join ' ')
+    foreach ($system in '386', 'amd64') {
+        # What it says while it brings it is not of the program.
+        $null = sb run --rm --platform "linux/$system" alpine true
+        $text = sb run --rm --platform "linux/$system" -v "$PSScriptRoot\newer.c:/newer.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -pthread -o /newer /newer.c && /newer'
+        Test "newer calls, $system" "^$([regex]::Escape((Get-Content "$PSScriptRoot\newer.txt") -join ' '))$" ($text -join ' ')
+    }
     # What it can mount if it is let, and nothing if it is not.
     $text = sb run --rm --cap-add SYS_ADMIN -v "$PSScriptRoot\spaces.c:/spaces.c:ro" alpine sh -c 'apk add -q gcc musl-dev linux-headers && gcc -o /spaces /spaces.c && /spaces'
     Test 'spaces' '^spaces: 0 wrong$' ($text -join ' ')

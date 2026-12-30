@@ -10,5 +10,8 @@
   GPL-2.0. Its source, its configuration and how it is made are in the version `kernel-6.18.71-1` of this repository.
 - `silobox-gui` carries the fonts of [egui](https://github.com/emilk/egui): Hack (MIT and Bitstream Vera), Noto Emoji
   (OFL-1.1), Ubuntu Light (Ubuntu font licence 1.0) and emoji-icon-font (MIT).
+- `silobox app` downloads [Darling](https://github.com/darlinghq/darling), under GPL-3.0 and the licences of its parts, for the programs of
+  macOS. `.github/workflows/darling.yml` makes it from its source without changes, and publishes that source and the licences beside it. It is
+  not a release of its authors.
 
 The libraries that silobox is built with, and their licenses, are in `Cargo.lock`.

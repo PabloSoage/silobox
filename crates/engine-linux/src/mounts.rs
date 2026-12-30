@@ -27,6 +27,7 @@ pub struct Mounted {
 /// all in here, or other options.
 const OF_BEFORE: u64 = 0x20 | 1 << 17 | 1 << 18 | 1 << 19 | 1 << 20;
 const BIND: u64 = 0x1000;
+const MOVE: u64 = 0x2000;
 
 impl Tree {
     /// What is seen where this directory is.
@@ -66,6 +67,35 @@ impl Tree {
         self.release(mounted.over);
         self.release(mounted.root);
         true
+    }
+
+    /// Puts in another place what is mounted, with all that is mounted in it.
+    fn move_over(&mut self, root: Id, over: Id) -> Result<(), Errno> {
+        let place = self.mounted.iter().rposition(|m| m.root == root);
+        let place = place.ok_or(Errno::INVAL)?;
+        // An overlay is here the same directory as its upper one, where it can go.
+        let is_own = over == root && self.mounted[place].kind == "overlay";
+        let mut above = (!is_own).then_some(over);
+        while let Some(id) = above {
+            if id == root {
+                return Err(Errno::LOOP);
+            }
+            above = (id != ROOT).then(|| self.parent(id));
+        }
+        let at = self.path(over);
+        // The last one is what is seen.
+        let mut moved = self.mounted.remove(place);
+        let before = format!("{}/", moved.at);
+        for mounted in &mut self.mounted {
+            if let Some(rest) = mounted.at.strip_prefix(&before) {
+                mounted.at = format!("{at}/{rest}");
+            }
+        }
+        self.hold(over);
+        self.release(std::mem::replace(&mut moved.over, over));
+        moved.at = at;
+        self.mounted.push(moved);
+        Ok(())
     }
 
     /// Makes sure that a directory has what is seen in it of those below.
@@ -156,6 +186,14 @@ impl Call<'_> {
         let over = self.find(HERE, a[1], true)?;
         if a[3] & OF_BEFORE != 0 && a[3] & BIND == 0 {
             return Ok(0);
+        }
+        if a[3] & MOVE != 0 && a[3] & BIND == 0 {
+            let root = self.find(HERE, a[0], true)?;
+            let is_directory = |id| matches!(self.tree.node(id).kind, Kind::Directory(..));
+            if is_directory(root) != is_directory(over) {
+                return Err(Errno::NOTDIR);
+            }
+            return self.tree.move_over(root, over).map(|()| 0);
         }
         let option = |name: &str| {
             let mut all = options.split(',').filter_map(|o| o.split_once('='));

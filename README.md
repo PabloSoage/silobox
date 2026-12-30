@@ -161,9 +161,10 @@ them, nor images for x86-64.
   they play is heard, and they cannot listen. Programs
   of macOS for Intel are run on Linux and Windows by [Darling](https://www.darlinghq.org), as `silobox app ./jq-macos-amd64 . a.json`: each
   takes about 1 s to start. Those made with Java work too, and a script is of the system of what it has beside. An application can be given
-  as its folder (`.app`), its disk (`.dmg`) or a `.zip`. The version of Darling that is published shows windows empty; the newer ones,
-  that its authors make [each day](https://github.com/darlinghq/darling/actions/workflows/actions.yaml) and need an account of GitHub to be brought, show
-  them: `SILOBOX_DARLING=debs.zip silobox app Some.dmg`. So far it has been tried with an application made with Compose and with a small one of Cocoa.
+  as its folder (`.app`), its disk (`.dmg`) or a `.zip`. The version of Darling that its authors have published shows windows empty, so silobox brings
+  [one made from their source](https://github.com/PabloSoage/silobox/releases/tag/darling-20261230) without changes, until they publish the next.
+  `SILOBOX_DARLING=FILE` says another: a `.zip` with its packages or a `.tar.zst` with its files. So far windows have been tried with an application
+  made with Compose and with a small one of Cocoa.
 - **`screen`**: a container of `run --screen` has a screen that is there also when nobody looks, and `app -d` leaves a program running in
   one. `silobox screen NAME` opens it in a window, `--web` in a browser of this computer (with an address that is good once), `--term` in the
   terminal, with its points where it knows pictures (kitty, sixel) and otherwise with halves of letters, and `--shot FILE` saves what it

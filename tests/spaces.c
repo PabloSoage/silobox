@@ -123,6 +123,23 @@ int main(int argc, char **argv)
     check("umount", !umount("/t/m"));
     check("not listed", !is_mounted("/t/m"));
     check("as before", says("/t/m/under", "under") && access("/t/m/over", F_OK) < 0);
+    // With what is mounted in it.
+    mkdir("/t/n", 0755);
+    check("to move", !mount("none", "/t/m", "tmpfs", 0, NULL));
+    put("/t/m/over", "over");
+    mkdir("/t/m/in", 0755);
+    check("in it", !mount("none", "/t/m/in", "tmpfs", 0, NULL));
+    put("/t/m/in/deep", "deep");
+    check("into itself", mount("/t/m", "/t/m/in", NULL, MS_MOVE, NULL) < 0 && errno == ELOOP);
+    check("not mounted", mount("/t/n", "/t/m", NULL, MS_MOVE, NULL) < 0 && errno == EINVAL);
+    check("move", !mount("/t/m", "/t/n", NULL, MS_MOVE, NULL));
+    check("moved", says("/t/n/over", "over") && says("/t/n/in/deep", "deep"));
+    check("left", says("/t/m/under", "under") && access("/t/m/over", F_OK) < 0);
+    check("told", is_mounted("/t/n") && is_mounted("/t/n/in") && !is_mounted("/t/m"));
+    check("where it goes", !chdir("/t/n/in") && getcwd(here, sizeof here) && !strcmp(here, "/t/n/in"));
+    check("back", !chdir("/"));
+    check("end of what is in it", !umount("/t/n/in"));
+    check("end of it", !umount("/t/n"));
     check("umount of nothing", umount("/t/m") < 0 && errno == EINVAL);
 
     // In a file system of its own, as the one of a container may be an overlay already.
@@ -145,7 +162,15 @@ int main(int argc, char **argv)
     check("full", rmdir("/t/o/all/a") < 0 && (errno == ENOTEMPTY || errno == EEXIST));
     put("/t/o/all/a/new", "new");
     check("new", says("/t/o/up/a/new", "new") && access("/t/o/low/a/new", F_OK) < 0);
-    check("end of overlay", !umount("/t/o/all"));
+    // Over its own upper directory, by what is open of it, as Darling does.
+    int upper = open("/t/o/up", O_PATH | O_DIRECTORY);
+    snprintf(here, sizeof here, "/proc/self/fd/%d", upper);
+    check("overlay moved", !mount("/t/o/all", here, NULL, MS_MOVE, NULL));
+    check("where it was", access("/t/o/all/one", F_OK) < 0 && !is_mounted("/t/o/all"));
+    check("where it is", says("/t/o/up/a/b/two", "changed") && is_mounted("/t/o/up"));
+    check("its place is free", !rmdir("/t/o/all"));
+    close(upper);
+    check("end of overlay", !umount("/t/o/up"));
     check("end of its files", !umount("/t/o"));
 
     int f = open("/proc/self/ns/mnt", O_RDONLY);

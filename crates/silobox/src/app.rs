@@ -27,8 +27,8 @@ put in an image. Those of Linux run in Debian, or in the image that you say; a p
 (.deb, .rpm, .AppImage) is installed in an image of its own the first time. Applications of
 Android (.apk) run with Android Translation Layer, which has only a part of what Android has:
 some work, and many do not yet. Those of macOS (also .app, .dmg and .zip) run with Darling, on Linux
-and Windows, if they are for Intel. The version that its authors have published shows windows empty:
-SILOBOX_DARLING=FILE says a .zip with the packages of a newer one. All have to be for the processor of this computer; also those of 32 bits,
+and Windows, if they are for Intel. SILOBOX_DARLING=FILE says another version of it: a .zip with its packages, or
+a .tar.zst with its files. All have to be for the processor of this computer; also those of 32 bits,
 but for Windows on ARM.
 
 What programs install and their settings stay in the volumes app-windows, app-linux, app-macos
@@ -166,29 +166,36 @@ COPY --from=made /libmore.so /usr/lib/
 ENV LD_PRELOAD=/usr/lib/libmore.so
 "#;
 
-/// The image for the programs of macOS: Darling, with the libraries that it has written again. It is
-/// brought from where its authors publish it.
+/// The image for the programs of macOS: Darling, with the libraries that it has written again.
 const MAC: &str = "silobox-macos";
 /// The same with another version of it.
 const OWN_MAC: &str = "silobox-macos-own";
-const MAC_PUBLISHED: &str = r"FROM ubuntu:24.04 AS plain
-ADD https://github.com/darlinghq/darling/releases/download/v0.1.20260608/debs_20260608.zip /tmp/d.zip
-RUN echo '27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd  /tmp/d.zip' | sha256sum -c \
-    && cd /tmp && apt-get update -qq && apt-get install -yqq unzip >/dev/null 2>&1 && unzip -q d.zip && cd debs_* \
-    && apt-get install -yqq --no-install-recommends ./darling-core_*.deb ./darling-system_*.deb ./darling-cli_*.deb \
-        ./darling-cli-gui-common_*.deb ./darling-cli-python2-common_*.deb ./darling-gui_*.deb ./darling-gui-stubs_*.deb \
-        ./darling-cli-devenv-gui-*.deb ./darling-io*.deb >/dev/null 2>&1 \
-    && rm -rf /tmp/d* /var/lib/apt/lists/*
+const MAC_NEEDS: &str = r"FROM ubuntu:24.04 AS plain
+RUN apt-get update -qq && { apt-get install -yqq --no-install-recommends zstd fuse libfuse2t64 libcap2-bin libudev1 libc6-i386 libcairo2 librsvg2-2 \
+        libgl1 libgl1-mesa-dri libtiff6 libfreetype6 libelf1t64 libxml2 libegl1 libglu1-mesa libfontconfig1 libwayland-client0 \
+        libwayland-egl1 libwayland-cursor0 libxkbcommon0 libbsd0 libxrandr2 libxi6 libxcursor1 libgif7 libavcodec60 libavformat60 \
+        libswresample4 libswscale7 libpulse0 libpipewire-0.3-0t64 libdbus-1-3 libxkbfile1 libssl3t64 libedit2 libcurl4t64 \
+        libvulkan1 mesa-vulkan-drivers libgbm1 fonts-dejavu-core fonts-liberation xz-utils ca-certificates >/tmp/log 2>&1 \
+        || { tail -n 20 /tmp/log >&2; exit 1; }; } && rm -rf /tmp/* /var/lib/apt/lists/*
 ";
-/// The file with its packages that [`OTHER_MAC`] says, as those that its authors make each day.
-const MAC_GIVEN: &str = r"FROM ubuntu:26.04 AS plain
+/// The last version that its authors have published shows windows empty, so this one is made from its source by
+/// `.github/workflows/darling.yml`, which leaves the source beside. To be changed for the next one of theirs.
+const MAC_BROUGHT: &str = r"ADD https://github.com/PabloSoage/silobox/releases/download/darling-20261230/darling-x86_64.tar.zst /tmp/d
+RUN echo 'd7b7d729414ed2fe44752159d0303abd1fa7b6390e539941134c37918511bb86  /tmp/d' | sha256sum -c && tar --zstd -xf /tmp/d -C / && rm /tmp/d
+";
+/// The same from a file, that [`OTHER_MAC`] says.
+const MAC_FILE: &str = r"COPY package /tmp/d
+RUN tar --zstd -xf /tmp/d -C / && rm /tmp/d
+";
+/// The file is a `.zip` with packages, as those that its authors make each day.
+const MAC_PACKAGES: &str = r"FROM ubuntu:26.04 AS plain
 COPY package /tmp/d.zip
 RUN cd /tmp && apt-get update -qq && apt-get install -yqq unzip >/dev/null 2>&1 && mkdir d && unzip -qj d.zip -d d && cd d \
     && rm -f darling_* darling-extra* darling-cli-extra* darling-cli-devenv_* darling-perl* darling-ruby* darling-pyobjc* \
     && { apt-get install -yqq --no-install-recommends ./darling-*.deb libllvm21 mesa-vulkan-drivers libgl1-mesa-dri >/tmp/log 2>&1 || { tail -n 20 /tmp/log >&2; exit 1; }; } \
     && rm -rf /tmp/* /var/lib/apt/lists/*
 ";
-/// Says the file with the packages of Darling, to use another version.
+/// Says the file with another version of Darling.
 const OTHER_MAC: &str = "SILOBOX_DARLING";
 const WITH_MAC: &str = concat!(
     r"FROM plain AS made
@@ -201,10 +208,6 @@ COPY <<'END' /instead.c
     include_str!("darling/newer.c"),
     "END\nCOPY <<'END' /egl.c\n",
     include_str!("darling/egl.c"),
-    "END\nCOPY <<'END' /appkit.m\n",
-    include_str!("darling/appkit.m"),
-    "END\nCOPY <<'END' /media.m\n",
-    include_str!("darling/media.m"),
     "END\nCOPY <<'END' /make.sh\n",
     include_str!("darling/make.sh"),
     "END
@@ -291,10 +294,17 @@ impl Package {
 fn mac() -> (String, String, Option<PathBuf>) {
     let given = std::env::var_os(OTHER_MAC).filter(|f| !f.is_empty());
     let Some(given) = given.map(PathBuf::from) else {
-        let how = format!("{MAC_PUBLISHED}{WITH_MAC}");
+        let how = format!("{MAC_NEEDS}{MAC_BROUGHT}{WITH_MAC}");
         return (tagged(MAC, &how), how, None);
     };
-    let how = format!("{MAC_GIVEN}{WITH_MAC}");
+    let how = if given
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
+        format!("{MAC_PACKAGES}{WITH_MAC}")
+    } else {
+        format!("{MAC_NEEDS}{MAC_FILE}{WITH_MAC}")
+    };
     let mark = mark(&given);
     (tagged(OWN_MAC, &format!("{how}{mark}")), how, Some(given))
 }
