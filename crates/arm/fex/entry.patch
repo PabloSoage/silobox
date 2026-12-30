@@ -1,8 +1,8 @@
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index 1fb812a..e96993f 100644
+index 1fb812a..d62bacf 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-@@ -129,12 +129,30 @@ void Dispatcher::EmitDispatcher() {
+@@ -129,12 +129,34 @@ void Dispatcher::EmitDispatcher() {
    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
    // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
    sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
@@ -29,6 +29,10 @@ index 1fb812a..e96993f 100644
 +  sub(TMP1, TMP1, EC_CALL_CHECKER_PC_REG);
 +  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
 +  (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &LoopTop);
++
++  // The guest function pops an entry when it returns. Without one for it, it would take that of another function, and each
++  // call would go to another place of the stack.
++  stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
 +  br(TMP2);
 +
    // Enter JIT
