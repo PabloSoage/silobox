@@ -194,7 +194,7 @@ pub struct Tree {
     closed: Option<(u64, BTreeSet<Id>)>,
     /// The directories whose entries also have to be in another, once somebody looks at it.
     pub below: BTreeMap<Id, Vec<Id>>,
-    /// What the names in `/proc/PID/ns` lead to, which is the same for all of them.
+    /// What the names in `/proc/PID/ns` lead to, and after them the other spaces of mounts.
     pub spaces: Vec<Id>,
 }
 

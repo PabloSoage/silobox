@@ -26,8 +26,9 @@ Those of Windows (.exe, .msi, .bat) run with Wine, on Linux and Android. The fir
 put in an image. Those of Linux run in Debian, or in the image that you say; a package
 (.deb, .rpm, .AppImage) is installed in an image of its own the first time. Applications of
 Android (.apk) run with Android Translation Layer, which has only a part of what Android has:
-some work, and many do not yet. Those of macOS without windows run with Darling, on Linux and
-Windows, if they are for Intel. All have to be for the processor of this computer; also those of 32 bits,
+some work, and many do not yet. Those of macOS (also .app, .dmg and .zip) run with Darling, on Linux
+and Windows, if they are for Intel. The version that its authors have published shows windows empty:
+SILOBOX_DARLING=FILE says a .zip with the packages of a newer one. All have to be for the processor of this computer; also those of 32 bits,
 but for Windows on ARM.
 
 What programs install and their settings stay in the volumes app-windows, app-linux, app-macos
@@ -168,8 +169,9 @@ ENV LD_PRELOAD=/usr/lib/libmore.so
 /// The image for the programs of macOS: Darling, with the libraries that it has written again. It is
 /// brought from where its authors publish it.
 const MAC: &str = "silobox-macos";
-const WITH_MAC: &str = concat!(
-    r"FROM ubuntu:24.04 AS plain
+/// The same with another version of it.
+const OWN_MAC: &str = "silobox-macos-own";
+const MAC_PUBLISHED: &str = r"FROM ubuntu:24.04 AS plain
 ADD https://github.com/darlinghq/darling/releases/download/v0.1.20260608/debs_20260608.zip /tmp/d.zip
 RUN echo '27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd  /tmp/d.zip' | sha256sum -c \
     && cd /tmp && apt-get update -qq && apt-get install -yqq unzip >/dev/null 2>&1 && unzip -q d.zip && cd debs_* \
@@ -177,12 +179,28 @@ RUN echo '27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd  /tmp
         ./darling-cli-gui-common_*.deb ./darling-cli-python2-common_*.deb ./darling-gui_*.deb ./darling-gui-stubs_*.deb \
         ./darling-cli-devenv-gui-*.deb ./darling-io*.deb >/dev/null 2>&1 \
     && rm -rf /tmp/d* /var/lib/apt/lists/*
-FROM plain AS made
-RUN apt-get update -qq && apt-get install -yqq --no-install-recommends clang lld >/dev/null 2>&1 \
-    && ln -s ../lib/llvm-18/bin/ld64.lld /usr/bin/
+";
+/// The file with its packages that [`OTHER_MAC`] says, as those that its authors make each day.
+const MAC_GIVEN: &str = r"FROM ubuntu:26.04 AS plain
+COPY package /tmp/d.zip
+RUN cd /tmp && apt-get update -qq && apt-get install -yqq unzip >/dev/null 2>&1 && mkdir d && unzip -qj d.zip -d d && cd d \
+    && rm -f darling_* darling-extra* darling-cli-extra* darling-cli-devenv_* darling-perl* darling-ruby* darling-pyobjc* \
+    && { apt-get install -yqq --no-install-recommends ./darling-*.deb libllvm21 mesa-vulkan-drivers libgl1-mesa-dri >/tmp/log 2>&1 || { tail -n 20 /tmp/log >&2; exit 1; }; } \
+    && rm -rf /tmp/* /var/lib/apt/lists/*
+";
+/// Says the file with the packages of Darling, to use another version.
+const OTHER_MAC: &str = "SILOBOX_DARLING";
+const WITH_MAC: &str = concat!(
+    r"FROM plain AS made
+RUN apt-get update -qq && apt-get install -yqq --no-install-recommends clang lld libc6-dev patchelf >/dev/null 2>&1 \
+    && ln -sf $(ls /usr/lib/llvm-*/bin/ld64.lld) /usr/bin/
 COPY <<'END' /instead.c
 ",
     include_str!("darling/instead.c"),
+    "END\nCOPY <<'END' /newer.c\n",
+    include_str!("darling/newer.c"),
+    "END\nCOPY <<'END' /egl.c\n",
+    include_str!("darling/egl.c"),
     "END\nCOPY <<'END' /appkit.m\n",
     include_str!("darling/appkit.m"),
     "END\nCOPY <<'END' /media.m\n",
@@ -193,6 +211,8 @@ COPY <<'END' /instead.c
 RUN sh /make.sh
 FROM plain
 COPY --from=made /made/ /usr/libexec/darling/
+COPY --from=made /egl/ /usr/local/lib/x86_64-linux-gnu/
+RUN ldconfig
 ENV DYLD_INSERT_LIBRARIES=/usr/lib/libmore.dylib
 ",
 );
@@ -203,11 +223,28 @@ const FROM_MAC: &str = "/Volumes/SystemRoot";
 const START_MAC: &str = "ulimit -s 16384 2>/dev/null
 s=/root/.darling/var/run/shellspawn.sock
 rm -f $s
-cat /etc/resolv.conf > /usr/libexec/darling/private/etc/resolv.conf
+[ -L /usr/libexec/darling/private/etc/resolv.conf ] || cat /etc/resolv.conf > /usr/libexec/darling/private/etc/resolv.conf
 darling shell true >/dev/null 2>&1 &
 while [ ! -S $s ] && kill -0 $! 2>/dev/null; do sleep 0.01; done
 sleep 0.01
 exec darling shell \"$@\"";
+
+/// For what comes in a disk or an archive of macOS. The program is the one that it says, or that has its name.
+const DISK: &str = r#"RUN apt-get update -qq && apt-get install -yqq --no-install-recommends 7zip >/dev/null 2>&1; rm -rf /var/lib/apt/lists/*
+COPY package /tmp/package
+RUN mkdir -p /tmp/all /opt/package && cd /tmp/all && 7z x -y -bso0 -bsp0 /tmp/package >/tmp/log 2>&1; \
+    app=$(find . -maxdepth 4 -name '*.app' -type d -prune | head -n 1) \
+    && { [ -n "$app" ] || { echo "it has no application" >&2; exit 1; }; } \
+    && name=$(tr -d '\n\t' < "$app/Contents/Info.plist" | sed -n 's:.*<key>CFBundleExecutable</key> *<string>\([^<]*\)</string>.*:\1:p') \
+    && base=$(basename "$app" .app) && name=${name:-$base} \
+    && { [ -f "$app/Contents/MacOS/$name" ] || name=$(ls "$app/Contents/MacOS" | head -n 1); } \
+    && chmod -R a+rX "$app" && chmod 755 "$app/Contents/MacOS/"* && mv "$app" /opt/package/ \
+    && echo "/Volumes/SystemRoot/opt/package/$base.app/Contents/MacOS/$name" > /etc/silobox-program \
+    && touch /etc/silobox-windows && rm -rf /tmp/*
+COPY <<'END' /bin/silobox-start
+#!/bin/sh
+set -- "$(cat /etc/silobox-program)" "$@"
+"#;
 
 /// The system and the processor that a program is for. The number is the one that its files have for
 /// the processor, or 0 if any is right.
@@ -227,6 +264,8 @@ enum Package {
     Debian,
     Fedora,
     AppImage(u16),
+    /// A disk or an archive with an application.
+    Mac,
 }
 
 impl Package {
@@ -236,10 +275,52 @@ impl Package {
             Self::Debian => ("debian:stable-slim", WITH_DEBIAN, DEB),
             Self::AppImage(_) => ("debian:stable-slim", WITH_DEBIAN, APP_IMAGE),
             Self::Fedora => ("fedora:latest", WITH_FEDORA, RPM),
+            Self::Mac => {
+                let base = base.map_or_else(|| mac().0, String::from);
+                return format!(
+                    "FROM {base}\n{DISK}{START_MAC}\nEND\nRUN chmod 755 /bin/silobox-start\n"
+                );
+            }
         };
         let base = base.unwrap_or(usual);
         format!("FROM {base}\n{with}{COMMON}{last}")
     }
+}
+
+/// The image for programs of macOS, how it is made, and the packages that it is made of, if they are given.
+fn mac() -> (String, String, Option<PathBuf>) {
+    let given = std::env::var_os(OTHER_MAC).filter(|f| !f.is_empty());
+    let Some(given) = given.map(PathBuf::from) else {
+        let how = format!("{MAC_PUBLISHED}{WITH_MAC}");
+        return (tagged(MAC, &how), how, None);
+    };
+    let how = format!("{MAC_GIVEN}{WITH_MAC}");
+    let mark = mark(&given);
+    (tagged(OWN_MAC, &format!("{how}{mark}")), how, Some(given))
+}
+
+/// Changes with a file: one with the same name can be another.
+fn mark(path: &Path) -> String {
+    let about = path.metadata().ok();
+    let changed = about.as_ref().and_then(|a| a.modified().ok());
+    format!("{:?} {changed:?}", about.map(|a| a.len()))
+}
+
+/// The program of a folder that is an application of macOS.
+fn program_of(folder: &Path) -> Option<PathBuf> {
+    let programs = folder.join("Contents/MacOS");
+    let about = std::fs::read_to_string(folder.join("Contents/Info.plist")).unwrap_or_default();
+    let said = about.split_once("<key>CFBundleExecutable</key>");
+    let said = said.and_then(|(_, rest)| rest.trim_start().strip_prefix("<string>"));
+    let said = said.and_then(|rest| rest.split_once("</string>"));
+    // Nothing of what it says can take it out of there.
+    let said = said.map(|(name, _)| Path::new(name).file_name().unwrap_or_default());
+    let names = [said, folder.file_stem()];
+    let mut known = names.into_iter().flatten().map(|n| programs.join(n));
+    known.find(|p| p.is_file()).or_else(|| {
+        let mut files = std::fs::read_dir(&programs).ok()?.flatten();
+        files.find(|f| f.path().is_file()).map(|f| f.path())
+    })
 }
 
 /// The name for the image of a package: its own up to its version, for a new one to take the place of the old one.
@@ -256,16 +337,15 @@ fn image_of(path: &Path) -> String {
     words.collect::<Vec<_>>().join("-")
 }
 
-/// The processor that an application of Android has libraries for: the one of this computer if it
-/// is one of them, and 0 if it has none.
-fn libraries(file: &mut File) -> io::Result<u16> {
+/// The names of what an archive has.
+fn names_in(file: &mut File) -> io::Result<Vec<Vec<u8>>> {
     // What it has is told at the end, before a note that can take this.
     let size = file.seek(SeekFrom::End(0))?;
     file.seek(SeekFrom::Start(size.saturating_sub(22 + 0xffff)))?;
     let mut end = Vec::new();
     file.read_to_end(&mut end)?;
     let Some(at) = end.windows(4).rposition(|w| w == b"PK\x05\x06") else {
-        return Ok(0);
+        return Ok(Vec::new());
     };
     let number = |bytes: &[u8], at: usize| {
         let bytes = bytes.get(at..at + 4).and_then(|b| b.try_into().ok());
@@ -279,17 +359,35 @@ fn libraries(file: &mut File) -> io::Result<u16> {
     let mut found = Vec::new();
     while left.starts_with(b"PK\x01\x02") && left.len() >= 46 {
         let length = |at| usize::from(u16::from_le_bytes([left[at], left[at + 1]]));
-        let name = left.get(46..46 + length(28)).unwrap_or_default();
-        found.extend(match name.strip_prefix(b"lib/") {
-            Some(rest) if rest.starts_with(b"x86_64/") => Some(62),
-            Some(rest) if rest.starts_with(b"arm64-v8a/") => Some(183),
-            Some(rest) if rest.starts_with(b"x86/") => Some(3),
-            Some(rest) if rest.starts_with(b"armeabi") => Some(40),
-            _ => None,
-        });
+        found.push(left.get(46..46 + length(28)).unwrap_or_default().to_vec());
         let next = 46 + length(28) + length(30) + length(32);
         left = left.get(next..).unwrap_or_default();
     }
+    Ok(found)
+}
+
+/// Whether an archive has an application of macOS.
+fn has_mac(file: &mut File) -> io::Result<bool> {
+    let names = names_in(file)?;
+    Ok(names
+        .iter()
+        .any(|name| name.ends_with(b".app/Contents/Info.plist")))
+}
+
+/// The processor that an application of Android has libraries for: the one of this computer if it
+/// is one of them, and 0 if it has none.
+fn libraries(file: &mut File) -> io::Result<u16> {
+    let names = names_in(file)?;
+    let found = names
+        .iter()
+        .filter_map(|name| match name.strip_prefix(b"lib/")? {
+            rest if rest.starts_with(b"x86_64/") => Some(62),
+            rest if rest.starts_with(b"arm64-v8a/") => Some(183),
+            rest if rest.starts_with(b"x86/") => Some(3),
+            rest if rest.starts_with(b"armeabi") => Some(40),
+            _ => None,
+        });
+    let found: Vec<u16> = found.collect();
     let own = if cfg!(target_arch = "aarch64") {
         183
     } else {
@@ -356,6 +454,9 @@ fn kind(path: &Path) -> io::Result<Option<Kind>> {
             let one = all.iter().find(|m| **m == own).or(all.first());
             Kind::Mac(one.copied().unwrap_or(1))
         }
+        ([b'P', b'K', ..], "zip") if has_mac(&mut file)? => Kind::Package(Package::Mac),
+        // What a disk is says it at its end, and what an application is, its name.
+        (_, "dmg") => Kind::Package(Package::Mac),
         ([b'P', b'K', ..], "apk") => Kind::Android(libraries(&mut file)?),
         ([0xed, 0xab, 0xee, 0xdb, ..], _) => Kind::Package(Package::Fedora),
         (start, _) if start.starts_with(b"!<arch>\ndebian-binary") => {
@@ -434,6 +535,7 @@ fn narrow(kind: Kind) -> Option<&'static str> {
 fn fits(kind: Kind) -> Result<(), String> {
     let kind = match kind {
         Kind::Package(Package::AppImage(machine)) => Kind::Linux(machine),
+        Kind::Package(Package::Mac) => Kind::Mac(0),
         Kind::Package(_) => Kind::Linux(0),
         kind => kind,
     };
@@ -659,6 +761,15 @@ fn has_windows(path: &Path) -> bool {
     look().unwrap_or(false)
 }
 
+/// The same for one of macOS: what it needs is told at its beginning.
+fn mac_has_windows(path: &Path) -> bool {
+    let mut start = Vec::new();
+    let file = File::open(path);
+    let read = file.and_then(|f| f.take(1 << 20).read_to_end(&mut start));
+    let name = b"/AppKit.framework/";
+    read.is_ok() && start.windows(name.len()).any(|w| w == name)
+}
+
 /// Whether the program of a package has windows, as was seen when it was installed.
 fn says_windows(image: &str, platform: &str) -> bool {
     let Ok(own) = std::env::current_exe() else {
@@ -688,6 +799,12 @@ pub struct Run {
     /// What has to be there until it ends.
     pub screen: Option<Screen>,
 }
+
+/// How the controls of Java look, if nobody says it.
+const PLAIN_JAVA: &str = "-Dswing.systemlaf=javax.swing.plaf.metal.MetalLookAndFeel";
+
+/// Says how Compose draws in programs of Java.
+const COMPOSE: &str = "SKIKO_RENDER_API=";
 
 /// What newer versions of Linux have for Wine.
 const NTSYNC: &str = "/dev/ntsync";
@@ -740,23 +857,28 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         return Err(UsageError("app needs a file".into()).into());
     };
     let is_installed = is_installed(file);
+    let mut bundle = None;
     let (path, kind) = if is_installed {
         (PathBuf::from(file.replace('\\', "/")), Kind::Windows(0))
     } else {
         let path = whole(file).ok_or_else(|| format!("{file}: it is not there"))?;
+        let is_bundle = path.is_dir();
+        let program = is_bundle.then(|| program_of(&path)).flatten();
+        bundle = program.is_some().then(|| path.clone());
+        let path = program.unwrap_or(path);
         let kind = kind(&path)?.ok_or_else(|| format!("{file}: it is not a program"))?;
         (path, kind)
     };
     if matches!(kind, Kind::Windows(_)) && cfg!(windows) {
         return Err(format!("{file} is of this system: run it by itself").into());
     }
-    if matches!(kind, Kind::Mac(_)) && cfg!(target_os = "macos") {
+    let is_mac = matches!(kind, Kind::Mac(_) | Kind::Package(Package::Mac));
+    if is_mac && cfg!(target_os = "macos") {
         return Err(format!("{file} is of this system: run it by itself").into());
     }
     fits(kind).map_err(|why| format!("{file}: {why}"))?;
     let is_wine = matches!(kind, Kind::Windows(_));
     let is_android = matches!(kind, Kind::Android(_));
-    let is_mac = matches!(kind, Kind::Mac(_));
     let package = match kind {
         Kind::Package(package) => Some(package),
         _ => None,
@@ -773,6 +895,8 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     if path.starts_with(&here) {
         // It is seen anyway, and so the program finds what is not below its own folder.
         folders.add(&here);
+    } else if let Some(bundle) = &bundle {
+        folders.add(bundle);
     } else if !is_installed {
         folders.home_of(&path);
     }
@@ -802,7 +926,7 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         _ if is_android => ["dbus-run-session", "android-translation-layer"]
             .map(String::from)
             .into(),
-        _ if is_mac => ["sh", "-c", START_MAC, "sh"].map(String::from).into(),
+        _ if is_mac && package.is_none() => ["sh", "-c", START_MAC, "sh"].map(String::from).into(),
         "sh" if matches!(kind, Kind::Linux(0)) => vec!["sh".into()],
         _ => Vec::new(),
     };
@@ -834,13 +958,20 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     let image = options.value("--image");
     // One that is another file with the same name is not the same.
     let own_image = package.map(|package| {
-        let about = path.metadata().ok();
-        let changed = about.as_ref().and_then(|a| a.modified().ok());
-        let mark = format!("{:?} {changed:?}", about.map(|a| a.len()));
         let how = package.how(image);
-        (tagged(&image_of(&path), &format!("{how}{mark}")), how)
+        (
+            tagged(&image_of(&path), &format!("{how}{}", mark(&path))),
+            how,
+        )
     });
     let is_dry = options.has("--dry-run");
+    let mac = is_mac.then(mac);
+    if let Some((name, how, given)) = &mac
+        && image.is_none()
+        && !is_dry
+    {
+        make(name, how, platform, given.as_deref())?;
+    }
     if let Some((name, how)) = &own_image
         && !is_dry
     {
@@ -850,7 +981,9 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         Kind::Windows(_) => ("app-windows", WINE, WITH_WINE),
         Kind::Android(_) if platform != OWN => ("app-android-32", NARROW_ANDROID, WITH_ANDROID),
         Kind::Android(_) => ("app-android", ANDROID, WITH_ANDROID),
-        Kind::Mac(_) => ("app-macos", MAC, WITH_MAC),
+        // What a version writes there may not be right for another.
+        _ if is_mac && std::env::var_os(OTHER_MAC).is_some() => ("app-macos-own", MAC, ""),
+        _ if is_mac => ("app-macos", MAC, ""),
         _ => ("app-linux", "debian:stable-slim", ""),
     };
     run.extend(["-v".into(), format!("{home}:/root")]);
@@ -876,6 +1009,14 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
         // Java keeps its classes in a file for the next time, that in Wine takes minutes to be made.
         run.extend(["-e".into(), format!("{JAVA}-Xshare:off")]);
     }
+    if is_mac && !options.all("-e").iter().any(|v| v.starts_with(JAVA)) {
+        // Java asks macOS to draw what looks as in macOS, and Darling does not do it.
+        run.extend(["-e".into(), format!("{JAVA}{PLAIN_JAVA}")]);
+    }
+    if is_mac && !options.all("-e").iter().any(|v| v.starts_with(COMPOSE)) {
+        // The Metal of Darling cannot do what this one asks it for yet.
+        run.extend(["-e".into(), format!("{COMPOSE}SOFTWARE")]);
+    }
     if let Some(language) = silobox_host::language()
         && (is_wine || is_android)
     {
@@ -889,6 +1030,7 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     let needs_one = || match &own_image {
         // It takes a while, so only if there is nowhere else to show them.
         Some((name, _)) => !is_dry && says_windows(name, platform),
+        None if is_mac => bundle.is_some() || mac_has_windows(&path),
         None => is_android || is_wine && (is_installed || has_windows(&path)),
     };
     // In a Linux without a screen this could not show it either.
@@ -926,9 +1068,10 @@ pub fn app(arguments: &[String]) -> Result<Option<Run>, Failure> {
     if let Some(whole) = whole {
         run.extend(["-e".into(), format!("GDK_SCALE={whole}")]);
     }
-    let usual = match how {
-        "" => usual.into(),
-        how => tagged(usual, how),
+    let usual = match (&mac, how) {
+        (Some((name, ..)), _) => name.clone(),
+        (_, "") => usual.into(),
+        (_, how) => tagged(usual, how),
     };
     let chosen = own_image.as_ref().map(|(name, _)| name.as_str()).or(image);
     run.push(chosen.unwrap_or(&usual).into());
@@ -1039,6 +1182,19 @@ mod tests {
         let path = folder.join("g.apk");
         std::fs::write(&path, bytes).unwrap();
         assert_eq!(kind(&path).unwrap(), Some(Kind::Android(40)));
+        // An application of macOS says which of its programs it is, and that cannot be one of outside.
+        let bundle = folder.join("Some.app");
+        let programs = bundle.join("Contents/MacOS");
+        std::fs::create_dir_all(&programs).unwrap();
+        for name in ["Some", "other"] {
+            std::fs::write(programs.join(name), b"").unwrap();
+        }
+        assert_eq!(program_of(&bundle), Some(programs.join("Some")));
+        for said in ["other", "../../../other"] {
+            let about = format!("<key>CFBundleExecutable</key>\n\t<string>{said}</string>");
+            std::fs::write(bundle.join("Contents/Info.plist"), about).unwrap();
+            assert_eq!(program_of(&bundle), Some(programs.join("other")));
+        }
         std::fs::remove_dir_all(&folder).unwrap();
         assert!(fits(Kind::Linux(8)).is_err());
         assert!(fits(Kind::Linux(0)).is_ok());

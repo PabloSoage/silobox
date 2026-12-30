@@ -1158,6 +1158,37 @@ impl Call<'_> {
             request if let What::Reports(reader) = &what => {
                 self.control_reports(reader, request, a[2])
             }
+            // NS_GET_USERNS, NS_GET_PARENT, NS_GET_NSTYPE, NS_GET_OWNER_UID
+            request @ 0xb701..=0xb704
+                if let What::Node(id) = &what
+                    && let Some(at) = self.tree.spaces.iter().position(|s| s == id) =>
+            {
+                const KINDS: [u64; 9] = [
+                    0x0800_0000,
+                    0x0400_0000,
+                    0x2000_0000,
+                    0x1000_0000,
+                    0x0200_0000,
+                    0x2_0000,
+                    0x4000_0000,
+                    0x80,
+                    0x2_0000,
+                ];
+                match request {
+                    // That of users is of one that is not seen from here.
+                    0xb701 if at == crate::proc::OF_USERS => Err(Errno::PERM),
+                    0xb701 => {
+                        let users = self.tree.spaces[crate::proc::OF_USERS];
+                        // Closing it lets it go.
+                        self.tree.hold(users);
+                        self.files.add(What::Node(users), 0, CLOSE_ON_EXEC)
+                    }
+                    0xb702 if matches!(at, 2 | crate::proc::OF_USERS) => Err(Errno::PERM),
+                    0xb703 => Ok(KINDS[at.min(8)]),
+                    0xb704 if at == crate::proc::OF_USERS => self.put(a[2], &[0; 4]),
+                    _ => Err(Errno::INVAL),
+                }
+            }
             request if matches!(what, What::Socket(_)) => self.control_socket(request, a[2]),
             request => self.control_terminal(&what, request, a[2]),
         }

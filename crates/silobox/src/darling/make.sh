@@ -10,6 +10,20 @@ library() { # what it is made of, where it goes, and what else it is linked with
         -current_version 9999 -compatibility_version 45 -o "/made$from" -install_name "$from" /made.o "$@" \
         -syslibroot $root $root/usr/lib/libobjc.A.dylib $root/usr/lib/libSystem.B.dylib 2>/log || { cat /log; exit 1; }
 }
+# The one of Mesa with another name, and one with its name that has all of it.
+mkdir /egl
+if [ -e /usr/lib/x86_64-linux-gnu/libEGL.so.1 ]; then
+    cp -L /usr/lib/x86_64-linux-gnu/libEGL.so.1 /egl/libEGL-real.so.1
+    patchelf --set-soname libEGL-real.so.1 /egl/libEGL-real.so.1
+    clang -shared -fPIC -O2 -o /egl/libEGL.so.1 -Wl,-soname,libEGL.so.1 /egl.c /egl/libEGL-real.so.1
+fi
+if [ -e "$root$media/MediaPlayer" ]; then
+    # The newer ones have all the rest.
+    mkdir -p /made/usr/lib
+    { sed '/^\/\/ Those that look for names/,$d' /instead.c; cat /newer.c; } > /all.c
+    library /all.c /usr/lib/libmore.dylib
+    exit
+fi
 mkdir -p /made/usr/lib /made$kit /made$media
 library /instead.c /usr/lib/libmore.dylib
 library /media.m $media/MediaPlayer $core

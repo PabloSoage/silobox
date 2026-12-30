@@ -186,6 +186,9 @@ pub struct Files {
     opened_before: u64,
     /// Whether the process that made this one waits for it to run another program.
     pub holds_parent: bool,
+    /// Which of the spaces of mounts it is in, by its node, or the root for the first one. All see the same, but
+    /// programs look at whether theirs is another.
+    pub space: Id,
     /// What waits for the answers of `io_submit`, by the address of its context.
     pub rings: BTreeMap<u64, Common<Ring>>,
 }
@@ -216,6 +219,7 @@ impl Files {
             opening: Vec::new(),
             opened_before: 0,
             holds_parent: true,
+            space: ROOT,
             rings: BTreeMap::new(),
         }
     }
@@ -768,6 +772,7 @@ impl Files {
             opening: Vec::new(),
             opened_before: 0,
             holds_parent: true,
+            space: self.space,
             rings: BTreeMap::new(),
         }
     }

@@ -218,6 +218,7 @@ pub fn own_number() -> u64 {
 /// `NEWIPC`. They are all the same one: nobody else is in the container.
 const SPACES: u64 = 0x0e02_0000;
 const NEW_NUMBERS: u64 = 0x2000_0000;
+const NEW_MOUNTS: u64 = 0x2_0000;
 
 /// Whether this process may ask for them.
 fn may_have_spaces(k: &mut Kernel) -> bool {
@@ -635,7 +636,12 @@ pub fn fork(block: &mut Block, number: u64, mut a: [u64; 6]) -> Answer {
             is_left: false,
             borrowed: false,
         });
+        let space = (flags & NEW_MOUNTS != 0).then(|| {
+            k.tree.first_spaces();
+            k.tree.new_space()
+        });
         let new = k.processes.entry(child).or_insert(new);
+        new.files.space = space.unwrap_or(new.files.space);
         if no_handlers {
             new.signals.exec();
         }
@@ -2549,9 +2555,31 @@ pub fn serve(number: u64, mut a: [u64; 6]) -> Option<Answer> {
             Err(Errno::SRCH)
         }
         // unshare, setns
-        272 if a[0] & !SPACES == 0 && a[0] & SPACES != 0 && kernel(may_have_spaces) => Ok(0),
+        272 if a[0] & !SPACES == 0 && a[0] & SPACES != 0 && kernel(may_have_spaces) => {
+            kernel(|k| {
+                if a[0] & NEW_MOUNTS != 0 {
+                    k.tree.first_spaces();
+                    let space = k.tree.new_space();
+                    me(k, |p| p.files.space = space);
+                }
+            });
+            Ok(0)
+        }
         308 if a[1] & !SPACES == 0 && kernel(may_have_spaces) => {
-            kernel(|k| me(k, |p| p.files.what(a[0]).map(|_| 0)))
+            kernel(|k| {
+                let what = me(k, |p| p.files.what(a[0]))?;
+                if let files::What::Node(id) = what
+                    && let Some(at) = k.tree.spaces.iter().position(|s| *s == id)
+                {
+                    match at {
+                        proc::OF_MOUNTS => me(k, |p| p.files.space = ROOT),
+                        // The ones after the first of each are of mounts.
+                        8.. => me(k, |p| p.files.space = id),
+                        _ => {}
+                    }
+                }
+                Ok(0)
+            })
         }
         // unshare, of what a process with one thread does not share, or the counters
         272 if a[0] & !0x7e07_1f80 != 0 => Err(Errno::INVAL),

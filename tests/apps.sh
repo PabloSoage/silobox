@@ -131,6 +131,12 @@ if [ "$(uname -m)" = x86_64 ]; then
     echo '{"a": [1, 2]}' > a.json
     said=$("$s" app ./jq '.a | add' a.json 2> log; echo $?; echo '{"b": 5}' | "$s" app ./jq .b 2>> log)
     if [ "$(echo $said)" = "3 0 5" ]; then echo "ok    of macOS"; else echo "FAIL  of macOS: $said"; tail -20 log; bad=1; fi
+    # The same as an application, in its folder and in an archive.
+    mkdir -p Adds.app/Contents/MacOS; cp jq Adds.app/Contents/MacOS/adder
+    printf '<plist><dict>\n<key>CFBundleExecutable</key>\n<string>adder</string>\n</dict></plist>\n' > Adds.app/Contents/Info.plist
+    python3 -c 'import shutil; shutil.make_archive("Adds", "zip", ".", "Adds.app")'
+    said=$(for one in Adds.app Adds.zip; do echo '{"b": 5}' | "$s" app "$one" .b 2>> log; done)
+    if [ "$(echo $said)" = "5 5" ]; then echo "ok    applications of macOS"; else echo "FAIL  applications of macOS: $said"; tail -20 log; bad=1; fi
     if lld=$(command -v ld64.lld || ls /usr/bin/ld64.lld-* 2> /dev/null | tail -1) && [ -n "$lld" ] && command -v clang > /dev/null; then
         names=$(printf '_%s, ' alarm close dprintf dup getaddrinfo kevent kqueue open recv send shutdown socketpair usleep pthread_{create,join} \
             pthread_mutex_{lock,unlock} pthread_cond_{signal,wait,timedwait_relative_np})dyld_stub_binder

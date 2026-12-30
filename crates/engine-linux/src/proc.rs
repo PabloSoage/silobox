@@ -33,6 +33,8 @@ pub enum Live {
     Threads(u32),
     /// One of them.
     Thread,
+    /// The spaces of names that it is in.
+    Spaces(u32),
     /// A file about a process and one of its threads.
     About(Topic, u32, u32),
     /// A file about the system.
@@ -91,8 +93,16 @@ pub enum Subject {
     Passed(bool, bool),
 }
 
+/// The names in `/proc/PID/ns`.
+const SPACES: [&str; 8] = ["ipc", "uts", "pid", "user", "cgroup", "mnt", "net", "time"];
+/// Where that of users is.
+pub const OF_USERS: usize = 3;
+/// Where that of mounts is.
+pub const OF_MOUNTS: usize = 5;
+
 /// What a process says about its program.
 #[derive(Debug, Clone, Default)]
+
 pub struct Info {
     /// Path of the program.
     pub path: String,
@@ -290,6 +300,34 @@ fn link(target: String, live: Option<Live>) -> Node {
 }
 
 impl Tree {
+    /// Makes what the names of the first spaces lead to, if it is not there.
+    pub fn first_spaces(&mut self) {
+        while self.spaces.len() < SPACES.len() {
+            self.new_space();
+        }
+    }
+
+    /// Makes what the name of one more leads to.
+    pub fn new_space(&mut self) -> Id {
+        let node = Node::new(Kind::File(Vec::new().into()), 0o444);
+        let id = self.add_unnamed(node);
+        self.hold(id);
+        self.spaces.push(id);
+        id
+    }
+
+    /// Makes the name of the space of mounts, in the folder of those of a process, lead to the one that it is in.
+    fn refresh_space(&mut self, spaces: Id, space: Id) {
+        let first = 4_026_531_835 + OF_MOUNTS;
+        let (space, name) = match self.spaces.iter().position(|s| *s == space) {
+            Some(at) => (space, 4_026_532_000 + at),
+            None => (self.spaces[OF_MOUNTS], first),
+        };
+        let target = format!("mnt:[{name}]");
+        let node = link(target, Some(Live::To(space)));
+        let _ = self.add_live(spaces, SPACES[OF_MOUNTS], node);
+    }
+
     /// Adds a file and the directories that it needs.
     pub fn put_at(&mut self, from: Id, path: &str, node: Node) -> Result<Id, Errno> {
         let mut at = from;
@@ -451,6 +489,11 @@ impl Kernel {
         match live {
             Live::Root => self.refresh_root(id),
             Live::Process(number) => self.refresh_process(id, number),
+            Live::Spaces(number) => {
+                if let Some(process) = self.processes.get(&number) {
+                    self.tree.refresh_space(id, process.files.space);
+                }
+            }
             Live::Descriptors(number) => self.refresh_descriptors(id, number, false),
             Live::DescriptorInfos(number) => self.refresh_descriptors(id, number, true),
             Live::Threads(number) => {
@@ -546,17 +589,10 @@ impl Kernel {
                 let node = Node::new(Kind::File(text.as_bytes().to_vec().into()), 0o644);
                 let _ = self.tree.add_live(new, name, node);
             }
-            let spaces = self.tree.add_live(new, "ns", directory(Live::Thread));
-            const SPACES: [&str; 8] = ["ipc", "uts", "pid", "user", "cgroup", "mnt", "net", "time"];
-            if self.tree.spaces.is_empty() {
-                for _ in SPACES {
-                    let id = self
-                        .tree
-                        .add_unnamed(Node::new(Kind::File(Vec::new().into()), 0o444));
-                    self.tree.hold(id);
-                    self.tree.spaces.push(id);
-                }
-            }
+            let spaces = self
+                .tree
+                .add_live(new, "ns", directory(Live::Spaces(number)));
+            self.tree.first_spaces();
             for (i, name) in SPACES.iter().enumerate() {
                 // They have the number that Linux gives to the first ones, or one near.
                 let target = format!("{name}:[{}]", 4_026_531_835 + i);

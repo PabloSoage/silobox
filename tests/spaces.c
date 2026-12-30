@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -149,8 +150,18 @@ int main(int argc, char **argv)
 
     int f = open("/proc/self/ns/mnt", O_RDONLY);
     check("open a space", f >= 0);
+    struct stat before, after, users, of;
+    stat("/proc/self/ns/mnt", &before);
+    check("another one", !unshare(CLONE_NEWNS) && !stat("/proc/self/ns/mnt", &after) && before.st_ino != after.st_ino);
+    // NS_GET_USERNS, NS_GET_NSTYPE
+    int u = -1;
+    for (int i = 0; i < 9; i++) close(u), u = ioctl(f, 0xb701);
+    check("whose it is", u >= 0 && !fstat(u, &of) && !stat("/proc/self/ns/user", &users) && of.st_ino == users.st_ino);
+    check("what it is", ioctl(f, 0xb703) == CLONE_NEWNS);
+    close(u);
     check("enter it", !setns(f, CLONE_NEWNS));
     close(f);
+    check("the first again", !stat("/proc/self/ns/mnt", &after) && before.st_ino == after.st_ino);
 
     long child = spawn(CLONE_NEWPID);
     if (!child) _exit(first());

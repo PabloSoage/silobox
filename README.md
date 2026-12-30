@@ -159,8 +159,11 @@ them, nor images for x86-64.
   in the screen of the computer on Linux, and in one of silobox where programs of Linux do not know the screen, or with `--screen`:
   then the program does not see the other windows, nor what is written in them. What
   they play is heard, and they cannot listen. Programs
-  of macOS for Intel, without windows, are run on Linux and Windows by [Darling](https://www.darlinghq.org), as `silobox app ./jq-macos-amd64 . a.json`: each
-  takes about 1 s to start. Those made with Java work too, and a script is of the system of what it has beside.
+  of macOS for Intel are run on Linux and Windows by [Darling](https://www.darlinghq.org), as `silobox app ./jq-macos-amd64 . a.json`: each
+  takes about 1 s to start. Those made with Java work too, and a script is of the system of what it has beside. An application can be given
+  as its folder (`.app`), its disk (`.dmg`) or a `.zip`. The version of Darling that is published shows windows empty; the newer ones,
+  that its authors make [each day](https://github.com/darlinghq/darling/actions/workflows/actions.yaml) and need an account of GitHub to be brought, show
+  them: `SILOBOX_DARLING=debs.zip silobox app Some.dmg`. So far it has been tried with an application made with Compose and with a small one of Cocoa.
 - **`screen`**: a container of `run --screen` has a screen that is there also when nobody looks, and `app -d` leaves a program running in
   one. `silobox screen NAME` opens it in a window, `--web` in a browser of this computer (with an address that is good once), `--term` in the
   terminal, with its points where it knows pictures (kitty, sixel) and otherwise with halves of letters, and `--shot FILE` saves what it
