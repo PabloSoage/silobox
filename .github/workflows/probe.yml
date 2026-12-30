@@ -32,11 +32,8 @@ jobs:
           t() { echo "---- $*"; timeout -k 5 150 "$@" < /dev/null 2>&1 || echo "ended with $?"; }
           t $s app pc64.exe
           t $s app -e FEX_X87REDUCEDPRECISION=1 pc32.exe
-          t $s app -e FEX_TSOENABLED=0 pc64.exe
-          t $s app -e HODLL=wowbox64.dll 7z.exe b -mmt4 1
-          t $s app 7z.exe b -mmt1 1
-          t $s app 7z.exe b -mmt4 1
-          $s ps
+          i=$($s images | grep -o 'silobox-wine:[0-9a-f]*' | head -1); [ -n "$i" ] || i=silobox-wine:bc9dafbf
+          $s run --rm $i sh -c 'for f in $(find / -xdev -name "ntdll.so" -o -xdev -name wineserver); do echo $f; grep -c ntsync $f; grep -c esync $f; done; find / -xdev -name "msvcrt.dll" | head; du -shx /; uname -r; ls /dev'
       - name: All of Wine translated, by Box64
         if: always()
         run: |
@@ -48,8 +45,7 @@ jobs:
           ENV WINEDEBUG=-all WINEPREFIX=/root/.wine WINEDLLOVERRIDES=mscoree,mshtml= BOX64_NOBANNER=1 BOX64_LOG=0
           D
           t $s build -t whole . | tail -5
-          t $s run --rm whole sh -c 'dpkg -l box64 | tail -1; ls /usr/lib/x86_64-linux-gnu/wine /usr/lib/wine; ls /usr/bin/*wine*'
-          t $s run --rm -v "$PWD:/w" -w /w whole sh -c 'w=$(ls /usr/lib/wine/wine64 /usr/lib/wine/wine /usr/lib/x86_64-linux-gnu/wine/x86_64-unix/wine 2>/dev/null | head -1); echo $w; box64 $w wineboot -i; box64 $w pc64.exe'
+          t $s run --rm -v "$PWD:/w" -w /w whole sh -c 'w=/usr/lib/x86_64-linux-gnu/wine; file $w/wine; ls -l $w/x86_64-unix | head -5; [ -e $w/x86_64-unix/wine ] && w=$w/x86_64-unix/wine || w=$w/wine; export WINESERVER=/usr/lib/x86_64-linux-gnu/wine/wineserver; box64 $w wineboot -i; box64 $w pc64.exe'
       - name: Without namespaces, as on Android
         if: always()
         run: |
