@@ -105,8 +105,9 @@ echo one two | (cd "$HOME/of linux"; $s linux --distro alpine sh -c 'cat > made;
 check linux "$HOME/of linux one two stays 6" "$(cd "$HOME/of linux"; echo $($s linux --distro alpine sh -c 'pwd; cat made /etc/mine; exit 6'; echo $?))"
 $s rm -f silobox-linux-alpine >/dev/null; rm -r "$HOME/of linux"
 # The usual first program of many images waits for the signals without a handler.
+# It is ready for them when it has started its own: before, the kernel does not give them to a first program.
 $s run -d --name nt1 alpine sh -c 'apk add tini >/dev/null; exec tini sleep 1000' >/dev/null
-for i in $(seq 600); do $s exec nt1 sh -c 'grep -q tini /proc/1/comm' && break; sleep 0.1; done
+for i in $(seq 600); do $s exec nt1 sh -c 'grep -q tini /proc/1/comm && pidof sleep >/dev/null' && break; sleep 0.1; done
 $s stop nt1 >/dev/null; check tini-stop 143 "$($s wait nt1)"; $s rm nt1 >/dev/null
 # Behind.
 id=$($s run -d --name nt1 alpine sh -c 'trap "echo bye; exit 3" TERM; echo hi; while :; do sleep 0.1; done')
