@@ -1,0 +1,16 @@
+diff --git a/Source/Common/FEXServerClient.cpp b/Source/Common/FEXServerClient.cpp
+index fb7425b..8bf5ca8 100644
+--- a/Source/Common/FEXServerClient.cpp
++++ b/Source/Common/FEXServerClient.cpp
+@@ -245,6 +245,11 @@ void UnlinkServerSocketPath() {
+ }
+ 
+ bool SetupClient(std::string_view InterpreterPath) {
++  // In a container all the files are of the guest, and there is nobody to serve them.
++  if (getenv("FEX_NOSERVER")) {
++    return true;
++  }
++
+   ServerFD = FEXServerClient::ConnectToAndStartServer(InterpreterPath);
+   if (ServerFD == -1) {
+     return false;
