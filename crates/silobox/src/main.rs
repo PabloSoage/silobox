@@ -32,6 +32,7 @@ mod lan;
 mod lead;
 mod linux;
 mod log;
+mod machine;
 mod made_of;
 mod manage;
 mod mine;
@@ -250,6 +251,8 @@ with the same exit code.
                        rights, files that cannot change but in /tmp and volumes,
                        no network but internal ones, 512 processes and, in Linux,
                        fewer calls to its kernel. Say how much memory with -m
+  --isolation vm       It has a Linux of its own, in a small machine on the hypervisor of
+                       the system
   --isolation kernel   Its programs do not reach the kernel of this computer: silobox
                        serves their system calls. Slower. In Windows and macOS it
                        is always so (Linux images)
@@ -298,6 +301,9 @@ Only when silobox runs in Linux:
                        it away; ALL, every one
   --privileged         All the rights, and nothing hidden. Even so, its root is
                        not the one of this computer, if you are not
+  --security-opt mitigations=off
+                       With --isolation vm: its Linux does not protect some programs of the
+                       container from others against the faults of processors; it calls faster
   --security-opt seccomp=unconfined
                        Let it ask its kernel for anything
   --device PATH[:PATH] Give it a device of this computer, or a folder of them

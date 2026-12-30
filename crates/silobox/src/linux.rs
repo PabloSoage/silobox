@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use silobox_common::Extra;
-use silobox_engine_linux::{Folder, Program, Setup, Started, Streams, is_settled, settle};
+use silobox_engine_linux::{Folder, Program, Streams, is_settled, settle};
 use silobox_engine_windows::{Protocol, Terminal, interrupted, mark};
 use silobox_host::usb::{Changes, UsbDevice, UsbWanted};
 use silobox_oci::{Descriptor, Healthcheck, Image, RunConfig};
@@ -21,6 +21,7 @@ use crate::Failure;
 use crate::container::{Request, Session};
 use crate::control::{self, Command};
 use crate::home::{Home, Os, is_attended, narrow};
+use crate::machine;
 use crate::manage::GRACE;
 use crate::networks::{DEFAULT, shown};
 use crate::quote;
@@ -375,7 +376,8 @@ impl Session<'_> {
         let (last, next) = changes(&self.path);
         // In Linux it is there where it is all the time.
         let is_saved = record.keep || cfg!(any(target_os = "linux", target_os = "android"));
-        if is_saved {
+        // And a machine has its disk there.
+        if is_saved || settings.extra.machine {
             fs::create_dir_all(&self.path)?;
         }
         let inside = self.home.is_inside(settings)?;
@@ -496,14 +498,12 @@ impl Session<'_> {
         };
         // The others know this one before anybody is told that it runs.
         let telling = self.tell_group();
-        let fill = |setup: &mut Setup| {
-            for layer in record.layers.iter().rev() {
-                setup.add_layer(layer)?;
-            }
-            if let Some(last) = &last {
-                setup.add_changes(last)?;
-            }
-            setup.add_system(&settings.host_name, &hosts)
+        let files = machine::Files {
+            layers: record.layers.iter().rev().map(Into::into).collect(),
+            changes: last.as_deref(),
+            folder: &self.path,
+            name: &settings.host_name,
+            hosts: &hosts,
         };
         let interactive = record.process.create_std_in_pipe;
         let streams = control::streams(&self.output, interactive, self.terminal.is_some())?;
@@ -533,11 +533,11 @@ impl Session<'_> {
                     });
                 })
             });
-            let code = silobox_engine_linux::run(fill, &program, streams, |started: &Started| {
+            let code = machine::run(&files, &program, streams, |resizer| {
                 mark("started");
                 // Taken in, for the other end not to wait for ever if this never runs.
                 let sender = sender;
-                let _ = sender.send(started.resizer());
+                let _ = sender.send(resizer);
                 let listens = control::listen(&record.id);
                 if let Some(path) = &settings.extra.profile {
                     scope.spawn(|| crate::profile::keep(path));
@@ -702,7 +702,7 @@ impl Session<'_> {
                         Err(_) => last = None,
                     }
                 }
-                if hosts != known && silobox_engine_linux::set_hosts(name, &hosts).is_ok() {
+                if hosts != known && machine::set_hosts(name, &hosts).is_ok() {
                     known = hosts;
                 }
                 if is_new && last.is_some() {
@@ -747,11 +747,11 @@ impl Session<'_> {
                 };
                 limit = Some(Instant::now() + Duration::from_secs(seconds));
                 if seconds > 0 {
-                    silobox_engine_linux::stop(if interrupted() { 2 } else { signal });
+                    machine::stop(if interrupted() { 2 } else { signal });
                 }
             }
             if limit.is_some_and(|limit| limit <= Instant::now()) {
-                silobox_engine_linux::stop(9);
+                machine::stop(9);
                 return;
             }
             if terminal && terminal_size() != size {
@@ -776,10 +776,10 @@ fn check(record: &Record, health: &Healthcheck, timeout: Duration, over: &Atomic
         output: Box::new(std::io::sink()),
         errors: Box::new(std::io::sink()),
     };
-    let Ok(started) = silobox_engine_linux::exec(&command.program(), streams) else {
+    let Ok(started) = machine::exec(&command.program(), streams) else {
         return false;
     };
-    let number = started.number;
+    let number = started.number();
     let (sender, ended) = mpsc::channel();
     thread::spawn(move || {
         let _ = sender.send(started.wait());
@@ -791,7 +791,7 @@ fn check(record: &Record, health: &Healthcheck, timeout: Duration, over: &Atomic
             Err(_) if over.load(Ordering::Relaxed) => return false,
             Err(_) if Instant::now() < until => {}
             Err(_) => {
-                silobox_engine_linux::signal(number, 9);
+                machine::signal(number, 9);
                 return false;
             }
         }

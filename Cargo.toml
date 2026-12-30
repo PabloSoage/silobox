@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*"]
 # It is made without a standard library, by itself.
-exclude = ["crates/arm", "crates/debugger", "crates/guest"]
+exclude = ["crates/arm", "crates/debugger", "crates/machine", "crates/guest"]
 
 [workspace.package]
 version = "0.1.0"
@@ -23,6 +23,7 @@ silobox-look = { path = "crates/look" }
 silobox-common = { path = "crates/common" }
 silobox-engine-native = { path = "crates/engine-native" }
 silobox-engine-linux = { path = "crates/engine-linux" }
+silobox-vm = { path = "crates/vm" }
 silobox-engine-windows = { path = "crates/engine-windows" }
 
 [workspace.lints.rust]

@@ -1,0 +1,28 @@
+[package]
+name = "silobox-vm"
+description = "Small machines on the hypervisor of the system, for silobox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# It is empty for the rest.
+[target.'cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))'.dependencies]
+serde_json = "1.0.157"
+silobox-common.workspace = true
+silobox-engine-linux.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+kvm-bindings = { version = "0.14.2", features = ["fam-wrappers"] }
+kvm-ioctls = "0.25.1"
+libc = "0.2.192"
+
+[target.'cfg(windows)'.dependencies]
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Hypervisor", "Win32_System_LibraryLoader", "Win32_System_Memory"] }
+
+[lints]
+workspace = true

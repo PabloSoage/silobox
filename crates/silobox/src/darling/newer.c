@@ -1,4 +1,4 @@
-// The same as what is before, for the versions of Darling that have all the rest.
+// The same as what is before, that does not depend on what Darling lacks.
 
 // The method of CAOpenGLLayer that others call when they have drawn sends it all, and in Darling it does nothing.
 // Java leaves its context after calling it, so what Darling does then is for nobody, and what was drawn is not seen

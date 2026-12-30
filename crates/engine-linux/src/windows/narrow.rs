@@ -308,7 +308,7 @@ fn same(number: u32) -> Option<u64> {
     })
 }
 
-/// The number of 64 bits of a call that waits, for those that a signal ends for good.
+/// The number of 64 bits of a call that waits, for those that a signal ends in its own way.
 pub fn waits(number: u64) -> u64 {
     match number as u32 {
         29 | 72 | 179 => 130,
@@ -321,6 +321,8 @@ pub fn waits(number: u64) -> u64 {
         400 => 69,
         401 => 70,
         420 => 220,
+        // It is asked whether it takes a lock, that signals do not end.
+        240 | 422 => 202,
         _ => u64::MAX,
     }
 }

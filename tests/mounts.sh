@@ -24,7 +24,9 @@ if [ "$servers" = --servers ] && [ "$(uname -s)" = Darwin ]; then
     kinds=nfs
     shares=$(mktemp -d /Users/Shared/t-XXXXXX)
     echo "$shares -mapall=$(id -u):$(id -g) localhost" | sudo tee /etc/exports > /dev/null
-    sudo nfsd enable > /dev/null 2>&1; sudo nfsd restart; sleep 2
+    sudo nfsd enable > /dev/null 2>&1; sudo nfsd restart
+    # Who mounts it asks for the one that remembers the locks too, that starts later.
+    for _ in $(seq 60); do rpcinfo -p 127.0.0.1 2> /dev/null | grep -q status && rpcinfo -p 127.0.0.1 | grep -q nfs && break; sleep 0.5; done
 elif [ "$servers" = --servers ]; then
     shares=$(mktemp -d /srv/t-XXXXXX)
     chmod 777 "$shares"
