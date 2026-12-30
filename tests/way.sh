@@ -19,6 +19,8 @@ check "one that is not there" "gone" "$(run $r 'dl-cdn.alpinelinux.org=none' alp
 check "by another server" "*10.9.8.7*" "$(run $r host.example=10.9.8.7 alpine nslookup -type=a host.example 1.1.1.1)"
 check "of the sixth version" "*fd00::7*" "$(run $r host.example=fd00::7 alpine nslookup -type=aaaa host.example)"
 check "another C library" "10.9.8.7*" "$(run $r host.example=10.9.8.7 debian:stable-slim getent hosts host.example)"
+check "by a connection too" "*10.9.8.7*" "$(run $r host.example=10.9.8.7 alpine sh -c 'apk add -q bind-tools && dig +tcp +short +time=5 +tries=1 host.example')"
+check "without rules, by a connection" "[1-9]*" "$(run alpine sh -c 'apk add -q bind-tools && dig +tcp +short +time=5 +tries=1 dl-cdn.alpinelinux.org | wc -l')"
 check "a rule that is wrong" "*not an address*" "$(run $r a.com=b alpine true)"
 
 check "a name that is not whole" "10.9.8.7*" "$(run $r host.example=10.9.8.7 --dns-search nowhere.invalid --dns-search example alpine getent hosts host)"

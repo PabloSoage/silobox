@@ -32,6 +32,8 @@ enum Of {
     /// If it goes to the interface that leads to itself.
     Itself,
     Kind(u8),
+    /// If it goes to this address.
+    To(Ipv4Addr),
     /// If it does not go to an address, or to those that start as it.
     Not(Ipv4Addr, u32),
     Port(u16),
@@ -78,6 +80,7 @@ impl Of {
         match self {
             Self::Itself => compare(meta(rule, 5), true, &1_u32.to_ne_bytes()),
             Self::Kind(kind) => compare(meta(rule, 16), true, &[kind]),
+            Self::To(ip) => compare(load(rule, 1, 16, 4), true, &ip.octets()),
             Self::Port(port) => compare(load(rule, 2, 2, 2), true, &port.to_be_bytes()),
             Self::Not(ip, bits) => {
                 let mask = u32::MAX << (32 - bits);
@@ -131,9 +134,27 @@ fn bring(rule: Message, port: u16) -> Message {
     step(rule, "redir", |m| m.put(1, &number(1)).put(3, &number(2)))
 }
 
+/// Has the questions about names that come by a connection to `server` go to the port `whole`, in the
+/// network where this thread is.
+pub fn set_whole(server: Ipv4Addr, whole: u16) -> io::Result<()> {
+    let of = [
+        Of::Kind(libc::IPPROTO_TCP as u8),
+        Of::To(server),
+        Of::Port(53),
+    ];
+    send(vec![
+        edge(BEGIN),
+        about(NEW_TABLE, CREATE).put(1, TABLE),
+        chain(b"ways\0", b"nat\0", -100),
+        rule(b"ways\0", &of, |m| bring(m, whole)),
+        edge(END),
+    ])
+}
+
 /// Puts the rules in the network where this thread is: the questions about names go to the port
-/// `names`, and with a proxy, all the connections to `connections`, and nothing else goes out.
-pub fn set(own: Ipv4Addr, names: u16, connections: Option<u16>) -> io::Result<()> {
+/// `names`, or to `whole` those that come by a connection, and with a proxy, all the connections to
+/// `connections`, and nothing else goes out.
+pub fn set(own: Ipv4Addr, names: u16, whole: u16, connections: Option<u16>) -> io::Result<()> {
     const TCP: u8 = libc::IPPROTO_TCP as u8;
     const UDP: u8 = libc::IPPROTO_UDP as u8;
     let outside = [Of::Not(Ipv4Addr::new(127, 0, 0, 0), 8), Of::Not(own, 32)];
@@ -145,6 +166,12 @@ pub fn set(own: Ipv4Addr, names: u16, connections: Option<u16>) -> io::Result<()
             b"ways\0",
             &[Of::Kind(UDP), outside[0], outside[1], Of::Port(53)],
             |m| bring(m, names),
+        ),
+        // Before the one for all the connections.
+        rule(
+            b"ways\0",
+            &[Of::Kind(TCP), outside[0], outside[1], Of::Port(53)],
+            |m| bring(m, whole),
         ),
     ];
     if let Some(port) = connections {

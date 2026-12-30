@@ -11,18 +11,21 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::null_mut;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use silobox_common::Program;
 use silobox_common::way::{Proxy, Route, Said, Step, Talk, Way};
 
-use crate::net::{self, HOST};
+use crate::net::{self, HOST, NAMES as NAMES_AT};
 use crate::{rules, sys};
 
 /// The time for a server of names to answer. Who asks does it again much before.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// The most questions that wait at once.
 const MOST_ASKED: usize = 1024;
+/// The most connections with questions at once.
+const MOST_WHOLE: usize = 64;
 /// How much of a connection waits in Linux to go on.
 const ROOM: i32 = 1 << 18;
 
@@ -31,6 +34,7 @@ const STOP: u64 = 0;
 const COMES: u64 = 1;
 const NAMES: u64 = 2;
 const NOTES: u64 = 3;
+const WHOLE: u64 = 4;
 const FIRST: u64 = 16;
 
 /// Ends the thread when it goes away.
@@ -124,12 +128,13 @@ pub fn start_near(program: &Program) -> io::Result<Option<(Relay, String)>> {
         queue: queue()?,
         network: None,
         address: Ipv4Addr::LOCALHOST,
-        way,
+        way: Arc::new(Mutex::new(way)),
         proxy,
         has_host: !program.extra.no_host,
         server: server(&program.extra.names),
         comes,
         names,
+        whole: None,
         notes: Some(notes),
         published: Vec::new(),
         connections: HashMap::new(),
@@ -154,6 +159,36 @@ fn ways(program: &Program) -> io::Result<(Way, Option<(Proxy, SocketAddr)>)> {
     Ok((way, proxy))
 }
 
+/// Answers the questions about names that come by a connection, for a `pasta` that only takes those
+/// of one packet. Without them, an answer that does not fit in one never comes.
+pub fn start_whole(network: &File) -> io::Result<Relay> {
+    let (comes, names, whole) = net::within(network, || {
+        let whole = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        rules::set_whole(NAMES_AT, whole.local_addr()?.port())?;
+        // Nothing leads to these two.
+        let comes = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let names = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        Ok((comes, names, whole))
+    })?;
+    begin(Work {
+        queue: queue()?,
+        network: None,
+        address: Ipv4Addr::LOCALHOST,
+        way: Arc::default(),
+        proxy: None,
+        has_host: false,
+        server: server(&[]),
+        comes,
+        names,
+        whole: Some(whole),
+        notes: None,
+        published: Vec::new(),
+        connections: HashMap::new(),
+        questions: HashMap::new(),
+        next: FIRST,
+    })
+}
+
 /// Puts the ways of a container that is starting, and goes on with them in a thread.
 pub fn start(network: &File, program: &Program, address: Ipv4Addr) -> io::Result<Option<Relay>> {
     let extra = &program.extra;
@@ -162,7 +197,7 @@ pub fn start(network: &File, program: &Program, address: Ipv4Addr) -> io::Result
         return Ok(None);
     }
     let has_proxy = proxy.is_some();
-    let (comes, names) = net::within(network, || {
+    let (comes, names, whole) = net::within(network, || {
         if has_proxy {
             // Before the sockets: with the interface off, Linux forgets the address that they are
             // given, and answers from another.
@@ -172,9 +207,11 @@ pub fn start(network: &File, program: &Program, address: Ipv4Addr) -> io::Result
         // SAFETY: the socket is ours. For many programs that start at once.
         unsafe { libc::listen(comes.as_raw_fd(), 4096) };
         let names = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let whole = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let to = has_proxy.then_some(comes.local_addr()?.port());
-        rules::set(address, names.local_addr()?.port(), to)?;
-        Ok((comes, names))
+        let (one, other) = (names.local_addr()?.port(), whole.local_addr()?.port());
+        rules::set(address, one, other, to)?;
+        Ok((comes, names, whole))
     })?;
     let mut published = Vec::new();
     if has_proxy {
@@ -191,12 +228,13 @@ pub fn start(network: &File, program: &Program, address: Ipv4Addr) -> io::Result
         queue: queue()?,
         network: Some(network.try_clone()?),
         address,
-        way,
+        way: Arc::new(Mutex::new(way)),
         proxy,
         has_host: !extra.no_host,
         server: server(&extra.names),
         comes,
         names,
+        whole: Some(whole),
         notes: None,
         published,
         connections: HashMap::new(),
@@ -369,12 +407,14 @@ struct Work {
     /// The one of the container, if it has its own.
     network: Option<File>,
     address: Ipv4Addr,
-    way: Way,
+    way: Arc<Mutex<Way>>,
     proxy: Option<(Proxy, SocketAddr)>,
     has_host: bool,
     server: Option<SocketAddr>,
     comes: TcpListener,
     names: UdpSocket,
+    /// For the questions that come by a connection.
+    whole: Option<TcpListener>,
     notes: Option<Notes>,
     published: Vec<(TcpListener, u16)>,
     connections: HashMap<u64, Connection>,
@@ -389,6 +429,10 @@ impl Work {
         self.look(stop, STOP, false)?;
         self.look(self.comes.as_raw_fd(), COMES, false)?;
         self.look(self.names.as_raw_fd(), NAMES, false)?;
+        if let Some(whole) = &self.whole {
+            whole.set_nonblocking(true)?;
+            self.look(whole.as_raw_fd(), WHOLE, false)?;
+        }
         if let Some(notes) = &self.notes {
             self.look(notes.socket.as_raw_fd(), NOTES, false)?;
         }
@@ -443,6 +487,7 @@ impl Work {
                     STOP => return,
                     COMES => self.take(),
                     NAMES => self.asked(),
+                    WHOLE => self.asked_whole(),
                     NOTES => self.notes.iter_mut().for_each(Notes::read),
                     number if number > u64::MAX - self.published.len() as u64 => {
                         self.come((u64::MAX - number) as usize);
@@ -521,7 +566,7 @@ impl Work {
 
     /// By where to go, with the address of this computer as it is here.
     fn route(&self, wanted: SocketAddr) -> Route {
-        match self.way.route(wanted) {
+        match with(&self.way, |w| w.route(wanted)) {
             // Neither the ones of the network of containers, which are not there, nor this process.
             _ if wanted.ip() == IpAddr::V4(HOST) && self.has_host => Route::Direct,
             Route::Proxy(_) if is_ours(wanted.ip()) => Route::Closed,
@@ -589,13 +634,33 @@ impl Work {
     fn asked(&mut self) {
         let mut buffer = [0; 4096];
         while let Ok((size, from)) = self.names.recv_from(&mut buffer) {
-            match self.way.answer(&buffer[..size]) {
+            match with(&self.way, |w| w.answer(&buffer[..size])) {
                 Said::Nothing => {}
                 Said::Answer(answer) => drop(self.names.send_to(&answer, from)),
                 Said::Ask if self.questions.len() >= MOST_ASKED => {}
                 // Without an answer, whoever asks does it again.
                 Said::Ask => drop(self.ask(&buffer[..size], from)),
             }
+        }
+    }
+
+    /// Takes the connections that are for asking for names.
+    fn asked_whole(&mut self) {
+        let Some(whole) = &self.whole else { return };
+        loop {
+            let from = match whole.accept() {
+                Ok((from, _)) => from,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
+                Err(e) => return wait_for_room(&e),
+            };
+            // Each has one of these while it goes on.
+            if Arc::strong_count(&self.way) > MOST_WHOLE {
+                cut(&from);
+                continue;
+            }
+            let (way, server) = (Arc::clone(&self.way), self.server);
+            let thread = std::thread::Builder::new().name("names".into());
+            let _ = thread.spawn(move || drop(answer_all(&from, &way, server)));
         }
     }
 
@@ -629,10 +694,70 @@ impl Work {
         };
         let mut buffer = [0; 4096];
         if let Ok(size) = question.socket.recv(&mut buffer) {
-            self.way.learn(&buffer[..size]);
+            with(&self.way, |w| w.learn(&buffer[..size]));
             let _ = self.names.send_to(&buffer[..size], question.from);
         }
     }
+}
+
+fn with<T>(way: &Mutex<Way>, what: impl FnOnce(&mut Way) -> T) -> T {
+    what(&mut way.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Answers the questions that come by a connection, one after another, until it ends.
+fn answer_all(
+    mut from: &TcpStream,
+    way: &Mutex<Way>,
+    server: Option<SocketAddr>,
+) -> io::Result<()> {
+    from.set_nonblocking(false)?;
+    from.set_nodelay(true)?;
+    from.set_read_timeout(Some(PATIENCE))?;
+    from.set_write_timeout(Some(PATIENCE))?;
+    let mut other: Option<TcpStream> = None;
+    loop {
+        let question = hear(from)?;
+        let answer = match with(way, |w| w.answer(&question)) {
+            Said::Nothing => return Ok(()),
+            Said::Answer(answer) => answer,
+            Said::Ask => {
+                let mut to = match other.take() {
+                    Some(to) => to,
+                    None => {
+                        let server = server.ok_or(io::ErrorKind::NotFound)?;
+                        let to = TcpStream::connect_timeout(&server, PATIENCE)?;
+                        to.set_nodelay(true)?;
+                        to.set_read_timeout(Some(PATIENCE))?;
+                        to.set_write_timeout(Some(PATIENCE))?;
+                        to
+                    }
+                };
+                say(&mut to, &question)?;
+                let answer = hear(&mut to)?;
+                with(way, |w| w.learn(&answer));
+                other = Some(to);
+                answer
+            }
+        };
+        say(&mut from, &answer)?;
+    }
+}
+
+/// Reads one of those of a connection, which have their size before.
+fn hear(mut from: impl Read) -> io::Result<Vec<u8>> {
+    let mut size = [0; 2];
+    from.read_exact(&mut size)?;
+    let mut all = vec![0; usize::from(u16::from_be_bytes(size))];
+    from.read_exact(&mut all)?;
+    Ok(all)
+}
+
+fn say(mut to: impl Write, what: &[u8]) -> io::Result<()> {
+    let size = u16::try_from(what.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+    // All at once: some do not wait for the rest of a size that comes alone.
+    let mut all = size.to_be_bytes().to_vec();
+    all.extend(what);
+    to.write_all(&all)
 }
 
 /// Whether an address is one of those that silobox gives to containers.

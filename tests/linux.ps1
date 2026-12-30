@@ -325,7 +325,9 @@ print(seen > 25, good)
     $here.Stop(); sb rm -f test-two | Out-Null
     # All its processes are killed at once, as when the computer loses its power.
     $id = sb run -d --name test-one alpine sh -c 'if [ -e /kept ]; then cat /kept /new; [ -e /etc/motd ] || echo gone; exit; fi; echo one > /kept; sleep 7; echo two > /new; rm /etc/motd; sleep 1000'
-    Start-Sleep 16
+    # It is saved from time to time, and the slower the disk the less often: a minute at most, with so little.
+    $made = (Get-Date).AddSeconds(8); $end = $made.AddSeconds(70)
+    do { Start-Sleep 1; $kept = Get-ChildItem "$env:LOCALAPPDATA\silobox" -Recurse -File -Include '*.pack', '*.more' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match $id -and $_.LastWriteTime -gt $made } } until ($kept -or (Get-Date) -gt $end)
     Get-CimInstance Win32_Process -Filter "Name='silobox.exe'" | Where-Object CommandLine -Match "supervise linux $id" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
     Start-Sleep 1
     Test 'what it had changed when it was killed' '^one two gone$' ((sb start -a test-one) -join ' ')

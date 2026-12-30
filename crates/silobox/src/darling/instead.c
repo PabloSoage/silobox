@@ -33,7 +33,7 @@ void *gethostbyaddr(const void *, unsigned, int);
 
 // What the last names were, for some seconds, as macOS does. Many threads ask for the same one at the same time.
 struct found { int flags, family, kind, protocol; unsigned size; char *whole; void *address; struct found *next; };
-static struct name { long until; int flags, family, many; char name[256], at[12][64]; } known[32];
+static struct name { long until; int flags, family, many, bad; char name[256], at[12][64]; } known[32];
 long time(long *);
 int strcmp(const char *, const char *);
 unsigned long strlcpy(char *, const char *, unsigned long);
@@ -41,7 +41,7 @@ void freeaddrinfo(void *);
 
 static int look_for(const char *name, const char *service, const struct found *like, struct found **found)
 {
-    enum { FOR_MANY = 0x600, NUMBERS = 4, SECONDS = 10 };
+    enum { FOR_MANY = 0x600, NUMBERS = 4, SECONDS = 10, FOR_BAD = 2 };
     static unsigned next;
     struct found any = {0};
     if (like) any = *like;
@@ -55,8 +55,13 @@ static int look_for(const char *name, const char *service, const struct found *l
         int bad = getaddrinfo(name, service, like, (void **)found);
         n = &known[next++ % 32];
         n->until = 0;
-        if (bad || strlcpy(n->name, name, sizeof n->name) >= sizeof n->name) return bad;
-        n->flags = any.flags, n->family = any.family, n->many = 0;
+        if (strlcpy(n->name, name, sizeof n->name) >= sizeof n->name) return bad;
+        n->flags = any.flags, n->family = any.family, n->many = 0, n->bad = bad;
+        if (bad) {
+            // Those that were waiting for the same one do not wait again, one after another.
+            n->until = time(0) + FOR_BAD;
+            return bad;
+        }
         for (struct found *f = *found; f; f = f->next) {
             if (n->many == 12) return 0;
             char *at = n->at[n->many];
@@ -69,6 +74,7 @@ static int look_for(const char *name, const char *service, const struct found *l
         n->until = time(0) + SECONDS;
         return 0;
     }
+    if (n->bad) return n->bad;
     struct found **last = found;
     *last = 0;
     any.flags |= NUMBERS;

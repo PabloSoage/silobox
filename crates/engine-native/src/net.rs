@@ -23,7 +23,7 @@ use crate::way::{self, Relay};
 /// This computer, seen from the containers.
 pub const HOST: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 1);
 /// Who knows the names of the internet.
-const NAMES: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 2);
+pub const NAMES: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 2);
 /// The address of those that others do not have to find.
 pub const NOBODY: Ipv4Addr = Ipv4Addr::new(172, 30, 1, 2);
 const BRIDGE: &str = "silobox0";
@@ -557,7 +557,7 @@ pub fn connect(
         };
         return Ok((connection, cables));
     }
-    let pasta = std::thread::scope(|scope| {
+    let (pasta, takes_whole) = std::thread::scope(|scope| {
         let cable = scope.spawn(|| match program.address {
             Some(address) => cables.set(process, address, &program.networks, near),
             None => Ok(()),
@@ -581,7 +581,11 @@ pub fn connect(
         add_route(interface, None, Some(HOST))
     })
     .map_err(bad("eth0"))?;
-    let relay = way::start(&network, program, address).map_err(bad("the names"))?;
+    let mut relay = way::start(&network, program, address).map_err(bad("the names"))?;
+    if relay.is_none() && !takes_whole {
+        // Where Linux has no rules, only what does not fit in a packet is missing.
+        relay = way::start_whole(&network).ok();
+    }
     let connection = Connection {
         pasta: Some(pasta),
         _relay: relay,
@@ -615,17 +619,26 @@ fn ports(ports: &[(SocketAddr, u16)]) -> Vec<String> {
 /// Ubuntu 24.04, do not have it, but do the same with the address of the gateway, which is the same.
 const TO_COMPUTER: &str = "--map-host-loopback";
 
+/// Also says whether it takes the questions about names that come by a connection. Those that do not
+/// have the way to this computer do not take them.
 fn start_pasta(
     network: &str,
     address: Ipv4Addr,
     program: &Program,
     folder: &Path,
-) -> Result<OwnedFd, String> {
+) -> Result<(OwnedFd, bool), String> {
     match start_this_pasta(network, address, program, folder, true) {
         Err(why) if why.contains(TO_COMPUTER) => {
-            start_this_pasta(network, address, program, folder, false)
+            let pasta = start_this_pasta(network, address, program, folder, false)?;
+            Ok((pasta, false))
         }
-        done => done,
+        Ok(pasta) if program.extra.no_host => {
+            // It has not been asked for that way.
+            let help = Command::new("pasta").arg("--help").output();
+            let has = |b: &[u8]| String::from_utf8_lossy(b).contains(TO_COMPUTER);
+            Ok((pasta, help.is_ok_and(|h| has(&h.stdout) || has(&h.stderr))))
+        }
+        done => done.map(|pasta| (pasta, true)),
     }
 }
 
