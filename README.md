@@ -151,7 +151,9 @@ them, nor images for x86-64.
   them; there can be several, with commas. Docker Hub limits how much is downloaded without an account.
 - **`app`**: a program of another system, by itself: `silobox app setup.exe` on Linux and Android, with Wine, or
   `silobox app ./tool` for one of Linux on Windows. It sees its folder, the current one and those of the files that it is given, and keeps
-  its settings in a volume. It has to be for the processor of the computer. What
+  its settings in a volume. It has to be for the processor of the computer, except programs of Windows for Intel, of 32 and 64 bits, which
+  run on ARM64 too: [Hangover](https://github.com/AndreRH/hangover) gives a Wine for ARM64 and translates only the program
+  ([test](tests/apps.sh)). What
   an installer of Windows leaves is listed by `silobox app --installed`, and started with its path, `C:\...`. A package (`.deb`, `.rpm`, `.AppImage`) is installed the
   first time in an image of its own, and then its program is started. Applications of
   Android (`.apk`) are run on Linux, Windows and Android by [Android Translation Layer](https://gitlab.com/android_translation_layer/android_translation_layer), which
