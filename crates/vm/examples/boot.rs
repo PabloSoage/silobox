@@ -1,0 +1,20 @@
+//! `boot KERNEL FILES [PROCESSORS [ARGUMENTS]]`
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
+fn main() -> Result<(), silobox_vm::Error> {
+    let given: Vec<String> = std::env::args().skip(1).collect();
+    let extra = given.get(3).cloned().unwrap_or_default();
+    let plan = silobox_vm::Plan {
+        kernel: std::fs::read(&given[0])?,
+        files: std::fs::read(&given[1])?,
+        arguments: format!("console=ttyS0 reboot=acpi panic=-1 {extra}"),
+        memory: 512 << 20,
+        processors: given.get(2).map_or(Ok(1), |n| n.parse())?,
+    };
+    let start = std::time::Instant::now();
+    silobox_vm::run(&plan, std::io::stdout())?;
+    eprintln!("all: {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
+    Ok(())
+}
+
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "linux", windows))))]
+fn main() {}
