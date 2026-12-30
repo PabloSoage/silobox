@@ -30,7 +30,7 @@ try {
     Test 'one that is not there' 'could not find host' (run --dns-rule 'mcr.microsoft.com=none' $image ping -n 1 -w 100 mcr.microsoft.com)
     Test 'the others are as always' '200' (run @rule $image curl.exe -m 20 @code $web)
     Test 'a name that is not whole' '\[10\.9\.8\.7\]' (run @rule --dns-search example $image ping -n 1 -w 100 host)
-    Test 'by a connection too' '10\.9\.8\.7' ((run @rule $image nslookup -vc -type=a host.example) -join ' ')
+    Test 'by a connection too' '10\.9\.8\.7 10\.9\.8\.7' (run @rule -v "${folder}:C:\t:ro" -u ContainerAdministrator $image C:\t\meet.exe name host.example)
     $all = "ipconfig /all & curl.exe -m 20 $code $web"
     Test 'who it asks' '1\.1\.1\.1.*200' ((run --dns 1.1.1.1 $image cmd /c $all) -join ' ')
     Test 'where it looks' 'Search List[ .]*: a\.b .*200' ((run --dns-search a.b $image cmd /c $all) -join ' ')
