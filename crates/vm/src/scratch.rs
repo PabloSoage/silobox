@@ -280,4 +280,43 @@ mod tests {
             }
         }
     }
+
+    /// How much of the disk of the computer it has.
+    #[cfg(windows)]
+    fn taken(file: &File) -> u64 {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
+        };
+        let mut about = FILE_STANDARD_INFO::default();
+        let size = size_of_val(&about) as u32;
+        // SAFETY: that is the structure of this class, and its size.
+        let done = unsafe {
+            let to = (&raw mut about).cast();
+            GetFileInformationByHandleEx(file.as_raw_handle(), FileStandardInfo, to, size)
+        };
+        assert_ne!(done, 0);
+        about.AllocationSize as u64
+    }
+
+    #[cfg(unix)]
+    fn taken(file: &File) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().unwrap().blocks() * 512
+    }
+
+    #[test]
+    fn what_is_forgotten_takes_no_place() {
+        const SIZE: u64 = 64 << 20;
+        let file = new(&std::env::temp_dir()).unwrap();
+        let empty = taken(&file);
+        write(&file, GROUP, &vec![7; SIZE as usize]).unwrap();
+        file.sync_all().unwrap();
+        let full = taken(&file);
+        assert!(full >= empty + SIZE, "{empty} {full}");
+        moves::forget(&file, GROUP, SIZE).unwrap();
+        file.sync_all().unwrap();
+        let after = taken(&file);
+        assert!(after <= empty + (1 << 20), "{empty} {full} {after}");
+    }
 }
