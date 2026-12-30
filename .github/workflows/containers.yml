@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: &paths ["crates/**", "Cargo.*", ".cargo/**", "tests/networks-images.ps1", "tests/meet.rs", "tests/audit-run.ps1", "tests/audit/**", ".github/workflows/containers.yml"]
+    paths: &paths ["crates/**", "Cargo.*", ".cargo/**", "tests/networks-images.ps1", "tests/way-images.ps1", "tests/proxy.py", "tests/meet.rs", "tests/audit-run.ps1", "tests/audit/**", ".github/workflows/containers.yml"]
   pull_request:
     paths: *paths
 
@@ -222,6 +222,8 @@ jobs:
         run: |
           rustc --edition 2024 -O -C target-feature=+crt-static -o target\meet.exe tests\meet.rs
           tests\networks-images.ps1
+      - name: Names and proxies
+        run: tests\way-images.ps1
       - name: Docker reads what silobox writes, and the other way round
         run: |
           $ErrorActionPreference = 'Stop'

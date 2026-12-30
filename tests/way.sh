@@ -41,7 +41,7 @@ import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 try: s.sendto(b"x", ("1.1.1.1", 443)); print("sent")
 except OSError as e: print("not sent" if e.errno in (1, 111) else e)')"
-    check "nor pings" "none" "$(run $p alpine sh -c 'ping -c 1 -W 2 1.1.1.1 | grep -q "bytes from" && echo some || echo none' | tail -1)"
+    check "nor pings" "none" "$(run $p alpine sh -c 'ping -c 1 -W 2 1.1.1.1 2>/dev/null | grep -q "bytes from" && echo some || echo none' | tail -1)"
     check "an address of no name" "wget: *" "$(run $p alpine sh -c 'wget -T 5 -qO- http://198.18.77.7/')"
     if [ -n "$AUDIT" ]; then # Where the engine of the other systems is.
         run $p --audit "$work/out" alpine wget -T 9 -qO- http://only.the.proxy.knows/ > /dev/null
