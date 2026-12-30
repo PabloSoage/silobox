@@ -32,31 +32,40 @@ jobs:
           t() { echo "---- $*"; timeout -k 5 150 "$@" < /dev/null 2>&1 || echo "ended with $?"; }
           t $s app pc64.exe
           t $s app -e FEX_X87REDUCEDPRECISION=1 pc32.exe
-      - name: All of Wine translated, by Box64
-        if: always()
+      - name: Where the time goes
         run: |
           cd w; s=$PWD/../target/release/silobox
-          t() { echo "---- $*"; timeout -k 5 400 "$@" < /dev/null 2>&1 || echo "ended with $?"; }
-          cat > Dockerfile <<'D'
-          FROM debian:13-slim
-          RUN dpkg --add-architecture amd64 && apt-get update -qq && apt-get install -yqq --no-install-recommends box64 wine64:amd64 wine:amd64 libc6:amd64
-          ENV WINEDEBUG=-all WINEPREFIX=/root/.wine WINEDLLOVERRIDES=mscoree,mshtml= BOX64_NOBANNER=1 BOX64_LOG=0
-          D
-          t $s build -t whole . | tail -5
-          t $s run --rm -v "$PWD:/w" -w /w whole sh -c 'for w in /usr/lib/wine/wine64 /usr/lib/x86_64-linux-gnu/wine/x86_64-unix/wine /usr/bin/wine64-stable; do [ "$(head -c 4 $w | tail -c 3)" = ELF ] && break; done; echo $w; printf "#!/bin/sh\nexec box64 /usr/lib/wine/wineserver64 \"\$@\"\n" > /usr/lib/wine/wineserver; chmod +x /usr/lib/wine/wineserver; export WINELOADER=$w; box64 --version; true'
-      - name: The library of C of the program translated too
-        if: always()
-        run: |
-          cd w; s=$PWD/../target/release/silobox
-          t() { echo "---- $*"; timeout -k 5 400 "$@" < /dev/null 2>&1 || echo "ended with $?"; }
-          $s run --rm -v "$PWD:/w" whole sh -c 'find / -name msvcrt.dll -not -path "/proc/*" | grep x86_64; mkdir /w/c; cp $(find / -name msvcrt.dll -not -path "/proc/*" | grep x86_64-windows | head -1) /w/c/' < /dev/null
-          python3 - <<'P'
-          b = bytearray(open('c/msvcrt.dll', 'rb').read()); print(bytes(b[0x40:0x60]))
-          b[0x40:0x60] = bytes(32); open('c/msvcrt.dll', 'wb').write(b)
+          sudo apt-get install -yqq linux-tools-common linux-tools-$(uname -r) llvm > /dev/null; sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          $s app pc64.exe sort sort sort < /dev/null & sleep 6
+          p=$(pgrep -f 'pc64.exe sort' | while read x; do echo "$(awk '{print $14}' /proc/$x/stat) $x"; done | sort -n | tail -1 | cut -d' ' -f2); cat /proc/$p/cmdline | tr '\0' ' '; echo
+          sudo cat /proc/$p/maps > maps.txt
+          sudo perf record -e cycles -F 4000 -p $p -o perf.data -- sleep 4 2>&1 | tail -2 || sudo perf record -e cpu-clock -F 4000 -p $p -o perf.data -- sleep 4 2>&1 | tail -2
+          wait
+          sudo perf script -i perf.data -F ip,sym 2>/dev/null | awk '{print $1, $2}' > ips.txt; wc -l ips.txt
+          cat > h.py <<'P'
+          import collections
+          maps=[]
+          for l in open('maps.txt'):
+              f=l.split(None,5); a,b=(int(x,16) for x in f[0].split('-')); maps.append((a,b,f[1],int(f[2],16),f[5].strip() if len(f)>5 else ''))
+          c=collections.Counter(); r=collections.Counter()
+          for l in open('ips.txt'):
+              ip=int(l.split()[0],16); c[ip]+=1
+              m=next((m for m in maps if m[0]<=ip<m[1]),None)
+              r[(m[4].split('/')[-1] or 'anon %x'%m[0]) if m else 'kernel or else']+=1
+          t=sum(c.values())
+          for k,v in r.most_common(12): print('%5.1f%% %s'%(100*v/t,k))
+          for ip,v in c.most_common(60):
+              m=next((m for m in maps if m[0]<=ip<m[1]),None)
+              print('%5.1f%% %x %s'%(100*v/t,ip,(m[4].split('/')[-1]+' +%x'%(ip-m[0]+m[3])) if m else '?'))
           P
-          cp pc64.exe c/; cd c
-          t $s app -e WINEDEBUG=+loaddll -e "WINEDLLOVERRIDES=msvcrt=n,b;mscoree,mshtml=" pc64.exe points > ../log.txt; grep -i "msvcrt" ../log.txt | cut -c1-220 > ../l2.txt; tail -5 ../l2.txt
-          x86_64-w64-mingw32-objdump -p pc64.exe | grep "DLL Name"
-          for k in WHOLE= FEX_DISABLEL2CACHE=0 FEX_TSOENABLED=0 FEX_VOLATILEMETADATA=0 FEX_SMCCHECKS=none; do t $s app -e $k pc64.exe sort calls turns; done
-          t $s app -e FEX_DISABLEL2CACHE=0 -e FEX_X87REDUCEDPRECISION=1 ../pc32.exe
-          t $s app -e FEX_DISABLEL2CACHE=0 pc64.exe
+          python3 h.py
+          sudo cat /proc/version | cut -c1-80
+          i=$($s images | awk '/silobox-wine/{print $1":"$2; exit}'); $s run --rm -v "$PWD:/w" "$i" sh -c 'cp $(find / -name libarm64ecfex.dll -not -path "/proc/*" | head -1) $(find /usr/lib/wine -name msvcrt.dll | grep aarch64 | head -1) /w/' < /dev/null || true
+          ls -l *.dll
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        with:
+          name: hot
+          path: |
+            w/ips.txt
+            w/maps.txt
+            w/*.dll
