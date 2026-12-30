@@ -658,6 +658,10 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
                 return Err(EACCES as i32);
             }
             let done = own(number, [a[0], a[1], a[2], 0, 0]);
+            if a[0] as u16 == KERNEL && a[2] == LOG && done == Err(EACCES as i32) {
+                // As if Linux did not have it: `groupadd` and others only go on without it then.
+                return Err(EPROTONOSUPPORT as i32);
+            }
             if a[0] as u16 == KERNEL && a[2] == NEWS && done == Err(EACCES as i32) {
                 // Android does not tell the news of the devices, and libusb does not go on without
                 // somewhere to listen. In this one nobody ever speaks.
@@ -1541,6 +1545,8 @@ const UNIX: u16 = 1;
 /// The kind of the sockets where the kernel speaks, and the one of its news.
 const KERNEL: u16 = 16;
 const NEWS: u64 = 15;
+/// The one where programs tell what is to be written for the administrator.
+const LOG: u64 = 9;
 
 /// `bind` and `connect`: the sockets that are files have paths.
 fn socket(number: u32, a: [u64; 6], frame: &Frame) -> Result {

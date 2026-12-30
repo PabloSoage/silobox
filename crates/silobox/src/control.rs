@@ -90,12 +90,32 @@ pub struct Command {
     pub extra: Extra,
 }
 
+/// What programs need to be shown in the screen of the container that this process has. It
+/// is another one each time that it starts.
+pub static SCREEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Adds what is for the screen. What the program has been told is worth more.
+pub fn add_screen(environment: &mut Vec<String>, screen: &[String]) {
+    for pair in screen {
+        let name = pair.split_once('=').map_or("", |p| p.0);
+        let is_there = |v: &String| v.split_once('=').is_some_and(|p| p.0 == name);
+        if !environment.iter().any(is_there) {
+            environment.push(pair.clone());
+        }
+    }
+}
+
 impl Command {
     /// As the engine wants it.
     pub fn program(&self) -> Program {
+        let mut environment = self.environment.clone();
+        add_screen(
+            &mut environment,
+            &SCREEN.lock().unwrap_or_else(PoisonError::into_inner),
+        );
         Program {
             arguments: self.arguments.clone(),
-            environment: self.environment.clone(),
+            environment,
             user: self.user.clone(),
             directory: self.directory.clone(),
             terminal: self.terminal,
