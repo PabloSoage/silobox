@@ -1,8 +1,9 @@
 # What a container of a Windows image is told about names, and going out by a proxy without knowing it, as
-# way.sh does with the Linux ones. As an administrator: tests\way-images.ps1 [path of silobox.exe]
-param([string]$Silobox = "$PSScriptRoot\..\target\release\silobox.exe")
+# way.sh does with the Linux ones. As an administrator: tests\way-images.ps1 [path of silobox.exe] [of meet.exe]
+param([string]$Silobox = "$PSScriptRoot\..\target\release\silobox.exe", [string]$Meet = "$PSScriptRoot\..\target\meet.exe")
 $PSNativeCommandUseErrorActionPreference = $false
 $program = (Resolve-Path $Silobox).Path
+$folder = Split-Path (Resolve-Path $Meet).Path
 $image = 'nanoserver:ltsc2025'
 $failed = 0
 function sb { & $program @args 2>&1 }
@@ -53,6 +54,12 @@ try {
         Test 'a name that does not go by it' '200' (one curl.exe -m 20 @code https://api.github.com/zen)
         Test 'and it has not been asked' '^0$' (Get-Asked 'api.github.com:443')
         Test 'this computer, without the proxy' '^407' (one curl.exe -m 9 @code "http://host.docker.internal:$port/")
+        sb rm -f way-one | Out-Null
+        sb run -d --name way-one @by -p 18095:80 -v "${folder}:C:\t:ro" -u ContainerAdministrator $image C:\t\meet.exe serve me | Out-Null
+        Start-Sleep 2
+        Test 'what it publishes' '^me$' (curl.exe -s --http0.9 -m 5 http://localhost:18095/)
+        Test 'itself' '^me$' (one curl.exe -s --http0.9 -m 5 http://localhost/)
+        Test 'itself by its address' '^me$' (one cmd /c 'for /f "tokens=2 delims=:" %a in (''ipconfig ^| findstr IPv4'') do @curl.exe -s --http0.9 -m 5 http://%a/')
         sb rm -f way-one | Out-Null
         sb network create --internal way-inside | Out-Null
         Test 'an internal network stays closed' '000' (run @by --network way-inside $image curl.exe -m 5 @code http://only.the.proxy.knows/)

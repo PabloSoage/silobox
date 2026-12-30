@@ -223,7 +223,7 @@ jobs:
           rustc --edition 2024 -O -C target-feature=+crt-static -o target\meet.exe tests\meet.rs
           tests\networks-images.ps1
       - name: Names and proxies
-        run: tests\way-images.ps1
+        run: tests\way-images.ps1 # After the one that makes meet.exe.
       - name: Docker reads what silobox writes, and the other way round
         run: |
           $ErrorActionPreference = 'Stop'
