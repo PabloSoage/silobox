@@ -479,7 +479,7 @@ impl Home {
         }
         self.close_volume(name)?;
         // That of one whose files are elsewhere is empty.
-        insist(|| Ok(fs::remove_dir_all(&path)?))?;
+        insist(|| Ok(erase(&path)?))?;
         self.forget_volume(name)?;
         self.tell("volume", "destroy", name, []);
         Ok(())
@@ -564,7 +564,7 @@ impl Home {
             insist(|| {
                 if self.os == Os::Linux {
                     forget(id);
-                    return Ok(fs::remove_dir_all(&path)?);
+                    return Ok(erase(&path)?);
                 }
                 System::end_abandoned(id);
                 discard_connection(number(id)?)?;
@@ -594,7 +594,7 @@ impl Home {
     pub fn discard_volumes(&self, record: &Record) -> Result<(), Failure> {
         for path in self.own_volumes(record) {
             if path.is_dir() {
-                insist(|| Ok(fs::remove_dir_all(path)?))?;
+                insist(|| Ok(erase(path)?))?;
             }
         }
         Ok(())
@@ -677,14 +677,14 @@ impl Home {
                     _ => insist(|| Ok(destroy_layer(&path)?))?,
                 }
             } else if path.is_dir() {
-                fs::remove_dir_all(&path)?;
+                erase(&path)?;
             } else if !layer.is_dir() && path.exists() {
                 fs::remove_file(&path)?;
             }
         }
         // Nothing is being built, or `using` would be taken.
         for entry in fs::read_dir(self.root.join("build"))? {
-            fs::remove_dir_all(entry?.path())?;
+            erase(&entry?.path())?;
         }
         if records.is_empty() && self.os == Os::Windows {
             delete_network()?;
@@ -808,6 +808,34 @@ fn mirrors(list: &str) -> Vec<String> {
         .collect()
 }
 
+/// Deletes a folder with all that it has, also what a container left without any permission.
+fn erase(path: &Path) -> io::Result<()> {
+    let first = fs::remove_dir_all(path);
+    #[cfg(unix)]
+    if matches!(&first, Err(e) if e.kind() == io::ErrorKind::PermissionDenied) {
+        open_up(path)?;
+        return fs::remove_dir_all(path);
+    }
+    first
+}
+
+/// Lets this user look and write in a folder and in those inside. It does not follow links.
+#[cfg(unix)]
+fn open_up(folder: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::symlink_metadata(folder)?.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            open_up(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Repeats what fails while a container is still stopping, for up to 10 seconds.
 fn insist(f: impl Fn() -> Result<(), Failure>) -> Result<(), Failure> {
     for _ in 0..200 {
@@ -914,6 +942,20 @@ pub fn architecture() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn what_has_no_permissions_is_deleted_too() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("silobox-erase-{}", std::process::id()));
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("a/b/c"), "").unwrap();
+        for name in ["a/b", "a"] {
+            fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o0)).unwrap();
+        }
+        erase(&root).unwrap();
+        assert!(!root.exists());
+    }
 
     #[test]
     fn platforms_are_those_that_run_here() {
