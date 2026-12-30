@@ -182,7 +182,9 @@ jobs:
         if: always()
         with:
           name: window-${{ matrix.os }}
-          path: window.png
+          path: |
+            window.png
+            bad-*.png
       - name: What loads the programs where nobody can have namespaces
         working-directory: crates/guest
         run: |

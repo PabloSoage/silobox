@@ -4,7 +4,7 @@
 # With SSH=ssh://USER@COMPUTER[:PORT] it is also looked at from there, where `silobox` has to be this one.
 # Usage: screen.sh SILOBOX
 silobox=$(realpath "$1")
-here=$(mktemp -d); cd "$here" || exit 1
+from=$PWD here=$(mktemp -d); cd "$here" || exit 1
 name=screen-test-$$
 good=0 bad=0
 check() { if [ "$2" = 0 ]; then good=$((good + 1)); else bad=$((bad + 1)); echo "BAD: $1"; fi; }
@@ -45,7 +45,11 @@ shows() { # COLOR PART [TARGET [red]]
         "$silobox" screen --shot shot.png "${3:-$name}" 2> said && python3 look.py shot.png "$1" "$2" $4 > size && return 0
         sleep 0.5
     done
-    cat said size; return 1
+    cat said size
+    # So that it can be known why, where it cannot be looked at.
+    cp shot.png "$from/bad-$bad.png"; "$silobox" logs "${3:-$name}" 2>&1 | tail -20; "$silobox" top "${3:-$name}"; "$silobox" ps -a | head -5
+    "$silobox" exec "${3:-$name}" sh -c 'cat /proc/loadavg; for p in /proc/[0-9]*; do echo "$p $(cat $p/comm) $(cat $p/wchan 2>/dev/null)"; done' 2>&1 | head -40
+    return 1
 }
 
 echo "--- one that nobody looks at"
