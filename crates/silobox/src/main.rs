@@ -301,6 +301,9 @@ Only when silobox runs in Linux:
                        it away; ALL, every one
   --privileged         All the rights, and nothing hidden. Even so, its root is
                        not the one of this computer, if you are not
+  --security-opt mitigations=off
+                       With --isolation vm: its Linux does not protect some programs of the
+                       container from others against the faults of processors; it calls faster
   --security-opt seccomp=unconfined
                        Let it ask its kernel for anything
   --device PATH[:PATH] Give it a device of this computer, or a folder of them

@@ -3,10 +3,11 @@
 
 mod flow;
 mod frame;
+mod ports;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -143,12 +144,12 @@ impl Card {
         let taken = |at: &SocketAddr, e: io::Error| io::Error::new(e.kind(), format!("{at}: {e}"));
         let mut listeners = Vec::new();
         for (at, port) in &network.ports {
-            let listener = TcpListener::bind(at).map_err(|e| taken(at, e))?;
+            let listener = ports::listen(*at).map_err(|e| taken(at, e))?;
             listeners.push((listener, *port));
         }
         let mut sockets = Vec::new();
         for (at, port) in &network.packets {
-            let socket = UdpSocket::bind(at).map_err(|e| taken(at, e))?;
+            let socket = ports::packets(*at).map_err(|e| taken(at, e))?;
             sockets.push((socket, *port));
         }
         let shared = Arc::new(Shared {

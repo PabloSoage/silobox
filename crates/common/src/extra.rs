@@ -173,6 +173,8 @@ pub struct Extra {
     pub isolated: bool,
     /// Whether it has a kernel of its own, in a small machine.
     pub machine: bool,
+    /// Whether that kernel does without what keeps programs from guessing its memory by how long the processor takes.
+    pub unmitigated: bool,
     /// Whether it cannot come to what only listens inside the computer.
     pub no_host: bool,
     /// Where to tell, when it ends, what its programs did with their time.

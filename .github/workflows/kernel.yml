@@ -1,0 +1,42 @@
+# The Linux of the machines of `--isolation vm`, made from its source and published with it.
+name: Kernel
+
+on:
+  push:
+    tags: ["kernel-*"]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -yqq --no-install-recommends flex bison bc libelf-dev xz-utils > /dev/null
+      - run: crates/machine/kernel.sh out
+      - run: cp crates/machine/kernel.config crates/machine/kernel.sh out/ && cd out && sha256sum -- * > ../sums && mv ../sums SHA256SUMS && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: out/silobox-kernel
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<END
+          The [Linux](https://www.kernel.org) that containers have with \`--isolation vm\`, for x86-64, without any change. It is the work of
+          its authors, not of silobox. Its licence is the GPL 2.0, in \`COPYING.txt\`. Here are the source that it is made from, its
+          configuration, and \`kernel.sh\`, that builds it.
+          END
+          gh release create "$GITHUB_REF_NAME" out/* -R "$GITHUB_REPOSITORY" --verify-tag --latest=false --prerelease \
+            --title "Linux for machines, $GITHUB_REF_NAME" --notes-file notes.md

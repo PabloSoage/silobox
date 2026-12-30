@@ -470,6 +470,7 @@ pub fn add_extra(extra: &mut Extra, name: &str, value: &str) -> Result<(), Usage
         "security-opt" => match value.replace(':', "=").as_str() {
             "no-new-privileges" | "no-new-privileges=true" => extra.settled = true,
             "seccomp=unconfined" => extra.unfiltered = true,
+            "mitigations=off" => extra.unmitigated = true,
             // There is no more to take off.
             "no-new-privileges=false" | "apparmor=unconfined" | "label=disable" => {}
             _ => return Err(UsageError(format!("--security-opt {value}: not supported"))),
@@ -632,6 +633,10 @@ pub fn settle_extra(settings: &mut Settings) -> Result<(), UsageError> {
             || extra.sandbox && settings.networks.is_empty())
     {
         let why = "--screen needs a network of silobox: programs go to it through there";
+        return Err(UsageError(why.into()));
+    }
+    if extra.unmitigated && !extra.machine {
+        let why = "--security-opt mitigations=off is only for --isolation vm: elsewhere it is of the computer";
         return Err(UsageError(why.into()));
     }
     if extra.machine {

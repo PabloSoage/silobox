@@ -322,7 +322,10 @@ pub fn run(
     let plan = Plan {
         first_files: first_files(&files.first),
         kernel: files.kernel,
-        arguments: "quiet loglevel=3 pci=noacpi panic=-1".into(),
+        arguments: match program.extra.unmitigated {
+            false => "quiet loglevel=3".into(),
+            true => "quiet loglevel=3 mitigations=off".into(),
+        },
         // The kernel and the first program need some too.
         memory: (memory + (64 << 20)).clamp(128 << 20, MOST_MEMORY) as usize,
         processors: processors(program),
