@@ -203,6 +203,7 @@ const FROM_MAC: &str = "/Volumes/SystemRoot";
 const START_MAC: &str = "ulimit -s 16384 2>/dev/null
 s=/root/.darling/var/run/shellspawn.sock
 rm -f $s
+mkdir -p /root/.darling/private/etc && cp /etc/resolv.conf /root/.darling/private/etc/
 darling shell true >/dev/null 2>&1 &
 while [ ! -S $s ] && kill -0 $! 2>/dev/null; do sleep 0.01; done
 sleep 0.01
