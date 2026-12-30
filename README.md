@@ -160,8 +160,7 @@ them, nor images for x86-64.
   then the program does not see the other windows, nor what is written in them. What
   they play is heard, and they cannot listen. Programs
   of macOS for Intel, without windows, are run on Linux and Windows by [Darling](https://www.darlinghq.org), as `silobox app ./jq-macos-amd64 . a.json`: each
-  takes about 1 s to start. Those made with Java work too, and a script is of the system of what it has beside. What Darling cannot do
-  is not done: some programs that use the network in their own way do not reach it, and there are no windows.
+  takes about 1 s to start. Those made with Java work too, and a script is of the system of what it has beside.
 - **`screen`**: a container of `run --screen` has a screen that is there also when nobody looks, and `app -d` leaves a program running in
   one. `silobox screen NAME` opens it in a window, `--web` in a browser of this computer (with an address that is good once), `--term` in the
   terminal, with its points where it knows pictures (kitty, sixel) and otherwise with halves of letters, and `--shot FILE` saves what it

@@ -1155,8 +1155,9 @@ fn exec_in(
     let is_traced = split(process).0.traced.is_some();
     #[cfg(windows)]
     let stays = process.user.likes & SAME_PLACES != 0;
+    let stack = process.files.stack().max(elf::STACK);
     #[cfg(windows)]
-    let known = match is_traced || stays || elf::reads_code(&path) {
+    let known = match is_traced || stays || stack != elf::STACK || elf::reads_code(&path) {
         true => None,
         false => Loaded::known(tree, &path),
     };
@@ -1218,6 +1219,7 @@ fn exec_in(
         &process.user,
         known,
         placed,
+        stack,
     );
     let Ok(start) = start else {
         // There is nothing to go back to.

@@ -17,7 +17,8 @@ use crate::tree::{Kind, ROOT, Tree};
 use crate::users::User;
 use crate::vdso;
 
-const STACK: u64 = 8 << 20;
+/// The stack of a program that says nothing of it.
+pub const STACK: u64 = 8 << 20;
 const FILE_HEADER: usize = 64;
 const PART_HEADER: usize = 56;
 
@@ -524,8 +525,8 @@ pub struct Placed {
     interpreter: u64,
     /// Where it starts to run.
     entry: u64,
-    /// Where its stack ends, below.
-    bottom: u64,
+    /// Its stack.
+    stack: (u64, u64),
     door: Option<[u64; 2]>,
 }
 
@@ -597,7 +598,7 @@ impl Loaded {
         if memory.born.is_none() {
             return;
         }
-        let parts = memory.parts(placed.bottom + STACK);
+        let parts = memory.parts(placed.stack.1);
         let Ok(snapshot) = Snapshot::new(parts, memory.born) else {
             return;
         };
@@ -621,6 +622,7 @@ fn put(
     tree: &Tree,
     file: (&Data, Mapped),
     elf: &Elf,
+    stack: u64,
 ) -> Result<Placed, Errno> {
     let door = match elf.is_narrow {
         true => Some(memory.be_narrow(elf.is_go)?),
@@ -635,22 +637,28 @@ fn put(
         interpreter = place(memory, codes, file, &its, false)?;
         entry = interpreter.wrapping_add(its.entry);
     }
+    let stack = if elf.is_narrow {
+        stack.min(64 << 20)
+    } else {
+        stack
+    };
     // What is below, as in Linux, is of nobody.
-    let below = memory.map(None, UNDER_STACK + STACK, Rights::WRITE)?;
+    let below = memory.map(None, UNDER_STACK + stack, Rights::WRITE)?;
     let bottom = below + UNDER_STACK;
     memory.protect(below..bottom, Rights::NONE, codes)?;
-    memory.set_stack(bottom..bottom + STACK);
+    let stack = (bottom, bottom + stack);
+    memory.set_stack(stack.0..stack.1);
     Ok(Placed {
         base,
         interpreter,
         entry,
-        bottom,
+        stack,
         door,
     })
 }
 
 /// Loads a program and what it needs to start. `known` is for the next time, and `placed` if it has
-/// already been put in memory.
+/// already been put in memory. `stack` is the size of its stack.
 #[allow(clippy::too_many_arguments, reason = "all of them are of the program")]
 pub fn load(
     memory: &mut Memory,
@@ -662,13 +670,14 @@ pub fn load(
     user: &User,
     known: Option<Known>,
     placed: Option<Placed>,
+    stack: u64,
 ) -> Result<Start, Errno> {
     let file = contents(tree, path)?;
     let elf = read(file.0)?;
     let placed = match placed {
         Some(placed) => placed,
         None => {
-            let placed = put(memory, codes, tree, file, &elf)?;
+            let placed = put(memory, codes, tree, file, &elf, stack)?;
             #[cfg(windows)]
             if let Some(known) = known {
                 Loaded::keep(&mut codes.loaded, known, memory, placed);
@@ -682,15 +691,16 @@ pub fn load(
         base,
         interpreter: interpreter_base,
         entry,
-        bottom,
+        stack: (_, end),
         door,
     } = placed;
     let own_entry = base.wrapping_add(elf.entry);
     // The end is left free: Windows reads a bit past the stack when there is an exception.
-    let mut top = bottom + STACK - 256 - memory.stack_gap();
+    let mut top = end - 256 - memory.stack_gap();
     let mut push = |bytes: &[u8]| -> Result<u64, Errno> {
         top -= bytes.len() as u64;
-        if top < bottom + STACK / 4 {
+        // As much as Linux gives them, whatever the stack is.
+        if top < end - STACK / 4 * 3 {
             return Err(Errno::TOOBIG);
         }
         memory.put(top, bytes)?;

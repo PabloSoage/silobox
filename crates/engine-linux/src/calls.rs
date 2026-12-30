@@ -1329,6 +1329,7 @@ impl Call<'_> {
         const SHARED: u64 = 1;
         const FIXED: u64 = 0x10;
         const ANONYMOUS: u64 = 0x20;
+        const GROWS_DOWN: u64 = 0x100;
         const BELOW_2_GB: u64 = 0x40;
         const STACK: u64 = 0x2_0000;
         const HUGE_PAGES: u64 = 0x4_0000;
@@ -1376,6 +1377,24 @@ impl Call<'_> {
         }
         if is_for_later(&a) {
             return self.memory.map_later(at, size);
+        }
+        if flags & (ANONYMOUS | GROWS_DOWN) == ANONYMOUS | GROWS_DOWN {
+            // What Linux gives it as it goes further down is there from the beginning.
+            let size = crate::memory::pages(size)?;
+            let more = self.files.stack().saturating_sub(size);
+            let below = at.map(|at| at.saturating_sub(more)..at);
+            if let Some(below) = below.as_ref().filter(|b| b.start >= HIGH) {
+                self.memory.reach(below);
+            }
+            return match below {
+                Some(below) if more == 0 || !self.memory.is_free(&below) => {
+                    self.memory.map(at, size, rights)
+                }
+                below => {
+                    let from = below.map(|b| b.start);
+                    Ok(self.memory.map(from, size + more, rights)? + more)
+                }
+            };
         }
         if flags & (ANONYMOUS | STACK) == ANONYMOUS | STACK && at.is_none() && !rights.executes() {
             let size = crate::memory::pages(size)?;

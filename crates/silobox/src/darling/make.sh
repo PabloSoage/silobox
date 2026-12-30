@@ -11,7 +11,7 @@ library() { # what it is made of, where it goes, and what else it is linked with
         -syslibroot $root $root/usr/lib/libobjc.A.dylib $root/usr/lib/libSystem.B.dylib 2>/log || { cat /log; exit 1; }
 }
 mkdir -p /made/usr/lib /made$kit /made$media
-library /stack.c /usr/lib/libmore.dylib
+library /instead.c /usr/lib/libmore.dylib
 library /media.m $media/MediaPlayer $core
 # This one gives all that the one of Darling has too, that gets another name as long as its own.
 library /appkit.m $kit/AppKi1 -reexport_library $root$kit/AppKit $core

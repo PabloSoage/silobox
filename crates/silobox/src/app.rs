@@ -180,9 +180,9 @@ RUN echo '27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd  /tmp
 FROM plain AS made
 RUN apt-get update -qq && apt-get install -yqq --no-install-recommends clang lld >/dev/null 2>&1 \
     && ln -s ../lib/llvm-18/bin/ld64.lld /usr/bin/
-COPY <<'END' /stack.c
+COPY <<'END' /instead.c
 ",
-    include_str!("darling/stack.c"),
+    include_str!("darling/instead.c"),
     "END\nCOPY <<'END' /appkit.m\n",
     include_str!("darling/appkit.m"),
     "END\nCOPY <<'END' /media.m\n",

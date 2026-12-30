@@ -30,6 +30,8 @@ pub const MOST: usize = 1 << 16;
 pub const MOST_OPEN: u64 = 1 << 20;
 /// The number of that limit.
 pub const OPEN: usize = 7;
+/// The one of the size of stacks.
+const STACK: usize = 3;
 /// The largest file that a process can write.
 pub const LENGTH: usize = 1;
 /// How many processes a user can have.
@@ -45,8 +47,8 @@ pub const WRITES: u32 = 8 | 16;
 /// The limits of the first process.
 const LIMITS: [[u64; 2]; 16] = {
     let mut all = [[u64::MAX; 2]; 16];
-    // The size of the stack.
-    all[3] = [8 << 20; 2];
+    // Everyone can ask for more, as in Linux.
+    all[STACK][0] = crate::elf::STACK;
     all[OPEN] = [MOST as u64; 2];
     // Nobody goes before the others.
     all[13] = [0; 2];
@@ -222,6 +224,15 @@ impl Files {
         // Only the low half counts: programs pass an `int`.
         let entry = self.table.get(number as u32 as usize);
         entry.and_then(Option::as_ref).ok_or(Errno::BADF)
+    }
+
+    /// How large the stack of a program can be. All of it is there from the beginning, so for one with no
+    /// limit it is some size.
+    pub fn stack(&self) -> u64 {
+        match self.limits[STACK][0] {
+            u64::MAX => 64 << 20,
+            size => size.min(1 << 30) & !0xffff,
+        }
     }
 
     /// Where a descriptor leads, if it is good for more than having it.
