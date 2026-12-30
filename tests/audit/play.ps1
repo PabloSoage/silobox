@@ -55,7 +55,13 @@ if ('disk' -in $what) {
     "select vdisk file=$v`ndetach vdisk" | Set-Content $d\dp.txt; diskpart /s $d\dp.txt
 }
 if ('blind' -in $what) {
-    logman query -ets | Select-String '^\{7c1f3e52' | ForEach-Object { logman stop ($_ -split ' ')[0] -ets }
+    # If another one ends meanwhile, it may list none.
+    foreach ($i in 1..5) {
+        $all = @(logman query -ets | Select-String '^\{7c1f3e52')
+        $all | ForEach-Object { logman stop ($_ -split ' ')[0] -ets }
+        if ($all) { break }
+        Start-Sleep 1
+    }
     Start-Sleep 1
 }
 if ('usb' -in $what) { python "$PSScriptRoot\..\usb\check.py" orders; python "$PSScriptRoot\..\usb\check.py" reports }
