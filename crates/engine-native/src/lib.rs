@@ -32,6 +32,7 @@ mod isolated;
 mod near;
 mod net;
 mod plain;
+mod rules;
 mod sampler;
 mod seccomp;
 #[cfg(target_arch = "x86_64")]
@@ -39,6 +40,7 @@ mod sockets;
 mod sys;
 mod usb;
 mod warden;
+mod way;
 mod wire;
 
 pub use cards::forget_vlan;

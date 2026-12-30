@@ -190,10 +190,8 @@ fn whole(_: &[PathBuf]) -> Option<PathBuf> {
 /// Finds out where the proxy of a container is, which only this computer may know how to look for.
 fn find_proxy(extra: &mut Extra) -> Result<(), Failure> {
     let way = extra.way()?;
-    let is_native = cfg!(any(target_os = "linux", target_os = "android")) && !extra.isolated;
-    if way.is_used() && is_native {
-        let why = "--proxy and --dns-rule are not yet for what runs in the kernel of this computer; \
-                   with --isolation kernel they are";
+    if way.is_used() && extra.same_network {
+        let why = "--proxy and --dns-rule need a network of the container, and not the one of the computer";
         return Err(why.into());
     }
     if let Some(proxy) = way.proxy() {

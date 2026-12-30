@@ -30,13 +30,13 @@ for kind in http socks5; do
     check "an address goes too" "" "$(run $p alpine sh -c 'nc -w 3 192.0.2.7 81 </dev/null')"
     check "and has been seen" "1" "$(asked 192.0.2.7:81)"
     check "nobody there" "wget: *" "$(run $p alpine wget -T 9 -qO- http://127-is-not-here.invalid/)"
-    check "packets do not go out" "*refused*" "$(run $p python:3-alpine python3 -c '
+    check "packets do not go out" "not sent" "$(run $p python:3-alpine python3 -c '
 import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 try: s.sendto(b"x", ("1.1.1.1", 443)); print("sent")
-except OSError as e: print(e)')"
-    check "nor pings" "*nreachable*" "$(run $p alpine ping -c 1 -W 2 1.1.1.1)"
-    check "an address of no name" "*nreachable*" "$(run $p alpine sh -c 'wget -T 5 -qO- http://198.18.77.7/')"
+except OSError as e: print("not sent" if e.errno in (1, 111) else e)')"
+    check "nor pings" "none" "$(run $p alpine sh -c 'ping -c 1 -W 2 1.1.1.1 | grep -q "bytes from" && echo some || echo none' | tail -1)"
+    check "an address of no name" "wget: *" "$(run $p alpine sh -c 'wget -T 5 -qO- http://198.18.77.7/')"
     check "a name that does not go by it" "*latest-stable*" "$(run $p --no-proxy '*.alpinelinux.org' alpine wget -T 20 -qO- http://uk.alpinelinux.org/alpine/)"
     check "and it has not been asked" "0" "$(asked uk.alpinelinux.org:80)"
     check "itself" "own" "$(run $p alpine sh -c 'echo own | nc -l -p 99 & sleep 0.5; nc -w 2 localhost 99 < /dev/null')"
@@ -46,9 +46,13 @@ s = socket.socket(); s.setblocking(False)
 r = s.connect_ex((socket.gethostbyname("only.the.proxy.knows"), 80))
 w = select.select([], [s], [], 9)[1]
 print("InProgress" if r == 115 else r, "ok" if w and s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0 else "bad")')"
+    if [ -n "$TCP_PORT" ]; then # Not where only the engine of the other systems is.
+        "$silobox" run -d --name way-served "${options[@]}" $p -p "127.0.0.1:$TCP_PORT:80" alpine sh -c 'while true; do printf "HTTP/1.0 200 OK\r\n\r\nserved" | nc -l -p 80; done' > /dev/null
+        sleep 1; check "what it publishes" "served" "$(curl -s -m 5 "http://127.0.0.1:$TCP_PORT/")"; "$silobox" rm -f way-served > /dev/null
+    fi
 done
 printf '%s\n' "socks5://me:other@127.0.0.1:$port" > "$work/proxy"
-check "a wrong password" "*nreachable*" "$(run --proxy "@$work/proxy" alpine wget -T 5 -qO- http://only.the.proxy.knows/)"
-check "a proxy that is not there" "*refused*" "$(run --proxy "http://127.0.0.1:1" alpine wget -T 5 -qO- http://1.1.1.1/)"
+check "a wrong password" "wget: *" "$(run --proxy "@$work/proxy" alpine wget -T 5 -qO- http://only.the.proxy.knows/)"
+check "a proxy that is not there" "wget: *" "$(run --proxy "http://127.0.0.1:1" alpine wget -T 5 -qO- http://1.1.1.1/)"
 check "and it does not say the password" "" "$("$silobox" run --rm --proxy "ftp://me:hidden@h" alpine true 2>&1 | grep hidden)"
 echo "$good good, $bad bad"; [ $bad = 0 ]

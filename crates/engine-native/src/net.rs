@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use silobox_common::{Lan, Near, Program};
 
 use crate::sys;
+use crate::way::{self, Relay};
 
 /// This computer, seen from the containers.
 pub const HOST: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 1);
@@ -40,10 +41,10 @@ const ACKNOWLEDGE: u16 = 4;
 const CREATE: u16 = 0x400 | 0x200;
 
 /// A message for Linux about the network.
-struct Message(Vec<u8>);
+pub struct Message(Vec<u8>);
 
 impl Message {
-    fn new(kind: u16, flags: u16, body: &[u8]) -> Self {
+    pub fn new(kind: u16, flags: u16, body: &[u8]) -> Self {
         let mut out = vec![0; 4];
         out.extend(kind.to_ne_bytes());
         out.extend((REQUEST | ACKNOWLEDGE | flags).to_ne_bytes());
@@ -66,7 +67,7 @@ impl Message {
         Self::new(what, flags, &body)
     }
 
-    fn put(mut self, kind: u16, value: &[u8]) -> Self {
+    pub fn put(mut self, kind: u16, value: &[u8]) -> Self {
         self.0.extend((value.len() as u16 + 4).to_ne_bytes());
         self.0.extend(kind.to_ne_bytes());
         self.0.extend(value);
@@ -75,7 +76,7 @@ impl Message {
     }
 
     /// Something that has more things inside.
-    fn nest(mut self, kind: u16, inside: impl FnOnce(Self) -> Self) -> Self {
+    pub fn nest(mut self, kind: u16, inside: impl FnOnce(Self) -> Self) -> Self {
         let start = self.0.len();
         self.0.extend([0; 2]);
         self.0.extend(kind.to_ne_bytes());
@@ -85,28 +86,60 @@ impl Message {
         out
     }
 
+    /// One that Linux does not answer.
+    pub fn quiet(kind: u16, body: &[u8]) -> Self {
+        let mut out = Self::new(kind, 0, body);
+        out.0[6..8].copy_from_slice(&REQUEST.to_ne_bytes());
+        out
+    }
+
+    /// Whether Linux answers it.
+    pub fn is_answered(&self) -> bool {
+        self.0[6] & ACKNOWLEDGE as u8 != 0
+    }
+
     /// Sends it, and waits for Linux to do it.
-    fn send(mut self) -> io::Result<()> {
-        let size = (self.0.len() as u32).to_ne_bytes();
-        self.0[..4].copy_from_slice(&size);
-        let socket = socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE)?;
-        let mut answer = [0_u8; 4096];
-        // SAFETY: both buffers have the sizes that are said.
+    fn send(self) -> io::Result<()> {
+        netlink(libc::NETLINK_ROUTE, vec![self], 1)
+    }
+}
+
+/// Sends messages to a part of Linux all at once, and waits for `count` answers.
+pub fn netlink(part: i32, all: Vec<Message>, count: usize) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    for (i, mut message) in all.into_iter().enumerate() {
+        let size = (message.0.len() as u32).to_ne_bytes();
+        message.0[..4].copy_from_slice(&size);
+        message.0[8..12].copy_from_slice(&(i as u32).to_ne_bytes());
+        bytes.extend(message.0);
+    }
+    let socket = socket(libc::AF_NETLINK, libc::SOCK_RAW, part)?;
+    let number = socket.as_raw_fd();
+    // SAFETY: the bytes have the size that is said.
+    unsafe { sys::check(libc::send(number, bytes.as_ptr().cast(), bytes.len(), 0) as i64)? };
+    let mut left = count;
+    let mut answer = [0_u8; 8192];
+    while left > 0 {
+        // SAFETY: there is as much room as it says.
         let read = unsafe {
-            let number = socket.as_raw_fd();
-            sys::check(libc::send(number, self.0.as_ptr().cast(), self.0.len(), 0) as i64)?;
             let to = answer.as_mut_ptr().cast();
             sys::check(libc::recv(number, to, answer.len(), 0) as i64)?
         };
-        // After the header of the answer goes the error, or a zero.
-        match answer[..read as usize].get(16..20) {
-            Some(&[a, b, c, d]) => match i32::from_ne_bytes([a, b, c, d]) {
-                0 => Ok(()),
-                error => Err(io::Error::from_raw_os_error(-error)),
-            },
-            _ => Err(io::ErrorKind::InvalidData.into()),
+        let mut rest = &answer[..read as usize];
+        while let Some(&[a, b, c, d]) = rest.get(..4) {
+            // After the header of the answer goes the error, or a zero.
+            let Some(&[e, f, g, h]) = rest.get(16..20) else {
+                return Err(io::ErrorKind::InvalidData.into());
+            };
+            match i32::from_ne_bytes([e, f, g, h]) {
+                0 => left = left.saturating_sub(1),
+                error => return Err(io::Error::from_raw_os_error(-error)),
+            }
+            let size = u32::from_ne_bytes([a, b, c, d]) as usize;
+            rest = rest.get(size.next_multiple_of(4)..).unwrap_or_default();
         }
     }
+    Ok(())
 }
 
 fn socket(family: i32, kind: i32, protocol: i32) -> io::Result<OwnedFd> {
@@ -183,7 +216,7 @@ pub fn make_bridge() -> io::Result<()> {
 }
 
 /// Does something in another network, from another thread.
-fn within<T: Send>(network: &File, f: impl FnOnce() -> io::Result<T> + Send) -> io::Result<T> {
+pub fn within<T: Send>(network: &File, f: impl FnOnce() -> io::Result<T> + Send) -> io::Result<T> {
     std::thread::scope(|scope| {
         let thread = scope.spawn(|| {
             sys::setns(network, libc::CLONE_NEWNET)?;
@@ -203,6 +236,14 @@ fn add_address(interface: u32, address: Ipv4Addr, bits: u8) -> io::Result<()> {
         .put(1, &address.octets())
         .put(2, &address.octets())
         .send()
+}
+
+/// Has all that a container sends to the outside come back to itself, where the [rules](crate::rules)
+/// take it.
+pub fn go_to_itself(address: Ipv4Addr) -> io::Result<()> {
+    Message::link(0, 1, true).send()?;
+    add_address(1, address, 32)?;
+    add_route(1, None, None)
 }
 
 /// Says that an address, or all if none, is reached through an interface.
@@ -238,6 +279,7 @@ fn route(
 /// What keeps a container connected.
 pub struct Connection {
     pasta: Option<OwnedFd>,
+    _relay: Option<Relay>,
     /// Whether it has ports of the computer.
     has_ports: bool,
 }
@@ -266,6 +308,7 @@ impl Connection {
     pub fn none() -> Self {
         Self {
             pasta: None,
+            _relay: None,
             has_ports: false,
         }
     }
@@ -475,6 +518,9 @@ pub fn connect(
     let path = format!("/proc/{process}/ns/net");
     let network = File::open(&path).map_err(bad("not there"))?;
     let own = || Message::link(0, 1, true).send();
+    if program.lan.is_some() && program.extra.is_led() {
+        return Err("--proxy and --dns-rule are not for the networks of a card".into());
+    }
     if let (Some(lan), Some(address)) = (&program.lan, program.address) {
         crate::cards::connect(process, lan, address)
             .map_err(bad(&format!("the card {}", lan.parent)))?;
@@ -491,6 +537,21 @@ pub fn connect(
         return Ok((Connection::none(), cables));
     }
     let address = program.address.unwrap_or(NOBODY);
+    if program.extra.proxy.is_some() {
+        // No `pasta` either: the only way out is the proxy.
+        let relay = way::start(&network, program, address);
+        let relay = relay.map_err(bad("the proxy"))?;
+        if let Some(address) = program.address {
+            let done = cables.set(process, address, &program.networks, near);
+            done.map_err(bad("the cable"))?;
+        }
+        let connection = Connection {
+            pasta: None,
+            _relay: relay,
+            has_ports: false,
+        };
+        return Ok((connection, cables));
+    }
     let pasta = std::thread::scope(|scope| {
         let cable = scope.spawn(|| match program.address {
             Some(address) => cables.set(process, address, &program.networks, near),
@@ -515,8 +576,10 @@ pub fn connect(
         add_route(interface, None, Some(HOST))
     })
     .map_err(bad("eth0"))?;
+    let relay = way::start(&network, program, address).map_err(bad("the names"))?;
     let connection = Connection {
         pasta: Some(pasta),
+        _relay: relay,
         has_ports: !program.ports.is_empty() || !program.packets.is_empty(),
     };
     Ok((connection, cables))

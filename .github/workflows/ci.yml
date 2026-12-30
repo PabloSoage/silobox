@@ -161,6 +161,10 @@ jobs:
           $s rm -f shown
           # Something has been drawn, and not a flat color.
           test "$(identify -format %k window.png)" -gt 50
+      - name: Names and proxies
+        run: |
+          TCP_PORT=18080 tests/way.sh target/release/silobox
+          [ "$(uname -m)" != x86_64 ] || tests/way.sh target/release/silobox --isolation kernel
       - name: Screens that nobody looks at
         run: |
           # Another computer, that is this one.

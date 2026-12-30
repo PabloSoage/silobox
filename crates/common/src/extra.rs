@@ -178,6 +178,11 @@ pub struct Extra {
 }
 
 impl Extra {
+    /// Whether something stands between it and the outside: rules for names, or a proxy.
+    pub fn is_led(&self) -> bool {
+        !self.rules.is_empty() || self.proxy.is_some()
+    }
+
     /// What it is told about names, and by where it goes out.
     pub fn way(&self) -> Result<Way, String> {
         let rules = self.rules.iter().map(|r| Rule::parse(r));

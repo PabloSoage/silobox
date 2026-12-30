@@ -1150,6 +1150,10 @@ pub fn run(
         own: mounts,
         graphics,
     };
+    if (is_plain || is_bare) && program.extra.is_led() {
+        let why = "--proxy and --dns-rule need a network of the container, and here it has the one of the computer";
+        return Err(why.to_owned());
+    }
     let plain = is_plain.then(|| start.clone());
     let order = Order::Start(Box::new(start));
     let mut coming = Coming::new(&order, program.terminal.is_some(), streams)?;
