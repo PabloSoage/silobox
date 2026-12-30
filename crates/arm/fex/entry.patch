@@ -1,0 +1,50 @@
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 1fb812a..c159f1a 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -175,6 +175,26 @@ void Dispatcher::EmitDispatcher() {
+ 
+   ARMEmitter::ForwardLabel NoBlock;
+ 
++#ifdef ARCHITECTURE_arm64ec
++  // Translated code looks in the L1 cache before it comes here, but native code that calls a guest function has not looked yet.
++  {
++    ARMEmitter::ForwardLabel NotInL1;
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++
++    // L1Mask is pre-shifted.
++    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++    add(TMP1, TMP1, TMP2);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
++
++    // sub+cbnz preserves the guest's flags.
++    sub(TMP1, TMP1, RipReg);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &NotInL1);
++    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &NotInL1);
++    br(TMP2);
++    (void)Bind(&NotInL1);
++  }
++#endif
++
+   if (DisableL2Cache()) {
+     (void)b(&NoBlock);
+   } else {
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index ce36c1d..f68eb2b 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -56,9 +56,13 @@ BeginSimulation:
+ .global ExitFunctionEC
+ ExitFunctionEC:
+   // Clear any the AFP NEP and AH bits in FPCR as native code won't expect their behaviour.
++  // Writing it is slow, and processors without AFP never have them. The flags are volatile here.
+   mrs x17, fpcr
+-  and x17, x17, #~6 // NEP + AH
++  tst x17, #6 // NEP + AH
++  b.eq 1f
++  and x17, x17, #~6
+   msr fpcr, x17
++1:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+   ldr x17, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
