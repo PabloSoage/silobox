@@ -47,12 +47,12 @@ jobs:
         run: |
           cd w; s=$PWD/../target/release/silobox
           sudo apt-get install -yqq linux-tools-common linux-tools-$(uname -r) llvm > /dev/null; sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          $s app --image ours pc64.exe sort sort sort < /dev/null & sleep 3
+          $s app --image ours pc64.exe sort sort sort < /dev/null & sleep 2
           p=$(pgrep -f 'pc64.exe sort' | while read x; do echo "$(awk '{print $14}' /proc/$x/stat) $x"; done | sort -n | tail -1 | cut -d' ' -f2); cat /proc/$p/cmdline | tr '\0' ' '; echo
           sudo cat /proc/$p/maps > maps.txt
-          sudo perf record -e cycles -F 4000 -p $p -o perf.data -- sleep 1.2 2>&1 | tail -2 || sudo perf record -e cpu-clock -F 4000 -p $p -o perf.data -- sleep 1.2 2>&1 | tail -2
+          sudo perf record -e cycles -F 4000 -a -o perf.data -- sleep 1 2>&1 | tail -2 || sudo perf record -e cpu-clock -F 4000 -a -o perf.data -- sleep 1 2>&1 | tail -2
           wait; objdump=1
-          sudo perf script -i perf.data -F ip,sym 2>/dev/null | awk '{print $1, $2}' > ips.txt; wc -l ips.txt
+          sudo perf script -i perf.data --pid $p -F ip,sym 2>/dev/null | awk '{print $1, $2}' > ips.txt; wc -l ips.txt
           cat > h.py <<'P'
           import collections
           maps=[]
