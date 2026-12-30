@@ -89,8 +89,8 @@ impl Watcher {
             for home in &homes {
                 images.extend(home.store()?.images()?.iter().map(|i| image(home.os(), i)));
                 for name in home.volumes()? {
-                    let device = home.volume_settings(&name).unwrap_or_default().device;
-                    let path = device.unwrap_or_else(|| home.folder("volumes").join(&name));
+                    let path = home.volume_place(&name);
+                    let path = path.unwrap_or_else(|_| home.folder("volumes").join(&name));
                     volumes.push((home.os(), name, path.to_string_lossy().into_owned()));
                 }
             }

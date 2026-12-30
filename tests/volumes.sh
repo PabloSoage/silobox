@@ -33,7 +33,7 @@ mkdir "$folder/empty"; "$s" volume create -o type=none -o "device=$here/empty" v
 check 'an empty one starts with what the image has' '*world*' "$(ls "$folder/empty" 2>&1)"
 "$s" volume create -o type=none -o "device=$here/gone" vt-gone >/dev/null 2>&1; rmdir "$folder/gone"
 check 'a folder that is not there' '*which is not there*' "$("$s" run --rm -v vt-gone:/x alpine true 2>&1)"
-for bad in 'type=nfs -o device=:/x' 'type=tmpfs -o device=tmpfs' 'size=1g'; do
+for bad in 'type=nfs' 'type=-x -o device=/x' 'size=1g'; do
     # Each word on its own.
     # shellcheck disable=SC2086
     check "not taken: $bad" 'silobox: a volume*' "$("$s" volume create -o $bad vt-bad 2>&1 | head -n 1)"

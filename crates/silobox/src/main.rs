@@ -413,7 +413,9 @@ fn main() -> ExitCode {
         let is_far = || arguments.iter().any(|a| a.starts_with("ssh://"));
         command == "audit" || command == "screen" && is_far()
     });
-    if !is_alone && let Err(error) = silobox_engine_linux::prepare(lan::is_used()) {
+    if !is_alone
+        && let Err(error) = silobox_engine_linux::prepare(lan::is_used() || volumes::are_mounted())
+    {
         eprintln!("silobox: {error}");
         return ExitCode::from(125);
     }

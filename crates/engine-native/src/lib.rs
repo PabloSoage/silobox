@@ -43,7 +43,7 @@ mod warden;
 mod way;
 mod wire;
 
-pub use cards::forget_vlan;
+pub use cards::{forget_vlan, mount, unmount};
 pub use guard::{
     Setup, Started, capture, copy_changes, end_profile, exec, pause, processes, profile, resize,
     run, set_hosts, set_networks, set_usb, share_volumes, signal, stop, usage,

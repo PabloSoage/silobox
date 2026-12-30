@@ -15,6 +15,7 @@ mod linux;
 mod lock;
 #[cfg(target_os = "macos")]
 mod mac;
+mod mount;
 #[cfg(windows)]
 mod pipe;
 #[cfg(unix)]
@@ -34,6 +35,7 @@ pub use linux::{Host, checks, is_root, memory, runtime};
 pub use lock::{hold, is_held};
 #[cfg(target_os = "macos")]
 pub use mac::{Host, checks, is_root, memory, runtime};
+pub use mount::{Mount, is_mounted, mount, unmount};
 pub use pipe::{Mailbox, forget, hand_down, write_to};
 pub use scale::{SCALE, scale};
 #[cfg(windows)]

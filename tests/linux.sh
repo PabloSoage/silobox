@@ -223,6 +223,10 @@ if [ "$(id -u)" = 0 ]; then
 fi
 check sandbox "" "$(part bash "$(dirname "$0")/sandbox.sh" "$s" | grep -v "^ok ")"
 check volumes "" "$(part bash "$(dirname "$0")/volumes.sh" "$s" | grep -v "^ok ")"
+# Only the machines of GitHub are thrown away after this.
+servers=
+[ "$(id -u)" != 0 ] || [ -z "${SERVERS:-}" ] || servers=--servers
+check mounts "" "$(part bash "$(dirname "$0")/mounts.sh" "$s" $servers 2>&1 | grep -v "^ok ")"
 check trust "" "$(part bash "$(dirname "$0")/trust.sh" "$s" | grep -v "^ok ")"
 check copy-attacks "" "$(part bash "$(dirname "$0")/copy-attacks.sh" "$s" | grep -v "^ok ")"
 check build-attacks "" "$(part bash "$(dirname "$0")/build-attacks.sh" "$s" | grep -v "^ok ")"

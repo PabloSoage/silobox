@@ -1,7 +1,7 @@
-//! Who puts containers in the network of a card.
+//! Who puts containers in the network of a card, and mounts volumes of other computers.
 //!
-//! Also with root, silobox works where it has no right over the computer, and its cards are of the
-//! computer. So for those that ask for one there is another process, that stays outside and can only do
+//! Also with root, silobox works where it has no right over the computer, and its cards and what is mounted
+//! are of the computer. So for those that ask for it there is another process, that stays outside and can only do
 //! this. The first silobox that needs it starts it, and it ends when there are no more.
 
 use std::fs::{self, File};
@@ -31,7 +31,13 @@ enum Order {
     Join(i32, Lan, Ipv4Addr),
     /// Its VLAN is not needed any more.
     Forget(Lan),
+    /// The kind, the options and the device of a volume, and its folder.
+    Mount(String, String, String, PathBuf),
+    Unmount(PathBuf),
 }
+
+/// Time for another computer to answer.
+const FAR: Duration = Duration::from_secs(120);
 
 fn place() -> io::Result<PathBuf> {
     Ok(silobox_host::runtime()?.join("cards"))
@@ -91,7 +97,8 @@ pub fn run() -> Result<(), String> {
         let count = unsafe { libc::poll(&mut wait, 1, PATIENCE.as_millis() as i32) };
         if count > 0 {
             if let Ok((line, _)) = door.accept() {
-                let _ = answer(line);
+                // Another computer may not answer, and the rest do not wait for it.
+                std::thread::spawn(|| answer(line));
             }
             continue;
         }
@@ -112,8 +119,23 @@ fn answer(mut line: UnixStream) -> io::Result<()> {
     let done = match serde_json::from_str(&text)? {
         Order::Join(process, lan, address) => join(process, &lan, address),
         Order::Forget(lan) => net::forget_vlan(&lan),
+        Order::Mount(kind, options, device, folder) => is_of_volume(&folder).and_then(|()| {
+            silobox_host::mount(
+                silobox_host::Mount {
+                    kind: &kind,
+                    options: &options,
+                    device: &device,
+                },
+                &folder,
+            )
+        }),
+        Order::Unmount(folder) => {
+            is_of_volume(&folder).and_then(|()| silobox_host::unmount(&folder))
+        }
     };
     let text = done.err().map_or(String::new(), |e| e.to_string());
+    // Only the first line is read.
+    let text = text.lines().next().unwrap_or_default();
     writeln!(line, "{text}")
 }
 
@@ -126,9 +148,36 @@ fn join(process: i32, lan: &Lan, address: Ipv4Addr) -> io::Result<()> {
     net::join(&network, lan, address)
 }
 
+/// Fails if a folder is not one of those that silobox has for this.
+fn is_of_volume(folder: &Path) -> io::Result<()> {
+    let above = folder.parent().filter(|a| a.ends_with("mounts"));
+    let is_real = |a: &Path| a.canonicalize().is_ok_and(|real| real == a);
+    match above {
+        Some(above) if is_real(above) && !folder.is_symlink() && folder.is_dir() => Ok(()),
+        _ => Err(io::ErrorKind::InvalidInput.into()),
+    }
+}
+
+/// Mounts a volume in a folder of silobox, which is there.
+pub fn mount(what: silobox_host::Mount, folder: &Path) -> io::Result<()> {
+    if crate::plain::is_on() || !silobox_host::is_root() {
+        return silobox_host::mount(what, folder);
+    }
+    let [kind, options, device] = [what.kind, what.options, what.device].map(String::from);
+    ask(&Order::Mount(kind, options, device, folder.to_owned()))
+}
+
+/// Takes it away.
+pub fn unmount(folder: &Path) -> io::Result<()> {
+    if crate::plain::is_on() || !silobox_host::is_root() {
+        return silobox_host::unmount(folder);
+    }
+    ask(&Order::Unmount(folder.to_owned()))
+}
+
 fn ask(order: &Order) -> io::Result<()> {
     let mut line = UnixStream::connect(place()?)?;
-    line.set_read_timeout(Some(Duration::from_secs(10)))?;
+    line.set_read_timeout(Some(FAR))?;
     writeln!(line, "{}", serde_json::to_string(order)?)?;
     let mut answer = String::new();
     BufReader::new(line).read_line(&mut answer)?;

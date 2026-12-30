@@ -226,7 +226,9 @@ jobs:
           export XDG_DATA_HOME="$RUNNER_TEMP/spaces"
           bash tests/mine.sh target/release/silobox && bash tests/sif.sh target/release/silobox && bash tests/def.sh target/release/silobox && bash tests/sif-signed.sh target/release/silobox
       - name: Containers of root
-        run: sudo env -u XDG_RUNTIME_DIR PATH="$PATH" bash tests/linux.sh target/release/silobox
+        run: |
+          sudo apt-get install -qy nfs-kernel-server samba cifs-utils
+          sudo env -u XDG_RUNTIME_DIR PATH="$PATH" SERVERS=yes bash tests/linux.sh target/release/silobox
 
   # The application for Android, and its containers in the oldest version that it is for and in a newer one.
   android:

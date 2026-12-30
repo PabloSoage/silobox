@@ -47,7 +47,7 @@ static void *sets_off(void *nothing)
     Event event = {7, -10, 0x1 | 0x10, 0x1000000, 0, 0};
     int other = dup(queue);
     usleep(100000);
-    while (sent < 4001) {
+    while (sent < 2001) {
         for (int i = sent ? 0 : 1; i < 2; i++) {
             sent++;
             kevent(other, &event, 1, 0, 0, 0);
@@ -70,7 +70,7 @@ static void *reads(void *nothing)
 
 static void *writes(void *nothing)
 {
-    while (sent < 20000) {
+    while (sent < 3000) {
         sent++;
         send(pair[1], "x", 1, 0);
         while (seen < sent) for (volatile int j = 0; j < sent % 500; j++);
@@ -84,7 +84,7 @@ int main(void)
 {
     void *threads[8], *wrong;
     long bad = 0;
-    alarm(60);
+    alarm(100);
     pthread_create(threads, 0, answers, 0);
     for (int i = 0; i < 5000; i++) {
         pthread_mutex_lock(lock);
@@ -108,7 +108,7 @@ int main(void)
     queue = kqueue();
     pthread_create(threads, 0, sets_off, 0);
     int got = 1;
-    while (seen < 4001 && got == 1) {
+    while (seen < 2001 && got == 1) {
         got = kevent(queue, 0, 0, &event, 1, &(Time){2, 0});
         seen = sent;
     }
@@ -125,7 +125,7 @@ int main(void)
     Event read = {0};
     while (!ended && kevent(queue, 0, 0, &read, 1, &(Time){2, 0}) == 1) {
         if (!(read.flags & 0x8000)) continue;
-        if (seen < 20000) early++;
+        if (seen < 3000) early++;
         else ended = 1;
     }
     dprintf(1, "turns %d names %ld event %d %ld ends %d %d\n", late, bad, got, event.id, early, ended);

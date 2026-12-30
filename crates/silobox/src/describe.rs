@@ -216,7 +216,7 @@ pub fn volume(home: &Home, name: &str) -> Result<Value, Failure> {
     Ok(json!({
         "Name": name,
         "Driver": "local",
-        "Mountpoint": settings.device.as_ref().unwrap_or(&path),
+        "Mountpoint": home.volume_place(name)?,
         "CreatedAt": utc(made.map_or(0, |d| d.as_millis() as u64)),
         "Labels": settings.labels,
         "Options": settings.options(),

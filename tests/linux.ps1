@@ -151,6 +151,27 @@ configs:
     sb compose -f $compose stop 2>$null
     Test 'secrets, configs, and a signal' 'hidden[\s\S]*hidden[\s\S]*arch[\s\S]*asked' ((sb compose -f $compose logs 2>$null) -join "`n")
     sb compose -f $compose down -v 2>$null
+    # The files of one in memory go with the last container that has it.
+    sb volume create -o type=tmpfs test-memory | Out-Null
+    Test 'a volume in memory' '^a$' (sb run --rm -v test-memory:/v alpine sh -c 'echo a > /v/a; cat /v/a')
+    Test 'and its files' '^0$' (sb run --rm -v test-memory:/v alpine sh -c 'ls /v | wc -l')
+    sb volume rm test-memory | Out-Null
+    if ($env:GITHUB_ACTIONS) {
+        # Shared by another computer, that here is this one, for a user that only has that.
+        $shared = Join-Path $folder shared
+        New-Item -ItemType Directory $shared | Out-Null
+        $secret = 'Tq7' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+        net user test-share $secret /add | Out-Null
+        icacls $shared /grant 'test-share:(OI)(CI)F' | Out-Null
+        New-SmbShare -Name test-share -Path $shared -FullAccess test-share | Out-Null
+        sb volume create -o type=cifs -o "o=username=test-share,password=$secret" -o device=//localhost/test-share test-far | Out-Null
+        Test 'a volume of another computer' '^b$' (sb run --rm -v test-far:/v alpine sh -c 'echo b > /v/b; cat /v/b')
+        Test 'its files' '^b$' (Get-Content "$shared\b" -ErrorAction Ignore)
+        Test 'its password' '^False$' ("$(sb volume inspect test-far)".Contains($secret))
+        sb volume rm test-far | Out-Null
+        Test 'its files after' '^b$' (Get-Content "$shared\b" -ErrorAction Ignore)
+        Remove-SmbShare test-share -Force; net user test-share /delete | Out-Null
+    }
     Test 'volumes with no name' '^1$' ($volumes - @(sb volume ls).Count)
 
     # Files that get their names while they are being written.

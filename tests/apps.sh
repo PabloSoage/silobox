@@ -138,7 +138,7 @@ if [ "$(uname -m)" = x86_64 ]; then
             'exports:' '  - targets: [ x86_64-macos ]' "    symbols: [ $names ]" '...' > libSystem.tbd
         clang -w -O2 -ffreestanding -fno-stack-protector -target x86_64-apple-macos10.12 -c "$here/mac-threads.c" -o threads.o
         "$lld" -arch x86_64 -platform_version macos 10.12 10.12 -o threads threads.o libSystem.tbd
-        said=$("$s" app ./threads 2> log)
+        said=$("$s" app ./threads 2> log; code=$?; [ $code = 0 ] || echo "code $code")
         if [ "$said" = "turns 60 names 0 event 1 7 ends 0 1" ]; then echo "ok    threads of macOS"; else echo "FAIL  threads of macOS: $said"; tail -20 log; bad=1; fi
     else
         echo "      without threads of macOS: there are no clang and lld"

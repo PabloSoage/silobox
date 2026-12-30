@@ -107,9 +107,17 @@ impl Home {
         self.register(&record)?;
         drop(using);
         let id = record.id.clone();
+        let in_use = match self.open_volumes(&record) {
+            Ok(in_use) => in_use,
+            Err(why) => {
+                self.discard(&id)?;
+                return Err(why);
+            }
+        };
         if self.os == Os::Linux {
             let terminal = request.terminal.then(Terminal::take).transpose()?;
             let ended = Session::new(self, record, Output::Here, terminal).turn_linux();
+            drop(in_use);
             self.discard(&id)?;
             #[cfg(any(target_os = "linux", target_os = "android"))]
             self.thin_if_alone();
@@ -239,14 +247,18 @@ impl Home {
         let keep = record.keep;
         let log = Output::Log(Arc::new(Log::open(&path.with_extension("log"))?));
         let session = Session::new(self, record, log, None);
-        let result = match self.os {
-            Os::Windows => self.supervise_session(&session).map(|()| true),
-            Os::Linux => self.supervise_linux(&session, &mut lock),
+        let in_use = self.open_volumes(&session.record().clone());
+        let result = match (&in_use, self.os) {
+            (Err(why), _) => Err(why.to_string().into()),
+            (_, Os::Windows) => self.supervise_session(&session).map(|()| true),
+            (_, Os::Linux) => self.supervise_linux(&session, &mut lock),
         };
         if let Ok(false) = result {
-            // Another one goes on with it.
+            // Another one goes on with it, and with its volumes.
+            std::mem::forget(in_use);
             return Ok(());
         }
+        drop(in_use);
         if let Err(error) = result {
             session.change(|state| {
                 state.status = Status::Exited;

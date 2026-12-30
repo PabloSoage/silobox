@@ -401,7 +401,7 @@ impl Home {
     /// The directory of the volume `name`, made if it is not there.
     pub fn volume(&self, name: &str) -> Result<PathBuf, Failure> {
         let path = self.volume_path(name)?;
-        let device = self.volume_settings(name)?.device;
+        let settings = self.volume_settings(name)?;
         let is_new = !path.is_dir();
         match self.os {
             Os::Linux => fs::create_dir_all(&path)?,
@@ -410,7 +410,11 @@ impl Home {
         if is_new {
             self.tell("volume", "create", name, []);
         }
-        match device {
+        if settings.mounted.is_some() {
+            // What has to be there comes when a container that has it starts.
+            return self.volume_place(name);
+        }
+        match settings.device {
             Some(device) if !device.is_dir() => {
                 let why = format!("the volume {name} is in {}", device.display());
                 Err(format!("{why}, which is not there").into())
@@ -436,10 +440,7 @@ impl Home {
 
     /// Whether a folder is where a volume has its files, which may be elsewhere.
     pub fn is_of_volume(&self, path: &Path) -> bool {
-        let has = |name: String| {
-            self.volume_settings(&name)
-                .is_ok_and(|s| s.device.as_deref() == Some(path))
-        };
+        let has = |name: String| self.volume_place(&name).is_ok_and(|p| p == path);
         self.is_volume(path) || self.volumes().is_ok_and(|all| all.into_iter().any(has))
     }
 
@@ -469,14 +470,14 @@ impl Home {
     pub fn remove_volume(&self, name: &str) -> Result<(), Failure> {
         let _lock = self.lock()?;
         let path = self.existing_volume(name)?;
-        let device = self.volume_settings(name)?.device;
-        let place = device.as_ref().unwrap_or(&path);
+        let place = &self.volume_place(name)?;
         for record in self.records()? {
             let folders = &record.settings.resources.folders;
             if !record.is_leaving() && folders.iter().any(|f| Path::new(&f.host_path) == place) {
                 return Err(format!("{name} is used by {}", record.title()).into());
             }
         }
+        self.close_volume(name)?;
         // That of one whose files are elsewhere is empty.
         insist(|| Ok(fs::remove_dir_all(&path)?))?;
         self.forget_volume(name)?;
