@@ -30,4 +30,9 @@ for kind in arm64ec:arm64ecfex aarch64:wow64fex; do
     cmake --build "$name" --target "$name" > "$name.log" 2>&1 || { grep -m5 -A8 "error" "$name.log"; exit 1; }
     $triple-strip --strip-unneeded "$name/Bin/lib$name.dll" -o "$out/lib$name.dll"
 done
-cp fex/LICENSE "$out/LICENSE.txt"; ls -l "$out"
+# Of FEX, and of what goes inside of them.
+for part in . External/{cephes,fmt,range-v3,rpmalloc,tiny-json,tracy,unordered_dense,vixl,xxhash,zydis} Source/Common/cpp-optparse; do
+    printf '\n==== %s\n\n' "${part/#./FEX}"; cat fex/"$part"/LICEN[CS]E*
+done > "$out/LICENSE.txt"
+{ printf '\n==== External/SoftFloat-3e\n\n'; sed '/\*\//q' fex/External/SoftFloat-3e/src/extF80_add.c; } >> "$out/LICENSE.txt"
+ls -l "$out"
