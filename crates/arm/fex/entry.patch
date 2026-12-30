@@ -1,0 +1,55 @@
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 1fb812a..e96993f 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -129,12 +129,30 @@ void Dispatcher::EmitDispatcher() {
+   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
+   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
+   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
+-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
++  ARMEmitter::ForwardLabel l_NotReturning;
++  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_NotReturning);
+ 
+   // If the entry at the TOS is for the target address, pop it and return to the JIT code
+   add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
+   ret(TMP2);
+ 
++  // Translated code looks in the L1 cache before it goes to the loop, but native code that calls a guest function has not
++  // looked yet. What is there is never EC code, so its bitmap does not need to be checked.
++  (void)Bind(&l_NotReturning);
++  ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
++  (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++
++  // L1Mask is pre-shifted.
++  and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, EC_CALL_CHECKER_PC_REG.R(), ARMEmitter::ShiftType::LSL,
++       FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++  add(TMP1, TMP1, TMP2);
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
++  sub(TMP1, TMP1, EC_CALL_CHECKER_PC_REG);
++  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
++  (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &LoopTop);
++  br(TMP2);
++
+   // Enter JIT
+ #endif
+ 
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index ce36c1d..f68eb2b 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -56,9 +56,13 @@ BeginSimulation:
+ .global ExitFunctionEC
+ ExitFunctionEC:
+   // Clear any the AFP NEP and AH bits in FPCR as native code won't expect their behaviour.
++  // Writing it is slow, and processors without AFP never have them. The flags are volatile here.
+   mrs x17, fpcr
+-  and x17, x17, #~6 // NEP + AH
++  tst x17, #6 // NEP + AH
++  b.eq 1f
++  and x17, x17, #~6
+   msr fpcr, x17
++1:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+   ldr x17, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
