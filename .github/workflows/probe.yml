@@ -35,14 +35,18 @@ jobs:
       - name: Another FEX
         run: |
           sudo apt-get install -yqq ninja-build cmake > /dev/null
-          export WORK=$RUNNER_TEMP/fex; PLAIN=1 crates/arm/fex/build.sh w/plain; crates/arm/fex/build.sh w/ours
+          export WORK=$RUNNER_TEMP/fex; crates/arm/fex/build.sh w/ours
           cd w; s=$PWD/../target/release/silobox
           t() { echo "---- $*"; timeout -k 5 400 "$@" < /dev/null 2>&1 || echo "ended with $?"; }
           i=$($s images | awk '/silobox-wine/{print $1; exit}'); echo "$i"
-          for k in plain ours; do
+          for k in ours; do
               printf 'FROM %s\nCOPY %s/*.dll /usr/lib/wine/aarch64-windows/\nRUN for f in /usr/lib/wine/aarch64-windows/lib*fex.dll; do find / -xdev -name ${f##*/} -not -path "/usr/*" -exec cp $f {} ";"; done; find / -xdev -name "lib*fex.dll" -exec ls -l {} +\n' "$i" $k > Dockerfile
               t $s build -t $k . | tail -6
           done
+      - name: Ours
+        run: |
+          cd w; for f in pc64 pc64 pc32; do ../target/release/silobox app --image ours $f.exe < /dev/null; done
+          SILOBOX_PLAIN=1 true
       - name: Where the time goes
         run: |
           cd w; s=$PWD/../target/release/silobox
