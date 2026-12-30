@@ -41,6 +41,18 @@ check built "built 1000 0" "$($s run --rm pt-build)"
 layers=1; echo > $work/one; ln $work/one $work/two 2>/dev/null && layers=5
 check layers $layers "$(ls ${XDG_DATA_HOME:-$HOME/.local/share}/silobox/layers | grep -c 'pack$')"
 check python "4950 3" "$($s run --rm pt-build python3 -c 'import subprocess,threading;print(sum(range(100)),len(subprocess.run(["echo","ok"],capture_output=True).stdout))')"
+# Names, and a proxy, that programs do not know about.
+check rule "10.9.8.7*" "$($s run --rm --dns-rule '*.example=10.9.8.7' alpine getent hosts a.example)"
+echo 'import socket
+l = socket.create_server(("127.0.0.1", 18999))
+while True:
+    c = l.accept()[0]; asked = c.recv(4096)
+    print(asked.split()[1].decode(), flush=True)
+    c.sendall(b"HTTP/1.1 200 OK\r\n\r\nHTTP/1.0 200 OK\r\n\r\nby the proxy\n"); c.close()' > $work/p.py
+$s run -d --name pt-proxy -p 127.0.0.1:18999:18999 -v $work/p.py:/p.py pt-build python3 /p.py >/dev/null; sleep 2
+check proxy "by the proxy" "$($s run --rm --proxy http://127.0.0.1:18999 alpine wget -T 9 -qO- http://only.the.proxy.knows/ 2>&1)"
+check proxied "only.the.proxy.knows:80" "$($s logs pt-proxy 2>&1)"
+$s rm -f pt-proxy >/dev/null
 check debian "Debian*" "$($s run --rm debian:stable-slim sh -c '. /etc/os-release; echo $NAME' 2>/dev/null)"
 $s run --rm debian:stable-slim sh -c 'apt-get update && apt-get install -y --no-install-recommends file && file /bin/sh' >$work/log 2>&1; r=$?
 check apt 0 $r; [ $r = 0 ] || tail -12 $work/log

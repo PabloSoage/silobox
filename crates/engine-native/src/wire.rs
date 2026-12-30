@@ -44,6 +44,8 @@ pub struct Start {
     pub name: String,
     /// What loads its programs, if it has no namespaces.
     pub guest: Option<PathBuf>,
+    /// What it has to know of the proxy and the names, if there is something.
+    pub led: Option<String>,
     /// Whether nothing can be put over its image, which can only be read.
     pub bare: bool,
     /// The layers of its image, nearest first.

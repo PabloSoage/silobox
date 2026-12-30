@@ -30,6 +30,7 @@ const ROOM: i32 = 1 << 18;
 const STOP: u64 = 0;
 const COMES: u64 = 1;
 const NAMES: u64 = 2;
+const NOTES: u64 = 3;
 const FIRST: u64 = 16;
 
 /// Ends the thread when it goes away.
@@ -38,19 +39,129 @@ pub struct Relay {
     _stop: OwnedFd,
 }
 
-/// Puts the ways of a container that is starting, and goes on with them in a thread.
-pub fn start(network: &File, program: &Program, address: Ipv4Addr) -> io::Result<Option<Relay>> {
-    let bad = |e: String| io::Error::new(io::ErrorKind::InvalidInput, e);
-    let extra = &program.extra;
-    let way = extra.way().map_err(bad)?;
+/// What `silobox-guest` tells to the relay, where a container has the network of this computer and
+/// nothing can bring its connections here: where each one goes, before it begins.
+struct Notes {
+    socket: UdpSocket,
+    /// What only the container knows: other programs of this computer also see these ports.
+    key: [u8; KEY],
+    /// By where each one comes from.
+    wanted: HashMap<SocketAddr, SocketAddr>,
+}
+
+const KEY: usize = 16;
+
+impl Notes {
+    fn new() -> io::Result<Self> {
+        let mut bytes = [0; KEY / 2];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let mut key = [0; KEY];
+        for (i, to) in key.iter_mut().enumerate() {
+            *to = b"0123456789abcdef"[usize::from(bytes[i / 2] >> (i % 2 * 4) & 15)];
+        }
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            key,
+            wanted: HashMap::new(),
+        })
+    }
+
+    /// Reads all that there is: from where, and to where, or nothing to ask for it.
+    fn read(&mut self) {
+        let mut buffer = [0; 64];
+        while let Ok((size, who)) = self.socket.recv_from(&mut buffer) {
+            let Some(rest) = buffer[..size].strip_prefix(&self.key) else {
+                continue;
+            };
+            let address = |b: &[u8]| {
+                let ip: [u8; 4] = b[..4].try_into().ok()?;
+                Some(SocketAddr::from((ip, u16::from_be_bytes([b[4], b[5]]))))
+            };
+            match rest.len() {
+                12 => {
+                    if let (Some(from), Some(to)) = (address(rest), address(&rest[6..])) {
+                        self.wanted.insert(from, to);
+                    }
+                }
+                6 => {
+                    let known = address(rest).and_then(|from| self.wanted.get(&from));
+                    let mut answer = Vec::new();
+                    if let Some(SocketAddr::V4(to)) = known {
+                        answer.extend(to.ip().octets());
+                        answer.extend(to.port().to_be_bytes());
+                    }
+                    // It waits for one, even with nothing.
+                    let _ = self.socket.send_to(&answer, who);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// As [`start`], where the container has the network of this computer. Also gives what
+/// `silobox-guest` has to know: the ports for connections, names and notes, whether there is a proxy,
+/// and the key.
+pub fn start_near(program: &Program) -> io::Result<Option<(Relay, String)>> {
+    let (way, proxy) = ways(program)?;
     if !way.is_used() {
         return Ok(None);
     }
+    let comes = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let names = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let notes = Notes::new()?;
+    let ports = [
+        comes.local_addr()?.port(),
+        names.local_addr()?.port(),
+        notes.socket.local_addr()?.port(),
+    ];
+    let mut said: String = ports.iter().map(|p| format!("{p}:")).collect();
+    said += if way.proxy().is_some() { "1:" } else { "0:" };
+    said.extend(notes.key.map(char::from));
+    let relay = begin(Work {
+        queue: queue()?,
+        network: None,
+        address: Ipv4Addr::LOCALHOST,
+        way,
+        proxy,
+        has_host: !program.extra.no_host,
+        server: server(&program.extra.names),
+        comes,
+        names,
+        notes: Some(notes),
+        published: Vec::new(),
+        connections: HashMap::new(),
+        questions: HashMap::new(),
+        next: FIRST,
+    })?;
+    Ok(Some((relay, said)))
+}
+
+fn bad(why: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, why)
+}
+
+/// What there is to do, and the proxy with its address.
+fn ways(program: &Program) -> io::Result<(Way, Option<(Proxy, SocketAddr)>)> {
+    let extra = &program.extra;
+    let way = extra.way().map_err(bad)?;
     let proxy = way.proxy().cloned().zip(extra.proxy_at);
-    let has_proxy = way.proxy().is_some();
-    if has_proxy && proxy.is_none() {
+    if way.proxy().is_some() && proxy.is_none() {
         return Err(bad("nobody has looked for the proxy".into()));
     }
+    Ok((way, proxy))
+}
+
+/// Puts the ways of a container that is starting, and goes on with them in a thread.
+pub fn start(network: &File, program: &Program, address: Ipv4Addr) -> io::Result<Option<Relay>> {
+    let extra = &program.extra;
+    let (way, proxy) = ways(program)?;
+    if !way.is_used() {
+        return Ok(None);
+    }
+    let has_proxy = proxy.is_some();
     let (comes, names) = net::within(network, || {
         if has_proxy {
             // Before the sockets: with the interface off, Linux forgets the address that they are
@@ -76,10 +187,9 @@ pub fn start(network: &File, program: &Program, address: Ipv4Addr) -> io::Result
             }
         }
     }
-    let (read, write) = pipe()?;
-    let mut work = Work {
+    let work = Work {
         queue: queue()?,
-        network: network.try_clone()?,
+        network: Some(network.try_clone()?),
         address,
         way,
         proxy,
@@ -87,11 +197,18 @@ pub fn start(network: &File, program: &Program, address: Ipv4Addr) -> io::Result
         server: server(&extra.names),
         comes,
         names,
+        notes: None,
         published,
         connections: HashMap::new(),
         questions: HashMap::new(),
         next: FIRST,
     };
+    begin(work).map(Some)
+}
+
+/// Goes on with it in a thread.
+fn begin(mut work: Work) -> io::Result<Relay> {
+    let (read, write) = pipe()?;
     work.begin(read.as_raw_fd())?;
     std::thread::Builder::new()
         .name("way".into())
@@ -99,7 +216,7 @@ pub fn start(network: &File, program: &Program, address: Ipv4Addr) -> io::Result
             work.run();
             drop(read);
         })?;
-    Ok(Some(Relay { _stop: write }))
+    Ok(Relay { _stop: write })
 }
 
 /// Who this computer asks for names.
@@ -107,7 +224,9 @@ fn server(told: &[String]) -> Option<SocketAddr> {
     let own = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     let own = own.lines().filter_map(|l| l.strip_prefix("nameserver"));
     let mut all = told.iter().map(String::as_str).chain(own);
-    all.find_map(|s| Some((s.trim().parse::<IpAddr>().ok()?, 53).into()))
+    let known = all.find_map(|s| Some((s.trim().parse::<IpAddr>().ok()?, 53).into()));
+    // Android does not say it, and this is the one that it uses itself when it knows none.
+    known.or_else(|| cfg!(target_os = "android").then(|| ([8, 8, 8, 8], 53).into()))
 }
 
 /// Something that goes from one end to the other, without coming to this process.
@@ -173,6 +292,8 @@ struct Connection {
     /// Who began it, and where it goes.
     from: TcpStream,
     to: TcpStream,
+    /// How it is in the notes.
+    noted: Option<SocketAddr>,
     is_there: bool,
     talk: Option<Talk>,
     /// What has to be said to the proxy, and what came after what it said.
@@ -245,7 +366,8 @@ struct Question {
 
 struct Work {
     queue: OwnedFd,
-    network: File,
+    /// The one of the container, if it has its own.
+    network: Option<File>,
     address: Ipv4Addr,
     way: Way,
     proxy: Option<(Proxy, SocketAddr)>,
@@ -253,6 +375,7 @@ struct Work {
     server: Option<SocketAddr>,
     comes: TcpListener,
     names: UdpSocket,
+    notes: Option<Notes>,
     published: Vec<(TcpListener, u16)>,
     connections: HashMap<u64, Connection>,
     questions: HashMap<u64, Question>,
@@ -266,6 +389,9 @@ impl Work {
         self.look(stop, STOP, false)?;
         self.look(self.comes.as_raw_fd(), COMES, false)?;
         self.look(self.names.as_raw_fd(), NAMES, false)?;
+        if let Some(notes) = &self.notes {
+            self.look(notes.socket.as_raw_fd(), NOTES, false)?;
+        }
         for (i, (listener, _)) in self.published.iter().enumerate() {
             listener.set_nonblocking(true)?;
             // After all the rest that there can ever be.
@@ -317,6 +443,7 @@ impl Work {
                     STOP => return,
                     COMES => self.take(),
                     NAMES => self.asked(),
+                    NOTES => self.notes.iter_mut().for_each(Notes::read),
                     number if number > u64::MAX - self.published.len() as u64 => {
                         self.come((u64::MAX - number) as usize);
                     }
@@ -337,23 +464,40 @@ impl Work {
         };
         match connection.go() {
             Ok(false) => {}
-            Ok(true) => drop(self.connections.remove(&number)),
+            Ok(true) => self.end(number),
             Err(_) => {
                 cut(&connection.from);
-                self.connections.remove(&number);
+                self.end(number);
             }
+        }
+    }
+
+    fn end(&mut self, number: u64) {
+        let gone = self.connections.remove(&number);
+        if let (Some(gone), Some(notes)) = (gone, &mut self.notes)
+            && let Some(from) = gone.noted
+        {
+            notes.wanted.remove(&from);
         }
     }
 
     /// Takes the connections of the container to the outside.
     fn take(&mut self) {
         loop {
-            let from = match self.comes.accept() {
-                Ok((from, _)) => from,
+            let (from, who) = match self.comes.accept() {
+                Ok(both) => both,
                 Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
                 Err(e) => return wait_for_room(&e),
             };
-            let Some(wanted) = wanted(&from) else {
+            let wanted = match &mut self.notes {
+                Some(notes) => {
+                    // They come before the connection, but may not have been read.
+                    notes.read();
+                    notes.wanted.get(&who).copied()
+                }
+                None => wanted(&from),
+            };
+            let Some(wanted) = wanted else {
                 // Somebody has come to this port itself.
                 cut(&from);
                 continue;
@@ -366,7 +510,10 @@ impl Work {
                 _ => Err(io::ErrorKind::NetworkUnreachable.into()),
             };
             match to {
-                Ok((to, talk)) => self.join(from, to, talk),
+                Ok((to, talk)) => {
+                    let noted = self.notes.is_some().then_some(who);
+                    self.join(from, to, talk, noted);
+                }
                 Err(_) => cut(&from),
             }
         }
@@ -382,7 +529,13 @@ impl Work {
         }
     }
 
-    fn join(&mut self, from: TcpStream, to: TcpStream, talk: Option<(Talk, Vec<u8>)>) {
+    fn join(
+        &mut self,
+        from: TcpStream,
+        to: TcpStream,
+        talk: Option<(Talk, Vec<u8>)>,
+        noted: Option<SocketAddr>,
+    ) {
         let (talk, out) = talk.unzip();
         let number = self.next;
         self.next += 1;
@@ -400,6 +553,7 @@ impl Work {
                 let connection = Connection {
                     from,
                     to,
+                    noted,
                     is_there: false,
                     talk,
                     out: out.unwrap_or_default(),
@@ -423,8 +577,9 @@ impl Work {
                 Err(e) => return wait_for_room(&e),
             };
             let at = SocketAddr::from((self.address, *port));
-            match net::within(&self.network, || connect_to(at)) {
-                Ok(to) => self.join(from, to, None),
+            let Some(network) = &self.network else { return };
+            match net::within(network, || connect_to(at)) {
+                Ok(to) => self.join(from, to, None, None),
                 Err(_) => cut(&from),
             }
         }

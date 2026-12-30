@@ -370,7 +370,13 @@ impl View {
             upper: changes.join(FILES),
             name: start.name.clone(),
             places: Vec::new(),
-            network: seen(program) + &network(program),
+            network: seen(program)
+                + &network(program)
+                + &start
+                    .led
+                    .iter()
+                    .map(|l| format!(";{l}"))
+                    .collect::<String>(),
             guest: start
                 .guest
                 .as_ref()

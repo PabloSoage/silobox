@@ -45,6 +45,33 @@ pub enum Network {
     Own([u8; 4], [Option<Port>; PORTS]),
 }
 
+/// Where silobox waits for what goes out, if it does not go out as it is.
+pub struct Led {
+    /// The port for connections.
+    pub connections: u16,
+    /// The one for questions about names.
+    pub names: u16,
+    /// The one to say where a connection goes.
+    pub notes: u16,
+    /// Whether all has to go by a proxy, and not only the names.
+    pub has_proxy: bool,
+    /// What only this container knows.
+    pub key: &'static [u8; 16],
+}
+
+/// `1:2:3:1:key`.
+fn led(text: &'static [u8]) -> Option<Led> {
+    let mut parts = text.split(|b| *b == b':');
+    let mut next = || number(parts.next()?).map(|n| n as u16);
+    Some(Led {
+        connections: next()?,
+        names: next()?,
+        notes: next()?,
+        has_proxy: next()? != 0,
+        key: parts.next()?.try_into().ok()?,
+    })
+}
+
 /// A port of the container, and where others find it.
 #[derive(Clone, Copy)]
 pub struct Port {
@@ -95,6 +122,8 @@ pub struct State {
     places: [Option<Place>; PLACES],
     /// Its network.
     pub network: Network,
+    /// Who takes what goes out.
+    pub led: Option<Led>,
     /// What runs programs for ARM of 32 bits, outside, or nothing.
     pub translator: &'static [u8],
     /// The path of the program that runs, inside.
@@ -116,6 +145,7 @@ static STATE: Cell = Cell(UnsafeCell::new(State {
     name: b"",
     places: [None; PLACES],
     network: Network::Same,
+    led: None,
     translator: b"",
     program: b"",
     folder: b"",
@@ -207,6 +237,10 @@ pub unsafe fn read(text: &'static [u8]) -> Result<()> {
             place.store(number(text).ok_or(EINVAL as i32)?, Ordering::Relaxed);
         }
         how = &seen[end + 1..];
+    }
+    if let Some(end) = how.iter().position(|b| *b == b';') {
+        state.led = Some(led(&how[end + 1..]).ok_or(EINVAL as i32)?);
+        how = &how[..end];
     }
     state.network = network(how).ok_or(EINVAL as i32)?;
     state.common = [upper, lower, name, places, net, translator];

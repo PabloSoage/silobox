@@ -292,7 +292,8 @@ options. Some things differ from Docker:
   `--proxy @FILE` reads it from a file, so that the password is not in the command, and `--no-proxy` says what goes without it. In a Compose file, `x-dns-rule`,
   `x-proxy` and `x-no-proxy`. A proxy only takes connections: other packets, such as the ones of QUIC, are refused, and programs go on with
   TCP. What stays in this computer (other containers, `host.docker.internal`) does not go by it. The rules do not see questions
-  over TLS or HTTPS. On Linux it needs nftables in the kernel and a network of the container, so it is not with `--network host` nor without namespaces.
+  over TLS or HTTPS. On Linux it needs nftables in the kernel. Not with `--network host`. Without
+  namespaces, as on Android, programs go by the proxy too, but nothing would stop one that wanted to go out in another way.
 - **The options of Docker for Linux**, such as `--ulimit`, `--shm-size`, `--sysctl`, `--cpuset-cpus`, `--cap-add`, `--dns` or
   `--network host`, are also for Linux images on Windows and macOS. There, `--memory-swap` does nothing and it is said,
   `--device` is only for USB and serial ports, `--cpuset-cpus` changes on macOS only what programs are told, and with

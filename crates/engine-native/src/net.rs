@@ -736,6 +736,10 @@ pub fn names(program: &Program) -> String {
         // Nobody could answer, and it is better to know it at once.
         return String::new();
     }
+    if extra.is_led() && extra.names.is_empty() {
+        // Whoever asks, it is silobox that answers.
+        return format!("nameserver {NAMES}\n");
+    }
     let own = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     if (extra.same_network || crate::plain::is_on()) && extra.names.is_empty() {
         // Android does not say it, and these are the ones that it uses itself when it knows none.

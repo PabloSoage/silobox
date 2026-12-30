@@ -205,7 +205,37 @@ pub fn start() -> Result<()> {
     add(step(ANSWER, ALLOW, 0, 0));
     // SAFETY: takes numbers.
     unsafe { own(__NR_prctl, [PR_SET_NO_NEW_PRIVS.into(), 1, 0, 0, 0])? };
-    put(&steps[..size], 0)
+    put(&steps[..size], 0)?;
+    if crate::state::state().led.is_some() {
+        hear_others()?;
+    }
+    Ok(())
+}
+
+/// Asks also for those that say who is at the other end, when it may be silobox. Those that receive
+/// only say it if they are asked for it.
+fn hear_others() -> Result<()> {
+    const WHERE: u32 = FIRST + 4 * 8;
+    let steps = [
+        step(LOAD, NUMBER, 0, 0),
+        step(EQUAL, __NR_recvmsg, 8, 0),
+        step(EQUAL, __NR_recvmmsg, 7, 0),
+        step(EQUAL, __NR_getpeername, 6, 0),
+        step(EQUAL, __NR_recvfrom, 0, 4),
+        step(LOAD, WHERE, 0, 0),
+        step(EQUAL, 0, 0, 3),
+        step(LOAD, WHERE + 4, 0, 0),
+        step(EQUAL, 0, 0, 1),
+        step(ANSWER, ALLOW, 0, 0),
+        step(LOAD, LAST, 0, 0),
+        step(EQUAL, MARK as u32, 1, 0),
+        step(ANSWER, TRAP, 0, 0),
+        step(LOAD, LAST + 4, 0, 0),
+        step(EQUAL, (MARK >> 32) as u32, 1, 0),
+        step(ANSWER, TRAP, 0, 0),
+        step(ANSWER, ALLOW, 0, 0),
+    ];
+    put(&steps, 0)
 }
 
 /// Asks also for those that receive messages, once somebody wants to know who sends them. The others

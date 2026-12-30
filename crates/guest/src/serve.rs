@@ -16,6 +16,7 @@ use crate::path::Path;
 use crate::raw::{MARK, Result, own};
 use crate::state::{GROUPS, Network, USERS, groups, state, user, write};
 use crate::tree::{self, File, Found, From, dress, from_real, inside_of, is_tag, resolve, tag};
+use crate::way;
 
 const AT: u64 = AT_FDCWD as i64 as u64;
 /// What a stack takes.
@@ -724,16 +725,47 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
         __NR_recvmsg => {
             let done = frame.wait(number, [a[0], a[1], a[2], 0, 0, MARK], None)?;
             // SAFETY: the kernel has just written it.
-            unsafe { name_senders(&read(a[1])?) };
+            unsafe {
+                let message = read(a[1])?;
+                name_senders(&message);
+                tell_other(a[0], message[0], message[1]);
+            }
             Ok(done)
         }
         __NR_recvmmsg => {
             let done = frame.wait(number, [a[0], a[1], a[2], a[3], a[4], MARK], None)?;
             for i in 0..done as u64 {
                 // SAFETY: the same, and each one takes this.
-                unsafe { name_senders(&read(a[1] + i * 64)?) };
+                unsafe {
+                    let message = read(a[1] + i * 64)?;
+                    name_senders(&message);
+                    tell_other(a[0], message[0], message[1]);
+                }
             }
             Ok(done)
+        }
+        __NR_recvfrom => {
+            // As with the one that sends: the mark has no place in this one.
+            let part = [a[1], a[2]];
+            // SAFETY: the program says that the size is there, if it wants it.
+            let room: u32 = if a[5] == 0 { 0 } else { unsafe { read(a[5])? } };
+            let mut message = [a[4], room.into(), &raw const part as u64, 1, 0, 0, 0];
+            let at = &raw mut message as u64;
+            let done = frame.wait(__NR_recvmsg, [a[0], at, a[2 + 1], 0, 0, MARK], None)?;
+            // SAFETY: the kernel has just written it.
+            unsafe {
+                tell_other(a[0], message[0], message[1]);
+                if a[5] != 0 {
+                    put(a[5], message[1] as u32)?;
+                }
+            }
+            Ok(done)
+        }
+        __NR_getpeername => {
+            own(number, [a[0], a[1], a[2], 0, 0])?;
+            // SAFETY: the kernel has just written both.
+            unsafe { tell_other(a[0], a[1], read::<u32>(a[2])?.into()) };
+            Ok(0)
         }
         __NR_getsockopt => {
             own(number, [a[0], a[1], a[2], a[3], a[4]])?;
@@ -1304,6 +1336,14 @@ const MAPPED: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
 const CONTAINERS: [u8; 2] = [127, 30];
 const COMPUTER: [u8; 4] = [127, 30, 0, 1];
 
+/// What an address is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Bind,
+    Connect,
+    Send,
+}
+
 /// Does `call` with an address of the internet, as it is for this computer.
 ///
 /// All the addresses that start with 127 are of this computer, so each container has one of them:
@@ -1314,9 +1354,10 @@ fn reach(
     size: u64,
     family: u16,
     socket: u64,
-    is_bind: bool,
+    what: Reach,
     call: impl Fn(u64, u64) -> Result,
 ) -> Result {
+    let (is_bind, is_connect) = (what == Reach::Bind, what == Reach::Connect);
     let mut address = [0_u8; 28];
     let size = (size as usize).min(address.len());
     let host = if family == INTERNET { 4..8 } else { 8..24 };
@@ -1350,7 +1391,13 @@ fn reach(
             }
             Some(old) if old == *own_address => Some(meet(old, ports, port, low, is_bind)),
             Some(old) if old[..2] == CONTAINERS => Some((old, low)),
-            _ => None,
+            Some([127, ..]) => None,
+            _ if is_bind => None,
+            // Of outside.
+            old => {
+                let to = old.map(|ip| way::Address { ip, port });
+                way::lead(socket, to, is_connect)?.map(|to| (to.ip, to.port))
+            }
         };
         if let Some((to, port)) = to {
             address[2..4].copy_from_slice(&port.to_be_bytes());
@@ -1421,6 +1468,30 @@ fn only_new(socket: u64) -> bool {
     const V6_ONLY: u64 = 26;
     // SAFETY: both numbers are there.
     unsafe { own(__NR_getsockopt, to) }.is_ok() && value != 0
+}
+
+/// Who is at the other end for the program, where the kernel has left that it is silobox.
+///
+/// # Safety
+///
+/// If it is not zero, the kernel has to have written an address there.
+unsafe fn tell_other(socket: u64, address: u64, size: u64) {
+    let size = size as u32 as usize;
+    if address == 0 || size < 16 {
+        return;
+    }
+    // SAFETY: it is that long.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, size.min(28)) };
+    let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
+    if !matches!(family, INTERNET | NEWER) {
+        return;
+    }
+    let known = way::Address::read(bytes).and_then(|seen| way::other(socket, seen));
+    if let Some(known) = known {
+        let at = if family == INTERNET { 4 } else { 20 };
+        bytes[2..4].copy_from_slice(&known.port.to_be_bytes());
+        bytes[at..at + 4].copy_from_slice(&known.ip);
+    }
 }
 
 /// The port that the program knows, where the kernel has left the one that there is.
@@ -1552,7 +1623,7 @@ fn send(socket: u64, message: &[u64; 7], flags: u64, frame: &Frame) -> Result {
     // SAFETY: the program says that it is there.
     let family = unsafe { family(address, size)? };
     if matches!(family, INTERNET | NEWER) {
-        return reach(address, size, family, socket, false, send);
+        return reach(address, size, family, socket, Reach::Send, send);
     }
     match path_in(family, address, size as usize)? {
         Some(path) => {
@@ -1583,7 +1654,12 @@ fn socket(number: u32, a: [u64; 6], frame: &Frame) -> Result {
             // SAFETY: the same.
             _ => unsafe { own(number, [a[0], at, size, 0, 0]) },
         };
-        return reach(a[1], a[2], family, a[0], number == __NR_bind, call);
+        let what = if number == __NR_bind {
+            Reach::Bind
+        } else {
+            Reach::Connect
+        };
+        return reach(a[1], a[2], family, a[0], what, call);
     }
     let Some(path) = path_in(family, a[1], size)? else {
         // SAFETY: as it came.

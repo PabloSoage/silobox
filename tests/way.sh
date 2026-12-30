@@ -9,6 +9,8 @@ trap 'kill $proxy 2>/dev/null; wait $proxy 2>/dev/null; rm -r "$work"' EXIT
 for _ in $(seq 50); do grep -q ready "$work/ready" && break; sleep 0.1; done
 asked() { grep -c "^$kind $1$" "$work/log"; }
 
+for image in alpine debian:stable-slim python:3-alpine; do "$silobox" pull "$image" > /dev/null 2>&1; done
+
 echo "--- names"
 r="--dns-rule"
 check "a name with a rule" "10.9.8.7*" "$(run $r host.example=10.9.8.7 alpine getent hosts host.example)"
@@ -41,7 +43,8 @@ except OSError as e: print("not sent" if e.errno in (1, 111) else e)')"
     check "and it has not been asked" "0" "$(asked uk.alpinelinux.org:80)"
     check "this computer, without the proxy" "wget: server returned error: HTTP/1.* 407*" "$(run $p alpine wget -T 5 -qO- "http://host.docker.internal:$port/")"
     "$silobox" network create --internal way-inside > /dev/null
-    check "an internal network stays closed" "wget: *" "$(run $p --network way-inside alpine wget -T 5 -qO- http://only.the.proxy.knows/)"
+    # Without namespaces there cannot be one, and it is said.
+    check "an internal network stays closed" "closed" "$(run $p --network way-inside alpine wget -T 5 -qO- http://only.the.proxy.knows/ | grep -q "by the proxy" && echo open || echo closed)"
     "$silobox" network rm way-inside > /dev/null
     check "itself" "own" "$(run $p alpine sh -c 'echo own | nc -l -p 99 & sleep 0.5; nc -w 2 localhost 99 < /dev/null')"
     check "who waits for no answer" "InProgress ok" "$(run $p python:3-alpine python3 -c '

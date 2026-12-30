@@ -24,6 +24,7 @@ mod raw;
 mod serve;
 mod state;
 mod tree;
+mod way;
 
 use core::arch::naked_asm;
 use core::sync::atomic::Ordering;

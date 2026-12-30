@@ -21,7 +21,7 @@ use silobox_profile::{Profile, Session};
 
 use crate::groups::Group;
 use crate::wire::{Order, Plug, Reply, Start, receive, send};
-use crate::{WORKER, fpga, gpu, inside, near, net, plain, sampler, sys};
+use crate::{WORKER, fpga, gpu, inside, near, net, plain, sampler, sys, way};
 
 /// The files of a container, before it starts.
 #[derive(Default)]
@@ -1140,8 +1140,12 @@ pub fn run(
             mounts.push((own.join(name), format!("etc/{name}")));
         }
     }
+    let near = is_plain.then(|| way::start_near(&program)).transpose();
+    let near = near.map_err(|e| format!("the proxy: {e}"))?.flatten();
+    let (_relay, led) = near.unzip();
     let start = Start {
         program: program.clone(),
+        led,
         name: setup.name.clone(),
         guest: is_plain.then(plain::guest).transpose()?,
         bare: is_bare,
@@ -1150,7 +1154,7 @@ pub fn run(
         own: mounts,
         graphics,
     };
-    if (is_plain || is_bare) && program.extra.is_led() {
+    if is_bare && program.extra.is_led() {
         let why = "--proxy and --dns-rule need a network of the container, and here it has the one of the computer";
         return Err(why.to_owned());
     }
