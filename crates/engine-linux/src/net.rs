@@ -9,6 +9,8 @@ use std::rc::{Rc, Weak};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use silobox_common::way::{Failure, Proxy, Route, Said, Target, Way};
+
 use crate::Answer;
 use crate::calls::{Call, Structure};
 use crate::data::Pages;
@@ -139,6 +141,25 @@ enum Name {
 /// The same as [`Net::same`], for the bridge.
 pub static SAME: AtomicBool = AtomicBool::new(false);
 
+/// How the bridge goes to an address of the outside.
+#[derive(Debug)]
+pub enum By {
+    Itself,
+    /// It asks a proxy, that is there, for this.
+    Proxy(SocketAddr, Proxy, Target),
+    /// It does not.
+    Nothing,
+}
+
+/// What a program gets to know when a proxy does not let through.
+pub fn not_by_proxy(why: Failure) -> Errno {
+    match why {
+        Failure::Refused => Errno::CONNREFUSED,
+        Failure::TimedOut => Errno::TIMEDOUT,
+        Failure::Unreachable | Failure::Proxy => Errno::HOSTUNREACH,
+    }
+}
+
 /// Something for the bridge to do.
 #[derive(Debug)]
 pub enum Work {
@@ -241,6 +262,10 @@ pub struct Net {
     pub alone: bool,
     /// Whether this computer is not to be found at [`HOST`].
     pub no_host: bool,
+    /// What it is told about names, and the proxy that it goes out by.
+    pub way: Way,
+    /// Where that one is.
+    pub proxy_at: Option<SocketAddr>,
     /// Whether what is of this computer alone is as if it was inside.
     pub same: bool,
     /// The addresses of this computer where it listens then, and whether it could.
@@ -300,6 +325,31 @@ impl Net {
     /// Whether nothing can be sent there, which is not inside.
     pub fn is_closed(&self, ip: IpAddr) -> bool {
         self.alone || self.refuses(ip) || self.no_host && ip.to_canonical() == IpAddr::V4(HOST)
+    }
+
+    /// By where to go to an address of the outside. This computer and the other containers are not
+    /// for a proxy.
+    fn route(&self, to: SocketAddr) -> Route {
+        if to.ip().to_canonical() == IpAddr::V4(HOST) || self.is_near(to.ip()) {
+            return Route::Direct;
+        }
+        self.way.route(to)
+    }
+
+    /// Whether what goes to an address of the outside goes by no proxy.
+    pub fn is_direct(&self, to: SocketAddr) -> bool {
+        self.route(to) == Route::Direct
+    }
+
+    /// The same, for the bridge, with all that it needs.
+    pub fn by(&self, to: SocketAddr) -> By {
+        match (self.route(to), self.proxy_at, self.way.proxy()) {
+            (Route::Direct, ..) => By::Itself,
+            (Route::Proxy(target), Some(at), Some(proxy)) => {
+                shared::privately(|| By::Proxy(at, proxy.clone(), target.clone()))
+            }
+            _ => By::Nothing,
+        }
     }
 
     /// Whether who has this address is in no network of this container. It is looked at both ways: a
@@ -1641,7 +1691,9 @@ impl Call<'_> {
             Address::Net(to) if socket.borrow().family != UNIX => {
                 let here = self.net.is_tried_here(*to) && self.net.find(true, *to, None).is_none();
                 if here || !self.net.is_inside(to.ip()) {
-                    if !here && self.net.is_closed(to.ip()) {
+                    let is_closed =
+                        self.net.is_closed(to.ip()) || self.net.route(*to) == Route::Closed;
+                    if !here && is_closed {
                         return Err(Errno::NETUNREACH);
                     }
                     self.bind_any(&socket, &address)?;
@@ -2029,6 +2081,20 @@ impl Call<'_> {
         }
         let rights = self.rights(message.control)?;
         let kind = socket.borrow().kind;
+        if kind == PACKETS && self.net.way.is_used() && socket.borrow().family != UNIX {
+            let to = to.clone().unwrap_or_else(|| socket.borrow().remote.clone());
+            let bytes = match (given, one) {
+                (Some(given), _) => given,
+                (_, Some((at, size))) => self.memory.read(at, size)?,
+                _ => &bytes,
+            };
+            let bytes = bytes.to_vec();
+            if let Address::Net(to) = to
+                && self.is_answered(&socket, to, &bytes)?
+            {
+                return Ok(bytes.len() as u64);
+            }
+        }
         let mut target = None;
         let mut from = Address::None;
         let output = if kind == PACKETS {
@@ -2174,6 +2240,46 @@ impl Call<'_> {
     }
 
     /// What a socket of packets has for those that go outside, to there.
+    /// Answers what is asked about names, if it is not for the server, and refuses what would go
+    /// out without the proxy.
+    fn is_answered(
+        &mut self,
+        socket: &Common<Socket>,
+        to: SocketAddr,
+        bytes: &[u8],
+    ) -> Result<bool, Errno> {
+        if self.net.is_inside(to.ip()) || self.net.is_closed(to.ip()) {
+            return Ok(false);
+        }
+        if to.port() == 53 && !self.net.is_near(to.ip()) {
+            let answer = match self.net.way.answer(bytes) {
+                Said::Ask => return Ok(false),
+                Said::Nothing => return Ok(true),
+                Said::Answer(answer) => answer,
+            };
+            self.bind_any(socket, &Address::Net(to))?;
+            let mut wakes = Vec::new();
+            let s = socket.borrow();
+            if let Address::Net(local) = s.local {
+                Flow { local, remote: to }.packet(true, bytes, &mut wakes);
+            }
+            s.show_arrived(&answer, Some(to), &mut wakes);
+            if let Some(input) = &s.input {
+                let from = Address::Net(widen(to, s.family == INET6));
+                let _ = input.borrow_mut().give(&answer, from, Vec::new());
+                wakes.push(key(input));
+            }
+            wakes.push(key(socket));
+            self.files.wakes.extend(wakes);
+            return Ok(true);
+        }
+        match self.net.is_direct(to) {
+            true => Ok(false),
+            // Those that know another way, such as browsers, take it at once.
+            false => Err(Errno::CONNREFUSED),
+        }
+    }
+
     fn way_out(&mut self, socket: &Common<Socket>, to: SocketAddr) -> Result<Common<Pipe>, Errno> {
         if socket.borrow().output.is_none() {
             let six = to.ip().to_canonical().is_ipv6();

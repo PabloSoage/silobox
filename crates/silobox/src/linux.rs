@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::Read;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use silobox_common::Extra;
 use silobox_engine_linux::{Folder, Program, Setup, Started, Streams, is_settled, settle};
 use silobox_engine_windows::{Protocol, Terminal, interrupted, mark};
 use silobox_host::usb::{Changes, UsbDevice, UsbWanted};
@@ -184,6 +185,26 @@ fn whole(layers: &[PathBuf]) -> Option<PathBuf> {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn whole(_: &[PathBuf]) -> Option<PathBuf> {
     None
+}
+
+/// Finds out where the proxy of a container is, which only this computer may know how to look for.
+fn find_proxy(extra: &mut Extra) -> Result<(), Failure> {
+    let way = extra.way()?;
+    let is_native = cfg!(any(target_os = "linux", target_os = "android")) && !extra.isolated;
+    if way.is_used() && is_native {
+        let why = "--proxy and --dns-rule are not yet for what runs in the kernel of this computer; \
+                   with --isolation kernel they are";
+        return Err(why.into());
+    }
+    if let Some(proxy) = way.proxy() {
+        let bad = |why: String| format!("the proxy {}: {why}", proxy.host);
+        let at = (proxy.host.as_str(), proxy.port).to_socket_addrs();
+        let all: Vec<_> = at.map_err(|e| bad(e.to_string()))?.collect();
+        // Many listen only at one of the fourth version.
+        let at = all.iter().find(|a| a.is_ipv4()).or(all.first());
+        extra.proxy_at = Some(*at.ok_or_else(|| bad("it has no address".into()))?);
+    }
+    Ok(())
 }
 
 impl Home {
@@ -445,6 +466,7 @@ impl Session<'_> {
         }
         let mut extra = settings.extra.clone();
         crate::hardware::find(&mut extra)?;
+        find_proxy(&mut extra)?;
         let program = Program {
             title: format!("{} ({})", record.title(), record.image),
             tool: None,

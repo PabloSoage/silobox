@@ -11,12 +11,16 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use silobox_common::way::{Step, Talk};
+
 use crate::audit;
 use crate::echo;
 use crate::errno::Errno;
 use crate::kernel::Key;
 use crate::near::{self, Kind};
-use crate::net::{HOST, Net, Outside, Passed, SAME, Work, count, from_windows, to_windows};
+use crate::net::{
+    By, HOST, Net, Outside, Passed, SAME, Work, count, from_windows, not_by_proxy, to_windows,
+};
 use crate::pipe::{Address, LARGE, key};
 use crate::queue::Queue;
 use crate::shared::{self, kernel};
@@ -34,6 +38,8 @@ struct Connection {
     /// Whether it is with other containers.
     near: bool,
     connecting: bool,
+    /// What is said to a proxy, until it lets the container through.
+    talk: Option<Talk>,
     /// Whether there may be something to read, or room to write: until macOS says that not.
     readable: bool,
     writable: bool,
@@ -330,6 +336,24 @@ fn open(all: &mut HashMap<u16, RawFd>, port: u16) {
 }
 
 fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: &Queue) {
+    audit::opens(id, work, who_is);
+    let mut talk = None;
+    let by = match work {
+        Work::Connect(to) => kernel(|k| k.net.by(*to)),
+        _ => By::Itself,
+    };
+    let work = match by {
+        By::Itself => work,
+        By::Proxy(at, proxy, target) => {
+            talk = Some(Talk::new(&proxy, target));
+            &Work::Connect(at)
+        }
+        By::Nothing => {
+            connected(id, Err(Errno::NETUNREACH));
+            audit::closes(id, true);
+            return forget(id);
+        }
+    };
     let (packets, six) = match work {
         Work::Connect(to) => (false, to.ip().to_canonical().is_ipv6()),
         Work::Packets(six, _) => (true, *six),
@@ -366,16 +390,6 @@ fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: &Queue
         libc::fcntl(socket, libc::F_SETFD, libc::FD_CLOEXEC);
         socket
     };
-    audit::opens(id, work, |socket| {
-        // SAFETY: zeros are right for a structure of numbers, and it says how much room there is.
-        unsafe {
-            let mut address: libc::sockaddr_storage = std::mem::zeroed();
-            let mut size = size_of_val(&address) as u32;
-            let place = (&raw mut address).cast();
-            let done = libc::getpeername(socket as RawFd, place, &mut size);
-            (done == 0).then(|| seen(load(&address)))
-        }
-    });
     // Those with other containers may be of any kind of socket.
     let is_named = near || matches!(work, Work::Accepted(_)) && is_unix(socket);
     if packets || is_named {
@@ -428,7 +442,7 @@ fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: &Queue
             return forget(id);
         }
     };
-    if matches!(work, Work::Connect(_)) && !connecting {
+    if matches!(work, Work::Connect(_)) && !connecting && talk.is_none() {
         audit::meets(id);
         connected(id, Ok(SocketAddr::from(any_four())));
     }
@@ -443,13 +457,26 @@ fn start(all: &mut HashMap<u32, Connection>, id: u32, work: &Work, queue: &Queue
             connecting,
             readable: false,
             writable: !connecting,
-            sending: None,
-            buffer: Vec::new(),
+            sending: talk.as_ref().map(|_| (0, Address::None)),
+            buffer: talk.as_ref().map(|t| t.1.clone()).unwrap_or_default(),
+            talk: talk.map(|t| t.0),
             ended: false,
             shut: false,
         },
     );
     advance(all, id);
+}
+
+/// Who is at the other end of a connection.
+fn who_is(socket: usize) -> Option<SocketAddr> {
+    // SAFETY: zeros are right for a structure of numbers, and it says how much room there is.
+    unsafe {
+        let mut address: libc::sockaddr_storage = std::mem::zeroed();
+        let mut size = size_of_val(&address) as u32;
+        let place = (&raw mut address).cast();
+        let done = libc::getpeername(socket as RawFd, place, &mut size);
+        (done == 0).then(|| seen(load(&address)))
+    }
 }
 
 fn any_four() -> ([u8; 4], u16) {
@@ -508,7 +535,9 @@ fn arrive(c: &mut Connection, id: u32) {
         let to = (&raw mut number).cast();
         libc::getsockopt(c.socket, libc::SOL_SOCKET, libc::SO_ERROR, to, &mut size);
     }
-    if number == 0 {
+    if number == 0 && c.talk.is_some() {
+        // Not yet: it is only the proxy.
+    } else if number == 0 {
         audit::meets(id);
         connected(id, Ok(SocketAddr::from(any_four())));
     } else {
@@ -539,11 +568,81 @@ fn broken(c: &mut Connection, id: u32) {
     });
 }
 
+/// Goes on with what is said to the proxy.
+fn talk(c: &mut Connection, id: u32) {
+    let mut buffer = [0; 4096];
+    let failure = loop {
+        // The program does not want it any more.
+        if !with(id, |_, o, _| (o.input.borrow().readers > 0, false)).unwrap_or(false) {
+            break Errno::CONNRESET;
+        }
+        if let Some((start, _)) = &mut c.sending {
+            let part = &c.buffer[*start..];
+            // SAFETY: the bytes say their size.
+            let sent = unsafe { libc::send(c.socket, part.as_ptr().cast(), part.len(), 0) };
+            match usize::try_from(sent) {
+                Ok(sent) if sent < part.len() => *start += sent,
+                Ok(_) => c.sending = None,
+                Err(_) => match last() {
+                    libc::EINTR => {}
+                    libc::EAGAIN => {
+                        c.writable = false;
+                        return;
+                    }
+                    number => break error(number),
+                },
+            }
+            continue;
+        }
+        if !c.readable {
+            return;
+        }
+        // SAFETY: it says how much room there is.
+        let got = unsafe { libc::recv(c.socket, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
+        let bytes = match usize::try_from(got) {
+            Ok(0) => break Errno::HOSTUNREACH,
+            Ok(size) => &buffer[..size],
+            Err(_) => match last() {
+                libc::EINTR => continue,
+                libc::EAGAIN => {
+                    c.readable = false;
+                    return;
+                }
+                number => break error(number),
+            },
+        };
+        match c.talk.as_mut().map(|talk| talk.hear(bytes)) {
+            Some(Step::Send(more)) if more.is_empty() => {}
+            Some(Step::Send(more)) => (c.buffer, c.sending) = (more, Some((0, Address::None))),
+            Some(Step::Failed(why)) => break not_by_proxy(why),
+            Some(Step::Done(used)) => {
+                c.talk = None;
+                audit::meets(id);
+                connected(id, Ok(SocketAddr::from(any_four())));
+                if used < bytes.len() {
+                    arrived(id, &bytes[used..]);
+                }
+                return;
+            }
+            None => return,
+        }
+    };
+    (c.talk, c.sending, c.ended, c.shut) = (None, None, true, true);
+    connected(id, Err(failure));
+    audit::closes(id, true);
+}
+
 /// Moves what can be moved, and closes what has nothing else to do.
 fn advance(all: &mut HashMap<u32, Connection>, id: u32) {
     let Some(c) = all.get_mut(&id) else { return };
     if c.connecting {
         return;
+    }
+    if c.talk.is_some() {
+        talk(c, id);
+        if c.talk.is_some() {
+            return;
+        }
     }
     let mut scratch = Vec::new();
     // Whether anybody is still there.
@@ -686,12 +785,17 @@ fn receive(c: &mut Connection, id: u32, buffer: &mut Vec<u8>) {
         return receive_packet(id, bytes, from);
     }
     c.ended = size == 0;
-    if size > 0 {
+    arrived(id, bytes);
+}
+
+/// Gives the container what has come by a connection. Nothing is that no more will.
+fn arrived(id: u32, bytes: &[u8]) {
+    if !bytes.is_empty() {
         audit::moves(id, false, None, bytes);
     }
     with(id, |net, o, keys| {
-        if size > 0 {
-            note(net, size, |p| &mut p.received);
+        if !bytes.is_empty() {
+            note(net, bytes.len(), |p| &mut p.received);
         }
         show(o, bytes, keys);
         let mut input = o.input.borrow_mut();

@@ -70,7 +70,8 @@ pub fn ask(
         remote: SocketAddr::from((to, 0)),
     };
     let inside = net.is_inside(to.into());
-    if !inside && net.is_closed(to.into()) {
+    // A proxy only takes connections.
+    if !inside && (net.is_closed(to.into()) || !net.is_direct((to, 0).into())) {
         return Err(Errno::NETUNREACH);
     }
     flow.echo(true, bytes, &mut wakes);

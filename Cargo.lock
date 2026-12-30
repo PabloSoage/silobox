@@ -3551,6 +3551,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "silobox-audit",
+ "silobox-common",
  "silobox-engine-linux",
  "silobox-engine-native",
  "silobox-engine-windows",

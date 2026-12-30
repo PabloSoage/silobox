@@ -11,6 +11,8 @@ use std::os::windows::io::{AsRawSocket, IntoRawSocket};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
 
+use silobox_common::way::{Step, Talk};
+
 use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
 use windows_sys::Win32::Networking::WinSock::*;
 use windows_sys::Win32::System::IO::{
@@ -22,7 +24,9 @@ use crate::doors::{self, Kind, Known};
 use crate::echo;
 use crate::errno::Errno;
 use crate::kernel::Key;
-use crate::net::{HOST, Net, Outside, Passed, SAME, Work, count, from_windows, to_windows};
+use crate::net::{
+    By, HOST, Net, Outside, Passed, SAME, Work, count, from_windows, not_by_proxy, to_windows,
+};
 use crate::pipe::{Address, LARGE, key};
 use crate::shared::{self, kernel};
 
@@ -58,6 +62,8 @@ struct Connection {
     packets: bool,
     six: bool,
     connecting: bool,
+    /// What is said to a proxy, until it lets the container through, and what comes first.
+    talk: Option<(Talk, Vec<u8>)>,
     receiving: Operation,
     sending: Operation,
     /// Of the packet that is coming.
@@ -351,6 +357,28 @@ fn port_of(socket: SOCKET) -> u16 {
 }
 
 fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HANDLE) {
+    audit::opens(id, work, who_is);
+    let mut talk = None;
+    let by = match work {
+        Work::Connect(to) => kernel(|k| k.net.by(*to)),
+        _ => By::Itself,
+    };
+    let work = match by {
+        By::Itself => work,
+        By::Proxy(at, proxy, target) => {
+            talk = Some(Talk::new(&proxy, target));
+            &Work::Connect(at)
+        }
+        By::Nothing => {
+            connected(id, Err(Errno::NETUNREACH));
+            audit::closes(id, true);
+            kernel(|k| {
+                // Here, and not outside of the lock: what it has is shared.
+                k.net.outside.remove(&id);
+            });
+            return;
+        }
+    };
     let (packets, six) = match work {
         Work::Connect(to) => (false, to.ip().to_canonical().is_ipv6()),
         Work::Packets(six, _) => (true, *six),
@@ -374,18 +402,12 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
             ),
         }
     };
-    audit::opens(id, work, |socket| {
-        let mut address = SOCKADDR_STORAGE::default();
-        let mut size = size_of_val(&address) as i32;
-        // SAFETY: it says how much room there is.
-        let done = unsafe { getpeername(socket as SOCKET, (&raw mut address).cast(), &mut size) };
-        (done == 0).then(|| seen(load(&address)))
-    });
     let mut c = Box::new(Connection {
         socket,
         packets,
         six,
         connecting: false,
+        talk,
         receiving: Operation::new(),
         sending: Operation::new(),
         from: SOCKADDR_STORAGE::default(),
@@ -461,6 +483,63 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
     advance(all, id);
 }
 
+/// Who is at the other end of a connection.
+fn who_is(socket: usize) -> Option<SocketAddr> {
+    let mut address = SOCKADDR_STORAGE::default();
+    let mut size = size_of_val(&address) as i32;
+    // SAFETY: it says how much room there is.
+    let done = unsafe { getpeername(socket as SOCKET, (&raw mut address).cast(), &mut size) };
+    (done == 0).then(|| seen(load(&address)))
+}
+
+/// Says something to the proxy.
+fn say(c: &mut Connection, id: u32, what: Vec<u8>) {
+    c.sending.buffer = what;
+    c.sending.state = OVERLAPPED::default();
+    let part = c.sending.part();
+    let state = &raw mut c.sending.state;
+    // SAFETY: the connection stays in its place until this is done.
+    let failure = unsafe {
+        match WSASend(c.socket, &part, 1, null_mut(), 0, state, None) {
+            0 => 0,
+            _ => WSAGetLastError(),
+        }
+    };
+    c.sending.going = failure == 0 || failure == WSA_IO_PENDING;
+    if !c.sending.going {
+        give_up(c, id, error(failure as u32));
+    }
+}
+
+/// The proxy does not let the container through.
+fn give_up(c: &mut Connection, id: u32, why: Errno) {
+    (c.talk, c.ended, c.shut) = (None, true, true);
+    connected(id, Err(why));
+    audit::closes(id, true);
+}
+
+/// Takes what the proxy has said.
+fn hear(c: &mut Connection, id: u32, size: usize, failure: u32) {
+    if failure != 0 {
+        return give_up(c, id, error(failure));
+    }
+    let Some((talk, _)) = &mut c.talk else { return };
+    match talk.hear(&c.receiving.buffer[..size]) {
+        _ if size == 0 => give_up(c, id, Errno::HOSTUNREACH),
+        Step::Send(more) if more.is_empty() => {}
+        Step::Send(more) => say(c, id, more),
+        Step::Failed(why) => give_up(c, id, not_by_proxy(why)),
+        Step::Done(used) => {
+            c.talk = None;
+            audit::meets(id);
+            connected(id, Ok(SocketAddr::from(([0; 4], 0))));
+            if used < size {
+                arrived(id, &c.receiving.buffer[used..size]);
+            }
+        }
+    }
+}
+
 /// Tells the container how a connection went.
 fn connected(id: u32, how: Result<SocketAddr, Errno>) {
     kernel(|k| {
@@ -513,7 +592,7 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
     }
     if std::ptr::eq(state, &raw const c.sending.state) {
         c.sending.going = false;
-        if failure == 0 && !c.connecting {
+        if failure == 0 && !c.connecting && c.talk.is_none() {
             let size = size.min(c.sending.buffer.len());
             audit::moves(id, true, c.to, &c.sending.buffer[..size]);
         }
@@ -527,15 +606,24 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
             }
             // SAFETY: the option has no value.
             unsafe { setsockopt(c.socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, null(), 0) };
+            if let Some((_, first)) = &mut c.talk {
+                // It is only the proxy.
+                let first = std::mem::take(first);
+                return say(c, id, first);
+            }
             audit::meets(id);
             connected(id, Ok(SocketAddr::from(([0; 4], 0))));
+        } else if failure != 0 && c.talk.is_some() {
+            give_up(c, id, error(failure));
         } else if failure != 0 && !c.packets {
             broken(c, id);
         }
         return;
     }
     c.receiving.going = false;
-    if c.packets {
+    if c.talk.is_some() {
+        hear(c, id, size, failure);
+    } else if c.packets {
         let from = seen(load(&c.from));
         let from = match &mut c.near {
             // Nor do programs of this computer send from there.
@@ -571,22 +659,26 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
         broken(c, id);
     } else {
         c.ended = size == 0;
-        let bytes = &c.receiving.buffer[..size];
-        if size > 0 {
-            audit::moves(id, false, None, bytes);
-        }
-        with(id, |o, keys| {
-            show(o, bytes, keys);
-            let mut input = o.input.borrow_mut();
-            if bytes.is_empty() {
-                input.writers = 0;
-                input.changes += 1;
-            } else {
-                let _ = input.give(bytes, Address::None, Vec::new());
-            }
-            ((), true)
-        });
+        arrived(id, &c.receiving.buffer[..size]);
     }
+}
+
+/// Gives the container what has come by a connection. Nothing is that no more will.
+fn arrived(id: u32, bytes: &[u8]) {
+    if !bytes.is_empty() {
+        audit::moves(id, false, None, bytes);
+    }
+    with(id, |o, keys| {
+        show(o, bytes, keys);
+        let mut input = o.input.borrow_mut();
+        if bytes.is_empty() {
+            input.writers = 0;
+            input.changes += 1;
+        } else {
+            let _ = input.give(bytes, Address::None, Vec::new());
+        }
+        ((), true)
+    });
 }
 
 /// Shows what has come to those who look at the packets.
@@ -618,6 +710,17 @@ fn advance(all: &mut HashMap<u32, Box<Connection>>, id: u32) {
     }
     // Whether anybody is still there.
     let mut left = false;
+    if c.talk.is_some() {
+        let is_wanted = with(id, |o, _| (o.input.borrow().readers > 0, false));
+        if is_wanted.unwrap_or(false) {
+            if !c.receiving.going {
+                receive(c, id);
+            }
+            return;
+        }
+        // The program does not want it any more. What is going on finishes with an error.
+        give_up(c, id, Errno::CONNRESET);
+    }
     if !c.sending.going && !c.shut {
         while send(c, id) {}
     }

@@ -1163,6 +1163,12 @@ fn read_service(
     }
     settings.extra.no_host = fields.take("x-no-host") == Some(&Value::Bool(true));
     read_extra(&mut fields, &mut settings.extra)?;
+    for option in ["dns-rule", "proxy", "no-proxy"] {
+        let field = format!("x-{option}");
+        for value in list(fields.take(&field)) {
+            add_extra(&mut settings.extra, option, &scalar(&field, value)?)?;
+        }
+    }
     for value in list(fields.take("x-usb")) {
         add_extra(&mut settings.extra, "usb", &scalar("x-usb", value)?)?;
     }

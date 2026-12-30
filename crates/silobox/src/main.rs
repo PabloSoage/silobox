@@ -238,6 +238,13 @@ with the same exit code.
                        in Linux also host: with the network of this computer
   --no-host            Do not let it reach, as host.docker.internal, what only
                        listens inside this computer (Linux images)
+  --dns-rule NAME=ADDRESS|none
+                       What a name is for it, whatever its servers say; *.NAME is for
+                       all that end so, and none that it does not exist
+  --proxy URL|@FILE    All its connections go by http://[USER:PASSWORD@]HOST:PORT or
+                       socks5://..., without its programs knowing it. The proxy looks
+                       for the names, and nothing goes out in another way
+  --no-proxy LIST      Names, addresses and networks that do not go by it
   --sandbox            For what you do not trust (Linux images): a root without
                        rights, files that cannot change but in /tmp and volumes,
                        no network but internal ones, 512 processes and, in Linux,

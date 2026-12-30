@@ -411,6 +411,8 @@ impl Home {
             for (is_wanted, name) in [
                 (extra.isolated, "isolation kernel"),
                 (extra.no_host, "no-host"),
+                (extra.proxy.is_some(), "proxy"),
+                (!extra.rules.is_empty(), "dns-rule"),
                 (extra.same_network, "network host"),
                 (extra.read_only, "read-only"),
                 (extra.settled, "security-opt"),

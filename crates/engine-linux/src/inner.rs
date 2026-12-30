@@ -71,6 +71,8 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
         k.events = (SLOTS..EVENTS).collect();
         k.net.alone = program.alone;
         k.net.no_host = program.extra.no_host;
+        k.net.way = program.extra.way()?;
+        k.net.proxy_at = program.extra.proxy_at;
         k.net.same = program.extra.same_network;
         crate::net::SAME.store(k.net.same, std::sync::atomic::Ordering::Relaxed);
         k.net.is_narrow = program.extra.sandbox;

@@ -1,0 +1,52 @@
+#!/bin/bash
+# What a container is told about names, and going out by a proxy without knowing it: way.sh SILOBOX [OPTION OF RUN...]
+silobox=$1; shift; options=("$@"); good=0; bad=0; here=$(dirname "$0")
+python=$(command -v python3 || command -v python); port=$((20000 + RANDOM % 9000)); work=way-work; mkdir -p $work
+check() { case "$3" in $2) good=$((good+1)); echo "ok   $1";; *) bad=$((bad+1)); echo "BAD  $1: wanted [$2], got [$3]";; esac; }
+run() { "$silobox" run --rm "${options[@]}" "$@" 2>&1 | tr -d '\r'; }
+"$python" "$here/proxy.py" "$port" "$work/log" > "$work/ready" & proxy=$!
+trap 'kill $proxy 2>/dev/null; wait $proxy 2>/dev/null; rm -r "$work"' EXIT
+for _ in $(seq 50); do grep -q ready "$work/ready" && break; sleep 0.1; done
+asked() { grep -c "^$kind $1$" "$work/log"; }
+
+echo "--- names"
+r="--dns-rule"
+check "a name with a rule" "10.9.8.7*" "$(run $r host.example=10.9.8.7 alpine getent hosts host.example)"
+check "all that end so" "10.9.8.7*" "$(run $r '*.example=10.9.8.7' alpine getent hosts a.b.Example)"
+check "one that is not there" "gone" "$(run $r 'dl-cdn.alpinelinux.org=none' alpine sh -c 'getent hosts dl-cdn.alpinelinux.org || echo gone')"
+check "by another server" "*10.9.8.7*" "$(run $r host.example=10.9.8.7 alpine nslookup -type=a host.example 1.1.1.1)"
+check "of the sixth version" "*fd00::7*" "$(run $r host.example=fd00::7 alpine nslookup -type=aaaa host.example)"
+check "another C library" "10.9.8.7*" "$(run $r host.example=10.9.8.7 debian:stable-slim getent hosts host.example)"
+check "a rule that is wrong" "*not an address*" "$(run $r a.com=b alpine true)"
+
+for kind in http socks5; do
+    echo "--- $kind"
+    printf '%s\n' "$kind://me:it%20is%3A%20secret@127.0.0.1:$port" > "$work/proxy"
+    p="--proxy @$work/proxy"
+    check "a name that only it knows" "by the proxy" "$(run $p alpine wget -T 9 -qO- http://only.the.proxy.knows/)"
+    check "it has been asked for the name" "1" "$(asked only.the.proxy.knows:80)"
+    check "the internet" "*latest-stable*" "$(run $p alpine wget -T 20 -qO- http://dl-cdn.alpinelinux.org/alpine/)"
+    check "by its name, not by its address" "[1-9]*" "$(asked dl-cdn.alpinelinux.org:80)"
+    check "an address goes too" "" "$(run $p alpine sh -c 'nc -w 3 192.0.2.7 81 </dev/null')"
+    check "and has been seen" "1" "$(asked 192.0.2.7:81)"
+    check "nobody there" "wget: *" "$(run $p alpine wget -T 9 -qO- http://127-is-not-here.invalid/)"
+    check "packets do not go out" "*refused*" "$(run $p python:3-alpine python3 -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try: s.sendto(b"x", ("1.1.1.1", 443)); print("sent")
+except OSError as e: print(e)')"
+    check "nor pings" "*nreachable*" "$(run $p alpine ping -c 1 -W 2 1.1.1.1)"
+    check "an address of no name" "*nreachable*" "$(run $p alpine sh -c 'wget -T 5 -qO- http://198.18.77.7/')"
+    check "itself" "own" "$(run $p alpine sh -c 'echo own | nc -l -p 99 & sleep 0.5; nc -w 2 localhost 99 < /dev/null')"
+    check "who waits for no answer" "InProgress ok" "$(run $p python:3-alpine python3 -c '
+import socket, select
+s = socket.socket(); s.setblocking(False)
+r = s.connect_ex((socket.gethostbyname("only.the.proxy.knows"), 80))
+w = select.select([], [s], [], 9)[1]
+print("InProgress" if r == 115 else r, "ok" if w and s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0 else "bad")')"
+done
+printf '%s\n' "socks5://me:other@127.0.0.1:$port" > "$work/proxy"
+check "a wrong password" "*nreachable*" "$(run --proxy "@$work/proxy" alpine wget -T 5 -qO- http://only.the.proxy.knows/)"
+check "a proxy that is not there" "*refused*" "$(run --proxy "http://127.0.0.1:1" alpine wget -T 5 -qO- http://1.1.1.1/)"
+check "and it does not say the password" "" "$("$silobox" run --rm --proxy "ftp://me:hidden@h" alpine true 2>&1 | grep hidden)"
+echo "$good good, $bad bad"; [ $bad = 0 ]
