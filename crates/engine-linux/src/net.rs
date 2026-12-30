@@ -2266,6 +2266,12 @@ impl Call<'_> {
                 Said::Nothing => return Ok(true),
                 Said::Answer(answer) => answer,
             };
+            if crate::audit::is_on()
+                && let Some((name, kind, all)) = silobox_audit::answered(&answer)
+            {
+                // It does not go out, where the others are seen.
+                crate::audit::tell(&silobox_audit::Record::Asked(name, kind, all), &[]);
+            }
             self.bind_any(socket, &Address::Net(to))?;
             let mut wakes = Vec::new();
             let s = socket.borrow();

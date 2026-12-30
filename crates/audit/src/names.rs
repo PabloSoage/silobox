@@ -111,6 +111,13 @@ pub fn name_asked(message: &[u8]) -> Option<String> {
     (!asked.is_answer).then_some(asked.name)
 }
 
+/// The name and the kind that an answer is for, and the addresses that it has.
+pub fn answered(message: &[u8]) -> Option<(String, u16, Vec<IpAddr>)> {
+    let said = question(message)?;
+    said.is_answer
+        .then_some((said.name, said.kind, said.addresses))
+}
+
 /// What a kind of question is called.
 pub fn kind(number: u16) -> String {
     match number {

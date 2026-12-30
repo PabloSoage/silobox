@@ -26,7 +26,7 @@ use silobox_common::UsbDevice;
 use silobox_profile::Frame;
 
 pub use log::{Log, Start, code_of, packets_of};
-pub use names::name_asked;
+pub use names::{answered, name_asked};
 pub use report::{page, report};
 pub use usb::{Asks, Device};
 
