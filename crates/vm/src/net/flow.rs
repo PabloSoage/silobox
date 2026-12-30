@@ -17,6 +17,8 @@ const ROOM: usize = 2 << 20;
 const SCALE: u8 = 6;
 /// The most data of a segment.
 const LARGEST: usize = MTU as usize - 40;
+/// The most that is taken from outside at once.
+const AT_ONCE: usize = 1 << 20;
 /// The time that somebody of outside has to answer.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// After how much without an answer something is sent again, the first time.
@@ -378,6 +380,7 @@ fn join(shared: &Arc<Shared>, mut all: MutexGuard<'_, All>, ends: Ends, socket: 
 
 /// Takes what comes from outside to the machine.
 fn read(shared: &Shared, ends: Ends, mut socket: &TcpStream) {
+    let mut room = vec![0; AT_ONCE];
     let mut all = shared.lock();
     loop {
         let Some(flow) = all.flows.get_mut(&ends) else {
@@ -392,9 +395,8 @@ fn read(shared: &Shared, ends: Ends, mut socket: &TcpStream) {
             continue;
         }
         drop(all);
-        let mut data = vec![0; left.min(LARGEST)];
         let done = loop {
-            match socket.read(&mut data) {
+            match socket.read(&mut room[..left.min(AT_ONCE)]) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 done => break done,
             }
@@ -402,7 +404,10 @@ fn read(shared: &Shared, ends: Ends, mut socket: &TcpStream) {
         let Ok(size) = done else {
             return cut(shared, ends, true);
         };
-        data.truncate(size);
+        let parts: Vec<_> = room[..size]
+            .chunks(LARGEST)
+            .map(|part| Arc::new(part.to_vec()))
+            .collect();
         all = shared.lock();
         let Some(flow) = all.flows.get_mut(&ends) else {
             return;
@@ -411,12 +416,16 @@ fn read(shared: &Shared, ends: Ends, mut socket: &TcpStream) {
             flow.last = Instant::now();
         }
         let is_end = size == 0;
-        flow.pieces.push_back(Piece {
-            number: flow.next,
-            data: Arc::new(data),
-            is_end,
-        });
-        flow.next = flow.next.wrapping_add(size as u32 + u32::from(is_end));
+        let end = is_end.then(Arc::default);
+        for data in parts.into_iter().chain(end) {
+            let size = data.len() as u32 + u32::from(is_end);
+            flow.pieces.push_back(Piece {
+                number: flow.next,
+                data,
+                is_end,
+            });
+            flow.next = flow.next.wrapping_add(size);
+        }
         flow.has_end = is_end;
         let rings = queue(&mut all, ends);
         if rings {

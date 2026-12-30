@@ -31,6 +31,7 @@ fn main() -> Result<(), silobox_vm::Error> {
     let count = std::env::var("PROCESSORS")
         .ok()
         .and_then(|n| n.parse().ok());
+    program.packets.clone_from(&program.ports);
     program.extra.processors = (0..count.unwrap_or(1)).collect();
     let start = std::time::Instant::now();
     let code = run(files, &program, Streams::own(), |_| {
