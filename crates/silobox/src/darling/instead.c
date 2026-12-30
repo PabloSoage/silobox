@@ -39,8 +39,8 @@ static void *host(const char *name) TURN(void *, gethostbyname(name))
 static void *host_of(const char *name, int family) TURN(void *, gethostbyname2(name, family))
 static void *host_at(const void *at, unsigned size, int family) TURN(void *, gethostbyaddr(at, size, family))
 
-// Waiting for something of another thread. In Darling a server is asked for it, each time, and now and then
-// nobody wakes who waits. Here it is Linux who is asked, and only if somebody waits. The two numbers are in
+// Waiting for something of another thread. In Darling a server is asked for it each time, and it takes ten times
+// longer. Here it is Linux who is asked, and only if somebody waits. The two numbers are in
 // the part of the structure that nobody uses.
 struct condition { long kind, own[4]; unsigned turn, waiting; };
 struct time { long seconds, rest; };
@@ -106,10 +106,29 @@ static int wake_one(struct condition *c) { return wake(c, 1); }
 static int wake_all(struct condition *c) { return wake(c, 0x7fffffff); }
 static int wake_thread(struct condition *c, void *thread) { return wake_all(c); }
 
+// Who makes an event of its own and sets it off at once, as programs of Rust do to wake a thread, only makes it
+// in Darling, and nobody wakes. So it is made first.
+struct event { unsigned long id; short filter; unsigned short flags; unsigned how; long data; void *own; };
+enum { OWN = -10, ADD = 1, RECEIPT = 0x40, SET_OFF = 0x1000000 };
+int kevent(int, const struct event *, int, struct event *, int, const struct time *);
+
+static int events(int queue, const struct event *changes, int count, struct event *out, int most, const struct time *time)
+{
+    for (int i = 0; i < count; i++) {
+        struct event one = changes[i];
+        if (one.filter != OWN || !(one.flags & ADD) || !(one.how & SET_OFF)) continue;
+        one.how &= ~SET_OFF;
+        one.flags &= ~RECEIPT;
+        // What is wrong with it is told of the whole one.
+        kevent(queue, &one, 1, 0, 0, 0);
+    }
+    return kevent(queue, changes, count, out, most, time);
+}
+
 __attribute__((used, section("__DATA,__interpose"))) static const void *const instead[][2] = {
     {whole, pthread_get_stackaddr_np}, {addresses, getaddrinfo}, {names, getnameinfo},
     {host, gethostbyname}, {host_of, gethostbyname2}, {host_at, gethostbyaddr},
-    {start, pthread_cond_init}, {wait, pthread_cond_wait}, {wait_until, pthread_cond_timedwait},
+    {events, kevent}, {start, pthread_cond_init}, {wait, pthread_cond_wait}, {wait_until, pthread_cond_timedwait},
     {wait_some, pthread_cond_timedwait_relative_np}, {wake_one, pthread_cond_signal},
     {wake_all, pthread_cond_broadcast}, {wake_thread, pthread_cond_signal_thread_np},
 };

@@ -131,5 +131,17 @@ if [ "$(uname -m)" = x86_64 ]; then
     echo '{"a": [1, 2]}' > a.json
     said=$("$s" app ./jq '.a | add' a.json 2> log; echo $?; echo '{"b": 5}' | "$s" app ./jq .b 2>> log)
     if [ "$(echo $said)" = "3 0 5" ]; then echo "ok    of macOS"; else echo "FAIL  of macOS: $said"; tail -20 log; bad=1; fi
+    if lld=$(command -v ld64.lld || ls /usr/bin/ld64.lld-* 2> /dev/null | tail -1) && [ -n "$lld" ] && command -v clang > /dev/null; then
+        names=$(printf '_%s, ' alarm close dprintf dup getaddrinfo kevent kqueue open usleep pthread_{create,join} \
+            pthread_mutex_{lock,unlock} pthread_cond_{signal,wait,timedwait_relative_np})dyld_stub_binder
+        printf '%s\n' '--- !tapi-tbd' 'tbd-version: 4' 'targets: [ x86_64-macos ]' "install-name: '/usr/lib/libSystem.B.dylib'" \
+            'exports:' '  - targets: [ x86_64-macos ]' "    symbols: [ $names ]" '...' > libSystem.tbd
+        clang -w -O2 -ffreestanding -fno-stack-protector -target x86_64-apple-macos10.12 -c "$here/mac-threads.c" -o threads.o
+        "$lld" -arch x86_64 -platform_version macos 10.12 10.12 -o threads threads.o libSystem.tbd
+        said=$("$s" app ./threads 2> log)
+        if [ "$said" = "turns 60 names 0 event 1 7" ]; then echo "ok    threads of macOS"; else echo "FAIL  threads of macOS: $said"; tail -20 log; bad=1; fi
+    else
+        echo "      without threads of macOS: there are no clang and lld"
+    fi
 fi
 exit $bad
