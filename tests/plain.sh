@@ -24,6 +24,7 @@ check only-its-own "no no no 640" "$($s run --rm -u 1000 alpine sh -c 'cd /tmp; 
 check its-own-outside "750 700" "$($s run --rm -u 1000 -v pt-its:/v python:3.13-alpine python3 -c 'import os;f=os.open("/v/a",os.O_CREAT|os.O_WRONLY);os.fchmod(f,0o750);print(oct(os.stat("/v/a").st_mode)[-3:],end=" ");os.chmod("/v/a",0o700);print(oct(os.stat("/v/a").st_mode)[-3:])' 2>&1 | tail -n 1)"; $s volume rm pt-its >/dev/null
 check directory "/some/where" "$($s run --rm -w /some/where alpine pwd)"
 check variable "b c" "$($s run --rm -e 'A=b c' alpine sh -c 'echo $A')"
+check changes-with-no-mask "640 new 755" "$($s run --rm alpine sh -c 'umask 0777; echo new > /etc/shadow; chmod 755 /var/empty; umask 022; stat -c %a /etc/shadow; cat /etc/shadow; stat -c %a /var/empty' 2>&1 | xargs)"
 check host "nt.host" "$($s run --rm --hostname nt.host alpine hostname)"
 check mount "*denied*" "$($s run --rm alpine mount -t tmpfs x /mnt 2>&1)"
 check reads-image "*denied*" "$($s run --rm -u 1000 alpine sh -c 'cat /etc/shadow' 2>&1)"

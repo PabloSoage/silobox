@@ -62,6 +62,14 @@ else
 fi
 "$s" ps -q | xargs -r "$s" rm -f >/dev/null 2>&1 || true; wait || true
 
+# Programs of Windows for Intel, also on another processor.
+for kind in x86_64 i686; do
+    command -v $kind-w64-mingw32-gcc >/dev/null || continue
+    $kind-w64-mingw32-gcc -O2 -static -o pc.exe "$here/speed/pc.c"
+    said=$(timeout 300 "$s" app pc.exe calls turns points </dev/null 2>log) || true
+    if [ "$(tr -d '0-9 \r\n' <<< "$said")" = pointscallsturns ]; then echo "ok    $kind:" $said; else echo "FAIL  $kind: $said"; tail -5 log; bad=1; fi
+done
+
 # A package for Debian, that needs another one, and does not say which of its programs is the one.
 if command -v dpkg-deb >/dev/null; then
     mkdir -p deb/DEBIAN deb/usr/bin deb/usr/share/applications

@@ -683,6 +683,11 @@ fn raise(inside: &[u8]) -> Result<()> {
 /// Leaves a copy with the permissions, the time and the owner of the first one.
 fn finish(up: &Path, down: &Path, from: &stat) -> Result<()> {
     if let Some(tag) = tag(down) {
+        if !is(from.st_mode, LINK) {
+            // It has to be able to write in it, and `umask` may have left nothing.
+            // SAFETY: the path ends in a zero.
+            unsafe { own(__NR_fchmodat, [AT, up.at(), 0o700, 0, 0])? };
+        }
         set_tag(up, &tag)?;
     }
     let times = [
