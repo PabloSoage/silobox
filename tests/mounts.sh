@@ -24,7 +24,7 @@ if [ "$servers" = --servers ] && [ "$(uname -s)" = Darwin ]; then
     kinds=nfs
     shares=$(mktemp -d /Users/Shared/t-XXXXXX)
     echo "$shares -mapall=$(id -u):$(id -g) localhost" | sudo tee /etc/exports > /dev/null
-    sudo nfsd enable; sudo nfsd restart; sleep 2; showmount -e localhost
+    sudo nfsd enable > /dev/null 2>&1; sudo nfsd restart; sleep 2
 elif [ "$servers" = --servers ]; then
     shares=$(mktemp -d /srv/t-XXXXXX)
     chmod 777 "$shares"
