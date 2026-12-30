@@ -1,0 +1,54 @@
+name: Probe
+on:
+  push:
+    branches: [wine-arm-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: |
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -q
+          sudo apt-get install -qy passt uidmap xvfb gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
+          cargo build --release --locked -p silobox
+          (cd crates/guest && cargo build --release --locked) || true
+          find crates/guest/target -name 'libsilobox*' -o -name 'silobox-guest' | head
+      - name: Programs
+        run: |
+          mkdir w && cd w
+          x86_64-w64-mingw32-gcc -O2 -static -o pc64.exe ../tests/speed/pc.c
+          i686-w64-mingw32-gcc -O2 -static -o pc32.exe ../tests/speed/pc.c
+          s=$PWD/../target/release/silobox
+          time $s app pc64.exe
+          echo ---- 64 again; time $s app pc64.exe
+          echo ---- 32 by FEX; time $s app pc32.exe
+          echo ---- 32 by Box64; time $s app -e HODLL=wowbox64.dll pc32.exe
+          curl -sLo 7z.exe https://github.com/ip7z/7zip/releases/download/26.00/7zr.exe && $s app 7z.exe b -mmt4 22 | tail -4
+      - name: All of Wine translated, by Box64
+        if: always()
+        run: |
+          cd w; s=$PWD/../target/release/silobox
+          cat > Dockerfile <<'D'
+          FROM debian:testing-slim
+          RUN dpkg --add-architecture amd64 && apt-get update -qq && apt-get install -yqq --no-install-recommends box64 wine64:amd64 wine:amd64 libc6:amd64
+          ENV WINEDEBUG=-all WINEPREFIX=/root/.wine WINEDLLOVERRIDES=mscoree,mshtml= BOX64_NOBANNER=1 BOX64_LOG=0
+          D
+          $s build -t whole . > b.txt 2>&1 || tail -20 b.txt
+          $s run --rm whole sh -c 'dpkg -l box64 | tail -1; ls /usr/lib/x86_64-linux-gnu/wine /usr/lib/wine; ls /usr/bin/*wine*'
+          $s run --rm -v "$PWD:/w" -w /w whole sh -c 'w=$(ls /usr/lib/wine/wine64 /usr/lib/x86_64-linux-gnu/wine/x86_64-unix/wine 2>/dev/null | head -1); box64 $w wineboot -i; box64 $w pc64.exe'
+      - name: Without namespaces, as on Android
+        if: always()
+        run: |
+          cd w; g=$(find ../crates/guest/target -name 'libsilobox*.so' | head -1); ls ../target/release | head -30
+          grep -n "silobox-guest" ../.github/workflows/ci.yml | head
+          cp ../crates/guest/target/release/silobox-guest ../target/release/ 2>/dev/null || true
+          SILOBOX_PLAIN=1 XDG_DATA_HOME=$RUNNER_TEMP/plain ../target/release/silobox app pc64.exe
