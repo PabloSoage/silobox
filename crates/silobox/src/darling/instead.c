@@ -31,8 +31,61 @@ void *gethostbyname2(const char *, int);
 void *gethostbyaddr(const void *, unsigned, int);
 #define TURN(kind, call) { pthread_mutex_lock(&turn); kind got = call; pthread_mutex_unlock(&turn); return got; }
 
+// What the last names were, for some seconds, as macOS does. Many threads ask for the same one at the same time.
+struct found { int flags, family, kind, protocol; unsigned size; char *whole; void *address; struct found *next; };
+static struct name { long until; int flags, family, many; char name[256], at[12][64]; } known[32];
+long time(long *);
+int strcmp(const char *, const char *);
+unsigned long strlcpy(char *, const char *, unsigned long);
+void freeaddrinfo(void *);
+
+static int look_for(const char *name, const char *service, const struct found *like, struct found **found)
+{
+    enum { FOR_MANY = 0x600, NUMBERS = 4, SECONDS = 10 };
+    static unsigned next;
+    struct found any = {0};
+    if (like) any = *like;
+    struct name *n = 0;
+    if (!name || any.flags & ~FOR_MANY) return getaddrinfo(name, service, like, (void **)found);
+    for (int i = 0; i < 32; i++) {
+        struct name *one = &known[i];
+        if (one->until > time(0) && one->flags == any.flags && one->family == any.family && !strcmp(one->name, name)) n = one;
+    }
+    if (!n) {
+        int bad = getaddrinfo(name, service, like, (void **)found);
+        n = &known[next++ % 32];
+        n->until = 0;
+        if (bad || strlcpy(n->name, name, sizeof n->name) >= sizeof n->name) return bad;
+        n->flags = any.flags, n->family = any.family, n->many = 0;
+        for (struct found *f = *found; f; f = f->next) {
+            if (n->many == 12) return 0;
+            char *at = n->at[n->many];
+            // By its number.
+            if (getnameinfo(f->address, f->size, at, 64, 0, 0, 2)) return 0;
+            int i = 0;
+            while (strcmp(n->at[i], at)) i++;
+            if (i == n->many) n->many++;
+        }
+        n->until = time(0) + SECONDS;
+        return 0;
+    }
+    struct found **last = found;
+    *last = 0;
+    any.flags |= NUMBERS;
+    for (int i = 0; i < n->many; i++) {
+        int bad = getaddrinfo(n->at[i], service, &any, (void **)last);
+        if (bad) {
+            *last = 0;
+            if (*found) freeaddrinfo(*found);
+            return bad;
+        }
+        while (*last) last = &(*last)->next;
+    }
+    return 0;
+}
+
 static int addresses(const char *name, const char *service, const void *like, void **found)
-    TURN(int, getaddrinfo(name, service, like, found))
+    TURN(int, look_for(name, service, like, (struct found **)found))
 static int names(const void *at, unsigned size, char *name, unsigned most, char *service, unsigned room, int how)
     TURN(int, getnameinfo(at, size, name, most, service, room, how))
 static void *host(const char *name) TURN(void *, gethostbyname(name))
