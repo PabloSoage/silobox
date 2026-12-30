@@ -1,7 +1,7 @@
 //! What Linux finds in memory when it starts, as `Documentation/arch/x86/boot.rst` and `zero-page.rst` of it say: it is
 //! entered in 64 bits, with the first memory where it is.
 
-use crate::memory::Memory;
+use crate::memory::{FIRST, Memory, REST};
 use crate::{Error, Plan};
 
 /// Where a machine says that it has ended.
@@ -30,12 +30,10 @@ pub const CODE: u16 = 0x10;
 pub const DATA: u16 = 0x18;
 
 pub fn load(memory: &Memory, plan: &Plan) -> Result<Start, Error> {
-    if memory.size() > 3 << 30 {
-        return Err("machines of more than 3 GB are not made yet".into());
-    }
+    let first = memory.size().min(FIRST as usize);
     let (entry, end) = kernel(memory, &plan.kernel)?;
     // As far as can be, out of the way of what it takes at first.
-    let files = (memory.size().saturating_sub(plan.first_files.len())) & !0xfff;
+    let files = (first.saturating_sub(plan.first_files.len())) & !0xfff;
     if files < end {
         return Err("it needs more memory".into());
     }
@@ -63,7 +61,10 @@ pub fn load(memory: &Memory, plan: &Plan) -> Result<Start, Error> {
     put(0x218, &(files as u32).to_le_bytes());
     put(0x21c, &(plan.first_files.len() as u32).to_le_bytes());
     put(0x228, &(ARGUMENTS as u32).to_le_bytes());
-    let ranges = [(0, LOW), (HIGH, memory.size() as u64 - HIGH)];
+    let mut ranges = vec![(0, LOW), (HIGH, first as u64 - HIGH)];
+    if memory.size() > first {
+        ranges.push((REST, (memory.size() - first) as u64));
+    }
     put(0x1e8, &[ranges.len() as u8]);
     for (i, (from, size)) in ranges.into_iter().enumerate() {
         let at = 0x2d0 + i * 20;

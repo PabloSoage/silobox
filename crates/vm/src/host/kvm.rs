@@ -8,7 +8,7 @@ use kvm_bindings::{KVM_MAX_CPUID_ENTRIES, kvm_msi, kvm_segment, kvm_userspace_me
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 
 use crate::boot::{CODE, DATA, Start};
-use crate::memory::Memory;
+use crate::memory::{FIRST, Memory, REST};
 use crate::pci::Interrupts;
 use crate::{Board, Error};
 
@@ -54,15 +54,21 @@ impl Machine {
         // Out of the memory of the machine, for what old processors of Intel need.
         vm.set_tss_address(0xfffb_d000)?;
         vm.create_irq_chip()?;
-        let region = kvm_userspace_memory_region {
-            slot: 0,
-            flags: 0,
-            guest_phys_addr: 0,
-            memory_size: memory.size() as u64,
-            userspace_addr: memory.base() as u64,
-        };
-        // SAFETY: the memory lives more than the machine: `run` makes it before.
-        unsafe { vm.set_user_memory_region(region)? };
+        let (all, here) = (memory.size() as u64, memory.base() as u64);
+        for (slot, to, from, end) in [(0, 0, 0, all.min(FIRST)), (1, REST, FIRST, all)] {
+            if from >= end {
+                continue;
+            }
+            let region = kvm_userspace_memory_region {
+                slot,
+                flags: 0,
+                guest_phys_addr: to,
+                memory_size: end - from,
+                userspace_addr: here + from,
+            };
+            // SAFETY: the memory lives more than the machine: `run` makes it before.
+            unsafe { vm.set_user_memory_region(region)? };
+        }
         // SAFETY: a handler that does nothing, only so that the signal cuts what waits.
         unsafe {
             let mut how: libc::sigaction = std::mem::zeroed();

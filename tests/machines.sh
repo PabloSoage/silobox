@@ -8,7 +8,7 @@ clean() { "$silobox" rm -f "$name" "$name-2"; "$silobox" volume rm "$name"; rm -
 trap 'clean > /dev/null 2>&1' EXIT
 check() { case "$3" in $2) good=$((good+1)); echo "ok   $1";; *) bad=$((bad+1)); echo "BAD  $1: wanted [$2], got [$3]";; esac; }
 run() { timeout 60 "$silobox" run --rm --isolation vm "$@" 2>&1 | tr -d '\r'; }
-"$silobox" pull alpine > /dev/null 2>&1; "$silobox" run --rm alpine true > /dev/null 2>&1
+"$silobox" pull alpine > /dev/null 2>&1; for image in alpine python:3-alpine; do "$silobox" run --rm "$image" true; done > /dev/null 2>&1
 
 check "it has a Linux of its own" "6.18.*" "$(run alpine uname -r < /dev/null)"
 run alpine true < /dev/null > /dev/null; timeout 60 "$silobox" run --rm --isolation vm alpine sh -c 'exit 7' < /dev/null
@@ -16,6 +16,12 @@ check "how it ends" 7 $?
 check "what comes in" "$(head -c 30000000 /dev/zero | md5sum | cut -c1-32)*" "$(head -c 30000000 /dev/zero | run -i alpine md5sum)"
 check "output and errors apart" "out" "$("$silobox" run --rm --isolation vm alpine sh -c 'echo out; echo err >&2' < /dev/null 2> /dev/null | tr -d '\r')"
 check "memory" "[2-3]?????" "$(run -m 256m alpine sh -c 'cat /sys/fs/cgroup/memory.max 2>/dev/null | head -c 6; grep -o "[0-9]*" /proc/meminfo | head -1' < /dev/null | tail -1)"
+check "more memory than there is before the devices" "1" "$(run -m 5g python:3-alpine python3 -c '
+import hashlib
+size, step = 3600 << 20, 16 << 20
+memory = bytearray(size)
+for i in range(0, size, step): memory[i:i+step] = hashlib.sha256(i.to_bytes(8, "little")).digest() * (step // 32)
+print(int(all(memory[i:i+step] == hashlib.sha256(i.to_bytes(8, "little")).digest() * (step // 32) for i in range(0, size, step))))' < /dev/null)"
 check "names, and the way out" "*latest-stable*" "$(run alpine wget -T 20 -qO- http://dl-cdn.alpinelinux.org/alpine/ < /dev/null)"
 safe='grep -h . /sys/devices/system/cpu/vulnerabilities/* | grep -c "^Mitigation"'
 check "it takes care of the faults of processors" "[1-9]*" "$(run alpine sh -c "$safe" < /dev/null)"

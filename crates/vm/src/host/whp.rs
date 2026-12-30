@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use windows_sys::Win32::System::Hypervisor::*;
 
 use crate::boot::{CODE, DATA, Start};
-use crate::memory::Memory;
+use crate::memory::{self, Memory};
 use crate::pci::Interrupts;
 use crate::{Board, Error};
 
@@ -18,7 +18,7 @@ struct Partition(WHV_PARTITION_HANDLE);
 
 /// How much memory a machine gets at once, when it uses something of it for the first time. If all is there from the start,
 /// Windows gives it page by page, and each one takes 8 us; so, less than a quarter of one, and only what is used is taken.
-const PIECE: u64 = 2 << 20;
+const PIECE: u64 = memory::PIECE as u64;
 
 /// The memory that a machine is to have.
 struct Given {
@@ -36,13 +36,16 @@ unsafe impl Sync for Given {}
 impl Given {
     /// Gives the piece where something is. More than one processor can ask for the same.
     fn give(&self, to: &Partition, at: u64) -> Result<(), Error> {
-        let which = at / PIECE;
+        let Some(from) = memory::place(self.size, at) else {
+            return Err("it is out of the memory of the machine".into());
+        };
+        let which = from / PIECE;
         let mut given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(one) = given.get_mut(which as usize).filter(|one| !**one) else {
             return Ok(());
         };
         let range = WHV_MEMORY_RANGE_ENTRY {
-            GuestAddress: which * PIECE,
+            GuestAddress: at / PIECE * PIECE,
             SizeInBytes: PIECE.min(self.size - which * PIECE),
         };
         let how = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute;
@@ -50,10 +53,11 @@ impl Given {
             AccessType: WHvMemoryAccessWrite,
             ..Default::default()
         };
+        memory::take(self.base, self.size as usize, which as usize)?;
         // SAFETY: the piece is inside, and the memory lives more than the machine: `run` makes it before. The second only
         // makes it faster, so if it does not know how there is nothing to do.
         sure("its memory", unsafe {
-            let base = self.base.add(range.GuestAddress as usize).cast::<c_void>();
+            let base = self.base.add((which * PIECE) as usize).cast::<c_void>();
             let done = WHvMapGpaRange(to.0, base, range.GuestAddress, range.SizeInBytes, how);
             if done >= 0 {
                 let size = size_of_val(&all) as u32;
@@ -298,7 +302,7 @@ impl Processor {
                 WHvRunVpExitReasonMemoryAccess => {
                     // SAFETY: the same.
                     let access = unsafe { exit.Anonymous.MemoryAccess };
-                    if access.Gpa < self.memory.size {
+                    if memory::place(self.memory.size, access.Gpa).is_some() {
                         self.memory.give(&self.partition, access.Gpa)?;
                     } else {
                         self.memory(&access, context.Rip, board)?;

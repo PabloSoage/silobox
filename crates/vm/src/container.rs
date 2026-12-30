@@ -39,9 +39,9 @@ const OWN: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 2);
 const GATE: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 1);
 
 /// The memory of a machine if nothing is said, in bytes. It is only taken as it is used.
-const MEMORY: u64 = 2 << 30;
-/// The most that it can have for now.
-const MOST_MEMORY: u64 = 3 << 30;
+const MEMORY: u64 = 4 << 30;
+/// The most that it can have.
+const MOST_MEMORY: u64 = 1 << 40;
 /// The most processors that its kernel knows.
 const MOST_PROCESSORS: usize = 64;
 
