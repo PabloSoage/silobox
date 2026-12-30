@@ -67,6 +67,14 @@ jobs:
           cargo build --release --locked
           Copy-Item crates\debugger\target\x86_64-unknown-linux-musl\release\silobox-debug target\release
           tests\linux.ps1
+      - name: Containers with a kernel of their own
+        shell: bash
+        run: |
+          (cd crates/machine && cargo fmt --check)
+          .github/scripts/machine.sh target/release
+          # Not all of these computers let programs have machines.
+          if said=$(target/release/silobox.exe run --rm --isolation vm alpine true 2>&1 < /dev/null); then tests/machines.sh target/release/silobox.exe
+          else echo "$said"; grep -q "Hypervisor Platform is off\|is not running" <<< "$said"; echo "::warning::machines not tried in Windows: $(tail -n 1 <<< "$said")"; fi
       - name: Names and proxies
         if: runner.os == 'Windows'
         shell: bash
@@ -134,6 +142,14 @@ jobs:
           cargo test --release --locked --target $target -p silobox-engine-linux --lib
           ISOLATION=kernel tests/linux.sh target/release/silobox
           tests/audit.sh target/release/silobox
+      - name: Containers with a kernel of their own
+        timeout-minutes: 15
+        if: runner.arch == 'X64'
+        run: |
+          (cd crates/machine && cargo clippy --locked --target x86_64-unknown-linux-musl -- -D warnings)
+          .github/scripts/machine.sh target/release
+          sudo chmod 666 /dev/kvm
+          tests/machines.sh target/release/silobox
       - name: Programs of the computer itself, looked at
         timeout-minutes: 15
         run: |

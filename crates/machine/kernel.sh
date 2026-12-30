@@ -22,5 +22,5 @@ missing=$(grep -o '^CONFIG_[A-Z0-9_]*=y' "$here/kernel.config" | grep -vxFf .con
 make -s -j "$(nproc)" vmlinux
 strip -o "$out/silobox-kernel" vmlinux
 cp .config "$out/kernel-config.txt"
-cp COPYING "$out/COPYING.txt"
+cat COPYING LICENSES/preferred/GPL-2.0 LICENSES/exceptions/Linux-syscall-note > "$out/COPYING.txt"
 ls -l "$out"

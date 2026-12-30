@@ -39,6 +39,8 @@ jobs:
         working-directory: crates/arm
       - run: cargo build --release --locked --target ${{ matrix.processor }}-unknown-linux-musl
         working-directory: crates/debugger
+      - run: mkdir machine && .github/scripts/machine.sh machine
+        if: matrix.processor == 'x86_64'
       - name: Package
         shell: pwsh
         run: |
@@ -46,7 +48,7 @@ jobs:
           $name = "silobox-v$version-${{ matrix.processor }}-linux"
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item target/${{ matrix.processor }}-unknown-linux-musl/release/silobox, crates/debugger/target/${{ matrix.processor }}-unknown-linux-musl/release/silobox-debug, LICENSE, README.md, THIRD_PARTY.md, SECURITY.md $name
-          if ('${{ matrix.processor }}' -eq 'aarch64') { Copy-Item crates/arm/target/release/silobox-arm $name }
+          if ('${{ matrix.processor }}' -eq 'aarch64') { Copy-Item crates/arm/target/release/silobox-arm $name } else { Copy-Item machine/* $name }
           .github/scripts/licenses.ps1 -Out "$name/THIRD-PARTY.txt"
           tar --owner 0 --group 0 -czf "$name.tar.gz" $name
           $hash = (Get-FileHash "$name.tar.gz").Hash.ToLower()
@@ -110,13 +112,15 @@ jobs:
       - run: cargo build --release --locked
       - run: cargo build --release --locked --target x86_64-unknown-linux-musl
         working-directory: crates/debugger
+      - run: mkdir machine && .github/scripts/machine.sh machine
+        shell: bash
       - name: Package
         shell: pwsh
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           $name = "silobox-v$version-x86_64-windows"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target\release\silobox.exe, target\release\silobox-gui.exe, crates\debugger\target\x86_64-unknown-linux-musl\release\silobox-debug, LICENSE, README.md, THIRD_PARTY.md, SECURITY.md $name
+          Copy-Item target\release\silobox.exe, target\release\silobox-gui.exe, crates\debugger\target\x86_64-unknown-linux-musl\release\silobox-debug, LICENSE, README.md, THIRD_PARTY.md, SECURITY.md, machine\* $name
           .github\scripts\licenses.ps1 -Out "$name\THIRD-PARTY.txt"
           Compress-Archive $name "$name.zip"
           $hash = (Get-FileHash "$name.zip").Hash.ToLower()

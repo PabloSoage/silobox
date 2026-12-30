@@ -7,8 +7,7 @@ use silobox_engine_linux as engine;
 use silobox_engine_linux::{ProcessInfo, Program, Streams, Usage};
 
 /// What it needs beside silobox: its Linux, and the first program of it.
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-const FILES: [&str; 2] = ["silobox-kernel", "silobox-machine"];
+pub const FILES: [&str; 2] = ["silobox-kernel", "silobox-machine"];
 
 /// What there is to put in a container.
 pub struct Files<'a> {
