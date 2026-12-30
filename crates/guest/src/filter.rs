@@ -128,6 +128,8 @@ const LOAD: u32 = BPF_LD | BPF_W | BPF_ABS;
 const EQUAL: u32 = BPF_JMP | BPF_JEQ | BPF_K;
 const HAS: u32 = BPF_JMP | BPF_JSET | BPF_K;
 const ANSWER: u32 = BPF_RET | BPF_K;
+/// `BPF_ALU | BPF_AND`
+const ONLY: u32 = 0x54;
 const NUMBER: u32 = 0;
 const FIRST: u32 = 16;
 const LAST: u32 = FIRST + 5 * 8;
@@ -178,8 +180,8 @@ pub fn start() -> Result<()> {
     let all = STOPPED.len() + OLD.len();
     // Only when it asks who is at the other end, or to be told who sends, and as with the next one.
     let asks = [
-        (__NR_setsockopt, SO_PASSCRED, 10),
-        (__NR_getsockopt, SO_PEERCRED, 6),
+        (__NR_setsockopt, SO_PASSCRED, 15),
+        (__NR_getsockopt, SO_PEERCRED, 11),
     ];
     for (number, what, left) in asks {
         add(step(EQUAL, number, 0, 3));
@@ -187,6 +189,12 @@ pub fn start() -> Result<()> {
         add(step(EQUAL, what, all as u8 + left, 0));
         add(step(ANSWER, ALLOW, 0, 0));
     }
+    // Only those of what programs of Windows wait for.
+    add(step(EQUAL, __NR_ioctl, 0, 4));
+    add(step(LOAD, FIRST + 8, 0, 0));
+    add(step(ONLY, 0xff80, 0, 0));
+    add(step(EQUAL, 0x4e80, all as u8 + 6, 0));
+    add(step(ANSWER, ALLOW, 0, 0));
     // For code, and then only if it is not of here: that is looked at after all the others.
     add(step(EQUAL, __NR_mprotect, 0, 3));
     add(step(LOAD, FIRST + 2 * 8, 0, 0));

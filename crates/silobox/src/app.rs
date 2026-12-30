@@ -66,12 +66,14 @@ RUN WINEDLLOVERRIDES='mscoree,mshtml=' wineboot -i >/dev/null 2>&1 && wineserver
 
 /// For ARM64 it is the Wine of Hangover: programs for Intel are translated by FEX, that is a library of Windows there,
 /// and Wine itself, with all that is of Linux, is for this processor. So only the program is translated.
+/// The one for this Ubuntu knows `ntsync`, and that of Debian 13 does not. Old mathematics of 32 bits have 64 bits, as nearly all
+/// programs ask for, and not 80: with those they take 30 times longer.
 #[cfg(target_arch = "aarch64")]
-const WITH_WINE: &str = "FROM debian:13-slim
+const WITH_WINE: &str = "FROM ubuntu:26.04
 RUN apt-get update -qq && apt-get install -yqq --no-install-recommends wget ca-certificates llvm >/dev/null 2>&1 \\
     && mkdir /tmp/h && cd /tmp/h \\
-    && wget -q https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_debian13_trixie_arm64.tar \\
-    && echo 'b5493f5903ab3c05f78bf4c03b06ac0005eb26f732437748c1592fefa45e861a *hangover_11.16_debian13_trixie_arm64.tar' | sha256sum -c >/dev/null \\
+    && wget -q https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_ubuntu2604_resolute_arm64.tar \\
+    && echo 'bdf7d91d67367a3dc6e856be3c6ab16e8d3b9049e7cd197844df20a7e4b45c52 *hangover_11.16_ubuntu2604_resolute_arm64.tar' | sha256sum -c >/dev/null \\
     && tar xf *.tar \\
     && apt-get install -yqq --no-install-recommends ./*.deb \\
         fonts-dejavu-core libgl1 libgl1-mesa-dri libegl1 mesa-vulkan-drivers libvulkan1 libasound2-plugins \\
@@ -79,7 +81,7 @@ RUN apt-get update -qq && apt-get install -yqq --no-install-recommends wget ca-c
     && { find /usr/lib/wine /usr/lib/*/wine /opt -path '*-windows/*' -type f 2>/dev/null | xargs -n 40 llvm-strip --strip-debug 2>/dev/null; true; } \\
     && apt-get purge -yqq --auto-remove llvm wget >/dev/null 2>&1 \\
     && cd / && rm -r /tmp/h
-ENV WINEDEBUG=-all WINEPREFIX=/root/.wine HODLL=libwow64fex.dll
+ENV WINEDEBUG=-all WINEPREFIX=/root/.wine HODLL=libwow64fex.dll FEX_X87REDUCEDPRECISION=1
 RUN WINEDLLOVERRIDES='mscoree,mshtml=' wineboot -i >/dev/null 2>&1 && wineserver -w
 ";
 

@@ -16,7 +16,7 @@ use crate::path::Path;
 use crate::raw::{MARK, Result, own};
 use crate::state::{GROUPS, Network, USERS, groups, state, user, write};
 use crate::tree::{self, File, Found, From, dress, from_real, inside_of, is_tag, resolve, tag};
-use crate::way;
+use crate::{turns, way};
 
 const AT: u64 = AT_FDCWD as i64 as u64;
 /// What a stack takes.
@@ -83,7 +83,7 @@ pub fn listen() -> Result<()> {
     Ok(())
 }
 
-fn thread() -> u32 {
+pub fn thread() -> u32 {
     // SAFETY: takes nothing.
     unsafe { own(__NR_gettid, [0; 5]) }.unwrap_or(1) as u32
 }
@@ -182,11 +182,11 @@ unsafe extern "C" fn trap(_signal: i32, info: *mut u8, context: *mut u8) {
 }
 
 /// What the program that asks has.
-struct Frame<'a> {
+pub struct Frame<'a> {
     /// The signals that it holds.
     held: &'a mut u64,
     /// How far its stack is used, or the one for signals if it has one.
-    stack: u64,
+    pub stack: u64,
     /// Its registers.
     #[cfg(target_arch = "aarch64")]
     registers: *const u64,
@@ -207,7 +207,7 @@ struct Order {
 impl Frame<'_> {
     /// Does something that may have to wait, with the signals of the program, or with others, so it
     /// can be interrupted. It is done from its stack, for the kernel to know which part is free.
-    fn wait(&self, number: u32, a: [u64; 6], held: Option<u64>) -> Result {
+    pub fn wait(&self, number: u32, a: [u64; 6], held: Option<u64>) -> Result {
         let mut order = Order {
             number: number.into(),
             a,
@@ -358,7 +358,7 @@ extern "C" fn answer(info: *mut u8, context: *mut u8, stack: u64) {
 /// # Safety
 ///
 /// The program says that it is there.
-unsafe fn read<T: Copy>(at: u64) -> Result<T> {
+pub unsafe fn read<T: Copy>(at: u64) -> Result<T> {
     if at < 4096 {
         return Err(EFAULT as i32);
     }
@@ -371,7 +371,7 @@ unsafe fn read<T: Copy>(at: u64) -> Result<T> {
 /// # Safety
 ///
 /// The same.
-unsafe fn put<T>(at: u64, value: T) -> Result {
+pub unsafe fn put<T>(at: u64, value: T) -> Result {
     if at < 4096 {
         return Err(EFAULT as i32);
     }
@@ -416,6 +416,7 @@ fn serve(number: u32, a: [u64; 6], frame: &mut Frame) -> Result {
     let own = |number, a| unsafe { own(number, a) };
     match number {
         __NR_openat => open(a, frame),
+        __NR_ioctl if turns::is_for(a[1]) => turns::control(a[0], a[1], a[2], frame),
         __NR_newfstatat | __NR_statx => {
             let is_new = number == __NR_statx;
             let flags = if is_new { a[2] } else { a[3] };
@@ -1034,6 +1035,10 @@ fn open(a: [u64; 6], frame: &Frame) -> Result {
         unsafe { crate::raw::result(crate::raw::ask(__NR_openat, all)) }
     };
     let writes = how & O_ACCMODE != O_RDONLY || how & O_TRUNC != 0;
+    if found.inside.text() == b"/dev/ntsync" {
+        // That of the kernel, if it has it.
+        return real(&found, how & !(O_CREAT | O_EXCL)).or_else(|_| turns::device(how));
+    }
     match found.from {
         From::Nowhere if !makes => Err(ENOENT as i32),
         From::Nowhere if Path::read(a[1])?.text().ends_with(b"/") => Err(EISDIR as i32),
