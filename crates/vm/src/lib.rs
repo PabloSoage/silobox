@@ -18,6 +18,7 @@ mod moves;
 mod net;
 mod pci;
 mod queue;
+mod scratch;
 mod serial;
 mod sockets;
 
@@ -41,6 +42,8 @@ pub struct Plan {
     pub memory: usize,
     /// How many.
     pub processors: u32,
+    /// The folder of the computer where its first disk is, which is empty and is gone with it.
+    pub scratch: Option<std::path::PathBuf>,
     /// Its disks, that are files, and whether each one is only to be read.
     pub disks: Vec<(std::fs::File, bool)>,
     /// The layers of an image, each one in a file as those of Windows and macOS. It can mount them by the name `layers`.
@@ -110,8 +113,17 @@ pub fn run<W: std::io::Write + Send>(plan: Plan, console: W) -> Result<(), Error
     let start = boot::load(&memory, &plan)?;
     let machine = host::Machine::new(&memory, plan.processors)?;
     let mut devices: Vec<Box<dyn pci::Device>> = Vec::new();
+    if let Some(folder) = plan.scratch {
+        let file = scratch::new(&folder).map_err(|e| format!("its disk: {e}"))?;
+        devices.push(Box::new(disk::Disk::new(file, disk::Use::Scratch)?));
+    }
     for (file, read_only) in plan.disks {
-        devices.push(Box::new(disk::Disk::new(file, read_only)?));
+        let how = if read_only {
+            disk::Use::Read
+        } else {
+            disk::Use::Keep
+        };
+        devices.push(Box::new(disk::Disk::new(file, how)?));
     }
     if !plan.layers.is_empty() {
         let layers = layers::Layers::open(&plan.layers)?;

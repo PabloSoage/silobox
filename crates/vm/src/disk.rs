@@ -12,12 +12,26 @@ const SECTOR: u64 = 512;
 const PIECES: u64 = 1 << 2;
 const READ_ONLY: u64 = 1 << 5;
 const FLUSH: u64 = 1 << 9;
+const FORGET: u64 = 1 << 13;
+/// The most sectors that are forgotten at once.
+const AT_ONCE: u32 = 1 << 21;
+
+/// What a disk is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    /// Only to be read.
+    Read,
+    /// To be there afterwards.
+    Keep,
+    /// To be gone with the machine.
+    Scratch,
+}
 
 /// What a disk of a machine is.
 pub struct Disk {
     file: File,
     size: u64,
-    read_only: bool,
+    how: Use,
     about: [u8; 64],
     /// Where to have what is in small pieces.
     room: Vec<u8>,
@@ -25,19 +39,43 @@ pub struct Disk {
 
 impl Disk {
     /// Its size is that of the file, without what is left of a sector.
-    pub fn new(file: File, read_only: bool) -> io::Result<Self> {
+    pub fn new(file: File, how: Use) -> io::Result<Self> {
         let size = file.metadata()?.len() / SECTOR * SECTOR;
         let mut about = [0; 64];
         about[..8].copy_from_slice(&(size / SECTOR).to_le_bytes());
         // Beside them go the head and how it went.
         about[12..16].copy_from_slice(&u32::from(crate::queue::SIZE - 2).to_le_bytes());
+        about[36..40].copy_from_slice(&AT_ONCE.to_le_bytes());
+        about[40..44].copy_from_slice(&1_u32.to_le_bytes());
+        about[44..48].copy_from_slice(&8_u32.to_le_bytes());
         Ok(Self {
             file,
             size,
-            read_only,
+            how,
             about,
             room: Vec::new(),
         })
+    }
+
+    /// Gives back the place that something has in the computer.
+    fn forget(&self, chain: &Chain) -> io::Result<()> {
+        let Some(all) = chain.read::<32>() else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let number = |at: usize| {
+            all[at..]
+                .iter()
+                .take(4)
+                .rev()
+                .fold(0, |n, b| n << 8 | u64::from(*b))
+        };
+        let at = (number(16) | number(20) << 32).checked_mul(SECTOR);
+        let size = number(24) * SECTOR;
+        let end = at.and_then(|at| at.checked_add(size));
+        match (at, end) {
+            (Some(at), Some(end)) if end <= self.size => moves::forget(&self.file, at, size),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
+        }
     }
 
     /// Reads or writes all the pieces from there on.
@@ -66,7 +104,13 @@ impl Device for Disk {
     }
 
     fn features(&self) -> u64 {
-        FLUSH | PIECES | if self.read_only { READ_ONLY } else { 0 }
+        PIECES
+            | match self.how {
+                Use::Read => READ_ONLY,
+                Use::Keep => FLUSH,
+                // Nobody waits for it to be written, as it is not read again if the computer stops.
+                Use::Scratch => FORGET,
+            }
     }
 
     fn queues(&self) -> usize {
@@ -95,7 +139,7 @@ impl Device for Disk {
         }
         let done = match what {
             0 => self.all(sector, &wanted, Way::FromFile),
-            1 if !self.read_only => {
+            1 if self.how != Use::Read => {
                 // The first piece is only the head for all that is known, but it does not have to be.
                 let mut given = chain.given.clone();
                 // SAFETY: it is at least of that size, as it has been read.
@@ -103,6 +147,7 @@ impl Device for Disk {
                 given[0].size -= 16;
                 self.all(sector, &given, Way::ToFile).map(|_| 0)
             }
+            11 if self.how == Use::Scratch => self.forget(chain).map(|()| 0),
             4 => self.file.sync_data().map(|()| 0),
             _ => {
                 chain.last(UNKNOWN);

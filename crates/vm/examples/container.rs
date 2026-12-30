@@ -11,6 +11,7 @@ fn main() -> Result<(), silobox_vm::Error> {
         layers: given[2..middle].iter().map(Into::into).collect(),
         changes: None,
         name: "box",
+        scratch: std::env::temp_dir(),
         hosts: &[],
         names: vec![
             std::env::var("NAMES")

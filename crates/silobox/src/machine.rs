@@ -16,6 +16,8 @@ pub struct Files<'a> {
     pub layers: Vec<PathBuf>,
     /// What it had changed.
     pub changes: Option<&'a Path>,
+    /// The folder of the container.
+    pub folder: &'a Path,
     /// Its name.
     pub name: &'a str,
     /// Other names, with their addresses.
@@ -76,6 +78,7 @@ mod own {
                 layers: layers.to_vec(),
                 changes,
                 name: files.name,
+                scratch: files.folder.to_path_buf(),
                 hosts: files.hosts,
                 names,
             };

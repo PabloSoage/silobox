@@ -21,7 +21,7 @@ libc = "0.2.192"
 
 [target.'cfg(windows)'.dependencies]
 iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info"] }
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Hypervisor", "Win32_System_LibraryLoader", "Win32_System_Memory"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Hypervisor", "Win32_System_LibraryLoader", "Win32_System_Memory"] }
 
 [lints]
 workspace = true

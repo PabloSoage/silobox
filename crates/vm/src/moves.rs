@@ -208,3 +208,45 @@ pub fn space(path: &str) -> Option<(u64, u64)> {
     };
     (good != 0).then_some((all, free))
 }
+
+/// Leaves zeros in some of a file, that take no place in the disk.
+#[cfg(target_os = "linux")]
+pub fn forget(file: &File, at: u64, size: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let how = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+    // SAFETY: it only changes the file.
+    match unsafe { libc::fallocate64(file.as_raw_fd(), how, at as i64, size as i64) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Leaves zeros in some of a file, that take no place in the disk if it is a sparse one.
+#[cfg(windows)]
+pub fn forget(file: &File, at: u64, size: u64) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_ZERO_DATA};
+    let what = FILE_ZERO_DATA_INFORMATION {
+        FileOffset: at as i64,
+        BeyondFinalZero: (at + size) as i64,
+    };
+    let (none, mut done) = (std::ptr::null_mut(), 0);
+    // SAFETY: it reads that, of that size, and says nothing but how much it has said.
+    let good = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_ZERO_DATA,
+            (&raw const what).cast(),
+            size_of_val(&what) as u32,
+            none,
+            0,
+            &mut done,
+            none.cast(),
+        )
+    };
+    match good {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}

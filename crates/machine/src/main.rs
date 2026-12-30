@@ -92,6 +92,7 @@ fn run(start: Start, teller: &Teller, numbers: &Numbers) {
     let mut program = start.program;
     program.save = Some(CHANGED.into());
     let done = (|| {
+        mounts::scratch().map_err(|e| format!("the disk: {e}"))?;
         mounts::image().map_err(|e| format!("the image: {e}"))?;
         if !program.folders.is_empty() {
             mounts::folders().map_err(|e| format!("the folders: {e}"))?;

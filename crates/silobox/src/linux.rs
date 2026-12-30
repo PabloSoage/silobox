@@ -376,7 +376,8 @@ impl Session<'_> {
         let (last, next) = changes(&self.path);
         // In Linux it is there where it is all the time.
         let is_saved = record.keep || cfg!(any(target_os = "linux", target_os = "android"));
-        if is_saved {
+        // And a machine has its disk there.
+        if is_saved || settings.extra.machine {
             fs::create_dir_all(&self.path)?;
         }
         let inside = self.home.is_inside(settings)?;
@@ -500,6 +501,7 @@ impl Session<'_> {
         let files = machine::Files {
             layers: record.layers.iter().rev().map(Into::into).collect(),
             changes: last.as_deref(),
+            folder: &self.path,
             name: &settings.host_name,
             hosts: &hosts,
         };

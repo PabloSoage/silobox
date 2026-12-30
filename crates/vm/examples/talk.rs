@@ -13,6 +13,7 @@ fn main() -> Result<(), silobox_vm::Error> {
         memory: 512 << 20,
         disks: Vec::new(),
         layers: Vec::new(),
+        scratch: None,
         folders: Vec::new(),
         network: None,
         sockets: sockets.clone(),

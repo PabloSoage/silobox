@@ -67,6 +67,54 @@ pub fn first() -> io::Result<()> {
     fs::write("/sys/fs/cgroup/cgroup.subtree_control", all.join(" "))
 }
 
+/// Where what the container changes is.
+const BOX: &str = "/box";
+
+/// Mounts the disk for it, which is new and is not used again.
+pub fn scratch() -> io::Result<()> {
+    mount("/dev/vda", BOX, "ext4", libc::MS_NOATIME, "")?;
+    // Most of what is written there is gone soon, so there is no hurry to have it in the disk.
+    fs::write("/proc/sys/vm/dirty_expire_centisecs", "12000")?;
+    fs::write("/proc/sys/vm/dirty_background_ratio", "25")?;
+    fs::write("/proc/sys/vm/dirty_ratio", "50")?;
+    std::thread::spawn(give_back);
+    Ok(())
+}
+
+/// Tells the computer from time to time what place it can have again, if something has been deleted.
+fn give_back() {
+    /// It is not worth it for less.
+    const ENOUGH: u64 = 256 << 20;
+    /// `FITRIM`.
+    const TRIM: libc::c_ulong = 0xc018_5879;
+    let Ok(folder) = fs::File::open(BOX) else {
+        return;
+    };
+    let mut least = u64::MAX;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        // SAFETY: zeros are right for it, and it writes only there.
+        let free = unsafe {
+            let mut about: libc::statvfs64 = std::mem::zeroed();
+            if libc::fstatvfs64(folder.as_raw_fd(), &mut about) != 0 {
+                return;
+            }
+            about.f_bfree * about.f_frsize
+        };
+        least = least.min(free);
+        if free - least < ENOUGH {
+            continue;
+        }
+        let mut range = [0, u64::MAX, 1 << 20];
+        // SAFETY: it takes three numbers, and says in the second how much it was.
+        if unsafe { libc::ioctl(folder.as_raw_fd(), TRIM as _, range.as_mut_ptr()) } != 0 {
+            complain(&format!("giving back disk: {}", io::Error::last_os_error()));
+            return;
+        }
+        least = free;
+    }
+}
+
 /// Mounts the image, that is of the computer and cannot be changed.
 pub fn image() -> io::Result<()> {
     let name = silobox_common::machine::IMAGE;
@@ -154,9 +202,13 @@ pub fn complain(why: &str) {
 
 /// Ends the machine.
 pub fn end() -> ! {
+    // Only what is of the computer outlives it. The rest is not worth writing.
+    if let Ok(folders) = fs::File::open(FOLDERS) {
+        // SAFETY: it is a folder of ours.
+        unsafe { libc::syncfs(folders.as_raw_fd()) };
+    }
     // SAFETY: it does not touch the memory of this program.
     unsafe {
-        libc::sync();
         libc::reboot(libc::RB_AUTOBOOT);
     }
     loop {
