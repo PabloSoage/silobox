@@ -32,15 +32,13 @@ jobs:
           t() { echo "---- $*"; timeout -k 5 150 "$@" < /dev/null 2>&1 || echo "ended with $?"; }
           t $s app pc64.exe
           t $s app -e FEX_X87REDUCEDPRECISION=1 pc32.exe
-          i=$($s images | grep -o 'silobox-wine:[0-9a-f]*' | head -1); [ -n "$i" ] || i=silobox-wine:bc9dafbf
-          $s run --rm $i sh -c 'for f in $(find / -xdev -name "ntdll.so" -o -xdev -name wineserver); do echo $f; grep -c ntsync $f; grep -c esync $f; done; find / -xdev -name "msvcrt.dll" | head; du -shx /; uname -r; ls /dev'
       - name: All of Wine translated, by Box64
         if: always()
         run: |
           cd w; s=$PWD/../target/release/silobox
           t() { echo "---- $*"; timeout -k 5 400 "$@" < /dev/null 2>&1 || echo "ended with $?"; }
           cat > Dockerfile <<'D'
-          FROM debian:testing-slim
+          FROM debian:13-slim
           RUN dpkg --add-architecture amd64 && apt-get update -qq && apt-get install -yqq --no-install-recommends box64 wine64:amd64 wine:amd64 libc6:amd64
           ENV WINEDEBUG=-all WINEPREFIX=/root/.wine WINEDLLOVERRIDES=mscoree,mshtml= BOX64_NOBANNER=1 BOX64_LOG=0
           D
@@ -49,6 +47,6 @@ jobs:
       - name: Without namespaces, as on Android
         if: always()
         run: |
-          cp crates/guest/target/release/silobox-guest target/release/ || true
+          find crates/guest/target -name silobox-guest -path '*release*' -exec cp {} target/release/ ';'; ls -l target/release/silobox-guest
           cd w
-          SILOBOX_PLAIN=1 XDG_DATA_HOME=$RUNNER_TEMP/plain timeout -k 5 600 ../target/release/silobox app pc64.exe < /dev/null
+          SILOBOX_PLAIN=1 XDG_DATA_HOME=$RUNNER_TEMP/plain timeout -k 5 600 ../target/release/silobox app pc64.exe < /dev/null; ls -la $RUNNER_TEMP/plain/silobox/containers/*/turns | head
