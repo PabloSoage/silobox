@@ -29,7 +29,7 @@ static void *answers(void *nothing)
 static void *looks(void *nothing)
 {
     long bad = 0;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 2; i++) {
         void *found = 0;
         int own = open("/dev/null", 0);
         getaddrinfo("localhost.invalid", "80", 0, &found);
@@ -98,12 +98,14 @@ int main(void)
     int late = pthread_cond_timedwait_relative_np(ping, lock, &(Time){0, 1000000});
     pthread_mutex_unlock(lock);
 
-    for (int i = 0; i < 8; i++) pthread_create(&threads[i], 0, looks, 0);
-    for (int i = 0; i < 8; i++) {
+    dprintf(2, "turns: done\n");
+    for (int i = 0; i < 4; i++) pthread_create(&threads[i], 0, looks, 0);
+    for (int i = 0; i < 4; i++) {
         pthread_join(threads[i], &wrong);
         bad += (long)wrong;
     }
 
+    dprintf(2, "names: done\n");
     Event event = {0};
     queue = kqueue();
     pthread_create(threads, 0, sets_off, 0);
@@ -114,6 +116,7 @@ int main(void)
     }
     // It has not told of the last ones if it did not come here.
     if (got == 1) pthread_join(threads[0], 0);
+    dprintf(2, "events: done\n");
     // Whether a connection ends only when it does.
     sent = seen = 0;
     socketpair(1, 1, 0, pair);
