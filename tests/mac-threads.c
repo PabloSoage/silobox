@@ -36,12 +36,23 @@ static void *looks(void *nothing)
     return (void *)bad;
 }
 
+static volatile int sent, seen;
+
 static void *sets_off(void *nothing)
 {
-    // As the runtime of Rust does: it makes the event and sets it off, all at once.
+    // As the runtime of Rust does: it makes the event and sets it off, all at once. Two together, for the
+    // second to come while the first is told.
     Event event = {7, -10, 0x1 | 0x10, 0x1000000, 0, 0};
-    usleep(200000);
-    kevent(dup(queue), &event, 1, 0, 0, 0);
+    int other = dup(queue);
+    usleep(100000);
+    while (sent < 4001) {
+        for (int i = sent ? 0 : 1; i < 2; i++) {
+            sent++;
+            kevent(other, &event, 1, 0, 0, 0);
+            for (volatile int j = 0; j < sent * 7 % 2000; j++);
+        }
+        while (seen < sent) usleep(10);
+    }
     return 0;
 }
 
@@ -72,7 +83,11 @@ int main(void)
     Event event = {0};
     queue = kqueue();
     pthread_create(threads, 0, sets_off, 0);
-    int got = kevent(queue, 0, 0, &event, 1, &(Time){10, 0});
+    int got = 1;
+    while (seen < 4001 && got == 1) {
+        got = kevent(queue, 0, 0, &event, 1, &(Time){2, 0});
+        seen = sent;
+    }
     dprintf(1, "turns %d names %ld event %d %ld\n", late, bad, got, event.id);
     return 0;
 }

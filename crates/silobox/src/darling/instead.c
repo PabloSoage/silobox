@@ -107,22 +107,31 @@ static int wake_all(struct condition *c) { return wake(c, 0x7fffffff); }
 static int wake_thread(struct condition *c, void *thread) { return wake_all(c); }
 
 // Who makes an event of its own and sets it off at once, as programs of Rust do to wake a thread, only makes it
-// in Darling, and nobody wakes. So it is made first.
+// in Darling, and nobody wakes. So it is made first, and then set off. It is one that stays there: if telling of
+// it took it away, that could happen between both.
 struct event { unsigned long id; short filter; unsigned short flags; unsigned how; long data; void *own; };
-enum { OWN = -10, ADD = 1, RECEIPT = 0x40, SET_OFF = 0x1000000 };
+enum { OWN = -10, ADD = 1, ONCE = 0x10, STAYS = 0x20, RECEIPT = 0x40, SET_OFF = 0x1000000 };
 int kevent(int, const struct event *, int, struct event *, int, const struct time *);
 
 static int events(int queue, const struct event *changes, int count, struct event *out, int most, const struct time *time)
 {
+    struct event left[count > 0 ? count : 1];
+    int many = 0;
     for (int i = 0; i < count; i++) {
-        struct event one = changes[i];
-        if (one.filter != OWN || !(one.flags & ADD) || !(one.how & SET_OFF)) continue;
-        one.how &= ~SET_OFF;
-        one.flags &= ~RECEIPT;
-        // What is wrong with it is told of the whole one.
-        kevent(queue, &one, 1, 0, 0, 0);
+        struct event one = changes[i], first = one;
+        if (one.filter == OWN && one.flags & ADD && one.how & SET_OFF) {
+            first.flags = 0;
+            if (!kevent(queue, &first, 1, 0, 0, 0) && !(one.flags & RECEIPT)) continue;
+            // It was not there.
+            if (one.flags & ONCE) one.flags = one.flags & ~ONCE | STAYS;
+            first.flags = one.flags & ~RECEIPT;
+            first.how = one.how & ~SET_OFF;
+            // What is wrong with it is told of the whole one.
+            kevent(queue, &first, 1, 0, 0, 0);
+        }
+        left[many++] = one;
     }
-    return kevent(queue, changes, count, out, most, time);
+    return many || most ? kevent(queue, left, many, out, most, time) : 0;
 }
 
 __attribute__((used, section("__DATA,__interpose"))) static const void *const instead[][2] = {
