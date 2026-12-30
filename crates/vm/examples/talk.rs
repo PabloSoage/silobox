@@ -13,6 +13,7 @@ fn main() -> Result<(), silobox_vm::Error> {
         memory: 512 << 20,
         disks: Vec::new(),
         layers: Vec::new(),
+        network: None,
         sockets: sockets.clone(),
         processors: given.get(2).map_or(Ok(1), |n| n.parse())?,
     };

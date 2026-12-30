@@ -93,6 +93,9 @@ fn run(start: Start, teller: &Teller, numbers: &Numbers) {
     program.save = Some(CHANGED.into());
     let done = (|| {
         mounts::image().map_err(|e| format!("the image: {e}"))?;
+        if let Some(own) = program.address {
+            mounts::network(own, start.gate).map_err(|e| format!("the network: {e}"))?;
+        }
         if start.goes_on {
             let from = wire::connect(port(0, 0)).map_err(|e| e.to_string())?;
             let file = wire::keep(from).map_err(|e| format!("what it had changed: {e}"))?;

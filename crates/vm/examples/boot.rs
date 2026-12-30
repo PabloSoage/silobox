@@ -8,6 +8,7 @@ fn main() -> Result<(), silobox_vm::Error> {
         arguments: given.get(3).cloned().unwrap_or_default(),
         memory: 512 << 20,
         layers: Vec::new(),
+        network: None,
         sockets: silobox_vm::Sockets::default(),
         disks: given
             .iter()

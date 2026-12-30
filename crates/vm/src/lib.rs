@@ -14,11 +14,13 @@ mod host;
 mod layers;
 mod memory;
 mod moves;
+mod net;
 mod pci;
 mod queue;
 mod serial;
 mod sockets;
 
+pub use net::Network;
 pub use sockets::{Socket, Sockets};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -42,6 +44,8 @@ pub struct Plan {
     pub disks: Vec<(std::fs::File, bool)>,
     /// The layers of an image, each one in a file as those of Windows and macOS. It can mount them by the name `layers`.
     pub layers: Vec<std::path::PathBuf>,
+    /// Its network, if it has one.
+    pub network: Option<Network>,
     /// What it can talk by with who runs it.
     pub sockets: Sockets,
 }
@@ -107,6 +111,9 @@ pub fn run<W: std::io::Write + Send>(plan: Plan, console: W) -> Result<(), Error
     if !plan.layers.is_empty() {
         let layers = layers::Layers::open(&plan.layers)?;
         devices.push(Box::new(fuse::Share::new("layers", layers)));
+    }
+    if let Some(network) = plan.network {
+        devices.push(Box::new(net::Card::new(network)?));
     }
     devices.push(Box::new(sockets::Card::new(end.0.clone())));
     let board = Board {

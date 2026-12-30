@@ -3,6 +3,8 @@
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Write};
+use std::net::Ipv4Addr;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 
 /// The image, as a layer of the engine: its files are in a folder of it.
@@ -71,10 +73,64 @@ pub fn image() -> io::Result<()> {
     mount(name, "/image/files", "virtiofs", libc::MS_RDONLY, "")
 }
 
+/// Gives its card an address, and who to go out by.
+pub fn network(own: Ipv4Addr, gate: Ipv4Addr) -> io::Result<()> {
+    fn address(of: Ipv4Addr) -> libc::sockaddr {
+        let own = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr {
+                s_addr: u32::from(of).to_be(),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: both are of the same size, and any bytes are right.
+        unsafe { std::mem::transmute(own) }
+    }
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    let ask = |what, with: *mut libc::c_void| {
+        // SAFETY: each question gets what it wants, that lasts until it comes back.
+        match unsafe { libc::ioctl(socket.as_raw_fd(), what, with) } {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    };
+    let card = |name: &[u8]| {
+        // SAFETY: zeros are right for it.
+        let mut card: libc::ifreq = unsafe { std::mem::zeroed() };
+        for (to, from) in card.ifr_name.iter_mut().zip(name) {
+            *to = *from as libc::c_char;
+        }
+        card
+    };
+    for (name, own) in [(&b"lo"[..], Ipv4Addr::LOCALHOST), (b"eth0", own)] {
+        let mut one = card(name);
+        one.ifr_ifru.ifru_addr = address(own);
+        ask(libc::SIOCSIFADDR as _, (&raw mut one).cast())?;
+        if name != b"lo" {
+            one.ifr_ifru.ifru_netmask = address(Ipv4Addr::new(255, 255, 255, 0));
+            ask(libc::SIOCSIFNETMASK as _, (&raw mut one).cast())?;
+        }
+        one.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        ask(libc::SIOCSIFFLAGS as _, (&raw mut one).cast())?;
+    }
+    // SAFETY: zeros are right for it.
+    let mut way: libc::rtentry = unsafe { std::mem::zeroed() };
+    way.rt_dst = address(Ipv4Addr::UNSPECIFIED);
+    way.rt_genmask = address(Ipv4Addr::UNSPECIFIED);
+    way.rt_gateway = address(gate);
+    way.rt_flags = libc::RTF_UP | libc::RTF_GATEWAY;
+    ask(libc::SIOCADDRT as _, (&raw mut way).cast())?;
+    // The engine takes it from here.
+    fs::create_dir_all("/etc")?;
+    fs::write("/etc/resolv.conf", format!("nameserver {gate}\n"))
+}
+
 /// Says something where the machine says what it does.
 pub fn complain(why: &str) {
     if let Ok(mut to) = fs::OpenOptions::new().write(true).open("/dev/kmsg") {
-        let _ = writeln!(to, "<2>silobox: {why}");
+        // Each time that something is written there is a line.
+        let _ = to.write_all(format!("<2>silobox: {why}\n").as_bytes());
     }
 }
 

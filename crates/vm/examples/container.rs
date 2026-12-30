@@ -12,11 +12,20 @@ fn main() -> Result<(), silobox_vm::Error> {
         changes: None,
         name: "box",
         hosts: &[],
+        names: vec![
+            std::env::var("NAMES")
+                .unwrap_or("1.1.1.1:53".into())
+                .parse()?,
+        ],
     };
     let mut program = Program {
         arguments: given[middle + 1..].to_vec(),
         environment: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
-        alone: true,
+        ports: std::env::var("PORT")
+            .iter()
+            .filter_map(|p| p.parse().ok())
+            .map(|p| (([127, 0, 0, 1], p).into(), p))
+            .collect(),
         ..Program::default()
     };
     let count = std::env::var("PROCESSORS")

@@ -1,6 +1,8 @@
 //! What is said between silobox and the small machine where a container is, if it is asked to have one: a line of JSON for
 //! each thing. The input and output of its programs go apart.
 
+use std::net::Ipv4Addr;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{ProcessInfo, Program};
@@ -28,6 +30,8 @@ pub struct Start {
     pub hosts: Vec<(String, String)>,
     /// Whether it goes on from what it had changed, that is asked for as an input of the program 0.
     pub goes_on: bool,
+    /// Who takes it out of its network, and knows the names.
+    pub gate: Ipv4Addr,
 }
 
 /// What it is told to do. Programs are told apart by a number that is given here, and the first one has the 1.

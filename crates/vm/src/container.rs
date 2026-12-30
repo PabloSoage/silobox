@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -13,7 +14,7 @@ use std::time::Duration;
 use silobox_common::machine::{CHANGES, News, ORDERS, Order, Start, port};
 use silobox_common::{ProcessInfo, Program, Streams, Usage};
 
-use crate::{Plan, Sockets};
+use crate::{Network, Plan, Sockets};
 
 /// What a machine for a container is made of.
 pub struct Files<'a> {
@@ -29,7 +30,13 @@ pub struct Files<'a> {
     pub name: &'a str,
     /// Other names, with their addresses.
     pub hosts: &'a [(String, String)],
+    /// Who knows the names for this computer.
+    pub names: Vec<SocketAddr>,
 }
+
+/// The address of a machine if it has not been given another, and that of this computer for it.
+const OWN: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 2);
+const GATE: Ipv4Addr = Ipv4Addr::new(172, 30, 0, 1);
 
 /// The memory of a machine if nothing is said, in bytes. It is only taken as it is used.
 const MEMORY: u64 = 2 << 30;
@@ -321,6 +328,14 @@ pub fn run(
         processors: processors(program),
         disks: Vec::new(),
         layers: files.layers,
+        network: (!program.alone).then(|| Network {
+            own: program.address.unwrap_or(OWN),
+            gate: GATE,
+            reaches_host: !program.extra.no_host,
+            names: files.names,
+            ports: program.ports.clone(),
+            packets: program.packets.clone(),
+        }),
         sockets: sockets.clone(),
     };
     let (said, ending) = (console.clone(), sockets.clone());
@@ -359,6 +374,11 @@ pub fn run(
     own.processor = None;
     own.extra.processors.clear();
     own.extra.isolated = false;
+    own.address = (!program.alone).then(|| program.address.unwrap_or(OWN));
+    // That of the machine is only for it.
+    own.extra.same_network = !program.alone;
+    own.ports.clear();
+    own.packets.clear();
     let before = files.changes.map(File::open).transpose();
     let before = before.map_err(|e| format!("what it had changed: {e}"))?;
     if let Some(mut before) = before {
@@ -379,6 +399,7 @@ pub fn run(
         name: files.name.to_owned(),
         hosts: files.hosts.to_vec(),
         goes_on: files.changes.is_some(),
+        gate: GATE,
     })))?;
     let how = machine.wait(|state| state.started.remove(&1));
     let Some(how) = how else {
