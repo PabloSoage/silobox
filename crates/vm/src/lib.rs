@@ -105,6 +105,7 @@ pub fn run<W: std::io::Write + Send>(plan: Plan, console: W) -> Result<(), Error
         }
     }
     let end = End(plan.sockets.clone());
+    host::check()?;
     let memory = memory::Memory::new(plan.memory)?;
     let start = boot::load(&memory, &plan)?;
     let machine = host::Machine::new(&memory, plan.processors)?;

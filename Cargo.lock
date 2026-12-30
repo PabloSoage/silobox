@@ -3581,6 +3581,7 @@ dependencies = [
  "silobox-oci",
  "silobox-panel",
  "silobox-profile",
+ "silobox-vm",
  "tar",
 ]
 

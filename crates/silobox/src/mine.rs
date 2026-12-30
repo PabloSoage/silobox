@@ -100,6 +100,9 @@ pub fn apply(request: &mut Request) -> Result<(), Failure> {
     set("LOGNAME", who.name.clone());
 
     if cfg!(any(target_os = "linux", target_os = "android")) {
+        if settings.extra.machine {
+            return Err("--isolation vm does not go with --mine yet".into());
+        }
         if settings.network
             && settings.networks.is_empty()
             && settings.ports.is_empty()

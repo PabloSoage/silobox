@@ -23,6 +23,7 @@ silobox-look = { path = "crates/look" }
 silobox-common = { path = "crates/common" }
 silobox-engine-native = { path = "crates/engine-native" }
 silobox-engine-linux = { path = "crates/engine-linux" }
+silobox-vm = { path = "crates/vm" }
 silobox-engine-windows = { path = "crates/engine-windows" }
 
 [workspace.lints.rust]

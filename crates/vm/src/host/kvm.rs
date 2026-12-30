@@ -30,6 +30,18 @@ unsafe impl Send for Processor {}
 // SAFETY: the same.
 unsafe impl Sync for Processor {}
 
+/// Whether it can be used.
+pub fn check() -> Result<(), Error> {
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+    {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("KVM cannot be used: /dev/kvm: {e}").into()),
+    }
+}
+
 /// What Linux has to be told of these machines.
 pub fn arguments() -> String {
     String::new()

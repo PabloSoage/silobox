@@ -99,6 +99,26 @@ fn sure(what: &str, result: i32) -> Result<(), Error> {
     }
 }
 
+/// Whether that feature of Windows is on. If it is not, there is nobody to call.
+pub fn check() -> Result<(), Error> {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    let name: Vec<u16> = "winhvplatform.dll\0".encode_utf16().collect();
+    // SAFETY: the name ends with a zero. It is not taken away again.
+    let there = unsafe {
+        LoadLibraryExW(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if there.is_null() {
+        return Err(
+            "Windows Hypervisor Platform is off: it is one of the features of Windows".into(),
+        );
+    }
+    Ok(())
+}
+
 /// What Linux has to be told of these machines. It does not trust the clock of the processors on this hypervisor, so it
 /// would measure each one, that takes 80 ms.
 pub fn arguments() -> String {

@@ -31,6 +31,9 @@ bzip2 = "0.6"
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 silobox-engine-linux.workspace = true
 
+[target.'cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))'.dependencies]
+silobox-vm.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.192"
 

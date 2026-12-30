@@ -22,6 +22,8 @@ fn main() {
             "newdev.dll",
             "setupapi.dll",
             "winusb.dll",
+            // It is only there if that feature of Windows is on.
+            "winhvplatform.dll",
         ] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}");
         }
