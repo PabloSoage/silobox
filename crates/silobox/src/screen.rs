@@ -55,7 +55,13 @@ done
 setxkbmap "${1:-us}" 2>/dev/null
 echo "Xft.dpi: ${2:-96}" | xrdb -merge
 xsetroot -solid '#2e3440'
-openbox --config-file /etc/screen.xml >/dev/null 2>&1 &
+openbox --config-file /etc/screen.xml --startup 'touch /run/managed' >/dev/null 2>&1 &
+manager=$!
+# A window that is made while it starts could be never shown.
+until [ -e /run/managed ]; do
+    kill -0 $manager || exit 1
+    sleep 0.01
+done
 key() { od -An -v -tx1 "$1" | tr -d ' \n'; }
 echo "$(hostname -i | cut -d ' ' -f 1) $(key /run/key) $(key /run/sound-key) $(key /usr/share/silobox-egl.so)"
 exec cat >/dev/null
