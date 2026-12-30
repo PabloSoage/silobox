@@ -328,6 +328,7 @@ pub fn run(
         processors: processors(program),
         disks: Vec::new(),
         layers: files.layers,
+        folders: program.folders.clone(),
         network: (!program.alone).then(|| Network {
             own: program.address.unwrap_or(OWN),
             gate: GATE,

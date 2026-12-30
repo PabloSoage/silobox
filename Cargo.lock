@@ -3757,6 +3757,7 @@ dependencies = [
  "libc",
  "serde_json",
  "silobox-common",
+ "silobox-engine-linux",
  "windows-sys 0.101.0",
 ]
 

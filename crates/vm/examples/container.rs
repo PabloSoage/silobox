@@ -28,6 +28,18 @@ fn main() -> Result<(), silobox_vm::Error> {
             .collect(),
         ..Program::default()
     };
+    // `V=PATH:TARGET[:ro]`, and `ALONE` if nobody else uses it.
+    for one in std::env::var("V").iter().flat_map(|v| v.split(',')) {
+        let (one, read_only) = one.strip_suffix(":ro").map_or((one, false), |o| (o, true));
+        let (path, target) = one.rsplit_once(':').ok_or("no target")?;
+        program.folders.push(silobox_common::Folder {
+            path: path.into(),
+            target: target.into(),
+            read_only,
+            fill: false,
+            alone: std::env::var_os("ALONE").is_some(),
+        });
+    }
     let count = std::env::var("PROCESSORS")
         .ok()
         .and_then(|n| n.parse().ok());

@@ -7,6 +7,7 @@ mod boot;
 mod clock;
 pub mod container;
 mod disk;
+mod folders;
 mod fuse;
 #[cfg_attr(target_os = "linux", path = "host/kvm.rs")]
 #[cfg_attr(windows, path = "host/whp.rs")]
@@ -44,6 +45,9 @@ pub struct Plan {
     pub disks: Vec<(std::fs::File, bool)>,
     /// The layers of an image, each one in a file as those of Windows and macOS. It can mount them by the name `layers`.
     pub layers: Vec<std::path::PathBuf>,
+    /// Folders and files of this computer that it can use. They are in what it can mount by the name `folders`, by their
+    /// place here.
+    pub folders: Vec<silobox_common::Folder>,
     /// Its network, if it has one.
     pub network: Option<Network>,
     /// What it can talk by with who runs it.
@@ -111,6 +115,10 @@ pub fn run<W: std::io::Write + Send>(plan: Plan, console: W) -> Result<(), Error
     if !plan.layers.is_empty() {
         let layers = layers::Layers::open(&plan.layers)?;
         devices.push(Box::new(fuse::Share::new("layers", layers)));
+    }
+    if !plan.folders.is_empty() {
+        let folders = folders::Folders::new(&plan.folders)?;
+        devices.push(Box::new(fuse::Share::new("folders", folders)));
     }
     if let Some(network) = plan.network {
         devices.push(Box::new(net::Card::new(network)?));

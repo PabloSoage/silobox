@@ -49,7 +49,13 @@ pub unsafe fn read(file: &File, to: *mut u8, size: usize, at: u64) -> io::Result
         )
     };
     if good == 0 {
-        return Err(io::Error::last_os_error());
+        /// `ERROR_HANDLE_EOF`: it starts after its end.
+        const NO_MORE: i32 = 38;
+        let why = io::Error::last_os_error();
+        return match why.raw_os_error() {
+            Some(NO_MORE) => Ok(0),
+            _ => Err(why),
+        };
     }
     Ok(done as usize)
 }
@@ -72,4 +78,37 @@ pub unsafe fn write(file: &File, from: *mut u8, size: usize, at: u64) -> io::Res
         return Err(io::Error::last_os_error());
     }
     Ok(done as usize)
+}
+
+/// How much there is in the disk where something is, and how much is free.
+#[cfg(target_os = "linux")]
+pub fn space(path: &str) -> Option<(u64, u64)> {
+    let path = std::ffi::CString::new(path).ok()?;
+    // SAFETY: zeros are right for it, and the path is a text that lasts.
+    unsafe {
+        let mut all: libc::statvfs64 = std::mem::zeroed();
+        let done = libc::statvfs64(path.as_ptr(), &mut all);
+        (done == 0).then(|| (all.f_blocks * all.f_frsize, all.f_bavail * all.f_frsize))
+    }
+}
+
+/// How much there is in the disk where something is, and how much is free.
+#[cfg(windows)]
+pub fn space(path: &str) -> Option<(u64, u64)> {
+    let mut path = std::path::Path::new(path);
+    if path.is_file() {
+        path = path.parent()?;
+    }
+    let path: Vec<u16> = path.to_str()?.encode_utf16().chain([0]).collect();
+    let (mut free, mut all) = (0, 0);
+    // SAFETY: the path ends with a zero, and there is place for each number.
+    let good = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut free,
+            &mut all,
+            std::ptr::null_mut(),
+        )
+    };
+    (good != 0).then_some((all, free))
 }

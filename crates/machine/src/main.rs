@@ -93,6 +93,12 @@ fn run(start: Start, teller: &Teller, numbers: &Numbers) {
     program.save = Some(CHANGED.into());
     let done = (|| {
         mounts::image().map_err(|e| format!("the image: {e}"))?;
+        if !program.folders.is_empty() {
+            mounts::folders().map_err(|e| format!("the folders: {e}"))?;
+            for (i, folder) in program.folders.iter_mut().enumerate() {
+                folder.path = Path::new(mounts::FOLDERS).join(i.to_string());
+            }
+        }
         if let Some(own) = program.address {
             mounts::network(own, start.gate).map_err(|e| format!("the network: {e}"))?;
         }

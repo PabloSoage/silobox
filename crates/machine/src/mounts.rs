@@ -73,6 +73,15 @@ pub fn image() -> io::Result<()> {
     mount(name, "/image/files", "virtiofs", libc::MS_RDONLY, "")
 }
 
+/// Where the folders of the computer are.
+pub const FOLDERS: &str = "/folders";
+
+/// Mounts them.
+pub fn folders() -> io::Result<()> {
+    fs::create_dir_all(FOLDERS)?;
+    mount(silobox_common::machine::FOLDERS, FOLDERS, "virtiofs", 0, "")
+}
+
 /// Gives its card an address, and who to go out by.
 pub fn network(own: Ipv4Addr, gate: Ipv4Addr) -> io::Result<()> {
     fn address(of: Ipv4Addr) -> libc::sockaddr {

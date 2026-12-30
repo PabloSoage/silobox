@@ -174,6 +174,11 @@ impl Chain<'_> {
         done
     }
 
+    /// The places of what is given from there on, up to a size.
+    pub fn given_from(&self, from: usize, size: usize) -> impl Iterator<Item = (*mut u8, usize)> {
+        parts(&self.given, from, size)
+    }
+
     /// The places of what is wanted from there on, up to a size.
     pub fn wanted_from(&self, from: usize, size: usize) -> impl Iterator<Item = (*mut u8, usize)> {
         parts(&self.wanted, from, size)

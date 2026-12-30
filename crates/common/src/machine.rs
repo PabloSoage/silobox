@@ -14,6 +14,9 @@ pub const CHANGES: u32 = 2;
 /// How the image is called for who mounts it.
 pub const IMAGE: &str = "layers";
 
+/// The same for the folders of the computer that the container has. Each one is there by its place in the program.
+pub const FOLDERS: &str = "folders";
+
 /// Where the machine goes for the input (0), output (1) or errors (2) of a program.
 pub fn port(number: u32, which: u32) -> u32 {
     0x1_0000 + number * 4 + which

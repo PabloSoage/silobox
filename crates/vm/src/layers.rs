@@ -6,10 +6,10 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
-use silobox_common::{Below, Item, Piece, packed};
+use silobox_common::{Below, Item, Piece, encode, packed};
 
 use crate::Error;
-use crate::fuse::{ANSWERED, Answer, FOR_EVER, Facts, Folder, Question, What, error, list};
+use crate::fuse::{ANSWERED, Answer, FOR_EVER, Facts, Folder, Question, What, error, list, sized};
 use crate::moves;
 
 /// The number of the root in the questions.
@@ -132,7 +132,7 @@ impl Layers {
         let (kind, size, device) = match &node.item.what {
             Piece::Directory => (0o040_000, 0, (0, 0)),
             Piece::File(_, size) => (0o100_000, *size, (0, 0)),
-            Piece::Link(to) => (0o120_000, to.len() as u64, (0, 0)),
+            Piece::Link(to) => (0o120_000, encode(to).len() as u64, (0, 0)),
             Piece::Device(device) => (0o020_000, 0, device.numbers()),
             _ => (0o010_000, 0, (0, 0)),
         };
@@ -178,6 +178,12 @@ impl Layers {
 }
 
 impl Folder for Layers {
+    fn how(&self) -> u32 {
+        const NO_OPEN: u32 = 1 << 17;
+        const NO_OPEN_FOLDER: u32 = 1 << 24;
+        NO_OPEN | NO_OPEN_FOLDER
+    }
+
     fn answer(&mut self, question: &Question) -> Result<Answer, i32> {
         let (at, node) = self.node(question.node)?;
         let is_folder = node.item.what == Piece::Directory;
@@ -186,10 +192,10 @@ impl Folder for Layers {
                 if !is_folder {
                     return Err(error::NOTDIR);
                 }
-                let name = question.text(0).ok_or(error::NOENT)?;
+                let name = question.name(0).ok_or(error::NOENT)?;
                 let mut all = Vec::with_capacity(128);
                 // That it is not there can be kept too.
-                let facts = match node.all.get(name) {
+                let facts = match node.all.get(&name) {
                     Some(&at) => self.facts(at),
                     None => Facts::default(),
                 };
@@ -198,7 +204,7 @@ impl Folder for Layers {
             }
             What::Attributes => Ok(self.facts(at).answer(FOR_EVER)),
             What::ReadLink => match &node.item.what {
-                Piece::Link(to) => Ok(Answer::Bytes(to.clone().into_bytes())),
+                Piece::Link(to) => Ok(Answer::Bytes(encode(to).into_owned())),
                 _ => Err(error::INVAL),
             },
             What::Read => self.read(node, question),
@@ -246,21 +252,9 @@ impl Folder for Layers {
                 all.resize(80, 0);
                 Ok(Answer::Bytes(all))
             }
-            // There is nothing to do, and with this it is not asked again.
-            What::Open | What::OpenFolder | What::Other(_) => Err(error::NOSYS),
+            // There is nothing to do, and with this it is not asked again. The rest is to change something, and what is
+            // mounted only to be read is not asked for that.
+            _ => Err(error::NOSYS),
         }
-    }
-}
-
-/// An attribute, or only how long it is if there is no place for it.
-fn sized(question: &Question, value: Vec<u8>) -> Result<Answer, i32> {
-    match question.word(0).ok_or(error::INVAL)? as usize {
-        0 => {
-            let mut all = (value.len() as u32).to_le_bytes().to_vec();
-            all.extend([0; 4]);
-            Ok(Answer::Bytes(all))
-        }
-        room if room < value.len() => Err(error::RANGE),
-        _ => Ok(Answer::Bytes(value)),
     }
 }
