@@ -29,7 +29,7 @@ Android (.apk) run with Android Translation Layer, which has only a part of what
 some work, and many do not yet. Those of macOS (also .app, .dmg and .zip) run with Darling, on Linux
 and Windows, if they are for Intel. The version that its authors have published shows windows empty:
 SILOBOX_DARLING=FILE says a .zip with the packages of a newer one. All have to be for the processor of this computer; also those of 32 bits,
-but for Windows on ARM.
+and those of Windows for Intel on ARM64, which FEX translates.
 
 What programs install and their settings stay in the volumes app-windows, app-linux, app-macos
 and app-android: delete them to start again. Windows are shown in the X server or the Wayland of the
@@ -52,6 +52,7 @@ const WINE: &str = "silobox-wine";
 /// It is the one of Debian, as with that of Alpine programs in Java crash, and it takes longer to start. It
 /// comes with what is only for debugging, which is two thirds of it.
 /// Without the libraries of X it says nothing, and does without: no OpenGL inside of a window, no cursors.
+#[cfg(not(target_arch = "aarch64"))]
 const WITH_WINE: &str = "FROM debian:testing-slim
 RUN apt-get update -qq && apt-get install -yqq --no-install-recommends wine wine64 llvm ca-certificates \\
         fonts-dejavu-core libgl1 libgl1-mesa-dri libegl1 mesa-vulkan-drivers libvulkan1 libasound2-plugins \\
@@ -60,6 +61,25 @@ RUN apt-get update -qq && apt-get install -yqq --no-install-recommends wine wine
     && apt-get purge -yqq --auto-remove llvm >/dev/null 2>&1 \\
     && rm -rf /var/lib/apt/lists/* /usr/share/doc /usr/share/man
 ENV WINEDEBUG=-all WINEPREFIX=/root/.wine
+RUN WINEDLLOVERRIDES='mscoree,mshtml=' wineboot -i >/dev/null 2>&1 && wineserver -w
+";
+
+/// For ARM64 it is the Wine of Hangover: programs for Intel are translated by FEX, that is a library of Windows there,
+/// and Wine itself, with all that is of Linux, is for this processor. So only the program is translated.
+#[cfg(target_arch = "aarch64")]
+const WITH_WINE: &str = "FROM debian:13-slim
+RUN apt-get update -qq && apt-get install -yqq --no-install-recommends wget ca-certificates llvm >/dev/null 2>&1 \\
+    && mkdir /tmp/h && cd /tmp/h \\
+    && wget -q https://github.com/AndreRH/hangover/releases/download/hangover-11.16/hangover_11.16_debian13_trixie_arm64.tar \\
+    && echo 'b5493f5903ab3c05f78bf4c03b06ac0005eb26f732437748c1592fefa45e861a *hangover_11.16_debian13_trixie_arm64.tar' | sha256sum -c >/dev/null \\
+    && tar xf *.tar \\
+    && apt-get install -yqq --no-install-recommends ./*.deb \\
+        fonts-dejavu-core libgl1 libgl1-mesa-dri libegl1 mesa-vulkan-drivers libvulkan1 libasound2-plugins \\
+        libxcomposite1 libxcursor1 libxi6 libxinerama1 libxrandr2 libxxf86vm1 >/dev/null 2>&1 \\
+    && { find /usr/lib/wine /usr/lib/*/wine /opt -path '*-windows/*' -type f 2>/dev/null | xargs -n 40 llvm-strip --strip-debug 2>/dev/null; true; } \\
+    && apt-get purge -yqq --auto-remove llvm wget >/dev/null 2>&1 \\
+    && cd / && rm -r /tmp/h
+ENV WINEDEBUG=-all WINEPREFIX=/root/.wine HODLL=libwow64fex.dll
 RUN WINEDLLOVERRIDES='mscoree,mshtml=' wineboot -i >/dev/null 2>&1 && wineserver -w
 ";
 
@@ -541,7 +561,9 @@ fn fits(kind: Kind) -> Result<(), String> {
     };
     let (machine, own): (u16, &[u16]) = match kind {
         Kind::Package(_) => return Ok(()),
-        Kind::Windows(machine) if cfg!(target_arch = "aarch64") => (machine, &[0xaa64]),
+        Kind::Windows(machine) if cfg!(target_arch = "aarch64") => {
+            (machine, &[0xaa64, 0x8664, 0x14c])
+        }
         Kind::Windows(machine) => (machine, &[0x8664, 0x14c]),
         Kind::Linux(machine) | Kind::Android(machine) if narrow(kind).is_some() => {
             (machine, &[3, 40])
