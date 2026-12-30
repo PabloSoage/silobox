@@ -55,7 +55,8 @@ jobs:
           b[0x40:0x60] = bytes(32); open('c/msvcrt.dll', 'wb').write(b)
           P
           cp pc64.exe c/; cd c
-          t $s app -e WINEDEBUG=+loaddll,+module -e "WINEDLLOVERRIDES=msvcrt=n,b;mscoree,mshtml=" pc64.exe points > ../log.txt; grep -i "msvcrt\|ucrt" ../log.txt | cut -c1-220 | head -40
-          t $s app -e "WINEDLLOVERRIDES=msvcrt=n;mscoree,mshtml=" pc64.exe sort
+          t $s app -e WINEDEBUG=+loaddll -e "WINEDLLOVERRIDES=msvcrt=n,b;mscoree,mshtml=" pc64.exe points > ../log.txt; grep -i "msvcrt" ../log.txt | cut -c1-220 > ../l2.txt; tail -5 ../l2.txt
           x86_64-w64-mingw32-objdump -p pc64.exe | grep "DLL Name"
-          for k in WHOLE= FEX_TSOENABLED=0 FEX_VOLATILEMETADATA=0 FEX_SMCCHECKS=none FEX_MAXINST=5000; do t $s app -e $k pc64.exe sort; done
+          for k in WHOLE= FEX_DISABLEL2CACHE=0 FEX_TSOENABLED=0 FEX_VOLATILEMETADATA=0 FEX_SMCCHECKS=none; do t $s app -e $k pc64.exe sort calls turns; done
+          t $s app -e FEX_DISABLEL2CACHE=0 -e FEX_X87REDUCEDPRECISION=1 ../pc32.exe
+          t $s app -e FEX_DISABLEL2CACHE=0 pc64.exe
