@@ -43,7 +43,7 @@ jobs:
           ENV WINEDEBUG=-all WINEPREFIX=/root/.wine WINEDLLOVERRIDES=mscoree,mshtml= BOX64_NOBANNER=1 BOX64_LOG=0
           D
           t $s build -t whole . | tail -5
-          t $s run --rm -v "$PWD:/w" -w /w whole sh -c 'for w in /usr/lib/wine/wine64 /usr/lib/x86_64-linux-gnu/wine/x86_64-unix/wine /usr/bin/wine64-stable; do [ "$(head -c 4 $w | tail -c 3)" = ELF ] && break; done; echo $w; printf "#!/bin/sh\nexec box64 /usr/lib/wine/wineserver64 \"\$@\"\n" > /usr/lib/wine/wineserver; chmod +x /usr/lib/wine/wineserver; export WINELOADER=$w; box64 --version; box64 $w wineboot -i; box64 $w pc64.exe'
+          t $s run --rm -v "$PWD:/w" -w /w whole sh -c 'for w in /usr/lib/wine/wine64 /usr/lib/x86_64-linux-gnu/wine/x86_64-unix/wine /usr/bin/wine64-stable; do [ "$(head -c 4 $w | tail -c 3)" = ELF ] && break; done; echo $w; printf "#!/bin/sh\nexec box64 /usr/lib/wine/wineserver64 \"\$@\"\n" > /usr/lib/wine/wineserver; chmod +x /usr/lib/wine/wineserver; export WINELOADER=$w; box64 --version; true'
       - name: The library of C of the program translated too
         if: always()
         run: |
@@ -55,16 +55,7 @@ jobs:
           b[0x40:0x60] = bytes(32); open('c/msvcrt.dll', 'wb').write(b)
           P
           cp pc64.exe c/; cd c
-          t $s app -e "WINEDLLOVERRIDES=msvcrt=n,b;mscoree,mshtml=" pc64.exe whole points sort memory
-          t $s app -e FEX_MULTIBLOCK=1 pc64.exe sort
-      - name: A newer Box64
-        if: always()
-        run: |
-          cd w; s=$PWD/../target/release/silobox
-          t() { echo "---- $*"; timeout -k 5 400 "$@" < /dev/null 2>&1 || echo "ended with $?"; }
-          cat > Dockerfile <<'D'
-          FROM whole
-          RUN echo 'deb http://deb.debian.org/debian testing main' > /etc/apt/sources.list.d/t.list && printf 'Package: *\nPin: release a=testing\nPin-Priority: 100\n' > /etc/apt/preferences.d/t && apt-get update -qq && apt-get install -yqq -t testing --no-install-recommends box64
-          D
-          t $s build -t newer . | tail -5
-          t $s run --rm -v "$PWD:/w" -w /w newer sh -c 'w=/usr/lib/wine/wine64; printf "#!/bin/sh\nexec box64 /usr/lib/wine/wineserver64 \"\$@\"\n" > /usr/lib/wine/wineserver; chmod +x /usr/lib/wine/wineserver; export WINELOADER=$w; box64 --version; box64 $w wineboot -i; box64 $w pc64.exe'
+          t $s app -e WINEDEBUG=+loaddll,+module -e "WINEDLLOVERRIDES=msvcrt=n,b;mscoree,mshtml=" pc64.exe points > ../log.txt; grep -i "msvcrt\|ucrt" ../log.txt | cut -c1-220 | head -40
+          t $s app -e "WINEDLLOVERRIDES=msvcrt=n;mscoree,mshtml=" pc64.exe sort
+          x86_64-w64-mingw32-objdump -p pc64.exe | grep "DLL Name"
+          for k in WHOLE= FEX_TSOENABLED=0 FEX_VOLATILEMETADATA=0 FEX_SMCCHECKS=none FEX_MAXINST=5000; do t $s app -e $k pc64.exe sort; done
