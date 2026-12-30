@@ -331,6 +331,8 @@ impl Connection {
                 "OutboundProxyPort": port.to_string(),
                 "FilterTuple": {"Protocols": "6"},
                 "UserSID": crate::lead::CARRIER_ID,
+                // What it says to itself does not go out.
+                "OutboundExceptions": {"IpAddressExceptions": ["127.0.0.1", self.address()?]},
             },
         })])
     }

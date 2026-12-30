@@ -87,6 +87,14 @@ pub fn apply(request: &mut Request) -> Result<(), Failure> {
             set(name, value);
         }
     }
+    if ["OMPI_COMM_WORLD_SIZE", "PMIX_RANK"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some())
+    {
+        // Open MPI 4 waits for ever with large messages when it cannot read the memory of the others, as
+        // between containers of who is not root. It copies them twice instead.
+        set("OMPI_MCA_btl_vader_single_copy_mechanism", "none".into());
+    }
     set("HOME", who.home.clone());
     set("USER", who.name.clone());
     set("LOGNAME", who.name.clone());

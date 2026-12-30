@@ -14,9 +14,10 @@ if [ -z "$IMAGE" ]; then
 fi
 "$s" run --mine "$IMAGE" true >/dev/null 2>&1
 for turn in 1 2; do
-    got=$($launch "$s" run --mine "$IMAGE" 2>&1); echo "$got"
+    got=$(timeout -s KILL 300 $launch "$s" run --mine "$IMAGE" 2>&1); echo "$got"
     check "one in each container, $turn" "*ranks in *to the last*allreduce*" "$got"
-    [ -n "$2" ] && { echo "== $2"; $launch $2 run "$IMAGE" 2>&1 | grep -v "^INFO"; }
+    [ -n "$2" ] && { echo "== $2"; # Between containers of who is not root Open MPI 4 waits for ever.
+        timeout -s KILL 60 $launch $2 run "$IMAGE" 2>&1 | grep -v "^INFO"; }
 done
 [ -z "$KEEP" ] && "$s" rmi mpi-test >/dev/null 2>&1
 echo "$good good, $bad bad"
