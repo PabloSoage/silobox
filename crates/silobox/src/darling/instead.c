@@ -163,8 +163,20 @@ static int wake_thread(struct condition *c, void *thread) { return wake_all(c); 
 // in Darling, and nobody wakes. So it is made first, and then set off. It is one that stays there: if telling of
 // it took it away, that could happen between both.
 struct event { unsigned long id; short filter; unsigned short flags; unsigned how; long data; void *own; };
-enum { OWN = -10, ADD = 1, ONCE = 0x10, STAYS = 0x20, RECEIPT = 0x40, SET_OFF = 0x1000000 };
+enum { READ = -1, OWN = -10, END = 0x8000, ADD = 1, ONCE = 0x10, STAYS = 0x20, RECEIPT = 0x40, SET_OFF = 0x1000000 };
 int kevent(int, const struct event *, int, struct event *, int, const struct time *);
+struct look { int file; short what, is; };
+int poll(struct look *, unsigned, int);
+long recv(int, void *, unsigned long, int);
+
+// Whether nothing else will come. To look at what is next would take the error of those that are broken.
+static int is_ended(int file)
+{
+    enum { SOMETHING = 1, BROKEN = 0x8 | 0x10, KEEP = 2, NOW = 0x80 };
+    struct look one = {file, SOMETHING, 0};
+    char next;
+    return poll(&one, 1, 0) && (one.is & BROKEN || !recv(file, &next, 1, KEEP | NOW));
+}
 
 static int events(int queue, const struct event *changes, int count, struct event *out, int most, const struct time *time)
 {
@@ -184,7 +196,13 @@ static int events(int queue, const struct event *changes, int count, struct even
         }
         left[many++] = one;
     }
-    return many || most ? kevent(queue, left, many, out, most, time) : 0;
+    int told = many || most ? kevent(queue, left, many, out, most, time) : 0;
+    // It says that a connection has ended if another thread has read what came before it counts it. Who reads
+    // then goes round and round.
+    for (int i = 0; i < told; i++) {
+        if (out[i].filter == READ && out[i].flags & END && !out[i].data && !is_ended(out[i].id)) out[i].flags &= ~END;
+    }
+    return told;
 }
 
 __attribute__((used, section("__DATA,__interpose"))) static const void *const instead[][2] = {
