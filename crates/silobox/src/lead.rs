@@ -142,7 +142,7 @@ impl Lead {
             })?;
         }
         let mut process = system.spawn(&ProcessSpec {
-            command_line: format!(r"{FOLDER}\silobox.exe {COMMAND}"),
+            command_line: format!(r"{FOLDER}\silobox.exe {COMMAND} {}", connection.address()?),
             user: CARRIER.into(),
             create_std_out_pipe: true,
             ..ProcessSpec::default()
@@ -315,14 +315,18 @@ fn ask(server: SocketAddr, question: &[u8]) -> io::Result<Vec<u8>> {
     Ok(answer)
 }
 
-/// What [`COMMAND`] does in the container, until it ends.
-pub fn run() -> Result<(), Failure> {
+/// What [`COMMAND`] does in the container, whose address it is given, until it ends.
+pub fn run(arguments: &[String]) -> Result<(), Failure> {
+    let own: Ipv4Addr = match arguments {
+        [own] => own.parse()?,
+        _ => return Err("it needs the address of the container".into()),
+    };
     let pipe: &'static str = Box::leak(format!(r"\\.\pipe\{PIPE}").into_boxed_str());
     let comes = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    match UdpSocket::bind((Ipv4Addr::LOCALHOST, 53)) {
+    match UdpSocket::bind((own, 53)) {
         Ok(names) => {
             let names = Arc::new(names);
-            thread::spawn(move || names_come(&names, pipe));
+            thread::spawn(move || names_come(&names, own, pipe));
         }
         Err(e) => {
             println!("it cannot answer to names: {e}");
@@ -343,7 +347,7 @@ pub fn run() -> Result<(), Failure> {
     Ok(())
 }
 
-fn names_come(names: &Arc<UdpSocket>, pipe: &'static str) {
+fn names_come(names: &Arc<UdpSocket>, own: Ipv4Addr, pipe: &'static str) {
     let mut room = [0; 4097];
     room[0] = NAMES;
     loop {
@@ -351,6 +355,10 @@ fn names_come(names: &Arc<UdpSocket>, pipe: &'static str) {
         let Ok((size, from)) = names.recv_from(&mut room[1..]) else {
             continue;
         };
+        if from.ip() != own {
+            // Another container.
+            continue;
+        }
         let (question, names) = (room[..=size].to_vec(), names.clone());
         let _ = thread::Builder::new().spawn(move || {
             let ask = || {

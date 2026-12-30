@@ -171,6 +171,8 @@ impl std::fmt::Display for Port {
 pub struct Network {
     /// Who it asks for names, instead of who the host does.
     pub names: Vec<String>,
+    /// Whether it asks itself, at its own address: Windows does not ask at `127.0.0.1`.
+    pub itself: bool,
     /// Where it looks for names that are not whole, instead of where the host does.
     pub search: Vec<String>,
 }

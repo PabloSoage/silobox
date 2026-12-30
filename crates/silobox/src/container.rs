@@ -577,14 +577,11 @@ impl<'a> Session<'a> {
         let connection = if settings.network {
             // The network is shared, and created by the first that needs it.
             let _lock = self.home.lock()?;
-            let mut told = Network {
+            let told = Network {
                 names: settings.extra.names.clone(),
+                itself: settings.extra.is_led(),
                 search: settings.extra.search.clone(),
             };
-            if settings.extra.is_led() {
-                // It is asked in the container itself.
-                told.names = vec![Ipv4Addr::LOCALHOST.to_string()];
-            }
             Some(Connection::new(
                 number(&record.id)?,
                 &settings.ports,

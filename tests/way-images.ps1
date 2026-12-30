@@ -56,7 +56,9 @@ try {
         sb rm -f way-one | Out-Null
         sb network create --internal way-inside | Out-Null
         Test 'an internal network stays closed' '000' (run @by --network way-inside $image curl.exe -m 5 @code http://only.the.proxy.knows/)
-        sb network rm way-inside | Out-Null
+        sb network create way-other | Out-Null
+        Test 'another network' 'by the proxy' (run @by --network way-other $image curl.exe -s -m 9 http://only.the.proxy.knows/)
+        sb network rm way-inside way-other | Out-Null
     }
     "socks5://me:other@127.0.0.1:$port" | Set-Content "$work\proxy"
     Test 'a wrong password' '000' (run --proxy "@$work\proxy" $image curl.exe -m 5 @code http://only.the.proxy.knows/)

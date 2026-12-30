@@ -249,16 +249,30 @@ impl Connection {
         drop(Namespace(handle));
         mark("HcnCreateNamespace");
 
-        let endpoint = endpoint(&connection.namespace(), ports, told);
-        let mut handle = null_mut();
-        // SAFETY: the network is open, the text NUL-terminated and the pointers valid.
-        call("HcnCreateEndpoint", |record| unsafe {
-            HcnCreateEndpoint(network.0, &id, wide(endpoint).as_ptr(), &mut handle, record)
-        })
-        .map_err(|(_, e)| e)?;
-        // SAFETY: just created, closed once. The endpoint itself stays.
-        unsafe { HcnCloseEndpoint(handle) };
-        mark("HcnCreateEndpoint");
+        let make = |place| {
+            let endpoint = endpoint(&connection.namespace(), ports, told, place);
+            let mut handle = null_mut();
+            // SAFETY: the network is open, the text NUL-terminated and the pointers valid.
+            call("HcnCreateEndpoint", |record| unsafe {
+                HcnCreateEndpoint(network.0, &id, wide(endpoint).as_ptr(), &mut handle, record)
+            })
+            .map_err(|(_, e)| e)?;
+            // SAFETY: just created, closed once. The endpoint itself stays.
+            unsafe { HcnCloseEndpoint(handle) };
+            mark("HcnCreateEndpoint");
+            Ok::<_, Error>(())
+        };
+        make(None)?;
+        if told.itself {
+            // Its address is only known now, and who it asks can only be said when it is made.
+            let place = connection.place()?;
+            // SAFETY: the identifier and `record` are valid.
+            call("HcnDeleteEndpoint", |record| unsafe {
+                HcnDeleteEndpoint(&id, record)
+            })
+            .map_err(|(_, e)| e)?;
+            make(Some(place))?;
+        }
         Ok(connection)
     }
 
@@ -521,7 +535,7 @@ fn fence(subnet: Subnet, reach: &Reach) -> Vec<serde_json::Value> {
 }
 
 /// The service fills in the address, and the name servers of the host if there are no others.
-fn endpoint(name: &str, ports: &[Port], told: &Told) -> String {
+fn endpoint(name: &str, ports: &[Port], told: &Told, place: Option<(Ipv4Addr, u8)>) -> String {
     let policies: Vec<_> = ports
         .iter()
         .map(|port| {
@@ -549,6 +563,10 @@ fn endpoint(name: &str, ports: &[Port], told: &Told) -> String {
         if !all.is_empty() {
             document["Dns"][key] = json!(all);
         }
+    }
+    if let Some((address, length)) = place {
+        document["IpConfigurations"] = json!([{"IpAddress": address, "PrefixLength": length}]);
+        document["Dns"]["ServerList"] = json!([address]);
     }
     document.to_string()
 }
@@ -669,7 +687,7 @@ mod tests {
             container: 80,
             protocol: Protocol::Udp,
         };
-        let text = endpoint("n", &[port], &Told::default());
+        let text = endpoint("n", &[port], &Told::default(), None);
         assert!(!text.contains("Dns"));
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         let settings = &json["Policies"][0]["Settings"];
