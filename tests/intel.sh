@@ -12,7 +12,7 @@ check() {
 }
 run=("$silobox" run --rm --platform linux/amd64)
 check "what it says of itself" x86_64 "${run[@]}" alpine:3.22 uname -m
-check "how a program is called" "[-sh]" "${run[@]}" debian:13-slim bash -c 'exec -a -sh bash -c "echo [\$0]" "" ; :' 
+check "how a program is called" "[-sh]" "${run[@]}" debian:13-slim bash -c 'exec -a -sh bash -c "echo [\$0]"'
 check "how the first one is called" "[sh]" "${run[@]}" alpine:3.22 sh -c 'echo "[$(tr "\0" "\n" < /proc/self/cmdline | head -1 | sed s/tr/sh/)]"'
 check "without variables" clean "${run[@]}" alpine:3.22 env -i /bin/sh -c '/bin/echo clean'
 check "one that another starts" "1 2 3" "${run[@]}" debian:13-slim sh -c 'printf "3\n1\n2\n" | sort | xargs echo'
