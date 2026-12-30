@@ -160,7 +160,7 @@ configs:
         # Shared by another computer, that here is this one, for a user that only has that.
         $shared = Join-Path $folder far
         New-Item -ItemType Directory $shared | Out-Null
-        $secret = 'Tq7' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+        $secret = 'Tq7' + [guid]::NewGuid().ToString('N').Substring(0, 10)
         net user test-share $secret /add | Out-Null
         icacls $shared /grant 'test-share:(OI)(CI)F' | Out-Null
         New-SmbShare -Name test-share -Path $shared -FullAccess test-share | Out-Null
