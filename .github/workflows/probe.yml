@@ -44,6 +44,7 @@ jobs:
           ENV WINELOADER=/usr/lib/wine/wine64
           D
           $s build -t whole . | tail -1
-          look() { sleep 3; sudo perf record -e cycles -F 2000 -a -g -o perf.data -- sleep 2 2>&1 | tail -1; wait; sudo perf report -i perf.data --no-children -g none --sort comm,dso 2>/dev/null | grep -v "^#" | grep . | head -16; sudo perf report -i perf.data --no-children -g none --sort comm,sym 2>/dev/null | grep -v "^#" | grep . | head -40; }
-          echo "==== ours"; $s app pc64.exe files files < /dev/null & look
-          echo "==== whole"; $s run --rm -v "$PWD:/w" -w /w whole sh -c 'cp pc64.exe /tmp; cd /tmp; box64 $WINELOADER pc64.exe files; box64 $WINELOADER pc64.exe files; cd /w;  box64 $WINELOADER pc64.exe files' < /dev/null 2>/dev/null & look
+          set +o pipefail
+          look() { sleep $1; sudo perf record -e cycles -F 2000 -a -o perf.data -- sleep 2 2>&1 | tail -1; wait; sudo perf report -i perf.data --sort comm,dso 2>/dev/null | grep -v "^#" | grep . | head -16; sudo perf report -i perf.data --sort comm,sym 2>/dev/null | grep -v "^#" | grep . | head -40; }
+          echo "==== ours"; $s app pc64.exe files files < /dev/null & look 1
+          echo "==== whole"; $s run --rm -v "$PWD:/w" -w /w whole sh -c 'cp pc64.exe /tmp; cd /tmp; box64 $WINELOADER pc64.exe files; box64 $WINELOADER pc64.exe files; cd /w;  box64 $WINELOADER pc64.exe files' < /dev/null 2>/dev/null & look 3
