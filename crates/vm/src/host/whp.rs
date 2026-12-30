@@ -10,7 +10,8 @@ use windows_sys::Win32::System::Hypervisor::*;
 
 use crate::boot::{CODE, DATA, Start};
 use crate::memory::Memory;
-use crate::{Error, Ports};
+use crate::pci::Interrupts;
+use crate::{Board, Error};
 
 struct Partition(WHV_PARTITION_HANDLE);
 
@@ -187,10 +188,10 @@ impl Processor {
         ])
     }
 
-    pub fn run<W: Write>(&self, ports: &Ports<W>) -> Result<(), Error> {
+    pub fn run<W: Write>(&self, board: &Board<W>) -> Result<(), Error> {
         let mut exit = WHV_RUN_VP_EXIT_CONTEXT::default();
         let size = size_of_val(&exit) as u32;
-        while !ports.ended() {
+        while !board.ended() {
             // SAFETY: there is place for what it tells.
             sure("running it", unsafe {
                 WHvRunVirtualProcessor(self.partition.0, self.at, (&raw mut exit).cast(), size)
@@ -202,13 +203,13 @@ impl Processor {
                 WHvRunVpExitReasonX64IoPortAccess => {
                     // SAFETY: it is what it tells in this case.
                     let access = unsafe { exit.Anonymous.IoPortAccess };
-                    self.port(&access, next, ports)?;
+                    self.port(&access, next, board)?;
                 }
                 WHvRunVpExitReasonCanceled | WHvRunVpExitReasonX64Halt => {}
                 WHvRunVpExitReasonMemoryAccess => {
                     // SAFETY: the same.
-                    let at = unsafe { exit.Anonymous.MemoryAccess.Gpa };
-                    return Err(format!("the machine used what is not there, at {at:x}").into());
+                    let access = unsafe { exit.Anonymous.MemoryAccess };
+                    self.memory(&access, context.Rip, board)?;
                 }
                 WHvRunVpExitReasonUnrecoverableException => return Err("the machine broke".into()),
                 other => return Err(format!("the machine stopped: {other}").into()),
@@ -221,7 +222,7 @@ impl Processor {
         &self,
         access: &WHV_X64_IO_PORT_ACCESS_CONTEXT,
         next: u64,
-        ports: &Ports<W>,
+        board: &Board<W>,
     ) -> Result<(), Error> {
         // SAFETY: both see the same bits.
         let how = unsafe { access.AccessInfo.AsUINT32 };
@@ -231,9 +232,9 @@ impl Processor {
         }
         let mut value = access.Rax.to_le_bytes();
         if writes {
-            ports.write(access.PortNumber, &value[..size]);
+            board.write_port(access.PortNumber, &value[..size]);
         } else {
-            ports.read(access.PortNumber, &mut value[..size]);
+            board.read_port(access.PortNumber, &mut value[..size]);
             // Those of 32 bits leave the rest empty.
             if size == 4 {
                 value[4..].fill(0);
@@ -246,9 +247,114 @@ impl Processor {
         ])
     }
 
+    /// Does what an instruction wanted with the memory of a device. The hypervisor only says which instruction it is, and
+    /// Linux only uses for this the simplest ones.
+    fn memory<W: Write>(
+        &self,
+        access: &WHV_MEMORY_ACCESS_CONTEXT,
+        rip: u64,
+        board: &Board<W>,
+    ) -> Result<(), Error> {
+        use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
+        let bytes = &access.InstructionBytes[..usize::from(access.InstructionByteCount.min(16))];
+        let one = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE).decode();
+        let unknown = || {
+            let at = access.Gpa;
+            Error::from(format!(
+                "the machine used what is at {at:x} in a way that is not known: {bytes:x?}"
+            ))
+        };
+        let size = one.memory_size().size();
+        if one.is_invalid() || !matches!(size, 1 | 2 | 4 | 8) {
+            return Err(unknown());
+        }
+        let moves = one.mnemonic() == Mnemonic::Mov;
+        let mut value = [0; 8];
+        let mut after = vec![(
+            WHvX64RegisterRip,
+            WHV_REGISTER_VALUE {
+                Reg64: one.next_ip(),
+            },
+        )];
+        if moves && one.op0_kind() == OpKind::Memory {
+            value = match one.op1_kind() {
+                OpKind::Register => {
+                    let (name, shift) = general(one.op1_register()).ok_or_else(unknown)?;
+                    (self.get(name)? >> shift).to_le_bytes()
+                }
+                _ => one.try_immediate(1).map_err(|_| unknown())?.to_le_bytes(),
+            };
+            board.bus.write(access.Gpa, &value[..size]);
+        } else if (moves || one.mnemonic() == Mnemonic::Movzx) && one.op1_kind() == OpKind::Memory {
+            board.bus.read(access.Gpa, &mut value[..size]);
+            let to = one.op0_register();
+            let (name, shift) = general(to).ok_or_else(unknown)?;
+            let value = u64::from_le_bytes(value);
+            // Those of 32 bits leave the other half empty, and the smaller ones, the rest as it was.
+            let all = match to.size() {
+                4 | 8 => value,
+                small => {
+                    let part = ((1 << (small * 8)) - 1) << shift;
+                    self.get(name)? & !part | value << shift & part
+                }
+            };
+            after.push((name, WHV_REGISTER_VALUE { Reg64: all }));
+        } else {
+            return Err(unknown());
+        }
+        self.set(&after)
+    }
+
+    fn get(&self, name: WHV_REGISTER_NAME) -> Result<u64, Error> {
+        let mut value = Value(WHV_REGISTER_VALUE::default());
+        // SAFETY: there is place for one.
+        sure("its registers", unsafe {
+            WHvGetVirtualProcessorRegisters(
+                self.partition.0,
+                self.at,
+                &name,
+                1,
+                (&raw mut value).cast(),
+            )
+        })?;
+        // SAFETY: it is a number.
+        Ok(unsafe { value.0.Reg64 })
+    }
+
     /// Makes it leave, or not enter if it is about to.
     pub fn stop(&self) {
         // SAFETY: the partition is there.
         unsafe { WHvCancelRunVirtualProcessor(self.partition.0, self.at, 0) };
+    }
+}
+
+/// The whole register that one is part of, and where in it.
+fn general(register: iced_x86::Register) -> Option<(WHV_REGISTER_NAME, u32)> {
+    use iced_x86::Register;
+    let whole = register.full_register();
+    let at = whole
+        .is_gpr64()
+        .then(|| whole.number() as WHV_REGISTER_NAME)?;
+    let high = matches!(
+        register,
+        Register::AH | Register::BH | Register::CH | Register::DH
+    );
+    Some((WHvX64RegisterRax + at, if high { 8 } else { 0 }))
+}
+
+impl Interrupts for Machine {
+    /// As "Message Signalled Interrupts" of the manuals of the processors say.
+    fn send(&self, to: u64, data: u32) {
+        let logical = to >> 2 & 1;
+        let (kind, level) = (u64::from(data >> 8 & 7), u64::from(data >> 15 & 1));
+        let interrupt = WHV_INTERRUPT_CONTROL {
+            _bitfield: kind | logical << 8 | level << 12,
+            // The high half has the rest of the number, where there are more than 255.
+            Destination: (to >> 12 & 0xff) as u32 | (to >> 32) as u32 & 0xffff_ff00,
+            Vector: data & 0xff,
+        };
+        let size = size_of_val(&interrupt) as u32;
+        // SAFETY: it only reads it. It fails if there is not such a processor, and then a card would not know it either.
+        unsafe { WHvRequestInterrupt(self.0.0, &interrupt, size) };
     }
 }

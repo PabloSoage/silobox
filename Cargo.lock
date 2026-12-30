@@ -3751,6 +3751,7 @@ dependencies = [
 name = "silobox-vm"
 version = "0.1.0"
 dependencies = [
+ "iced-x86",
  "kvm-bindings",
  "kvm-ioctls",
  "libc",

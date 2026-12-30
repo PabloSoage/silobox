@@ -5,10 +5,13 @@
 
 mod boot;
 mod clock;
+mod disk;
 #[cfg_attr(target_os = "linux", path = "host/kvm.rs")]
 #[cfg_attr(windows, path = "host/whp.rs")]
 mod host;
 mod memory;
+mod pci;
+mod queue;
 mod serial;
 
 use std::sync::Mutex;
@@ -29,20 +32,24 @@ pub struct Plan {
     pub memory: usize,
     /// How many.
     pub processors: u32,
+    /// Its disks, that are files, and whether each one is only to be read.
+    pub disks: Vec<(std::fs::File, bool)>,
 }
 
-/// What its programs talk with through ports. All its processors share it.
-struct Ports<W> {
+/// All that there is beside its processors and its memory.
+struct Board<W> {
+    bus: pci::Bus,
     serial: Mutex<serial::Serial<W>>,
     /// What was asked for of the clock.
     chosen: AtomicU8,
     ended: AtomicBool,
 }
 
-impl<W: std::io::Write> Ports<W> {
-    fn write(&self, port: u16, data: &[u8]) {
+impl<W: std::io::Write> Board<W> {
+    fn write_port(&self, port: u16, data: &[u8]) {
         match port {
             clock::CHOOSE => self.chosen.store(data[0] & 0x7f, Ordering::Relaxed),
+            pci::ADDRESS..=0xcff => self.bus.write_port(port, data),
             boot::END => self.ended.store(true, Ordering::Release),
             serial::FIRST..=serial::LAST => {
                 let mut serial = self.serial.lock().unwrap_or_else(|e| e.into_inner());
@@ -52,9 +59,10 @@ impl<W: std::io::Write> Ports<W> {
         }
     }
 
-    fn read(&self, port: u16, data: &mut [u8]) {
+    fn read_port(&self, port: u16, data: &mut [u8]) {
         data.fill(0xff);
         match port {
+            pci::ADDRESS..=0xcff => self.bus.read_port(port, data),
             clock::DATA => data[0] = clock::now(self.chosen.load(Ordering::Relaxed)),
             serial::FIRST..=serial::LAST => {
                 let serial = self.serial.lock().unwrap_or_else(|e| e.into_inner());
@@ -70,11 +78,16 @@ impl<W: std::io::Write> Ports<W> {
 }
 
 /// Runs one until it ends, with what it says in its console going there.
-pub fn run<W: std::io::Write + Send>(plan: &Plan, console: W) -> Result<(), Error> {
+pub fn run<W: std::io::Write + Send>(plan: Plan, console: W) -> Result<(), Error> {
     let memory = memory::Memory::new(plan.memory)?;
-    let start = boot::load(&memory, plan)?;
+    let start = boot::load(&memory, &plan)?;
     let machine = host::Machine::new(&memory, plan.processors)?;
-    let ports = Ports {
+    let mut devices: Vec<Box<dyn pci::Device>> = Vec::new();
+    for (file, read_only) in plan.disks {
+        devices.push(Box::new(disk::Disk::new(file, read_only)?));
+    }
+    let board = Board {
+        bus: pci::Bus::new(devices),
         serial: Mutex::new(serial::Serial::new(console)),
         chosen: AtomicU8::new(0),
         ended: AtomicBool::new(false),
@@ -84,20 +97,25 @@ pub fn run<W: std::io::Write + Send>(plan: &Plan, console: W) -> Result<(), Erro
         .collect::<Result<_, _>>()?;
     processors[0].start(&start)?;
     std::thread::scope(|threads| {
+        for i in 0..board.bus.len() {
+            let (bus, memory, machine) = (&board.bus, &memory, &machine);
+            threads.spawn(move || bus.serve(i, memory, machine));
+        }
         let all: Vec<_> = processors
             .iter()
             .map(|one| {
-                let (ports, processors) = (&ports, &processors);
+                let (board, processors) = (&board, &processors);
                 threads.spawn(move || {
-                    let end = one.run(ports);
+                    let end = one.run(board);
                     // The first that ends takes the others with it.
-                    ports.ended.store(true, Ordering::Release);
+                    board.ended.store(true, Ordering::Release);
                     processors.iter().for_each(host::Processor::stop);
                     end
                 })
             })
             .collect();
         let ends: Vec<_> = all.into_iter().map(|t| t.join()).collect();
+        board.bus.end();
         ends.into_iter()
             .try_for_each(|end| end.map_err(|_| "a processor of the machine was lost")?)
     })

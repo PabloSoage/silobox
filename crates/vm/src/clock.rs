@@ -8,22 +8,24 @@ pub const DATA: u16 = 0x71;
 /// What it has in a place, at that time.
 fn read(at: u8, now: u64) -> u8 {
     let (year, month, day) = date(now / 86400);
+    // The digits by themselves: Linux does not believe that they can be in another way.
+    let digits = |n: u64| n / 10 << 4 | n % 10;
     (match at {
-        0 => now % 60,
-        2 => now / 60 % 60,
-        4 => now / 3600 % 24,
+        0 => digits(now % 60),
+        2 => digits(now / 60 % 60),
+        4 => digits(now / 3600 % 24),
         // The first day of all was a Thursday, and it counts from Sunday, that is 1.
         6 => (now / 86400 + 4) % 7 + 1,
-        7 => day,
-        8 => month,
-        9 => year % 100,
+        7 => digits(day),
+        8 => digits(month),
+        9 => digits(year % 100),
         // It goes at the usual speed, and is not changing.
         0xa => 0x26,
-        // In binary, with 24 hours.
-        0xb => 6,
+        // With 24 hours.
+        0xb => 2,
         // It has battery.
         0xd => 0x80,
-        0x32 => year / 100,
+        0x32 => digits(year / 100),
         _ => 0,
     }) as u8
 }
@@ -70,6 +72,6 @@ mod tests {
             .iter()
             .map(|at| read(*at, 1_767_103_507))
             .collect();
-        assert_eq!(all, [7, 5, 14, 3, 30, 12, 25, 20]);
+        assert_eq!(all, [7, 5, 0x14, 3, 0x30, 0x12, 0x25, 0x20]);
     }
 }

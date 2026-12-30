@@ -4,12 +4,13 @@ use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-use kvm_bindings::{KVM_MAX_CPUID_ENTRIES, kvm_segment, kvm_userspace_memory_region};
+use kvm_bindings::{KVM_MAX_CPUID_ENTRIES, kvm_msi, kvm_segment, kvm_userspace_memory_region};
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 
 use crate::boot::{CODE, DATA, Start};
 use crate::memory::Memory;
-use crate::{Error, Ports};
+use crate::pci::Interrupts;
+use crate::{Board, Error};
 
 pub struct Machine {
     kvm: Kvm,
@@ -76,6 +77,19 @@ impl Machine {
     }
 }
 
+impl Interrupts for Machine {
+    fn send(&self, to: u64, data: u32) {
+        let message = kvm_msi {
+            address_lo: to as u32,
+            address_hi: (to >> 32) as u32,
+            data,
+            ..Default::default()
+        };
+        // It fails if there is not such a processor, and then a card would not know it either.
+        let _ = self.vm.signal_msi(message);
+    }
+}
+
 extern "C" fn nothing(_: i32) {}
 
 impl Processor {
@@ -111,20 +125,21 @@ impl Processor {
         Ok(())
     }
 
-    pub fn run<W: Write>(&self, ports: &Ports<W>) -> Result<(), Error> {
+    pub fn run<W: Write>(&self, board: &Board<W>) -> Result<(), Error> {
         let mut fd = self.fd.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: it only asks who this is.
         let own = unsafe { libc::pthread_self() };
         self.thread.store(own as u64, Ordering::SeqCst);
         let end = loop {
-            if ports.ended() {
+            if board.ended() {
                 break Ok(());
             }
             match fd.run() {
-                Ok(VcpuExit::IoOut(port, data)) => ports.write(port, data),
-                Ok(VcpuExit::IoIn(port, data)) => ports.read(port, data),
-                Ok(VcpuExit::MmioRead(_, data)) => data.fill(0xff),
-                Ok(VcpuExit::MmioWrite(..) | VcpuExit::Hlt) => {}
+                Ok(VcpuExit::IoOut(port, data)) => board.write_port(port, data),
+                Ok(VcpuExit::IoIn(port, data)) => board.read_port(port, data),
+                Ok(VcpuExit::MmioRead(at, data)) => board.bus.read(at, data),
+                Ok(VcpuExit::MmioWrite(at, data)) => board.bus.write(at, data),
+                Ok(VcpuExit::Hlt) => {}
                 Ok(VcpuExit::Shutdown) => break Err("the machine broke".into()),
                 Ok(other) => break Err(format!("the machine stopped: {other:?}").into()),
                 Err(e) if matches!(e.errno(), libc::EINTR | libc::EAGAIN) => {}
