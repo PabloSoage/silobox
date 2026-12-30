@@ -1,7 +1,7 @@
 /* How fast a program of Windows is at what differs from one way of running it to another: only calculating, using memory,
  * calling Windows, files, and threads that wait for others. Milliseconds of each one, the best of three.
  *
- * x86_64-w64-mingw32-gcc -O2 -o pc.exe pc.c */
+ * x86_64-w64-mingw32-gcc -O2 -static -o pc.exe pc.c; silobox app pc.exe [NAME...] */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,11 +93,15 @@ static void turns(void) {
     WaitForSingleObject(t, INFINITE);
 }
 
-int main(void) {
+int main(int count, char **names) {
     struct { const char *name; void (*f)(void); } all[] = {
         {"whole", whole}, {"points", with_points}, {"sort", calls_by_pointer}, {"memory", memory},
         {"calls", windows}, {"files", files}, {"turns", turns}};
     for (int i = 0; i < (int)(sizeof all / sizeof *all); i++) {
+        /* All of them, or those that it is told. */
+        int wanted = count < 2;
+        for (int n = 1; n < count; n++) wanted |= !strcmp(names[n], all[i].name);
+        if (!wanted) continue;
         double best = 1e18;
         for (int n = 0; n < 3; n++) {
             double t = now();

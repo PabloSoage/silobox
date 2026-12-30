@@ -46,7 +46,7 @@ jobs:
         shell: bash
         run: |
           file=alpine-minirootfs-3.22.0-x86_64.tar.gz
-          curl -sSfLO "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/$file"
+          curl -sSfLO --retry 5 --retry-all-errors "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/$file"
           echo "18879884e35b0718f017a50ff85b5e6568279e97233fc42822229585feb2fa4d *$file" | sha256sum -c
           echo "SILOBOX_ALPINE=$(cygpath -w "$PWD/$file")" >> "$GITHUB_ENV"
       - name: Tests
@@ -207,13 +207,17 @@ jobs:
           bash tests/arm.sh target/release/silobox
           SILOBOX_PLAIN=1 XDG_DATA_HOME="$RUNNER_TEMP/narrow" bash tests/arm.sh target/release/silobox
       - name: Programs of other systems
-        run: tests/apps.sh target/release/silobox
+        run: |
+          # For the programs of Windows for Intel on ARM.
+          [ "$(uname -m)" = x86_64 ] || sudo apt-get install -qy gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
+          tests/apps.sh target/release/silobox
       - name: Containers without namespaces, as in Android
         run: |
           # What the kernel does not give in Android is not to be given here either.
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=1
           export XDG_DATA_HOME="$RUNNER_TEMP/plain"
           bash tests/plain.sh target/release/silobox
+          bash tests/turns.sh target/release/silobox
           # The one that is published has it inside.
           SILOBOX_GUEST="$PWD/target/release/silobox-guest" CARGO_PROFILE_RELEASE_LTO=off cargo build --release --locked -p silobox --target-dir "$RUNNER_TEMP/whole"
           mkdir "$RUNNER_TEMP/alone" && mv "$RUNNER_TEMP/whole/release/silobox" "$RUNNER_TEMP/alone/" && rm -r "$RUNNER_TEMP/whole"
