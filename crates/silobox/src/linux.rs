@@ -6,7 +6,7 @@ use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -434,14 +434,11 @@ impl Session<'_> {
                     alone: false,
                 });
             }
-            for pair in &screen.environment {
-                // What it has been told is worth more.
-                let name = pair.split_once('=').map_or("", |p| p.0);
-                let is_there = |v: &String| v.split_once('=').is_some_and(|p| p.0 == name);
-                if !linux.environment.iter().any(is_there) {
-                    linux.environment.push(pair.clone());
-                }
-            }
+            control::add_screen(&mut linux.environment, &screen.environment);
+            // Also for those that come in later.
+            *control::SCREEN
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = screen.environment.clone();
         }
         let mut extra = settings.extra.clone();
         crate::hardware::find(&mut extra)?;
