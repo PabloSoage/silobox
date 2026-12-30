@@ -79,3 +79,4 @@ try {
 }
 if ($failed) { "$failed failed"; exit 1 }
 'all good'
+exit 0

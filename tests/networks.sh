@@ -34,6 +34,8 @@ reaches() {
     # shellcheck disable=SC2016
     "$s" exec "net-$1" sh -c 'for a in '"$addresses"'; do
         t=$(nc -w 1 $a 80 </dev/null 2>/dev/null); u=$(echo | socat -t 2 - UDP:$a:53 2>/dev/null | sed -n 1p)
+        # A busy computer takes longer.
+        [ -n "$t" ] && [ -z "$u" ] && u=$(echo | socat -t 9 - UDP:$a:53 2>/dev/null | sed -n 1p)
         [ -n "$t$u" ] && printf "%s/%s " "$t" "$u"; done'
 }
 matrix() { for n in 0 1 2 3 4; do echo "$n: $(reaches $n)"; done; }

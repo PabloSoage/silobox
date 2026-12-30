@@ -97,6 +97,8 @@ pub struct Registry {
     /// For those of this computer, that may do without encryption.
     near: ureq::Agent,
     sign_in: SignIn,
+    /// Those that have the images of Docker Hub too, and are asked before it.
+    mirrors: Vec<String>,
     /// What to send as `Authorization` for each repository.
     tokens: Mutex<HashMap<String, String>>,
 }
@@ -143,8 +145,16 @@ impl Registry {
             agent: agent(true),
             near: agent(false),
             sign_in: Box::new(sign_in),
+            mirrors: Vec::new(),
             tokens: Mutex::default(),
         }
+    }
+
+    /// The same, but the images of Docker Hub are first looked for in `mirrors`, as `mirror.gcr.io`. What
+    /// `sign_in` gives for Docker Hub is not for them.
+    pub fn with_mirrors(mut self, mirrors: Vec<String>) -> Self {
+        self.mirrors = mirrors;
+        self
     }
 
     /// Checks that the registry takes the name and the password.
@@ -415,13 +425,36 @@ impl Registry {
         accept: &str,
         range: Option<&str>,
     ) -> Result<(Response, String), Error> {
+        let mut headers = vec![("Accept", accept.to_owned())];
+        headers.extend(range.map(|range| ("Range", range.to_owned())));
+        for mirror in self
+            .mirrors
+            .iter()
+            .filter(|_| image.registry == "docker.io")
+        {
+            let (host, folder) = mirror.split_once('/').unwrap_or((mirror, ""));
+            let mark = if folder.is_empty() { "" } else { "/" };
+            let repository = format!("{folder}{mark}{}", image.repository);
+            let url = format!("{}/v2/{repository}/{path}", address(host));
+            let call = Call {
+                method: Method::GET,
+                url: &url,
+                headers: headers.clone(),
+                scope: &repository,
+                actions: "pull",
+            };
+            // Whatever is wrong with it, there is still where the image is from.
+            if let Ok(response) = self.send(host, call, None)
+                && response.status().is_success()
+            {
+                return Ok((response, url));
+            }
+        }
         let url = format!(
             "{}/v2/{}/{path}",
             address(&image.registry),
             image.repository
         );
-        let mut headers = vec![("Accept", accept.to_owned())];
-        headers.extend(range.map(|range| ("Range", range.to_owned())));
         let mut attempt = 0;
         loop {
             let response = self.send(
@@ -817,6 +850,17 @@ mod tests {
             .unwrap();
         let layer_back = std::fs::read(to.path(&back.manifest.layers[0].digest)).unwrap();
         assert!(layer_back == layer);
+
+        // The same, as if it were of Docker Hub, from a mirror after one that does not answer.
+        let other = Store::open(&root.join("other")).unwrap();
+        let registry = registry("secreto")
+            .with_mirrors(vec!["localhost:1".into(), format!("localhost:{port}")]);
+        let image: Reference = "ana/app:1".parse().unwrap();
+        let near: Reference = format!("localhost:{port}/ana/app:1").parse().unwrap();
+        registry.push(&near, &manifest, &from, |_| {}).unwrap();
+        registry
+            .pull(&image, &platform, &other, &[], |_| {})
+            .unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 

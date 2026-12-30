@@ -12,6 +12,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  SILOBOX_MIRRORS: mirror.gcr.io
 
 permissions:
   contents: read

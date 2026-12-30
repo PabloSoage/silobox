@@ -147,6 +147,8 @@ them, nor images for x86-64.
 - **`update`**: puts the newest version of silobox in the place of the one that you have, after checking its sum, and
   leaves all as it was if the new one does not run. `--check` only tells what it brings. silobox itself never looks for
   versions; `silobox-gui` does once a day, unless `SILOBOX_NO_UPDATE_CHECK` is set. In Android it only tells.
+- `SILOBOX_MIRRORS=mirror.gcr.io` looks for the images of Docker Hub there first, and in Docker Hub if it does not have
+  them; there can be several, with commas. Docker Hub limits how much is downloaded without an account.
 - **`app`**: a program of another system, by itself: `silobox app setup.exe` on Linux and Android, with Wine, or
   `silobox app ./tool` for one of Linux on Windows. It sees its folder, the current one and those of the files that it is given, and keeps
   its settings in a volume. It has to be for the processor of the computer. What

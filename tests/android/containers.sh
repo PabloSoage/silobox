@@ -48,7 +48,8 @@ l = socket.create_server(("127.0.0.1", 18999))
 while True:
     c = l.accept()[0]; asked = c.recv(4096)
     print(asked.split()[1].decode(), flush=True)
-    c.sendall(b"HTTP/1.1 200 OK\r\n\r\nHTTP/1.0 200 OK\r\n\r\nby the proxy\n"); c.close()' > $work/p.py
+    c.sendall(b"HTTP/1.1 200 OK\r\n\r\n"); c.recv(4096)
+    c.sendall(b"HTTP/1.0 200 OK\r\n\r\nby the proxy\n"); c.close()' > $work/p.py
 $s run -d --name pt-proxy -p 127.0.0.1:18999:18999 -v $work/p.py:/p.py pt-build python3 /p.py >/dev/null; sleep 2
 check proxy "by the proxy" "$($s run --rm --proxy http://127.0.0.1:18999 alpine wget -T 9 -qO- http://only.the.proxy.knows/ 2>&1)"
 check proxied "only.the.proxy.knows:80" "$($s logs pt-proxy 2>&1)"

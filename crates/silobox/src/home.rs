@@ -789,6 +789,22 @@ pub fn registry() -> Registry {
         let known = Credentials::load(host).ok()??;
         Some((known.user, known.password))
     })
+    .with_mirrors(mirrors(
+        &std::env::var("SILOBOX_MIRRORS").unwrap_or_default(),
+    ))
+}
+
+/// Reads `mirror.gcr.io,https://other/folder`. Encryption is not chosen here.
+fn mirrors(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(|one| {
+            one.trim()
+                .trim_start_matches("https://")
+                .trim_end_matches('/')
+        })
+        .filter(|one| !one.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Repeats what fails while a container is still stopping, for up to 10 seconds.

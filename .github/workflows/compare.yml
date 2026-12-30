@@ -6,6 +6,8 @@ on:
 permissions:
   contents: read
 
+env:
+  SILOBOX_MIRRORS: mirror.gcr.io
 jobs:
   alpine:
     runs-on: windows-2025
