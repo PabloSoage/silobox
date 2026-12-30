@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 /// The image, as a layer of the engine: its files are in a folder of it.
 pub const IMAGE: &str = "/image";
@@ -79,7 +79,16 @@ pub const FOLDERS: &str = "/folders";
 /// Mounts them.
 pub fn folders() -> io::Result<()> {
     fs::create_dir_all(FOLDERS)?;
-    mount(silobox_common::machine::FOLDERS, FOLDERS, "virtiofs", 0, "")
+    mount(silobox_common::machine::FOLDERS, FOLDERS, "virtiofs", 0, "")?;
+    // Linux makes who writes wait if there is little to be written yet, as it does not trust who keeps it. This one is silobox.
+    let device = fs::metadata(FOLDERS)?.dev();
+    let about = format!(
+        "/sys/class/bdi/{}:{}",
+        libc::major(device),
+        libc::minor(device)
+    );
+    fs::write(format!("{about}/strict_limit"), "0")?;
+    fs::write(format!("{about}/max_ratio"), "100")
 }
 
 /// Gives its card an address, and who to go out by.
