@@ -370,7 +370,7 @@ print(seen > 25, good)
     Test 'first stack and clocks' '^stack 1 1 child 1 1 clock 0: 0 clock 1: 0 clock 7: 0 clock 2: 0 clock 3: 0$' ($text -join ' ')
     foreach ($system in '386', 'amd64') {
         # What it says while it brings it is not of the program.
-        $null = sb pull --platform "linux/$system" alpine
+        $null = sb run --rm --platform "linux/$system" alpine true
         $text = sb run --rm --platform "linux/$system" -v "$PSScriptRoot\newer.c:/newer.c:ro" alpine sh -c 'apk add -q gcc musl-dev && gcc -pthread -o /newer /newer.c && /newer'
         Test "newer calls, $system" "^$([regex]::Escape((Get-Content "$PSScriptRoot\newer.txt") -join ' '))$" ($text -join ' ')
     }
