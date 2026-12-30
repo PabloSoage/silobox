@@ -95,6 +95,7 @@ mod low;
 mod memory;
 mod more;
 mod mounts;
+mod names;
 #[cfg(target_arch = "x86_64")]
 #[path = "windows/narrow.rs"]
 mod narrow;

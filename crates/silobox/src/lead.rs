@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use silobox_common::ask;
 use silobox_common::way::{Proxy, Route, Said, Step, Talk, Way};
 use silobox_engine_windows::{
     CARRIER, Connection, Folder, Listener, Pipe, Process, ProcessSpec, Resources, Stop, System,
@@ -30,8 +31,9 @@ const PIPE: &str = "silobox-lead";
 /// The command of silobox that carries the connections, in the container.
 pub const COMMAND: &str = "lead";
 
-/// What is asked by a pipe: names, or a connection.
+/// What is asked by a pipe: names, the same for who can take an answer of any size, or a connection.
 const NAMES: u8 = b'N';
+const WHOLE: u8 = b'W';
 const CONNECT: u8 = b'C';
 /// The answers for a connection: it goes on by the pipe, it is for the container itself, or it cannot be.
 const JOINED: u8 = b'J';
@@ -204,7 +206,10 @@ impl Work {
             if let Ok(size) = pipe.read(&mut room) {
                 match &room[..size] {
                     [NAMES, question @ ..] => {
-                        let _ = pipe.write(&self.answer(question));
+                        let _ = pipe.write(&self.answer(question, false));
+                    }
+                    [WHOLE, question @ ..] => {
+                        let _ = pipe.write(&self.answer(question, true));
                     }
                     [CONNECT, a, b, c, d, high, low] => {
                         let ip = Ipv4Addr::new(*a, *b, *c, *d);
@@ -222,13 +227,18 @@ impl Work {
         self.way.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn answer(&self, question: &[u8]) -> Vec<u8> {
+    fn answer(&self, question: &[u8], is_whole: bool) -> Vec<u8> {
         let said = self.way().answer(question);
         match said {
             Said::Answer(answer) => answer,
             Said::Nothing => Vec::new(),
             Said::Ask => {
-                let answer = self.servers.iter().find_map(|at| ask(*at, question).ok());
+                let answer = if is_whole {
+                    ask::ask(&self.servers, question)
+                } else {
+                    let mut all = self.servers.iter();
+                    all.find_map(|at| ask_by_packet(*at, question).ok())
+                };
                 let answer = answer.unwrap_or_default();
                 if !answer.is_empty() {
                     self.way().learn(&answer);
@@ -298,7 +308,7 @@ fn by_proxy(at: SocketAddr, talk: (Talk, Vec<u8>)) -> io::Result<(TcpStream, Vec
     }
 }
 
-fn ask(server: SocketAddr, question: &[u8]) -> io::Result<Vec<u8>> {
+fn ask_by_packet(server: SocketAddr, question: &[u8]) -> io::Result<Vec<u8>> {
     let any: IpAddr = if server.is_ipv4() {
         Ipv4Addr::UNSPECIFIED.into()
     } else {
@@ -333,6 +343,9 @@ pub fn run(arguments: &[String]) -> Result<(), Failure> {
             return Ok(());
         }
     }
+    if let Ok(whole) = TcpListener::bind((own, 53)) {
+        thread::spawn(move || whole_names_come(&whole, own, pipe));
+    }
     println!("{}", comes.local_addr()?.port());
     io::stdout().flush()?;
     for from in comes.incoming() {
@@ -345,6 +358,31 @@ pub fn run(arguments: &[String]) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+/// The same as [`names_come`], for those that ask by a connection.
+fn whole_names_come(whole: &TcpListener, own: Ipv4Addr, pipe: &'static str) {
+    for from in whole.incoming() {
+        let Ok(from) = from else {
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        if from.peer_addr().is_ok_and(|who| who.ip() == own) {
+            let _ = thread::Builder::new().spawn(move || {
+                ask::answer_all(&from, |question| {
+                    let ask = || {
+                        let pipe = Pipe::open(pipe)?;
+                        pipe.write(&[&[WHOLE], question].concat())?;
+                        let mut answer = vec![0; 1 << 16];
+                        let size = pipe.read(&mut answer)?;
+                        answer.truncate(size);
+                        Ok::<_, io::Error>(answer)
+                    };
+                    ask().ok().filter(|answer| !answer.is_empty())
+                })
+            });
+        }
+    }
 }
 
 fn names_come(names: &Arc<UdpSocket>, own: Ipv4Addr, pipe: &'static str) {

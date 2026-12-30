@@ -147,6 +147,8 @@ pub enum By {
     Itself,
     /// It asks a proxy, that is there, for this.
     Proxy(SocketAddr, Proxy, Target),
+    /// It asks for names, and silobox answers there.
+    Names(SocketAddr),
     /// It does not.
     Nothing,
 }
@@ -266,6 +268,8 @@ pub struct Net {
     pub way: Way,
     /// Who this computer asks for names.
     pub servers: Vec<String>,
+    /// Where the questions about names that come by a connection are answered.
+    pub names_at: Option<SocketAddr>,
     /// Where that one is.
     pub proxy_at: Option<SocketAddr>,
     /// Whether what is of this computer alone is as if it was inside.
@@ -329,6 +333,11 @@ impl Net {
         self.alone || self.refuses(ip) || self.no_host && ip.to_canonical() == IpAddr::V4(HOST)
     }
 
+    /// Whether what goes there is a question about names, which the rules are for.
+    fn is_for_names(&self, to: SocketAddr) -> bool {
+        to.port() == 53 && !self.is_near(to.ip())
+    }
+
     /// By where to go to an address of the outside. This computer and the other containers are not
     /// for a proxy.
     fn route(&self, to: SocketAddr) -> Route {
@@ -352,6 +361,9 @@ impl Net {
 
     /// The same, for the bridge, with all that it needs.
     pub fn by(&self, to: SocketAddr) -> By {
+        if let Some(at) = self.names_at.filter(|_| self.is_for_names(to)) {
+            return By::Names(at);
+        }
         match (self.route(to), self.proxy_at, self.way.proxy()) {
             (Route::Direct, ..) => By::Itself,
             (Route::Proxy(target), Some(at), Some(proxy)) => {
@@ -2260,7 +2272,7 @@ impl Call<'_> {
         if self.net.is_inside(to.ip()) || self.net.is_closed(to.ip()) {
             return Ok(false);
         }
-        if to.port() == 53 && !self.net.is_near(to.ip()) {
+        if self.net.is_for_names(to) {
             let answer = match self.net.way.answer(bytes) {
                 Said::Ask => return Ok(false),
                 Said::Nothing => return Ok(true),

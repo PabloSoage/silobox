@@ -85,14 +85,14 @@ pub fn lead(socket: u64, to: Option<Address>, is_connect: bool) -> Result<Option
             remember(socket, to);
             Ok(Some(Address::here(led.names)))
         }
-        _ if !led.has_proxy => Ok(None),
-        STREAM => {
+        STREAM if led.has_proxy || is_connect && to.is_some_and(|to| to.port == NAMES) => {
             let to = to.ok_or(ENETUNREACH as i32)?;
             if is_connect {
                 tell(led, socket, to)?;
             }
             Ok(Some(Address::here(led.connections)))
         }
+        _ if !led.has_proxy => Ok(None),
         _ if to.is_none() => Err(ENETUNREACH as i32),
         // Many do it only to know which of the addresses of a name can be reached. What they send
         // later goes where nobody listens.
@@ -121,6 +121,9 @@ fn kind(socket: u64) -> Result<u32> {
 const SOL_SOCKET: i32 = 1;
 const SO_TYPE: u64 = 3;
 const SO_RCVTIMEO: u64 = 20;
+/// `IP_BIND_ADDRESS_NO_PORT`
+const NO_PORT: u64 = 24;
+static NO: u32 = 0;
 
 /// Says to silobox where the connection that a socket is going to begin goes.
 fn tell(led: &Led, socket: u64, to: Address) -> Result<()> {
@@ -140,6 +143,9 @@ fn tell(led: &Led, socket: u64, to: Address) -> Result<()> {
                 bytes[..16].copy_from_slice(&any.whole());
                 16
             };
+            // Some, as what is made with libuv, ask not to have the port until later.
+            let no = &raw const NO as u64;
+            let _ = own(__NR_setsockopt, [socket, 0, NO_PORT, no, 4]);
             own(__NR_bind, [socket, bytes.as_ptr() as u64, size, 0, 0])?;
         }
         from = name(socket)?.ok_or(EINVAL as i32)?;
@@ -211,7 +217,7 @@ pub fn other(socket: u64, seen: Address) -> Option<Address> {
         let is_its = known[6..] == (socket as u16).to_ne_bytes();
         return is_its.then(|| known.first_chunk().copied().map(Address::of))?;
     }
-    if !led.has_proxy || seen != Address::here(led.connections) {
+    if seen != Address::here(led.connections) {
         return None;
     }
     let mut note = [0; 22];

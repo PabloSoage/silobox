@@ -14,8 +14,8 @@ use std::ptr::null_mut;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use silobox_common::Program;
 use silobox_common::way::{Proxy, Route, Said, Step, Talk, Way};
+use silobox_common::{Program, ask};
 
 use crate::net::{self, HOST, NAMES as NAMES_AT};
 use crate::{rules, sys};
@@ -547,6 +547,11 @@ impl Work {
                 cut(&from);
                 continue;
             };
+            if self.notes.is_some() && wanted.port() == 53 {
+                // Its note stays: the program may ask who is there. Another with the same port changes it.
+                self.answer_whole(from);
+                continue;
+            }
             let to = match (self.route(wanted), &self.proxy) {
                 (Route::Direct, _) => connect(wanted).map(|to| (to, None)),
                 (Route::Proxy(target), Some((proxy, at))) => {
@@ -653,15 +658,28 @@ impl Work {
                 Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
                 Err(e) => return wait_for_room(&e),
             };
-            // Each has one of these while it goes on.
-            if Arc::strong_count(&self.way) > MOST_WHOLE {
-                cut(&from);
-                continue;
-            }
-            let (way, server) = (Arc::clone(&self.way), self.server);
-            let thread = std::thread::Builder::new().name("names".into());
-            let _ = thread.spawn(move || drop(answer_all(&from, &way, server)));
+            self.answer_whole(from);
         }
+    }
+
+    fn answer_whole(&self, from: TcpStream) {
+        // Each has one of these while it goes on.
+        if Arc::strong_count(&self.way) > MOST_WHOLE {
+            return cut(&from);
+        }
+        let (way, server) = (Arc::clone(&self.way), self.server);
+        let thread = std::thread::Builder::new().name("names".into());
+        let _ = thread.spawn(move || {
+            ask::answer_all(&from, |question| match with(&way, |w| w.answer(question)) {
+                Said::Nothing => None,
+                Said::Answer(answer) => Some(answer),
+                Said::Ask => {
+                    let answer = ask::ask(server.as_slice(), question)?;
+                    with(&way, |w| w.learn(&answer));
+                    Some(answer)
+                }
+            })
+        });
     }
 
     fn ask(&mut self, question: &[u8], from: SocketAddr) -> io::Result<()> {
@@ -702,62 +720,6 @@ impl Work {
 
 fn with<T>(way: &Mutex<Way>, what: impl FnOnce(&mut Way) -> T) -> T {
     what(&mut way.lock().unwrap_or_else(PoisonError::into_inner))
-}
-
-/// Answers the questions that come by a connection, one after another, until it ends.
-fn answer_all(
-    mut from: &TcpStream,
-    way: &Mutex<Way>,
-    server: Option<SocketAddr>,
-) -> io::Result<()> {
-    from.set_nonblocking(false)?;
-    from.set_nodelay(true)?;
-    from.set_read_timeout(Some(PATIENCE))?;
-    from.set_write_timeout(Some(PATIENCE))?;
-    let mut other: Option<TcpStream> = None;
-    loop {
-        let question = hear(from)?;
-        let answer = match with(way, |w| w.answer(&question)) {
-            Said::Nothing => return Ok(()),
-            Said::Answer(answer) => answer,
-            Said::Ask => {
-                let mut to = match other.take() {
-                    Some(to) => to,
-                    None => {
-                        let server = server.ok_or(io::ErrorKind::NotFound)?;
-                        let to = TcpStream::connect_timeout(&server, PATIENCE)?;
-                        to.set_nodelay(true)?;
-                        to.set_read_timeout(Some(PATIENCE))?;
-                        to.set_write_timeout(Some(PATIENCE))?;
-                        to
-                    }
-                };
-                say(&mut to, &question)?;
-                let answer = hear(&mut to)?;
-                with(way, |w| w.learn(&answer));
-                other = Some(to);
-                answer
-            }
-        };
-        say(&mut from, &answer)?;
-    }
-}
-
-/// Reads one of those of a connection, which have their size before.
-fn hear(mut from: impl Read) -> io::Result<Vec<u8>> {
-    let mut size = [0; 2];
-    from.read_exact(&mut size)?;
-    let mut all = vec![0; usize::from(u16::from_be_bytes(size))];
-    from.read_exact(&mut all)?;
-    Ok(all)
-}
-
-fn say(mut to: impl Write, what: &[u8]) -> io::Result<()> {
-    let size = u16::try_from(what.len()).map_err(|_| io::ErrorKind::InvalidData)?;
-    // All at once: some do not wait for the rest of a size that comes alone.
-    let mut all = size.to_be_bytes().to_vec();
-    all.extend(what);
-    to.write_all(&all)
 }
 
 /// Whether an address is one of those that silobox gives to containers.

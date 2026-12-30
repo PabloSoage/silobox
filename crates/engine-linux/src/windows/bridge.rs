@@ -365,6 +365,7 @@ fn start(all: &mut HashMap<u32, Box<Connection>>, id: u32, work: &Work, port: HA
     };
     let work = match by {
         By::Itself => work,
+        By::Names(at) => &Work::Connect(at),
         By::Proxy(at, proxy, target) => {
             talk = Some(Talk::new(&proxy, target));
             &Work::Connect(at)

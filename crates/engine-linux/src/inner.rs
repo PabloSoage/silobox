@@ -18,7 +18,7 @@ use crate::shared::{self, EVENTS, SLOTS, kernel};
 use crate::tree::{Kind, Node, Tree};
 use crate::wire::{self, Command, Order, Reply, Save, Start, Want};
 use crate::{
-    Near, Program, audit, bridge, changes, folders, gpu, memory, net, pack, plug, processes,
+    Near, Program, audit, bridge, changes, folders, gpu, memory, names, net, pack, plug, processes,
     sampler, serial, thread, timers, vulkan, wires,
 };
 
@@ -146,6 +146,9 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
     }
     for &(at, port) in &program.packets {
         bridge::publish_packets(at, port).map_err(|e| cannot(at, &e))?;
+    }
+    if kernel(|k| k.net.way.is_used()) {
+        names::start().map_err(|e| format!("the names cannot be answered: {e}"))?;
     }
     jail::lock()?;
 
