@@ -5,7 +5,7 @@
 //! With a proxy, names are never asked for outside. Each one gets an address of those kept for
 //! tests of networks, and when a program goes to it, the proxy is asked for the name.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// The addresses for names, 198.18.0.0/15: no computer of the internet has them.
@@ -207,6 +207,8 @@ pub struct Way {
     given: HashMap<String, u32>,
     names: HashMap<u32, String>,
     order: VecDeque<u32>,
+    /// The addresses that servers have told of names that do not go by the proxy.
+    learned: HashSet<IpAddr>,
 }
 
 impl Way {
@@ -284,6 +286,26 @@ impl Way {
         Said::Answer(write(question, end, kind, 0, &address))
     }
 
+    /// Whether the answers of the servers of names matter to it.
+    pub fn learns(&self) -> bool {
+        self.proxy.is_some() && !self.direct.is_empty()
+    }
+
+    /// Takes the answer of a server, to know the addresses of the names that do not go by the proxy.
+    pub fn learn(&mut self, answer: &[u8]) {
+        /// More than any program uses. A server that says more does not fill the memory.
+        const MOST: usize = 1 << 16;
+        if !self.learns() {
+            return;
+        }
+        let Some((name, addresses)) = told(answer) else {
+            return;
+        };
+        if self.is_direct(&name) && self.learned.len() < MOST {
+            self.learned.extend(addresses);
+        }
+    }
+
     fn is_direct(&self, name: &str) -> bool {
         self.direct.iter().any(|d| is_like(d, name))
     }
@@ -303,7 +325,10 @@ impl Way {
                 None => Route::Closed,
             };
         }
-        if ip.is_loopback() || self.direct.iter().any(|d| is_within(d, ip)) {
+        if ip.is_loopback()
+            || self.learned.contains(&ip)
+            || self.direct.iter().any(|d| is_within(d, ip))
+        {
             return Route::Direct;
         }
         Route::Proxy(Target::Address((ip, to.port()).into()))
@@ -333,8 +358,16 @@ fn is_within(network: &str, ip: IpAddr) -> bool {
 /// The name of a question, what is asked of it, and where the question ends.
 fn read(question: &[u8]) -> Option<(String, u16, usize)> {
     let header = question.get(..HEADER)?;
-    // An answer, something else than a question, or not only one of them.
-    if header[2] & 0xf8 != 0 || header[4..6] != [0, 1] {
+    // An answer, or something else than a question.
+    if header[2] & 0xf8 != 0 {
+        return None;
+    }
+    read_name(question)
+}
+
+/// The same, also of an answer.
+fn read_name(question: &[u8]) -> Option<(String, u16, usize)> {
+    if question.get(4..6)? != [0, 1] {
         return None;
     }
     let (mut at, mut name) = (HEADER, String::new());
@@ -364,6 +397,36 @@ fn read(question: &[u8]) -> Option<(String, u16, usize)> {
         let kind = u16::from_be_bytes([rest[0], rest[1]]);
         (name.to_ascii_lowercase(), kind, at + 4)
     })
+}
+
+/// The name that an answer is about, and the addresses in it.
+fn told(answer: &[u8]) -> Option<(String, Vec<IpAddr>)> {
+    let header = answer.get(..HEADER)?;
+    if header[2] & 0x80 == 0 {
+        return None;
+    }
+    let (name, _, mut at) = read_name(answer)?;
+    let mut all = Vec::new();
+    for _ in 0..u16::from_be_bytes([header[6], header[7]]) {
+        // The name, which may end in the place of another.
+        loop {
+            match *answer.get(at)? {
+                0 => break at += 1,
+                192.. => break at += 2,
+                size => at += 1 + usize::from(size),
+            }
+        }
+        let head = answer.get(at..at + 10)?;
+        let size = usize::from(u16::from_be_bytes([head[8], head[9]]));
+        let data = answer.get(at + 10..at + 10 + size)?;
+        match u16::from_be_bytes([head[0], head[1]]) {
+            A => all.extend(<[u8; 4]>::try_from(data).map(IpAddr::from)),
+            AAAA => all.extend(<[u8; 16]>::try_from(data).map(IpAddr::from)),
+            _ => {}
+        }
+        at += 10 + size;
+    }
+    Some((name, all))
 }
 
 /// An answer to a question that ends at `end`, with the addresses that are of the kind asked for.
@@ -664,6 +727,23 @@ mod tests {
             route(out),
             Route::Proxy(Target::Address(out.parse().unwrap()))
         );
+    }
+
+    #[test]
+    fn what_a_server_says_of_a_direct_name_is_direct() {
+        let mut way = way(&[], Some("http://p"), &["*.near.com"]);
+        for (name, is_direct) in [("a.near.com", true), ("far.com", false)] {
+            let asked = question(name, A);
+            let last = 1 + u8::from(is_direct);
+            let ip = IpAddr::from([9, 9, 9, last]);
+            let answer = write(&asked, asked.len(), A, 0, &[ip]);
+            for size in 0..answer.len() {
+                way.learn(&answer[..size]);
+            }
+            assert_ne!(way.route((ip, 1).into()), Route::Direct);
+            way.learn(&answer);
+            assert_eq!(way.route((ip, 1).into()) == Route::Direct, is_direct);
+        }
     }
 
     #[test]

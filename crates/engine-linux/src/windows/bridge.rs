@@ -639,6 +639,7 @@ fn done(c: &mut Connection, id: u32, state: *mut OVERLAPPED, size: usize, failur
             let bytes = &c.receiving.buffer[..size];
             audit::moves(id, false, Some(from), bytes);
             kernel(|k| {
+                k.net.learn(from, bytes);
                 let Some(outside) = k.net.outside.get(&id) else {
                     return;
                 };

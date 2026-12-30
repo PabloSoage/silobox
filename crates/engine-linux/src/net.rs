@@ -341,6 +341,13 @@ impl Net {
         self.route(to) == Route::Direct
     }
 
+    /// Looks at a packet that has come from the outside, before the program can.
+    pub fn learn(&mut self, from: SocketAddr, bytes: &[u8]) {
+        if from.port() == 53 {
+            self.way.learn(bytes);
+        }
+    }
+
     /// The same, for the bridge, with all that it needs.
     pub fn by(&self, to: SocketAddr) -> By {
         match (self.route(to), self.proxy_at, self.way.proxy()) {

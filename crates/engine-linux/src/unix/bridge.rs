@@ -812,6 +812,7 @@ fn arrived(id: u32, bytes: &[u8]) {
 fn receive_packet(id: u32, bytes: &[u8], from: SocketAddr) {
     kernel(|k| {
         note(&k.net, bytes.len(), |p| &mut p.received);
+        k.net.learn(from, bytes);
         let Some(outside) = k.net.outside.get(&id) else {
             return;
         };
