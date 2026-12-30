@@ -27,15 +27,9 @@ put in an image. Those of Linux run in Debian, or in the image that you say; a p
 (.deb, .rpm, .AppImage) is installed in an image of its own the first time. Applications of
 Android (.apk) run with Android Translation Layer, which has only a part of what Android has:
 some work, and many do not yet. Those of macOS (also .app, .dmg and .zip) run with Darling, on Linux
-<<<<<<< HEAD
-and Windows, if they are for Intel. The version that its authors have published shows windows empty:
-SILOBOX_DARLING=FILE says a .zip with the packages of a newer one. All have to be for the processor of this computer; also those of 32 bits,
-and those of Windows for Intel on ARM64, which FEX translates.
-=======
 and Windows, if they are for Intel. SILOBOX_DARLING=FILE says another version of it: a .zip with its packages, or
 a .tar.zst with its files. All have to be for the processor of this computer; also those of 32 bits,
-but for Windows on ARM.
->>>>>>> origin/main
+and those of Windows for Intel on ARM64, which FEX translates.
 
 What programs install and their settings stay in the volumes app-windows, app-linux, app-macos
 and app-android: delete them to start again. Windows are shown in the X server or the Wayland of the
