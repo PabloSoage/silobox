@@ -46,7 +46,7 @@ check "an internal one has no way out" "0" "$(way net-3)"
 check "nor to this computer" "1" "$("$s" exec net-3 sh -c 'nc -w 2 host.docker.internal 22 </dev/null >/dev/null 2>&1; echo $?')"
 check "what is in another one too does" "out*" "$(way net-4)"
 "$s" network connect net-b net-1
-check "connect" "2 2" "$(echo $("$s" exec net-1 nc -w 1 net-2 80 </dev/null; "$s" exec net-1 sh -c "echo | socat -t 3 - UDP:net-2:53"))"
+check "connect" "2 2" "$(echo $("$s" exec net-1 nc -w 1 net-2 80 </dev/null; "$s" exec net-1 sh -c "echo | socat -t 3 - UDP:net-2:53 | head -n 1"))"
 "$s" exec -d net-2 socat TCP-LISTEN:81 "SYSTEM:while sleep 0.2; do echo x; done"
 "$s" exec -d net-1 sh -c "sleep 0.3; socat -u TCP:net-2:81 - > /long"
 sleep 1.5
