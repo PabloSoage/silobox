@@ -2,7 +2,7 @@
 //! They only have interrupts by messages, as there is not a chip for others.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::memory::Memory;
 use crate::queue::{Chain, Queue, SIZE};
@@ -39,8 +39,34 @@ pub trait Device: Send {
     fn queues(&self) -> usize;
     /// What it tells of itself.
     fn about(&self) -> &[u8];
-    /// Does what has come by a queue, and says how much it has written.
-    fn serve(&mut self, queue: usize, chain: &Chain) -> u32;
+    /// Does what has come by a queue, and says how much it has written. Without that there is nothing to say for now, and
+    /// it is asked again when the bell rings.
+    fn serve(&mut self, queue: usize, chain: &Chain) -> Option<u32>;
+    /// Gives it the bell, before anything else.
+    fn take_bell(&mut self, _: Bell) {}
+}
+
+/// What makes a device be asked again for a queue.
+#[derive(Clone)]
+pub struct Bell(Arc<Shared>);
+
+impl Bell {
+    pub fn ring(&self, queue: usize) {
+        self.0.lock().called |= 1 << queue;
+        self.0.wake.notify_one();
+    }
+}
+
+/// What is known of a device, and who waits for something new.
+struct Shared {
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// Who gives interrupts to the processors.
@@ -78,8 +104,7 @@ struct Slot {
     class: u32,
     features: u64,
     about: Vec<u8>,
-    state: Mutex<State>,
-    wake: Condvar,
+    shared: Arc<Shared>,
     device: Mutex<Box<dyn Device>>,
 }
 
@@ -91,20 +116,27 @@ pub struct Bus {
 
 impl Bus {
     pub fn new(devices: Vec<Box<dyn Device>>) -> Self {
-        let slot = |(i, device): (usize, Box<dyn Device>)| Slot {
-            kind: device.kind(),
-            class: device.class(),
-            features: device.features() | VERSION_1 | INDIRECT,
-            about: device.about().to_vec(),
-            state: Mutex::new(State {
+        let slot = |(i, mut device): (usize, Box<dyn Device>)| {
+            let state = State {
                 bar: (FIRST + i as u64 * ROOM) as u32,
                 queues: (0..device.queues()).map(|_| Queue::new()).collect(),
                 messages: vec![[0, 0, 0, 1]; device.queues() + 1],
                 changed: NONE,
                 ..State::default()
-            }),
-            wake: Condvar::new(),
-            device: Mutex::new(device),
+            };
+            let shared = Arc::new(Shared {
+                state: Mutex::new(state),
+                wake: Condvar::new(),
+            });
+            device.take_bell(Bell(shared.clone()));
+            Slot {
+                kind: device.kind(),
+                class: device.class(),
+                features: device.features() | VERSION_1 | INDIRECT,
+                about: device.about().to_vec(),
+                shared,
+                device: Mutex::new(device),
+            }
         };
         Self {
             slots: devices.into_iter().enumerate().map(slot).collect(),
@@ -125,7 +157,7 @@ impl Bus {
     pub fn end(&self) {
         for slot in &self.slots {
             slot.lock().ended = true;
-            slot.wake.notify_all();
+            slot.shared.wake.notify_all();
         }
     }
 
@@ -208,7 +240,7 @@ fn bridge() -> [u8; 256] {
 
 impl Slot {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.shared.lock()
     }
 
     /// What PCI says of it.
@@ -332,7 +364,7 @@ impl Slot {
                 if queue < state.queues.len() as u64 {
                     state.called |= 1 << queue;
                     drop(state);
-                    self.wake.notify_one();
+                    self.shared.wake.notify_one();
                 }
             }
             MESSAGES..PENDING if data.len() == 4 && at.is_multiple_of(4) => {
@@ -342,7 +374,7 @@ impl Slot {
                     if state.pending & 1 << which != 0 {
                         // It could not go out until now. Whoever serves sends it.
                         drop(state);
-                        self.wake.notify_one();
+                        self.shared.wake.notify_one();
                     }
                 }
             }
@@ -426,7 +458,11 @@ impl Slot {
             }
             let called = std::mem::take(&mut state.called);
             if called == 0 || state.status & DRIVER_OK == 0 {
-                state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                state = self
+                    .shared
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
                 continue;
             }
             for at in (0..state.queues.len()).filter(|q| called & 1 << q != 0) {

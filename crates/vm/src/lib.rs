@@ -13,7 +13,9 @@ mod memory;
 mod pci;
 mod queue;
 mod serial;
+mod sockets;
 
+pub use sockets::{Socket, Sockets};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -34,6 +36,8 @@ pub struct Plan {
     pub processors: u32,
     /// Its disks, that are files, and whether each one is only to be read.
     pub disks: Vec<(std::fs::File, bool)>,
+    /// What it can talk by with who runs it.
+    pub sockets: Sockets,
 }
 
 /// All that there is beside its processors and its memory.
@@ -79,6 +83,14 @@ impl<W: std::io::Write> Board<W> {
 
 /// Runs one until it ends, with what it says in its console going there.
 pub fn run<W: std::io::Write + Send>(plan: Plan, console: W) -> Result<(), Error> {
+    // Whatever happens, nobody goes on waiting for it.
+    struct End(Sockets);
+    impl Drop for End {
+        fn drop(&mut self) {
+            self.0.end();
+        }
+    }
+    let end = End(plan.sockets.clone());
     let memory = memory::Memory::new(plan.memory)?;
     let start = boot::load(&memory, &plan)?;
     let machine = host::Machine::new(&memory, plan.processors)?;
@@ -86,6 +98,7 @@ pub fn run<W: std::io::Write + Send>(plan: Plan, console: W) -> Result<(), Error
     for (file, read_only) in plan.disks {
         devices.push(Box::new(disk::Disk::new(file, read_only)?));
     }
+    devices.push(Box::new(sockets::Card::new(end.0.clone())));
     let board = Board {
         bus: pci::Bus::new(devices),
         serial: Mutex::new(serial::Serial::new(console)),

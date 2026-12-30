@@ -83,12 +83,12 @@ impl Device for Disk {
         &self.about
     }
 
-    fn serve(&mut self, _: usize, chain: &Chain) -> u32 {
+    fn serve(&mut self, _: usize, chain: &Chain) -> Option<u32> {
         const BAD: u8 = 1;
         const UNKNOWN: u8 = 2;
         let Some(head) = chain.read::<16>() else {
             chain.last(BAD);
-            return 1;
+            return Some(1);
         };
         let what = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
         let mut sector = [0; 8];
@@ -112,11 +112,11 @@ impl Device for Disk {
             4 => self.file.sync_data().map(|()| 0),
             _ => {
                 chain.last(UNKNOWN);
-                return 1;
+                return Some(1);
             }
         };
         chain.last(if done.is_ok() { 0 } else { BAD });
-        done.unwrap_or(0) + 1
+        Some(done.unwrap_or(0) + 1)
     }
 }
 

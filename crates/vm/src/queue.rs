@@ -61,30 +61,36 @@ impl Queue {
         (self.seen, self.told) = (other.seen, other.told);
     }
 
-    /// Does all that is in it, and says whether who waits wants to be told.
+    /// Does all that is in it, until there is nothing to say to who asks, that then goes on waiting. It says whether who
+    /// has been answered wants to be told.
     pub fn serve(
         &mut self,
         memory: &Memory,
-        mut each: impl FnMut(&Chain) -> u32,
+        mut each: impl FnMut(&Chain) -> Option<u32>,
     ) -> Result<bool, Error> {
         let mut any = false;
+        // It is only told if it has not said that it does not want to.
+        let end = |any: bool| {
+            fence(Ordering::SeqCst);
+            let flags: u16 = memory.get(self.given)?;
+            Ok(any && flags & NO_INTERRUPT == 0)
+        };
         loop {
             let last: u16 = memory.get(self.given.wrapping_add(2))?;
             // What is in the queue was written before that.
             fence(Ordering::Acquire);
             if last == self.seen {
-                // It is only told if it has not said that it does not want to.
-                fence(Ordering::SeqCst);
-                let flags: u16 = memory.get(self.given)?;
-                return Ok(any && flags & NO_INTERRUPT == 0);
+                return end(any);
             }
             if last.wrapping_sub(self.seen) > self.size {
                 return Err("a queue with more than fits".into());
             }
             let place = u64::from(self.seen % self.size);
             let first: u16 = memory.get(self.given.wrapping_add(4 + place * 2))?;
+            let Some(written) = each(&self.chain(memory, first)?) else {
+                return end(any);
+            };
             self.seen = self.seen.wrapping_add(1);
-            let written = each(&self.chain(memory, first)?);
             let place = u64::from(self.told % self.size) * 8;
             let place = self.used.wrapping_add(4 + place);
             memory.put(place, u32::from(first))?;
@@ -146,6 +152,28 @@ impl Chain<'_> {
         self.memory.get(self.memory.offset(first)).ok()
     }
 
+    /// Takes what is given from there on, and says how much there was.
+    pub fn take(&self, from: usize, to: &mut [u8]) -> usize {
+        let mut done = 0;
+        for (at, size) in parts(&self.given, from, to.len()) {
+            // SAFETY: the piece is in the memory of the machine, and `parts` does not give more than what fits.
+            unsafe { std::ptr::copy(at, to.as_mut_ptr().add(done), size) };
+            done += size;
+        }
+        done
+    }
+
+    /// Writes from there on in what is wanted, and says how much has fitted.
+    pub fn put(&self, from: usize, what: &[u8]) -> usize {
+        let mut done = 0;
+        for (at, size) in parts(&self.wanted, from, what.len()) {
+            // SAFETY: the same.
+            unsafe { std::ptr::copy(what.as_ptr().add(done), at, size) };
+            done += size;
+        }
+        done
+    }
+
     /// Writes one byte at the end of what is wanted.
     pub fn last(&self, value: u8) {
         if let Some(last) = self.wanted.last().filter(|p| p.size > 0) {
@@ -153,6 +181,22 @@ impl Chain<'_> {
             let _ = self.memory.put(at, value);
         }
     }
+}
+
+/// What there is of some pieces from a place on, up to a size.
+fn parts(
+    pieces: &[Piece],
+    mut from: usize,
+    mut size: usize,
+) -> impl Iterator<Item = (*mut u8, usize)> {
+    pieces.iter().filter_map(move |piece| {
+        let skipped = from.min(piece.size);
+        from -= skipped;
+        let now = size.min(piece.size - skipped);
+        size -= now;
+        // SAFETY: it is not after the end of the piece.
+        (now > 0).then(|| (unsafe { piece.at.add(skipped) }, now))
+    })
 }
 
 #[cfg(test)]
@@ -199,7 +243,7 @@ mod tests {
             assert_eq!(chain.read(), Some([1, 2, 3, 4]));
             assert_eq!(chain.wanted[0].size, 8);
             chain.last(7);
-            8
+            Some(8)
         });
         assert!(told.unwrap());
         assert_eq!(memory.get::<u8>(0x5007).unwrap(), 7);
@@ -214,7 +258,7 @@ mod tests {
         let memory = Memory::new(1 << 16).unwrap();
         let bad = |what: &dyn Fn()| {
             what();
-            assert!(queue().serve(&memory, |_| 0).is_err());
+            assert!(queue().serve(&memory, |_| Some(0)).is_err());
         };
         // Out of the memory, around the end of the numbers, going around, out of the table, and with too many.
         bad(&|| {
@@ -239,6 +283,28 @@ mod tests {
             given: u64::MAX,
             ..queue()
         };
-        assert!(far.clone().serve(&memory, |_| 0).is_err());
+        assert!(far.clone().serve(&memory, |_| Some(0)).is_err());
+    }
+
+    #[test]
+    fn who_is_not_answered_goes_on_waiting() {
+        let memory = Memory::new(1 << 16).unwrap();
+        describe(&memory, 0, 0x4000, 3, WRITE | NEXT, 1);
+        describe(&memory, 1, 0x5000, 8, WRITE, 0);
+        give(&memory, 0, 1);
+        let mut queue = queue();
+        assert!(!queue.serve(&memory, |_| None).unwrap());
+        assert_eq!(memory.get::<u16>(USED + 2).unwrap(), 0);
+        let told = queue.serve(&memory, |chain| {
+            assert_eq!(chain.put(1, &[1, 2, 3, 4]), 4);
+            assert_eq!(chain.put(9, &[5, 6, 7]), 2);
+            Some(11)
+        });
+        assert!(told.unwrap());
+        assert_eq!(memory.get::<[u8; 3]>(0x4000).unwrap(), [0, 1, 2]);
+        assert_eq!(
+            memory.get::<[u8; 8]>(0x5000).unwrap(),
+            [3, 4, 0, 0, 0, 0, 5, 6]
+        );
     }
 }

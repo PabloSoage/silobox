@@ -7,6 +7,7 @@ fn main() -> Result<(), silobox_vm::Error> {
         files: std::fs::read(&given[1])?,
         arguments: given.get(3).cloned().unwrap_or_default(),
         memory: 512 << 20,
+        sockets: silobox_vm::Sockets::default(),
         disks: given
             .iter()
             .skip(4)
