@@ -8,10 +8,11 @@ fn main() -> Result<(), silobox_vm::Error> {
     let sockets = silobox_vm::Sockets::default();
     let plan = silobox_vm::Plan {
         kernel: std::fs::read(&given[0])?,
-        files: std::fs::read(&given[1])?,
+        first_files: std::fs::read(&given[1])?,
         arguments: given.get(3).cloned().unwrap_or_default(),
         memory: 512 << 20,
         disks: Vec::new(),
+        layers: Vec::new(),
         sockets: sockets.clone(),
         processors: given.get(2).map_or(Ok(1), |n| n.parse())?,
     };

@@ -4,9 +4,10 @@ fn main() -> Result<(), silobox_vm::Error> {
     let given: Vec<String> = std::env::args().skip(1).collect();
     let plan = silobox_vm::Plan {
         kernel: std::fs::read(&given[0])?,
-        files: std::fs::read(&given[1])?,
+        first_files: std::fs::read(&given[1])?,
         arguments: given.get(3).cloned().unwrap_or_default(),
         memory: 512 << 20,
+        layers: Vec::new(),
         sockets: silobox_vm::Sockets::default(),
         disks: given
             .iter()

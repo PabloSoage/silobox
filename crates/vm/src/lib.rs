@@ -5,11 +5,15 @@
 
 mod boot;
 mod clock;
+pub mod container;
 mod disk;
+mod fuse;
 #[cfg_attr(target_os = "linux", path = "host/kvm.rs")]
 #[cfg_attr(windows, path = "host/whp.rs")]
 mod host;
+mod layers;
 mod memory;
+mod moves;
 mod pci;
 mod queue;
 mod serial;
@@ -27,7 +31,7 @@ pub struct Plan {
     /// A Linux as ELF, not compressed.
     pub kernel: Vec<u8>,
     /// Its first files, as cpio.
-    pub files: Vec<u8>,
+    pub first_files: Vec<u8>,
     /// What it is told as it starts.
     pub arguments: String,
     /// In bytes.
@@ -36,6 +40,8 @@ pub struct Plan {
     pub processors: u32,
     /// Its disks, that are files, and whether each one is only to be read.
     pub disks: Vec<(std::fs::File, bool)>,
+    /// The layers of an image, each one in a file as those of Windows and macOS. It can mount them by the name `layers`.
+    pub layers: Vec<std::path::PathBuf>,
     /// What it can talk by with who runs it.
     pub sockets: Sockets,
 }
@@ -97,6 +103,10 @@ pub fn run<W: std::io::Write + Send>(plan: Plan, console: W) -> Result<(), Error
     let mut devices: Vec<Box<dyn pci::Device>> = Vec::new();
     for (file, read_only) in plan.disks {
         devices.push(Box::new(disk::Disk::new(file, read_only)?));
+    }
+    if !plan.layers.is_empty() {
+        let layers = layers::Layers::open(&plan.layers)?;
+        devices.push(Box::new(fuse::Share::new("layers", layers)));
     }
     devices.push(Box::new(sockets::Card::new(end.0.clone())));
     let board = Board {

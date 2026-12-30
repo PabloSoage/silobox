@@ -101,4 +101,5 @@ mod tests {
     }
 }
 
+pub mod machine;
 pub mod way;

@@ -35,11 +35,11 @@ pub fn load(memory: &Memory, plan: &Plan) -> Result<Start, Error> {
     }
     let (entry, end) = kernel(memory, &plan.kernel)?;
     // As far as can be, out of the way of what it takes at first.
-    let files = (memory.size().saturating_sub(plan.files.len())) & !0xfff;
+    let files = (memory.size().saturating_sub(plan.first_files.len())) & !0xfff;
     if files < end {
         return Err("it needs more memory".into());
     }
-    memory.write(files, &plan.files)?;
+    memory.write(files, &plan.first_files)?;
 
     // Its devices are where PCI says, and not in the tables; and when it ends or breaks, that is all.
     let own = "console=ttyS0 pci=noacpi reboot=acpi panic=-1";
@@ -61,7 +61,7 @@ pub fn load(memory: &Memory, plan: &Plan) -> Result<Start, Error> {
     // Who starts it is not one that it knows.
     put(0x210, &[0xff]);
     put(0x218, &(files as u32).to_le_bytes());
-    put(0x21c, &(plan.files.len() as u32).to_le_bytes());
+    put(0x21c, &(plan.first_files.len() as u32).to_le_bytes());
     put(0x228, &(ARGUMENTS as u32).to_le_bytes());
     let ranges = [(0, LOW), (HIGH, memory.size() as u64 - HIGH)];
     put(0x1e8, &[ranges.len() as u8]);

@@ -1,0 +1,33 @@
+# Apart from the others: it is always a program of Linux, whatever silobox itself is made for.
+[workspace]
+
+[package]
+name = "silobox-machine"
+description = "The first program of the small machine where a container can be"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+authors = ["Pablo Soage <p.soage@udc.es>"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/PabloSoage/silobox"
+publish = false
+
+[dependencies]
+libc = "0.2"
+serde_json = "1.0.157"
+silobox-common = { path = "../common" }
+silobox-engine-native = { path = "../engine-native" }
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1
+strip = true

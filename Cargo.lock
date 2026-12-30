@@ -3755,6 +3755,8 @@ dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
+ "serde_json",
+ "silobox-common",
  "windows-sys 0.101.0",
 ]
 

@@ -174,6 +174,11 @@ impl Chain<'_> {
         done
     }
 
+    /// The places of what is wanted from there on, up to a size.
+    pub fn wanted_from(&self, from: usize, size: usize) -> impl Iterator<Item = (*mut u8, usize)> {
+        parts(&self.wanted, from, size)
+    }
+
     /// Writes one byte at the end of what is wanted.
     pub fn last(&self, value: u8) {
         if let Some(last) = self.wanted.last().filter(|p| p.size > 0) {
