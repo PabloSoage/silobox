@@ -3,7 +3,7 @@
 silobox=$1; shift; options=("$@"); good=0; bad=0; here=$(dirname "$0")
 python=$(command -v python3 || command -v python); port=$((20000 + RANDOM % 9000)); work=way-work; mkdir -p $work
 check() { case "$3" in $2) good=$((good+1)); echo "ok   $1";; *) bad=$((bad+1)); echo "BAD  $1: wanted [$2], got [$3]";; esac; }
-run() { "$silobox" run --rm "${options[@]}" "$@" 2>&1 | tr -d '\r'; }
+run() { "$silobox" run --rm "${options[@]}" "$@" 2>&1 | tr -d '\r' | grep -v "^silobox: \(downloading\|unpacking\) "; }
 "$python" "$here/proxy.py" "$port" "$work/log" > "$work/ready" & proxy=$!
 trap 'kill $proxy 2>/dev/null; wait $proxy 2>/dev/null; rm -r "$work"' EXIT
 for _ in $(seq 50); do grep -q ready "$work/ready" && break; sleep 0.1; done
@@ -20,6 +20,10 @@ check "by another server" "*10.9.8.7*" "$(run $r host.example=10.9.8.7 alpine ns
 check "of the sixth version" "*fd00::7*" "$(run $r host.example=fd00::7 alpine nslookup -type=aaaa host.example)"
 check "another C library" "10.9.8.7*" "$(run $r host.example=10.9.8.7 debian:stable-slim getent hosts host.example)"
 check "a rule that is wrong" "*not an address*" "$(run $r a.com=b alpine true)"
+
+check "a name that is not whole" "10.9.8.7*" "$(run $r host.example=10.9.8.7 --dns-search nowhere.invalid --dns-search example alpine getent hosts host)"
+check "how it is looked for" "search a.b options ndots:3 timeout:1" "$(run --dns-search a.b --dns-option ndots:3 --dns-option timeout:1 alpine grep -E '^(search|options)' etc/resolv.conf | xargs)"
+check "and who is asked stays" "[1-9]*" "$(run --dns-search a.b alpine grep -c ^nameserver etc/resolv.conf)"
 
 for kind in http socks5; do
     echo "--- $kind"

@@ -348,8 +348,8 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
             "--init" => settings.extra.first = true,
             "--privileged" => settings.extra.privileged = true,
             name @ ("--cap-add" | "--cap-drop" | "--security-opt" | "--ulimit" | "--shm-size"
-            | "--device" | "--dns" | "--memory-swap" | "--pids-limit" | "--cpuset-cpus"
-            | "--sysctl" | "--group-add") => {
+            | "--device" | "--dns" | "--dns-search" | "--dns-option" | "--memory-swap"
+            | "--pids-limit" | "--cpuset-cpus" | "--sysctl" | "--group-add") => {
                 let (name, value) = (name[2..].to_owned(), reader.value()?.to_owned());
                 if cfg!(any(target_os = "linux", target_os = "android")) || is_known(&name, &value)
                 {
@@ -533,6 +533,17 @@ pub fn add_extra(extra: &mut Extra, name: &str, value: &str) -> Result<(), Usage
         "dns" => {
             let address: std::net::IpAddr = value.parse().map_err(|_| wrong())?;
             extra.names.push(address.to_string());
+        }
+        "dns-search" | "dns-option" => {
+            // They go to a file where each line says something.
+            if value.is_empty() || value.contains(|c: char| c.is_whitespace() || c.is_control()) {
+                return Err(wrong());
+            }
+            let to = match name {
+                "dns-search" => &mut extra.search,
+                _ => &mut extra.looks,
+            };
+            to.push(value.into());
         }
         "dns-rule" => {
             Rule::parse(value)?;

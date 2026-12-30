@@ -432,6 +432,8 @@ impl Home {
                 (!extra.settings.is_empty(), "sysctl"),
                 (!extra.groups.is_empty(), "group-add"),
                 (!extra.names.is_empty(), "dns"),
+                (!extra.search.is_empty(), "dns-search"),
+                (!extra.looks.is_empty(), "dns-option"),
                 (!extra.processors.is_empty(), "cpuset-cpus"),
             ] {
                 if is_said {

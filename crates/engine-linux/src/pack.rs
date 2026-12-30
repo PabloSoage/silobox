@@ -163,6 +163,7 @@ pub fn fill(k: &mut Kernel, steps: Vec<Step>) -> Result<(), String> {
                 let own = k.net.own();
                 // Without a way out nobody could answer, and it is better to know it at once.
                 let servers = if k.net.inside { Vec::new() } else { servers };
+                shared::privately(|| k.net.servers.clone_from(&servers));
                 crate::inner::add_host_files(&mut k.tree, own, &name, &hosts, &servers)?;
             }
         }

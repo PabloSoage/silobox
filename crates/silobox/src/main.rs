@@ -311,7 +311,9 @@ Only when silobox runs in Linux:
   --ulimit NAME=N[:N]  A limit for each process, such as nofile=1024:4096
   --sysctl NAME=VALUE  A setting of Linux only for it, such as net.core.somaxconn
   --group-add GROUP    One more group for its user
-  --dns ADDRESS        Who to ask for names";
+  --dns ADDRESS        Who to ask for names
+  --dns-search NAME    Where to look for names that are not whole; . for nowhere
+  --dns-option OPTION  How to look for them, such as ndots:2";
 
 const PROFILE_USAGE: &str = "\
 Usage: silobox profile [OPTIONS] CONTAINER

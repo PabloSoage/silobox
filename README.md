@@ -294,7 +294,7 @@ options. Some things differ from Docker:
   TCP. What stays in this computer (other containers, `host.docker.internal`) does not go by it. The rules do not see questions
   over TLS or HTTPS. On Linux it needs nftables in the kernel. Not with `--network host`. Without
   namespaces, as on Android, programs go by the proxy too, but nothing would stop one that wanted to go out in another way.
-- **The options of Docker for Linux**, such as `--ulimit`, `--shm-size`, `--sysctl`, `--cpuset-cpus`, `--cap-add`, `--dns` or
+- **The options of Docker for Linux**, such as `--ulimit`, `--shm-size`, `--sysctl`, `--cpuset-cpus`, `--cap-add`, `--dns`, `--dns-search` or
   `--network host`, are also for Linux images on Windows and macOS. There, `--memory-swap` does nothing and it is said,
   `--device` is only for USB and serial ports, `--cpuset-cpus` changes on macOS only what programs are told, and with
   `--network host` programs reach what listens in the computer and the other way, but still see an interface of their own.

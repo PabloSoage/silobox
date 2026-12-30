@@ -1091,7 +1091,7 @@ pub fn run(
             hosts(address, program.lan.is_some(), &setup.name, &setup.hosts),
         ),
         ("hostname", format!("{}\n", setup.name)),
-        ("resolv.conf", net::names(&program)),
+        ("resolv.conf", program.extra.resolver(&net::names(&program))),
     ] {
         fs::write(own.join(name), text).map_err(bad)?;
         mounts.push((own.join(name), format!("etc/{name}")));

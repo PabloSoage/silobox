@@ -99,9 +99,18 @@ fn contain(start: Start, orders: File, answers: &mut File) -> Result<i32, String
                 );
             }
         }
-        if !program.extra.names.is_empty() {
-            let all = program.extra.names.iter();
-            let text: String = all.map(|n| format!("nameserver {n}\n")).collect();
+        let extra = &program.extra;
+        if ![&extra.names, &extra.search, &extra.looks]
+            .iter()
+            .all(|l| l.is_empty())
+        {
+            let all = if extra.names.is_empty() {
+                &k.net.servers
+            } else {
+                &extra.names
+            };
+            let text: String = all.iter().map(|n| format!("nameserver {n}\n")).collect();
+            let text = extra.resolver(&text);
             k.tree.put_file("etc", "resolv.conf", text.as_bytes())?;
         }
         for (name, value) in &program.extra.settings {

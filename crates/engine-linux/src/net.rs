@@ -264,6 +264,8 @@ pub struct Net {
     pub no_host: bool,
     /// What it is told about names, and the proxy that it goes out by.
     pub way: Way,
+    /// Who this computer asks for names.
+    pub servers: Vec<String>,
     /// Where that one is.
     pub proxy_at: Option<SocketAddr>,
     /// Whether what is of this computer alone is as if it was inside.

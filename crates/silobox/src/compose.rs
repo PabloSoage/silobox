@@ -1240,6 +1240,8 @@ fn read_extra(fields: &mut Fields, extra: &mut Extra) -> Result<(), Failure> {
         ("shm_size", "shm-size"),
         ("devices", "device"),
         ("dns", "dns"),
+        ("dns_search", "dns-search"),
+        ("dns_opt", "dns-option"),
         ("memswap_limit", "memory-swap"),
         ("pids_limit", "pids-limit"),
         ("cpuset", "cpuset-cpus"),
