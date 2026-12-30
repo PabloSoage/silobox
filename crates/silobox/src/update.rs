@@ -17,11 +17,12 @@ use crate::print_line;
 const REPOSITORY: &str = "PabloSoage/silobox";
 const OWN: &str = env!("CARGO_PKG_VERSION");
 /// What a version can have for this computer. The first one is always there.
-const PROGRAMS: [&str; 7] = [
+const PROGRAMS: [&str; 8] = [
     "silobox",
     "silobox-gui",
     "silobox-guest",
     "silobox-arm",
+    "silobox-x86",
     crate::debug::PROGRAM,
     crate::machine::FILES[0],
     crate::machine::FILES[1],

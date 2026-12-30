@@ -98,6 +98,8 @@ struct Running {
     cables: Mutex<net::Cables>,
     /// Whether its image is for 32 bits.
     narrow: bool,
+    /// Whether it is for x86, and this processor is not.
+    intel: bool,
     /// Which graphics cards it has, if any.
     cards: Option<Vec<u32>>,
     /// The files of its devices of USB, and what Linux told of them.
@@ -233,12 +235,22 @@ fn translator(order: &Order) -> Result<Option<OwnedFd>, String> {
     let program = match order {
         Order::Start(start) if start.guest.is_none() => &start.program,
         Order::Join(_, program) => program,
+        Order::Start(start) if start.program.intel => {
+            return Err(
+                "programs for x86 need namespaces to be translated, and there are none here".into(),
+            );
+        }
         // There it is what loads them that knows.
         Order::Start(_) | Order::Enter(_) | Order::Plug(_) => return Ok(None),
     };
     if let Some(tool) = &program.tool {
         let bad = |e: io::Error| format!("{}: {e}", tool.display());
         return sys::sealed(tool).map(Some).map_err(bad);
+    }
+    if program.intel {
+        let path = plain::intel_translator()?;
+        let bad = |e: io::Error| format!("{}: {e}", path.display());
+        return sys::sealed(&path).map(Some).map_err(bad);
     }
     // To try it, or to measure it, where there is no need of it.
     let is_asked = std::env::var_os("SILOBOX_TRANSLATE").is_some();
@@ -442,6 +454,7 @@ pub fn exec(program: &Program, streams: Streams) -> Result<Started, String> {
     let order = match &running.plain {
         None => {
             program.narrow = running.narrow;
+            program.intel = running.intel;
             Order::Join(running.first, Box::new(program.clone()))
         }
         Some(start) => {
@@ -1213,6 +1226,7 @@ pub fn run(
             cables: Mutex::new(cables),
             cards: program.graphics.then(|| program.cards.clone()),
             narrow: program.narrow,
+            intel: program.intel,
             usb: Mutex::new(all_of(&program.usb)),
             plain,
         };

@@ -45,6 +45,8 @@ pub struct Run {
     folders: Vec<(PathBuf, String, bool)>,
     /// Whether the programs are of 32 bits.
     narrow: bool,
+    /// Whether they are for x86, and this processor is not.
+    intel: bool,
     /// Where to leave what it changes.
     save: PathBuf,
     /// Where the build has its files together, if they have to be.
@@ -78,6 +80,7 @@ pub fn run(file: &Path) -> Result<ExitCode, Failure> {
         alone: run.alone,
         save: Some(run.save),
         narrow: run.narrow,
+        intel: run.intel,
         folders: folders.collect(),
         ..Program::default()
     };
@@ -714,6 +717,7 @@ impl Builder<'_> {
         ))?);
         let on: Vec<_> = on.iter().map(String::as_str).collect();
         let narrow = home::narrow().is_some_and(|name| made.is_for(name));
+        let intel = home::is_intel(made.processor());
         self.layer(made, &on, |builder, layers| {
             let save = folder.0.join("layer");
             let run = Run {
@@ -725,6 +729,7 @@ impl Builder<'_> {
                 alone,
                 folders,
                 narrow,
+                intel,
                 save: save.clone(),
                 whole: builder.whole(),
             };

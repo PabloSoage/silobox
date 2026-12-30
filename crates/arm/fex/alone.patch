@@ -1,16 +1,30 @@
 diff --git a/Source/Common/FEXServerClient.cpp b/Source/Common/FEXServerClient.cpp
-index fb7425b..8bf5ca8 100644
+index fb7425b..0da070f 100644
 --- a/Source/Common/FEXServerClient.cpp
 +++ b/Source/Common/FEXServerClient.cpp
 @@ -245,6 +245,11 @@ void UnlinkServerSocketPath() {
  }
  
  bool SetupClient(std::string_view InterpreterPath) {
-+  // In a container all the files are of the guest, and there is nobody to serve them.
-+  if (getenv("FEX_NOSERVER")) {
++  // silobox: in a container all the files are already those of the guest, and there is no server beside.
++  if (InterpreterPath.data()) {
 +    return true;
 +  }
 +
    ServerFD = FEXServerClient::ConnectToAndStartServer(InterpreterPath);
    if (ServerFD == -1) {
      return false;
+diff --git a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+index dd2c183..1c092cf 100644
+--- a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
++++ b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+@@ -258,7 +258,8 @@ bool InterpreterHandler(fextl::string* Filename, const fextl::string& RootFS, fe
+  * @return true if the binfmt_misc handlers are installed and being used
+  */
+ bool QueryInterpreterInstalled(bool ExecutedWithFD, const FEX::Config::PortableInformation& Portable) {
+-  if (Portable.IsPortable) {
++  // silobox: what the computer has registered is another one, or does not see the container.
++  if (!ExecutedWithFD || Portable.IsPortable) {
+     // Don't use binfmt interpreter even if it's installed
+     return false;
+   }

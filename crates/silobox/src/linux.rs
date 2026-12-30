@@ -20,7 +20,7 @@ use silobox_oci::{Descriptor, Healthcheck, Image, RunConfig};
 use crate::Failure;
 use crate::container::{Request, Session};
 use crate::control::{self, Command};
-use crate::home::{Home, Os, is_attended, narrow};
+use crate::home::{Home, Os, is_attended, is_intel, narrow};
 use crate::machine;
 use crate::manage::GRACE;
 use crate::networks::{DEFAULT, shown};
@@ -44,6 +44,9 @@ pub struct Linux {
     /// Whether the image is of programs of 32 bits.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub narrow: bool,
+    /// Whether they are for x86, and this processor is not.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub intel: bool,
 }
 
 /// The number of a signal, by its name or its number.
@@ -133,6 +136,7 @@ pub fn fill(record: &mut Record, request: &Request, image: &Image) -> Result<(),
         environment,
         stop_signal,
         narrow: narrow().is_some_and(|name| image.config.architecture == name),
+        intel: is_intel(&image.config.architecture),
     });
     Ok(())
 }
@@ -487,6 +491,7 @@ impl Session<'_> {
             graphics: settings.resources.gpus,
             cards: settings.resources.only_gpus.clone(),
             narrow: linux.narrow,
+            intel: linux.intel,
             folders,
             usb: usb.now(),
             extra,

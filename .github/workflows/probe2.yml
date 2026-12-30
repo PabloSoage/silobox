@@ -9,25 +9,23 @@ defaults:
 jobs:
   p:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/cache@v4
+        with:
+          path: x86
+          key: x86-${{ hashFiles('crates/arm/fex/linux.sh', 'crates/arm/fex/alone.patch') }}
       - run: |
-          sudo apt-get update -qq; sudo apt-get install -yqq clang lld cmake ninja-build libc6-dev > /dev/null; clang --version | head -1
-          git clone -q --depth 1 -b FEX-2612.1 https://github.com/FEX-Emu/FEX fex; cd fex
-          git submodule update -q --init --depth 1 External/{vixl,fmt,xxhash,tracy,range-v3,unordered_dense,rpmalloc,drm-headers,Vulkan-Headers,zydis,jemalloc_glibc} Source/Common/cpp-optparse
-          git apply ../crates/arm/fex/alone.patch
-          cmake -S . -B ../b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DUSE_LINKER=lld -DENABLE_LTO=True -DENABLE_ASSERTIONS=False -DBUILD_TESTING=False -DBUILD_FEXCONFIG=False -DENABLE_JEMALLOC_GLIBC_ALLOC=False -DTUNE_ARCH=generic -DTUNE_CPU=none -DCMAKE_EXE_LINKER_FLAGS=-static 2>&1 | tail -15
-          cmake --build ../b --target FEX 2>&1 | tail -30
-          file ../b/Bin/FEX; ls -l ../b/Bin/FEX; llvm-strip ../b/Bin/FEX || strip ../b/Bin/FEX; ls -l ../b/Bin/FEX
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -qq; sudo apt-get install -yqq clang lld cmake ninja-build passt uidmap > /dev/null
+          [ -f x86/silobox-x86 ] || bash crates/arm/fex/linux.sh x86
+      - run: |
+          export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          cargo clippy -p silobox -p silobox-engine-native --all-targets -- -D warnings; cargo test -p silobox 2>&1 | grep "test result\|FAILED\|panicked" || true
+          cargo build --release -p silobox; (cd crates/guest && cargo build --release); cp crates/guest/target/release/silobox-guest x86/silobox-x86 target/release/
+      - run: SILOBOX_MIRRORS=mirror.gcr.io bash tests/intel.sh target/release/silobox
       - if: always()
         run: |
-          for i in alpine:3.22 debian:13-slim python:3.13-slim; do
-              d=root-${i%%:*}; mkdir $d; docker pull -q --platform linux/amd64 mirror.gcr.io/library/$i; docker create --platform linux/amd64 --name x mirror.gcr.io/library/$i >/dev/null 2>&1; docker export x | sudo tar x -C $d; docker rm x >/dev/null; sudo cp b/Bin/FEX $d/FEX; sudo mount -t proc proc $d/proc; sudo mount --bind /dev $d/dev
-          done
-          r() { d=$1; shift; echo "---- $d $*"; time timeout 120 sudo env -i PATH=/usr/local/bin:/usr/bin:/bin FEX_NOSERVER=1 chroot $d /FEX "$@" 2>&1 | tail -15; }
-          r root-alpine /bin/busybox uname -a
-          r root-alpine /bin/sh -c 'uname -m; ls / | head -3; for i in 1 2 3 4 5 6 7 8 9 10; do /bin/true; done; cat /proc/self/cmdline | tr "\0" " "'
-          r root-debian /bin/bash -c 'uname -m; apt-get --version | head -1; perl -e "print 1+1, qq(\n)"'
-          r root-python /usr/local/bin/python3 -c 'import platform,ssl,time; t=time.time(); s=sum(i*i for i in range(10**7)); print(platform.machine(), ssl.OPENSSL_VERSION, time.time()-t)'
-          r root-python /usr/local/bin/python3 -c 'import subprocess,threading,multiprocessing; print(subprocess.check_output(["uname","-m"])); t=[threading.Thread(target=lambda: None) for _ in range(20)]; [x.start() for x in t]; [x.join() for x in t]; print(multiprocessing.Pool(4).map(abs, range(-5,5)))'
+          export SILOBOX_MIRRORS=mirror.gcr.io; s=target/release/silobox
+          $s run --rm --platform linux/amd64 alpine:3.22 sh -c 'uname -a; cat /proc/cpuinfo | head -12; for i in 1 2 3; do /bin/true; done; time /bin/true' 2>&1 | tail -30

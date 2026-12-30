@@ -59,6 +59,9 @@ pub struct Program {
     /// run too, but slower.
     #[serde(default)]
     pub narrow: bool,
+    /// Whether they are for x86, of 64 or 32 bits, and the processor is of ARM.
+    #[serde(default)]
+    pub intel: bool,
     /// The devices of USB that it has when it starts.
     #[serde(default)]
     pub usb: Vec<UsbDevice>,

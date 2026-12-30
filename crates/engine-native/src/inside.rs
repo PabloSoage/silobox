@@ -8,7 +8,7 @@
 use std::ffi::{CStr, CString, c_int};
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
@@ -501,7 +501,7 @@ fn become_program(
     if let (Some(_), Some(tool)) = (&program.tool, translator) {
         return execute_tool(&program.arguments, &environment, tool);
     }
-    execute(&program.arguments, &environment, program.narrow, translator)
+    execute(program, &environment, translator)
 }
 
 /// Becomes a program that is not of the image.
@@ -534,11 +534,30 @@ fn execute_tool(
     Err((format!("it cannot be run: {error}"), Some(126)))
 }
 
+/// Opens a program for the translator of x86, and says how to tell it. Nothing for scripts, that it
+/// has to find by their name.
+fn opened_program(path: &CStr) -> Option<[CString; 2]> {
+    use std::io::Read;
+    // SAFETY: the text ends in NUL. It stays open for the translator, which closes it.
+    let file = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
+    if file < 0 {
+        return None;
+    }
+    // SAFETY: it has just been opened, and nobody else has it.
+    let mut file = unsafe { std::fs::File::from_raw_fd(file) };
+    let mut head = [0; 4];
+    file.read_exact(&mut head).ok()?;
+    if head != *b"\x7fELF" {
+        return None;
+    }
+    let told = CString::new(format!("FEX_EXECVEFD={}", file.into_raw_fd())).ok()?;
+    Some([told, c"FEX_EXECVEFD_PATH=1".to_owned()])
+}
+
 /// Becomes the program, or a translator that runs it.
 fn execute(
-    arguments: &[String],
+    program: &Program,
     environment: &[String],
-    narrow: bool,
     translator: Option<&OwnedFd>,
 ) -> Result<(), Failure> {
     let texts = |all: &[String]| all.iter().map(|a| text(a)).collect::<Result<Vec<_>, _>>();
@@ -546,6 +565,7 @@ fn execute(
         let all = all.iter().map(|a| a.as_ptr());
         all.chain([std::ptr::null()]).collect()
     };
+    let (arguments, narrow) = (&program.arguments, program.narrow);
     let name = arguments
         .first()
         .ok_or(("nothing to run".to_owned(), None))?;
@@ -578,10 +598,23 @@ fn execute(
                 // Whether it can be run, which the translator would not tell so well.
                 Some(_) if libc::access(path.as_ptr(), libc::X_OK) != 0 => {}
                 Some(translator) => {
-                    // It takes the program after how it is called.
-                    let first = [c"silobox-arm", c"--named"].map(CStr::as_ptr);
-                    let mut all = first.to_vec();
-                    all.extend([arguments[0], path.as_ptr()]);
+                    let opened = program.intel.then(|| opened_program(&path)).flatten();
+                    let mut environment = environment.clone();
+                    if let Some(told) = &opened {
+                        environment.pop();
+                        environment.extend(told.iter().map(|t| t.as_ptr()));
+                        environment.push(std::ptr::null());
+                    }
+                    let mut all = if program.intel {
+                        let mut all = vec![c"silobox-x86".as_ptr(), path.as_ptr()];
+                        // Only with it does it take how it is called.
+                        all.extend(opened.is_some().then_some(arguments[0]));
+                        all
+                    } else {
+                        // It takes the program after how it is called.
+                        let first = [c"silobox-arm", c"--named"].map(CStr::as_ptr);
+                        vec![first[0], first[1], arguments[0], path.as_ptr()]
+                    };
                     all.extend(&arguments[1..]);
                     libc::syscall(
                         libc::SYS_execveat,

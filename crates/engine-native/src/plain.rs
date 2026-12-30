@@ -127,6 +127,11 @@ pub fn translator() -> Result<PathBuf, String> {
     beside(ARM_NAMES)
 }
 
+/// What runs programs for x86, of 64 and 32 bits, where the processor is of ARM.
+pub fn intel_translator() -> Result<PathBuf, String> {
+    beside(["silobox-x86", "libsilobox-x86.so"])
+}
+
 /// Where the steps of a build have their files together.
 static GROWING: OnceLock<PathBuf> = OnceLock::new();
 

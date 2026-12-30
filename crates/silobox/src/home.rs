@@ -72,8 +72,9 @@ impl Wanted {
             Some("arm" | "arm/v7" | "arm/v6" | "arm/v5" | "armhf") => Some("arm"),
             Some(_) => return None,
         };
-        let runs =
-            processor.is_none_or(|p| p == architecture() || os == Os::Linux && Some(p) == narrow());
+        let runs = processor.is_none_or(|p| {
+            p == architecture() || os == Os::Linux && (Some(p) == narrow() || is_intel(p))
+        });
         runs.then_some(Self { os, processor })
     }
 }
@@ -85,6 +86,11 @@ pub fn narrow() -> Option<&'static str> {
         "arm64" if cfg!(any(target_os = "linux", target_os = "android")) => Some("arm"),
         _ => None,
     }
+}
+
+/// Whether images for this processor, as they call it, are for x86, and this one is of ARM and has what translates them.
+pub fn is_intel(processor: &str) -> bool {
+    cfg!(all(target_os = "linux", target_arch = "aarch64")) && ["amd64", "386"].contains(&processor)
 }
 
 /// Where silobox keeps everything of one kind of images.
@@ -243,7 +249,17 @@ impl Home {
             Err(e @ silobox_oci::Error::Platform(_))
                 if self.processor.is_none() && self.os == Os::Linux =>
             {
-                pull(narrow().ok_or(e)?)?
+                match narrow().map(pull) {
+                    Some(Ok(image)) => image,
+                    _ if is_intel("amd64") => {
+                        eprintln!(
+                            "silobox: {reference} is only for linux/amd64: it will be translated"
+                        );
+                        pull("amd64")?
+                    }
+                    Some(e) => e?,
+                    None => return Err(e.into()),
+                }
             }
             other => other?,
         };
@@ -964,7 +980,8 @@ mod tests {
         let own = format!("linux/{}", architecture());
         assert_eq!(parse(&own), Some((Os::Linux, Some(architecture()))));
         for (text, name) in [("linux/386", "386"), ("linux/arm/v7", "arm")] {
-            let is = (narrow() == Some(name)).then_some((Os::Linux, Some(name)));
+            let runs = narrow() == Some(name) || is_intel(name);
+            let is = runs.then_some((Os::Linux, Some(name)));
             assert_eq!(parse(text), is);
         }
         for text in ["windows/386", "linux/s390x", "linux/arm/v9", "plan9", ""] {

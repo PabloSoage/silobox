@@ -222,7 +222,8 @@ with the same exit code.
   --add-host NAME:IP   Add a name to its hosts file
   --platform SYSTEM    The kind of image: linux or windows. Without it, linux if
                        the image has both. linux/386, for programs of 32 bits,
-                       or linux/arm/v7 in processors of ARM
+                       or linux/arm/v7 in processors of ARM, and there also
+                       linux/amd64, that is translated
   -v FOLDER:PATH[:ro]  Share a folder, seen as PATH inside; :ro, only to read
   -v NAME:PATH[:ro]    The same with a volume kept by silobox
   -v PATH              The same with one only for this container (Linux)
