@@ -43,7 +43,7 @@ jobs:
           ENV WINEDEBUG=-all WINEPREFIX=/root/.wine WINEDLLOVERRIDES=mscoree,mshtml= BOX64_NOBANNER=1 BOX64_LOG=0
           D
           t $s build -t whole . | tail -5
-          t $s run --rm -v "$PWD:/w" -w /w whole sh -c 'for w in /usr/lib/wine/wine64 /usr/lib/x86_64-linux-gnu/wine/x86_64-unix/wine /usr/bin/wine64-stable; do [ "$(head -c 4 $w | tail -c 3)" = ELF ] && break; done; echo $w; printf "#!/bin/sh\nexec box64 /usr/lib/wine/wineserver64 \"\$@\"\n" > /usr/local/bin/ws; chmod +x /usr/local/bin/ws; export WINESERVER=/usr/local/bin/ws WINELOADER=$w; box64 --version; box64 $w wineboot -i; box64 $w pc64.exe'
+          t $s run --rm -v "$PWD:/w" -w /w whole sh -c 'for w in /usr/lib/wine/wine64 /usr/lib/x86_64-linux-gnu/wine/x86_64-unix/wine /usr/bin/wine64-stable; do [ "$(head -c 4 $w | tail -c 3)" = ELF ] && break; done; echo $w; printf "#!/bin/sh\nexec box64 /usr/lib/wine/wineserver64 \"\$@\"\n" > /usr/lib/wine/wineserver; chmod +x /usr/lib/wine/wineserver; export WINELOADER=$w; box64 --version; box64 $w wineboot -i; box64 $w pc64.exe'
       - name: Without namespaces, as on Android
         if: always()
         run: |
