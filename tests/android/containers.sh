@@ -44,6 +44,7 @@ check python "4950 3" "$($s run --rm pt-build python3 -c 'import subprocess,thre
 check debian "Debian*" "$($s run --rm debian:stable-slim sh -c '. /etc/os-release; echo $NAME' 2>/dev/null)"
 $s run --rm debian:stable-slim sh -c 'apt-get update && apt-get install -y --no-install-recommends file && file /bin/sh' >$work/log 2>&1; r=$?
 check apt 0 $r; [ $r = 0 ] || tail -12 $work/log
+check group "some:x:101:" "$($s run --rm debian:testing-slim sh -c 'groupadd -g 101 some && tail -1 /etc/group' 2>&1)"
 check internet "*latest-stable*" "$($s run --rm alpine wget -qO- https://dl-cdn.alpinelinux.org/alpine/ 2>&1)"
 serve='while true; do echo -e "HTTP/1.0 200 OK\n\nother" | nc -l -p 80; done'
 $s run -d --name pt2 -p 127.0.0.1:18080:80 alpine sh -c "$serve" >/dev/null; sleep 1
