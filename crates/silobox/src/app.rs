@@ -145,11 +145,25 @@ RUN rpm -qlp /tmp/package.rpm 2>/dev/null | silobox-find && rm -rf /tmp/* && dnf
 const ANDROID: &str = "silobox-android";
 /// The same for those that only have libraries of 32 bits.
 const NARROW_ANDROID: &str = "silobox-android-32";
-const WITH_ANDROID: &str = "FROM alpine:edge
-RUN apk add -q --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community \\
-    -X https://dl-cdn.alpinelinux.org/alpine/edge/testing \\
+const WITH_ANDROID: &str = r#"FROM alpine:edge AS made
+RUN apk add -q --no-cache gcc musl-dev
+COPY <<'END' /more.c
+/* What libraries of Android ask for of their C library, and nothing here has. */
+#include <pthread.h>
+int bionic_mallopt(int what, int value) { return 1; }
+int bionic___register_atfork(void (*before)(void), void (*parent)(void), void (*child)(void), void *whose)
+{
+    return pthread_atfork(before, parent, child);
+}
+END
+RUN cc -shared -fPIC -O2 -s -o /libmore.so /more.c
+FROM alpine:edge
+RUN apk add -q --no-cache -X https://dl-cdn.alpinelinux.org/alpine/edge/community \
+    -X https://dl-cdn.alpinelinux.org/alpine/edge/testing \
     android-translation-layer dbus font-dejavu mesa-dri-gallium mesa-egl mesa-gles libpulse
-";
+COPY --from=made /libmore.so /usr/lib/
+ENV LD_PRELOAD=/usr/lib/libmore.so
+"#;
 
 /// The image for the programs of macOS: Darling, with the libraries that it has written again. It is
 /// brought from where its authors publish it.
