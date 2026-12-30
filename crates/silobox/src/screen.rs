@@ -11,8 +11,10 @@ use crate::Failure;
 pub fn image() -> String {
     crate::app::tagged("silobox-screen", HOW)
 }
-/// How it is made: the server of X of Alpine does not know OpenGL. The servers of windows and of sound know the programs by keys made each time, which
-/// they are given in files: other containers can get to them, but not in.
+
+/// How it is made: the server of X of Alpine does not know OpenGL. The servers of windows and of
+/// sound know the programs by keys made each time, which they are given in files: other containers
+/// can get to them, but not in.
 ///
 /// It says where it is and its keys, and ends when nobody has the other end of its input, which is
 /// also what happens when `silobox app` is killed.
@@ -20,7 +22,8 @@ pub const HOW: &str = r#"FROM debian:testing-slim
 RUN --mount=type=tmpfs,target=/var/lib/apt/lists apt-get update -qq && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
     tigervnc-standalone-server libgl1-mesa-dri openbox x11-xkb-utils x11-xserver-utils fonts-dejavu-core \
-    pulseaudio pulseaudio-utils netcat-openbsd >/dev/null
+    pulseaudio pulseaudio-utils netcat-openbsd >/var/lib/apt/lists/said 2>&1 \
+    || { tail -40 /var/lib/apt/lists/said; exit 1; }
 COPY <<'END' /bin/screen
 #!/bin/sh
 umask 077

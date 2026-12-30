@@ -50,9 +50,11 @@ const WINE: &str = "silobox-wine";
 /// programs of .NET and web pages need.
 /// It is the one of Debian, as with that of Alpine programs in Java crash, and it takes longer to start. It
 /// comes with what is only for debugging, which is two thirds of it.
+/// Without the libraries of X it says nothing, and does without: no OpenGL inside of a window, no cursors.
 const WITH_WINE: &str = "FROM debian:testing-slim
 RUN apt-get update -qq && apt-get install -yqq --no-install-recommends wine wine64 llvm ca-certificates \\
-        fonts-dejavu-core libgl1-mesa-dri libegl1 mesa-vulkan-drivers libvulkan1 libasound2-plugins >/dev/null 2>&1 \\
+        fonts-dejavu-core libgl1 libgl1-mesa-dri libegl1 mesa-vulkan-drivers libvulkan1 libasound2-plugins \\
+        libxcomposite1 libxcursor1 libxi6 libxinerama1 libxrandr2 libxxf86vm1 >/dev/null 2>&1 \\
     && { find /usr/lib/*/wine -path '*-windows/*' -type f | xargs -n 40 llvm-strip --strip-debug 2>/dev/null; true; } \\
     && apt-get purge -yqq --auto-remove llvm >/dev/null 2>&1 \\
     && rm -rf /var/lib/apt/lists/* /usr/share/doc /usr/share/man
@@ -62,6 +64,8 @@ RUN WINEDLLOVERRIDES='mscoree,mshtml=' wineboot -i >/dev/null 2>&1 && wineserver
 
 /// Tells Wine how many points there are in an inch, or nothing for what it had. It has no other
 /// place for it, and what somebody has chosen stays.
+///
+/// And to draw OpenGL by GLX: by EGL, which is what it does by itself, the windows of some programs stay black.
 const TELL_WINE: &str = r#"r=$WINEPREFIX/user.reg m=$WINEPREFIX/silobox-dots
 s='/^\[Control Panel\\\\Desktop\]/,/^$/'
 if [ -e "$m" ] || ! sed -n "$s p" "$r" | grep -q '^"LogPixels"='; then
@@ -71,6 +75,9 @@ if [ -e "$m" ] || ! sed -n "$s p" "$r" | grep -q '^"LogPixels"='; then
         sed -i "$s"'{s/^#time=.*/&\n"LogPixels"=dword:'"$(printf %08x "$1")/;}" "$r"
         touch "$m"
     fi
+fi
+if ! grep -q '^"UseEGL"=' "$r"; then
+    printf '%s\n' '' '[Software\\Wine\\X11 Driver]' '"UseEGL"="N"' '' >> "$r"
 fi
 shift
 exec "$@""#;

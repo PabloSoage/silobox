@@ -13,7 +13,7 @@ trap clean EXIT
 
 cat > Dockerfile <<'END'
 FROM alpine
-RUN apk add -q xterm font-dejavu xsetroot
+RUN apk add -q xterm font-dejavu xsetroot mesa-utils mesa-dri-gallium mesa-gl
 END
 "$silobox" build -q -t screen-test . >/dev/null; check "an image" $?
 # What there is in a picture: its size, and how many points are of a color.
@@ -50,6 +50,8 @@ echo "--- one that nobody looks at"
 check "it starts" $?
 own=screen-of-$(cut -c1-12 id)
 shows 123456 0.8; check "a picture, of a user that is not root" $?
+
+"$silobox" exec "$name" sh -c "glxinfo -B" > gl 2>&1; grep -q "OpenGL renderer string: llvmpipe" gl; check "OpenGL without a card" $?
 
 echo "--- in the terminal"
 cat > terminal.py <<'END'

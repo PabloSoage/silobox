@@ -24,7 +24,7 @@ cd "$work"
 printf 'start /wait notepad.exe\r\n' > a.bat
 LC_ALL=en_US.UTF-8 "$s" app a.bat > log 2>&1 </dev/null &
 window Notepad
-"$s" ps -q | xargs -r "$s" rm -f >/dev/null; wait || true
+"$s" ps -q | xargs -r "$s" rm -f >/dev/null 2>&1 || true; wait || true
 
 # The same in the window of silobox, with what is written in it, and closed as any other.
 echo -n '' > t.txt; printf 'start /wait notepad.exe t.txt\r\n' > own.bat
@@ -60,7 +60,7 @@ if [ -z "$("$s" ps -q)" ] && ! xdotool search --name '^own$' >/dev/null 2>&1; th
 else
     echo "FAIL  closed"; "$s" ps; bad=1
 fi
-"$s" ps -q | xargs -r "$s" rm -f >/dev/null; wait || true
+"$s" ps -q | xargs -r "$s" rm -f >/dev/null 2>&1 || true; wait || true
 
 # A package for Debian, that needs another one, and does not say which of its programs is the one.
 if command -v dpkg-deb >/dev/null; then
@@ -75,7 +75,7 @@ if command -v dpkg-deb >/dev/null; then
         "$s" app $how silobox-hello_1.0_all.deb > log 2>&1 </dev/null &
         if [ -z "$how" ]; then window "Hello of Debian"; else window '^silobox-hello_1.0_all$'; fi
         if grep -q "said: of the package" log; then echo "ok    package $how"; else echo "FAIL  package"; tail -20 log; bad=1; fi
-        "$s" ps -q | xargs -r "$s" rm -f >/dev/null; wait || true
+        "$s" ps -q | xargs -r "$s" rm -f >/dev/null 2>&1 || true; wait || true
     done
 else
     echo "      without a package: there is no dpkg-deb"
@@ -106,7 +106,7 @@ application() {
         if grep -aq "hello .*: $word" log; then echo "ok    $word"; else echo "FAIL  $word"; bad=1; fi
     done
     [ $bad = 0 ] || tail -30 log
-    "$s" ps -q | xargs -r "$s" rm -f >/dev/null; wait || true
+    "$s" ps -q | xargs -r "$s" rm -f >/dev/null 2>&1 || true; wait || true
 }
 if [ -n "$platform" ]; then
     javac -nowarn --release 8 -cp "$platform" -d classes "$here/apk/Main.java"
