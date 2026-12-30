@@ -177,6 +177,8 @@ pub use guard::{
     Setup, Started, capture, copy_changes, end_profile, exec, pause, processes, profile, resize,
     run, set_hosts, set_networks, set_usb, share_volumes, signal, stop, usage,
 };
+#[cfg(windows)]
+pub use outside::name_servers;
 pub use silobox_common::{
     Change, Extra, Folder, Image, ImageKind, Lan, Layer, MOUNTS, Mine, Near, Notes, ProcessInfo,
     Program, Streams, Tag, Usage, UsbDevice, discard, is_settled, limit, pack, private_folder,

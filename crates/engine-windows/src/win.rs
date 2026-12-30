@@ -219,6 +219,15 @@ pub fn create_volume_dir(path: &Path) -> Result<(), Error> {
     )
 }
 
+/// Creates a directory that who carries the connections of a container can read there.
+pub fn create_carrier_dir(path: &Path) -> Result<(), Error> {
+    let who = crate::lead::CARRIER_ID;
+    create_dir_with(
+        path,
+        &format!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;{who})"),
+    )
+}
+
 pub(crate) fn create_dir_with(path: &Path, permissions: &str) -> Result<(), Error> {
     if path.is_dir() {
         return Ok(());

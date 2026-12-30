@@ -26,6 +26,9 @@ pub struct Resources {
     /// What to add to its registry. It is found out at each start.
     #[serde(skip)]
     pub registry: Vec<RegistryValue>,
+    /// Pipes of the host that it has: their name there, and in it. They are made at each start.
+    #[serde(skip)]
+    pub pipes: Vec<(String, String)>,
     /// The most memory it may commit, in MB; no limit if none.
     pub memory_mb: Option<u64>,
     /// The most processor time it may use, in hundredths of a percent of the whole computer.
@@ -161,6 +164,26 @@ impl std::fmt::Display for Port {
         }
         write!(f, "{}:{}/{protocol}", self.host, self.container)
     }
+}
+
+/// What a container of Windows is told about its network.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Network {
+    /// Who it asks for names, instead of who the host does.
+    pub names: Vec<String>,
+    /// Where it looks for names that are not whole, instead of where the host does.
+    pub search: Vec<String>,
+}
+
+/// Who a container may reach.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reach {
+    /// Only these others of the network, or all those that let it if there is no list.
+    pub near: Option<Vec<std::net::Ipv4Addr>>,
+    /// Neither the host nor what there is out of it.
+    pub inside: bool,
+    /// The same, but others can come from there: it goes out in another way.
+    pub led: bool,
 }
 
 /// What can go wrong running a container.

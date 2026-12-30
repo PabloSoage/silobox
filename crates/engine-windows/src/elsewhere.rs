@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::types::{
-    Cards, Change, Console, Error, Exit, Port, ProcessSpec, RegistryValue, Resources, Running,
-    Usage,
+    Cards, Change, Console, Error, Exit, Network, Port, ProcessSpec, Reach, RegistryValue,
+    Resources, Running, Usage,
 };
 
 /// There is none.
@@ -56,6 +56,15 @@ never! {
         /// Stops it.
         fn terminate(&self) -> ();
     }
+    /// Carries one connection.
+    Pipe {
+        /// Reads a message.
+        fn read(&self, to: &mut [u8]) -> io::Result<usize>;
+        /// Writes one.
+        fn write(&self, from: &[u8]) -> io::Result<()>;
+    }
+    /// Where they come.
+    Listener {}
     /// Ends a program of a container.
     Killer {
         /// Closes its input.
@@ -142,11 +151,23 @@ impl System {
 
 impl Connection {
     /// Makes one.
-    pub fn new(_: u128, _: &[Port]) -> Result<Self, Error> {
+    pub fn new(_: u128, _: &[Port], _: &Network) -> Result<Self, Error> {
         no()
     }
     /// Closes it to those that are not of its networks.
-    pub fn fence(&self, _: Option<&[Ipv4Addr]>, _: bool) -> Result<(), Error> {
+    pub fn fence(&self, _: &Reach) -> Result<(), Error> {
+        match self.0 {}
+    }
+    /// Brings its connections to a port of its own.
+    pub fn lead(&self, _: u16) -> Result<(), Error> {
+        match self.0 {}
+    }
+    /// The address of this computer.
+    pub fn gate(&self) -> Result<Ipv4Addr, Error> {
+        match self.0 {}
+    }
+    /// How much of its address is that of the network.
+    pub fn length(&self) -> Result<u8, Error> {
         match self.0 {}
     }
     /// Leaves it to others.
@@ -238,6 +259,57 @@ pub fn create_private_dir(_: &Path) -> Result<(), Error> {
 pub fn create_volume_dir(_: &Path) -> Result<(), Error> {
     no()
 }
+
+/// Makes a folder for who carries connections.
+pub fn create_carrier_dir(_: &Path) -> Result<(), Error> {
+    no()
+}
+
+/// Who carries connections.
+pub const CARRIER: &str = "";
+
+/// Something to stop by.
+#[derive(Clone)]
+pub struct Stop;
+
+impl Stop {
+    /// Makes one.
+    pub fn new() -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Stops.
+    pub fn now(&self) {}
+}
+
+impl Listener {
+    /// Makes one.
+    pub fn new(_: &str, _: Stop) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// The next one that comes.
+    pub fn accept(&mut self) -> io::Result<Pipe> {
+        match self.0 {}
+    }
+}
+
+impl Pipe {
+    /// Opens one.
+    pub fn open(_: &str) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// Carries a connection.
+    pub fn carry(self, _: &std::net::TcpStream) {
+        match self.0 {}
+    }
+}
+
+/// Where a connection was going.
+pub fn wanted(_: &std::net::TcpStream) -> Option<std::net::SocketAddrV4> {
+    None
+}
+
+/// Ends a connection badly.
+pub fn cut(_: &std::net::TcpStream) {}
 
 /// Deletes the network.
 pub fn delete_network() -> Result<(), Error> {

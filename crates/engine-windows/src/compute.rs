@@ -368,6 +368,12 @@ fn configuration(
     if !resources.folders.is_empty() {
         document["Container"]["MappedDirectories"] = json!(resources.folders);
     }
+    if !resources.pipes.is_empty() {
+        let pipe =
+            |(host, own): &(String, String)| json!({"HostPath": host, "ContainerPipeName": own});
+        let pipes: Vec<_> = resources.pipes.iter().map(pipe).collect();
+        document["Container"]["MappedPipes"] = json!(pipes);
+    }
     if let Some(size) = resources.memory_mb {
         document["Container"]["Memory"] = json!({"SizeInMB": size});
     }
@@ -594,6 +600,7 @@ mod tests {
             read_only: true,
         };
         let resources = Resources {
+            pipes: vec![(r"\\.\pipe\one".into(), "two".into())],
             folders: vec![folder],
             gpus: true,
             only_gpus: Vec::new(),
@@ -608,6 +615,9 @@ mod tests {
         };
         let text = configuration("h", "v", std::iter::empty(), None, &resources);
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let pipe = &json["Container"]["MappedPipes"][0];
+        assert_eq!(pipe["HostPath"], r"\\.\pipe\one");
+        assert_eq!(pipe["ContainerPipeName"], "two");
         let mapped = &json["Container"]["MappedDirectories"][0];
         assert_eq!(mapped["HostPath"], r"D:\data");
         assert_eq!(mapped["ContainerPath"], r"C:\data");

@@ -23,7 +23,7 @@ use windows_sys::core::{GUID, PWSTR};
 
 use crate::storage::format_guid;
 use crate::timing::mark;
-use crate::types::{Error, Port, Protocol};
+use crate::types::{Error, Network as Told, Port, Protocol, Reach};
 use crate::win::wide;
 
 /// Identifier of silobox's network, always the same.
@@ -226,8 +226,8 @@ pub struct Connection {
 
 impl Connection {
     /// Prepares the connection of a new container to the network, with `ports` published. `id` is the
-    /// container's number. Not for two callers at once.
-    pub fn new(id: u128, ports: &[Port]) -> Result<Self, Error> {
+    /// container's number, and `told` what it knows of names. Not for two callers at once.
+    pub fn new(id: u128, ports: &[Port], told: &Told) -> Result<Self, Error> {
         let network = network()?;
         mark("open network");
         let id = GUID::from_u128(id);
@@ -249,7 +249,7 @@ impl Connection {
         drop(Namespace(handle));
         mark("HcnCreateNamespace");
 
-        let endpoint = endpoint(&connection.namespace(), ports);
+        let endpoint = endpoint(&connection.namespace(), ports, told);
         let mut handle = null_mut();
         // SAFETY: the network is open, the text NUL-terminated and the pointers valid.
         call("HcnCreateEndpoint", |record| unsafe {
@@ -302,13 +302,37 @@ impl Connection {
         Ok(self.place()?.0)
     }
 
-    /// Only lets these others of the network reach it, and it them, or all those that let it if there
-    /// is no list. If `inside`, it does not reach anything else either: neither this computer nor what
-    /// there is out of it.
-    pub fn fence(&self, near: Option<&[Ipv4Addr]>, inside: bool) -> Result<(), Error> {
+    /// Only lets it reach some, and them it.
+    pub fn fence(&self, reach: &Reach) -> Result<(), Error> {
         let (address, length) = self.place()?;
-        let subnet = Subnet { address, length };
-        let rules = fence(subnet, near, inside);
+        self.put(&fence(Subnet { address, length }, reach))
+    }
+
+    /// Brings all the connections that its programs begin to this port of its own, where
+    /// [`CARRIER`](crate::CARRIER), who can still go anywhere, takes them.
+    pub fn lead(&self, port: u16) -> Result<(), Error> {
+        self.put(&[json!({
+            "Type": "L4WFPPROXY",
+            "Settings": {
+                "OutboundProxyPort": port.to_string(),
+                "FilterTuple": {"Protocols": "6"},
+                "UserSID": crate::lead::CARRIER_ID,
+            },
+        })])
+    }
+
+    /// The address of this computer in the network.
+    pub fn gate(&self) -> Result<Ipv4Addr, Error> {
+        let (address, length) = self.place()?;
+        Ok(gate(Subnet { address, length }))
+    }
+
+    /// How much of its address is that of the network.
+    pub fn length(&self) -> Result<u8, Error> {
+        Ok(self.place()?.1)
+    }
+
+    fn put(&self, rules: &[serde_json::Value]) -> Result<(), Error> {
         let request = json!({
             "ResourceType": "Policy",
             // In the place of all those of this kind that there are.
@@ -435,13 +459,22 @@ fn disconnect(id: &GUID) -> Result<(), Error> {
     Ok(())
 }
 
+/// This computer, which is the way out.
+fn gate(subnet: Subnet) -> Ipv4Addr {
+    let bits = u32::MAX
+        .checked_shl(32 - u32::from(subnet.length))
+        .unwrap_or(0);
+    Ipv4Addr::from_bits((subnet.address.to_bits() & bits) + 1)
+}
+
 /// The rules for who may be reached. These are the ones that change in a container that is running;
 /// as soon as there is any, what none allows is denied, also in the version 6. Without any in the
 /// request those that there were would stay.
-fn fence(subnet: Subnet, near: Option<&[Ipv4Addr]>, inside: bool) -> Vec<serde_json::Value> {
+fn fence(subnet: Subnet, reach: &Reach) -> Vec<serde_json::Value> {
     let mut rules = Vec::new();
-    let mut rule = |priority: u16, action: &str, whom: &str| {
-        for direction in ["In", "Out"] {
+    let (both, only_in) = (&["In", "Out"][..], &["In"][..]);
+    let mut rule = |priority: u16, action: &str, whom: &str, directions: &[&str]| {
+        for direction in directions {
             rules.push(json!({
                 "Type": "ACL",
                 "Settings": {
@@ -454,32 +487,41 @@ fn fence(subnet: Subnet, near: Option<&[Ipv4Addr]>, inside: bool) -> Vec<serde_j
             }));
         }
     };
-    let Some(near) = near else {
-        rule(100, "Allow", "");
+    let gate = gate(subnet);
+    let all = format!(
+        "{}/{}",
+        Ipv4Addr::from_bits(gate.to_bits() - 1),
+        subnet.length
+    );
+    let gate = format!("{gate}/32");
+    // The way out, and who comes from there.
+    let way = if reach.led { only_in } else { both };
+    let Some(near) = &reach.near else {
+        if reach.led {
+            rule(100, "Allow", "", only_in);
+            rule(200, "Block", &gate, &["Out"]);
+            rule(300, "Allow", &all, &["Out"]);
+        } else {
+            rule(100, "Allow", "", both);
+        }
         return rules;
     };
-    let bits = u32::MAX
-        .checked_shl(32 - u32::from(subnet.length))
-        .unwrap_or(0);
-    let first = subnet.address.to_bits() & bits;
-    let mut them: Vec<_> = near.iter().map(|ip| format!("{ip}/32")).collect();
-    if !inside {
-        // The way out, which is this computer.
-        them.push(format!("{}/32", Ipv4Addr::from_bits(first + 1)));
-    }
+    let them: Vec<_> = near.iter().map(|ip| format!("{ip}/32")).collect();
     if !them.is_empty() {
-        rule(100, "Allow", &them.join(","));
+        rule(100, "Allow", &them.join(","), both);
     }
-    let all = format!("{}/{}", Ipv4Addr::from_bits(first), subnet.length);
-    rule(500, "Block", &all);
-    if !inside {
-        rule(1000, "Allow", "0.0.0.0/0");
+    if !reach.inside {
+        rule(100, "Allow", &gate, way);
+    }
+    rule(500, "Block", &all, both);
+    if !reach.inside {
+        rule(1000, "Allow", "0.0.0.0/0", way);
     }
     rules
 }
 
-/// The service fills in the address and the name servers, which are those of the host.
-fn endpoint(name: &str, ports: &[Port]) -> String {
+/// The service fills in the address, and the name servers of the host if there are no others.
+fn endpoint(name: &str, ports: &[Port], told: &Told) -> String {
     let policies: Vec<_> = ports
         .iter()
         .map(|port| {
@@ -496,14 +538,19 @@ fn endpoint(name: &str, ports: &[Port]) -> String {
             })
         })
         .collect();
-    json!({
+    let mut document = json!({
         "SchemaVersion": {"Major": 2, "Minor": 0},
         "Name": name,
         // Without it the service fails, although it is also given the network itself.
         "HostComputeNetwork": format_guid(&NETWORK),
         "Policies": policies,
-    })
-    .to_string()
+    });
+    for (key, all) in [("ServerList", &told.names), ("Search", &told.search)] {
+        if !all.is_empty() {
+            document["Dns"][key] = json!(all);
+        }
+    }
+    document.to_string()
 }
 
 #[cfg(test)]
@@ -561,7 +608,12 @@ mod tests {
             length: 20,
         };
         let all = |near: Option<&[Ipv4Addr]>, inside| {
-            let rules = fence(place, near, inside);
+            let reach = Reach {
+                near: near.map(<[_]>::to_vec),
+                inside,
+                led: false,
+            };
+            let rules = fence(place, &reach);
             let text =
                 |r: &serde_json::Value, key: &str| r["Settings"][key].as_str().unwrap().to_owned();
             let twice = |two: &[_]| text(&two[0], "Direction") != text(&two[1], "Direction");
@@ -580,9 +632,33 @@ mod tests {
         let gate = "Allow 172.31.240.1/32";
         let out = "Allow 0.0.0.0/0";
         assert_eq!(all(Some(&[]), false), [gate, net, out]);
-        let both = format!("{them},172.31.240.1/32");
-        assert_eq!(all(Some(&near), false), [&both, net, out]);
+        assert_eq!(all(Some(&near), false), [them, gate, net, out]);
         assert_eq!(all(None, false), ["Allow "]);
+    }
+
+    #[test]
+    fn who_is_led_has_no_other_way_out() {
+        let place = subnet(172, 31, 240, 20);
+        for near in [None, Some(vec![Ipv4Addr::new(172, 31, 240, 9)])] {
+            let reach = Reach {
+                near,
+                inside: false,
+                led: true,
+            };
+            let rules = fence(place, &reach);
+            let mut out: Vec<_> = rules
+                .iter()
+                .map(|r| &r["Settings"])
+                .filter(|s| s["Direction"] == "Out")
+                .collect();
+            out.sort_by_key(|s| s["Priority"].as_u64());
+            for one in out.iter().filter(|s| s["Action"] == "Allow") {
+                assert!(one["RemoteAddresses"].as_str().unwrap().starts_with("172."));
+            }
+            let first = |whom: &str| out.iter().position(|s| s["RemoteAddresses"] == whom);
+            let (gate, all) = (first("172.31.240.1/32"), first("172.31.240.0/20").unwrap());
+            assert!(gate.is_none_or(|gate| gate < all && out[gate]["Action"] == "Block"));
+        }
     }
 
     #[test]
@@ -593,7 +669,8 @@ mod tests {
             container: 80,
             protocol: Protocol::Udp,
         };
-        let text = endpoint("n", &[port]);
+        let text = endpoint("n", &[port], &Told::default());
+        assert!(!text.contains("Dns"));
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         let settings = &json["Policies"][0]["Settings"];
         assert_eq!(settings["Protocol"], 17);

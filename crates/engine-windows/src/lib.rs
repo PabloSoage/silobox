@@ -27,6 +27,8 @@ mod interrupt;
 #[cfg(windows)]
 mod layer;
 #[cfg(windows)]
+mod lead;
+#[cfg(windows)]
 mod monitor;
 #[cfg(windows)]
 mod network;
@@ -53,10 +55,10 @@ pub use closed::{open_to_closed, start_closed};
 pub use compute::{Killer, Process, System};
 #[cfg(not(windows))]
 pub use elsewhere::{
-    Capture, Connection, Killer, Process, Scratch, Staged, System, create_private_dir,
-    create_volume_dir, delete_network, destroy_layer, discard_abandoned, discard_connection,
-    enable_layer_privileges, find_cards, import, open_to_closed, start_closed, start_with,
-    unmount_abandoned,
+    CARRIER, Capture, Connection, Killer, Listener, Pipe, Process, Scratch, Staged, Stop, System,
+    create_carrier_dir, create_private_dir, create_volume_dir, cut, delete_network, destroy_layer,
+    discard_abandoned, discard_connection, enable_layer_privileges, find_cards, import,
+    open_to_closed, start_closed, start_with, unmount_abandoned, wanted,
 };
 #[cfg(windows)]
 pub use graphics::find_cards;
@@ -66,6 +68,8 @@ pub use here::{Program, Rights, end_process, start_here};
 pub use interrupt::{catch_interrupts, interrupted};
 #[cfg(windows)]
 pub use layer::{Staged, import};
+#[cfg(windows)]
+pub use lead::{CARRIER, Listener, Pipe, Stop, cut, wanted};
 #[cfg(windows)]
 pub use monitor::Monitor;
 #[cfg(windows)]
@@ -80,12 +84,13 @@ pub use timing::mark;
 #[cfg(windows)]
 pub use trace::{Event, Source, Trace, Value, end_left};
 pub use types::{
-    Cards, Change, Console, Error, Exit, Folder, Port, ProcessSpec, Protocol, RegistryValue,
-    Resources, Running, Usage,
+    Cards, Change, Console, Error, Exit, Folder, Network, Port, ProcessSpec, Protocol, Reach,
+    RegistryValue, Resources, Running, Usage,
 };
 #[cfg(unix)]
 pub use unix::{Keys, Terminal, catch_interrupts, interrupted, keep_console_private};
 #[cfg(windows)]
 pub use win::{
-    create_private_dir, create_volume_dir, enable_layer_privileges, keep_console_private,
+    create_carrier_dir, create_private_dir, create_volume_dir, enable_layer_privileges,
+    keep_console_private,
 };

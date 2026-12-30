@@ -29,6 +29,7 @@ mod gzip;
 mod hardware;
 mod home;
 mod lan;
+mod lead;
 mod linux;
 mod log;
 mod made_of;
@@ -945,6 +946,7 @@ fn dispatch(command: &str, rest: &[String]) -> Result<ExitCode, Failure> {
         // Nor these: they are for the containers of Windows images with `--sandbox`.
         closed::COMMAND => return Ok(ExitCode::from(closed::run()? as u8)),
         closed::OPEN => closed::open(rest)?,
+        lead::COMMAND => lead::run()?,
         // Not for people: it runs inside the containers of `build`.
         "place" => {
             let [plan] = rest else {

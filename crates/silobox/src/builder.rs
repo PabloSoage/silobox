@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use silobox_engine_windows::{
-    Connection, Folder, ProcessSpec, Resources, Scratch, System, catch_interrupts, interrupted,
+    Connection, Folder, Network, ProcessSpec, Resources, Scratch, System, catch_interrupts,
+    interrupted,
 };
 use silobox_oci::{Descriptor, Digest, Hashing, Image, Manifest, Reference, RunConfig};
 
@@ -1004,7 +1005,11 @@ impl<'a> Container<'a> {
     fn run(&self, spec: &ProcessSpec, network: bool, folders: Vec<Folder>) -> Result<(), Failure> {
         let connection = if network {
             let _lock = self.home.lock()?;
-            Some(Connection::new(number(&self.id)?, &[])?)
+            Some(Connection::new(
+                number(&self.id)?,
+                &[],
+                &Network::default(),
+            )?)
         } else {
             None
         };

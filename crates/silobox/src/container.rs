@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use silobox_engine_linux::Near;
 use silobox_engine_windows::{
-    Connection, Exit, ProcessSpec, Scratch, System, Terminal, catch_interrupts, interrupted,
-    keep_console_private, mark,
+    Connection, Exit, Network, ProcessSpec, Reach, Scratch, System, Terminal, catch_interrupts,
+    interrupted, keep_console_private, mark,
 };
 use silobox_host::hand_down;
 use silobox_oci::{Healthcheck, Image, Reference, RunConfig};
@@ -25,6 +25,7 @@ use crate::attach::{Output, attend};
 use crate::cards::{self, Handed};
 use crate::closed;
 use crate::home::{Home, Os, is_name, lock_container, number};
+use crate::lead::Lead;
 use crate::linux;
 use crate::log::Log;
 use crate::networks::Around;
@@ -411,8 +412,6 @@ impl Home {
             for (is_wanted, name) in [
                 (extra.isolated, "isolation kernel"),
                 (extra.no_host, "no-host"),
-                (extra.proxy.is_some(), "proxy"),
-                (!extra.rules.is_empty(), "dns-rule"),
                 (extra.same_network, "network host"),
                 (extra.read_only, "read-only"),
                 (extra.settled, "security-opt"),
@@ -431,8 +430,6 @@ impl Home {
                 (!extra.limits.is_empty(), "ulimit"),
                 (!extra.settings.is_empty(), "sysctl"),
                 (!extra.groups.is_empty(), "group-add"),
-                (!extra.names.is_empty(), "dns"),
-                (!extra.search.is_empty(), "dns-search"),
                 (!extra.looks.is_empty(), "dns-option"),
                 (!extra.processors.is_empty(), "cpuset-cpus"),
             ] {
@@ -580,17 +577,44 @@ impl<'a> Session<'a> {
         let connection = if settings.network {
             // The network is shared, and created by the first that needs it.
             let _lock = self.home.lock()?;
-            Some(Connection::new(number(&record.id)?, &settings.ports)?)
+            let mut told = Network {
+                names: settings.extra.names.clone(),
+                search: settings.extra.search.clone(),
+            };
+            if settings.extra.is_led() {
+                // It is asked in the container itself.
+                told.names = vec![Ipv4Addr::LOCALHOST.to_string()];
+            }
+            Some(Connection::new(
+                number(&record.id)?,
+                &settings.ports,
+                &told,
+            )?)
         } else {
             None
         };
         let inside = self.home.is_inside(settings)?;
         let near = self.around()?.1;
-        // Before it runs, for it to never reach the others.
-        if let (Some(connection), Some(near)) = (&connection, &near) {
-            connection.fence(Some(&addresses(near)), inside)?;
-        }
         let mut resources = settings.resources.clone();
+        let mut lead = match &connection {
+            Some(connection) if settings.extra.is_led() => {
+                let lead = Lead::new(self.home, &record, connection, inside)?;
+                lead.add_to(&mut resources)?;
+                Some(lead)
+            }
+            _ => None,
+        };
+        let reach = |near: Option<&[Near]>| Reach {
+            near: near.map(addresses),
+            inside,
+            led: settings.extra.proxy.is_some(),
+        };
+        // Before it runs, for it to never reach the others.
+        if let Some(connection) = &connection
+            && (near.is_some() || settings.extra.proxy.is_some())
+        {
+            connection.fence(&reach(near.as_deref()))?;
+        }
         let _handed = if resources.gpus {
             let handed = Handed::new(self.home, &resources.only_gpus)?;
             resources.folders.push(handed.folder()?);
@@ -629,10 +653,14 @@ impl<'a> Session<'a> {
             // Written down already, for the others of its group.
             self.record().state.address = Some(address.to_string());
         }
+        if let (Some(lead), Some(connection)) = (&mut lead, &connection) {
+            lead.start(&system, connection)?;
+        }
         // Now with its own.
         let known = (self.hosts()?, near);
-        if !known.0.is_empty() {
-            write_hosts(&system, &known.0)?;
+        let gate = lead.as_ref().and_then(Lead::host);
+        if !known.0.is_empty() || gate.is_some() {
+            write_hosts(&system, &known.0, gate)?;
         }
 
         let mut spec = record.process.clone();
@@ -661,7 +689,7 @@ impl<'a> Session<'a> {
                 scope.spawn(|| self.check_windows(&system, health, &over));
             }
             if let Some(connection) = &connection {
-                scope.spawn(|| self.follow_group(&system, connection, known, inside, &over));
+                scope.spawn(|| self.follow_group(&system, connection, known, &reach, gate, &over));
             }
             let result = attend(
                 &mut process,
@@ -728,7 +756,8 @@ impl<'a> Session<'a> {
         system: &System,
         connection: &Connection,
         mut known: Around,
-        inside: bool,
+        reach: &dyn Fn(Option<&[Near]>) -> Reach,
+        gate: Option<Ipv4Addr>,
         over: &AtomicBool,
     ) {
         // The records are files of this folder, and each change is another file.
@@ -745,14 +774,13 @@ impl<'a> Session<'a> {
                 continue;
             };
             if known.1 != near {
-                let near_ones = near.as_deref().map(addresses);
-                if connection.fence(near_ones.as_deref(), inside).is_err() {
+                if connection.fence(&reach(near.as_deref())).is_err() {
                     last = None;
                     continue;
                 }
                 known.1 = near;
             }
-            if hosts != known.0 && write_hosts(system, &hosts).is_ok() {
+            if hosts != known.0 && write_hosts(system, &hosts, gate).is_ok() {
                 known.0 = hosts;
             }
             if moved {
@@ -878,8 +906,6 @@ fn open_to_closed(system: &System, settings: &Settings) -> Result<(), Failure> {
     }
 }
 
-/// Replaces the file of names of the container. Done from inside, because a path in it seen
-/// from outside could lead to the host's own files.
 /// The addresses of those that are near.
 fn addresses(near: &[Near]) -> Vec<Ipv4Addr> {
     let mut all: Vec<_> = near.iter().map(|(ip, _)| *ip).collect();
@@ -887,9 +913,17 @@ fn addresses(near: &[Near]) -> Vec<Ipv4Addr> {
     all
 }
 
-fn write_hosts(system: &System, hosts: &[(String, String)]) -> Result<(), Failure> {
+/// Replaces the file of names of the container, with this computer at `gate` if it says so. Done from
+/// inside, because a path in it seen from outside could lead to the host's own files.
+fn write_hosts(
+    system: &System,
+    hosts: &[(String, String)],
+    gate: Option<Ipv4Addr>,
+) -> Result<(), Failure> {
+    let gate = gate.map(|ip| ("host.docker.internal".to_owned(), ip.to_string()));
     let lines: Vec<_> = hosts
         .iter()
+        .chain(&gate)
         .map(|(name, address)| format!("echo {address} {name}"))
         .collect();
     let spec = ProcessSpec {

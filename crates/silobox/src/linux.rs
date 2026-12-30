@@ -188,7 +188,7 @@ fn whole(_: &[PathBuf]) -> Option<PathBuf> {
 }
 
 /// Finds out where the proxy of a container is, which only this computer may know how to look for.
-fn find_proxy(extra: &mut Extra) -> Result<(), Failure> {
+pub fn find_proxy(extra: &mut Extra) -> Result<(), Failure> {
     let way = extra.way()?;
     if way.is_used() && extra.same_network {
         let why = "--proxy and --dns-rule need a network of the container, and not the one of the computer";
