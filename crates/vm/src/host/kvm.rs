@@ -30,6 +30,11 @@ unsafe impl Send for Processor {}
 // SAFETY: the same.
 unsafe impl Sync for Processor {}
 
+/// What Linux has to be told of these machines.
+pub fn arguments() -> String {
+    String::new()
+}
+
 impl Machine {
     pub fn new(memory: &Memory, _processors: u32) -> Result<Self, Error> {
         let kvm = Kvm::new().map_err(|e| format!("/dev/kvm: {e}"))?;

@@ -46,6 +46,21 @@ fn sure(what: &str, result: i32) -> Result<(), Error> {
     }
 }
 
+/// What Linux has to be told of these machines. It does not trust the clock of the processors on this hypervisor, so it
+/// would measure each one, that takes 80 ms.
+pub fn arguments() -> String {
+    /// As the kernel is built.
+    const TICKS: u64 = 250;
+    let (mut speed, mut written) = (0_u64, 0);
+    let what = WHvCapabilityCodeProcessorClockFrequency;
+    // SAFETY: there is place for what it writes.
+    let result = unsafe { WHvGetCapability(what, (&raw mut speed).cast(), 8, &mut written) };
+    match result {
+        0.. if speed > 0 => format!("lpj={}", speed / TICKS),
+        _ => String::new(),
+    }
+}
+
 impl Machine {
     pub fn new(memory: &Memory, processors: u32) -> Result<Self, Error> {
         let (mut there, mut size) = (0_u32, 0);

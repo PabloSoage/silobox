@@ -43,7 +43,8 @@ pub fn load(memory: &Memory, plan: &Plan) -> Result<Start, Error> {
 
     // Its devices are where PCI says, and not in the tables; and when it ends or breaks, that is all.
     let own = "console=ttyS0 pci=noacpi reboot=acpi panic=-1";
-    let mut arguments = format!("{own} {}", plan.arguments).into_bytes();
+    let mut arguments =
+        format!("{own} {} {}", crate::host::arguments(), plan.arguments).into_bytes();
     arguments.push(0);
     if arguments.len() > 2048 {
         return Err("too many arguments for the kernel".into());
