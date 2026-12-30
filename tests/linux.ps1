@@ -158,7 +158,7 @@ configs:
     sb volume rm test-memory | Out-Null
     if ($env:GITHUB_ACTIONS) {
         # Shared by another computer, that here is this one, for a user that only has that.
-        $shared = Join-Path $folder shared
+        $shared = Join-Path $folder far
         New-Item -ItemType Directory $shared | Out-Null
         $secret = 'Tq7' + [guid]::NewGuid().ToString('N').Substring(0, 12)
         net user test-share $secret /add | Out-Null
