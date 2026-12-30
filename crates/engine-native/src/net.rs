@@ -243,6 +243,8 @@ fn add_address(interface: u32, address: Ipv4Addr, bits: u8) -> io::Result<()> {
 pub fn go_to_itself(address: Ipv4Addr) -> io::Result<()> {
     Message::link(0, 1, true).send()?;
     add_address(1, address, 32)?;
+    // This computer looks as one more container, but is not in their network.
+    add_route(1, Some(HOST), None)?;
     add_route(1, None, None)
 }
 
@@ -538,6 +540,9 @@ pub fn connect(
     }
     let address = program.address.unwrap_or(NOBODY);
     if program.extra.proxy.is_some() {
+        if !program.packets.is_empty() {
+            return Err("ports of UDP cannot be published with --proxy, which has no UDP".into());
+        }
         // No `pasta` either: the only way out is the proxy.
         let relay = way::start(&network, program, address);
         let relay = relay.map_err(bad("the proxy"))?;

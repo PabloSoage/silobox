@@ -39,6 +39,10 @@ except OSError as e: print("not sent" if e.errno in (1, 111) else e)')"
     check "an address of no name" "wget: *" "$(run $p alpine sh -c 'wget -T 5 -qO- http://198.18.77.7/')"
     check "a name that does not go by it" "*latest-stable*" "$(run $p --no-proxy '*.alpinelinux.org' alpine wget -T 20 -qO- http://uk.alpinelinux.org/alpine/)"
     check "and it has not been asked" "0" "$(asked uk.alpinelinux.org:80)"
+    check "this computer, without the proxy" "wget: server returned error: HTTP/1.* 407*" "$(run $p alpine wget -T 5 -qO- "http://host.docker.internal:$port/")"
+    "$silobox" network create --internal way-inside > /dev/null
+    check "an internal network stays closed" "wget: *" "$(run $p --network way-inside alpine wget -T 5 -qO- http://only.the.proxy.knows/)"
+    "$silobox" network rm way-inside > /dev/null
     check "itself" "own" "$(run $p alpine sh -c 'echo own | nc -l -p 99 & sleep 0.5; nc -w 2 localhost 99 < /dev/null')"
     check "who waits for no answer" "InProgress ok" "$(run $p python:3-alpine python3 -c '
 import socket, select

@@ -286,6 +286,13 @@ options. Some things differ from Docker:
   processes that can hardly do anything. There is still no virtual machine. It takes no devices, graphics cards nor programs of
   32 bits; pipes, new processes and files in shared folders go slower ([test](tests/linux.sh), with
   `ISOLATION=kernel`). It needs the silobox for `x86_64-unknown-linux-musl`, which is the one that is published.
+- **Names and proxies that programs do not know about**, for Linux images ([test](tests/way.sh)). `--dns-rule '*.example.com=10.0.0.5'` changes
+  what a name is, and `=none` takes it away. `--proxy socks5://user:password@host:1080`, or `http://`, sends by a proxy all that a
+  container says to the outside: nothing has to be set in it, the proxy looks for the names, and if it does not answer, nothing goes out in another way.
+  `--proxy @FILE` reads it from a file, so that the password is not in the command, and `--no-proxy` says what goes without it. In a Compose file, `x-dns-rule`,
+  `x-proxy` and `x-no-proxy`. A proxy only takes connections: other packets, such as the ones of QUIC, are refused, and programs go on with
+  TCP. What stays in this computer (other containers, `host.docker.internal`) does not go by it. The rules do not see questions
+  over TLS or HTTPS. On Linux it needs nftables in the kernel and a network of the container, so it is not with `--network host` nor without namespaces.
 - **The options of Docker for Linux**, such as `--ulimit`, `--shm-size`, `--sysctl`, `--cpuset-cpus`, `--cap-add`, `--dns` or
   `--network host`, are also for Linux images on Windows and macOS. There, `--memory-swap` does nothing and it is said,
   `--device` is only for USB and serial ports, `--cpuset-cpus` changes on macOS only what programs are told, and with

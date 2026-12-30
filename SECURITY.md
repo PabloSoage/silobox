@@ -49,6 +49,8 @@ last version gets corrections.
   process could get around it; on macOS an internal one is also denied the internet by the system. With Windows images
   it is Windows, out of the container. It does not hold without namespaces (an internal one does not start there), nor for ports that are
   published on purpose.
+- With `--proxy`, a way for a container to say something to the outside, or to ask for a name, without the proxy, but for what `--no-proxy` lets.
+  This computer and the other containers of its networks are not the outside.
 - A network of a card (`network create -d macvlan` or `ipvlan`, only for root in Linux) puts a container in that network as if it were another
   computer: all that is there can come to all its ports. The number of a VLAN is put by the computer, so a container cannot send
   anything to others. A small process, with the rights of root, makes those interfaces and does nothing else; without such
