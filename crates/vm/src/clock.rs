@@ -9,7 +9,7 @@ pub const DATA: u16 = 0x71;
 fn read(at: u8, now: u64) -> u8 {
     let (year, month, day) = date(now / 86400);
     // The digits by themselves: Linux does not believe that they can be in another way.
-    let digits = |n: u64| n / 10 << 4 | n % 10;
+    let digits = |n: u64| ((n / 10) << 4) | (n % 10);
     (match at {
         0 => digits(now % 60),
         2 => digits(now / 60 % 60),
