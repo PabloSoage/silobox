@@ -11,14 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use engine::Streams;
-use silobox_common::{Pack, Piece, Program, Usage, Writer, packed};
+use silobox_common::{Program, Usage};
 
+use crate::flat::{pack, packed_layer, replace};
 use crate::groups::Group;
 
 pub use engine::worker;
-
-/// Where a layer is in only one file.
-const PACKED: &str = "flat";
 
 /// Where the changes go until the container ends.
 static CHANGES: OnceLock<PathBuf> = OnceLock::new();
@@ -29,48 +27,6 @@ static GROUP: OnceLock<Result<Group, String>> = OnceLock::new();
 /// Whether the container of this process is one of these.
 pub fn is_on() -> bool {
     CHANGES.get().is_some()
-}
-
-/// Puts what there is in a folder in one file.
-fn pack(from: &Path, to: File) -> io::Result<()> {
-    let (items, pack) = Pack::open(from)?;
-    let mut writer = packed::Writer::new(to)?;
-    for item in items {
-        match item.what {
-            Piece::File(at, size) => writer.put(item, &mut pack.part(at, size)?)?,
-            _ => writer.put(item, &mut io::empty())?,
-        };
-    }
-    writer.finish()
-}
-
-/// The opposite.
-fn unpack(from: &Path, to: &Path) -> io::Result<()> {
-    let (items, pack) = packed::Pack::open(from)?;
-    let mut writer = Writer::create(to)?;
-    for item in items {
-        match item.what {
-            Piece::File(at, size) => writer.put(item, &mut pack.part(at, size)?)?,
-            _ => writer.put(item, &mut io::empty())?,
-        };
-    }
-    writer.finish()
-}
-
-/// The file of a layer, which is made if it is not there.
-fn packed_layer(layer: &Path) -> io::Result<PathBuf> {
-    let path = layer.with_extension(PACKED);
-    if path.exists() {
-        return Ok(path);
-    }
-    // Two containers may be doing it at once: each its own, and both are the same.
-    let partial = layer.with_extension(format!("{PACKED}{}", std::process::id()));
-    let done = File::create(&partial).and_then(|to| pack(layer, to));
-    if let Err(e) = done.and_then(|()| fs::rename(&partial, &path)) {
-        let _ = fs::remove_file(&partial);
-        return Err(e);
-    }
-    Ok(path)
 }
 
 /// What there is to put in the container.
@@ -197,13 +153,7 @@ pub fn run(
         if let Some(save) = &program.save
             && after.exists()
         {
-            // Half of it is never to be taken for all.
-            let partial = save.with_extension("partial");
-            unpack(&after, &partial).map_err(bad)?;
-            if save.exists() {
-                silobox_common::discard(save).map_err(bad)?;
-            }
-            fs::rename(&partial, save).map_err(bad)?;
+            replace(&after, save).map_err(bad)?;
             fs::remove_file(&after).map_err(bad)?;
             if let Some(old) = changes.filter(|c| c != save) {
                 silobox_common::discard(old).map_err(bad)?;
@@ -228,10 +178,5 @@ pub fn usage() -> Usage {
 
 /// Leaves at `path` what the container has changed until now.
 pub fn copy_changes(path: &Path) -> Result<(), String> {
-    let folder = silobox_common::private_folder().map_err(|e| e.to_string())?;
-    let file = folder.join("changes");
-    let done =
-        engine::copy_changes(&file).and_then(|()| unpack(&file, path).map_err(|e| e.to_string()));
-    let _ = fs::remove_dir_all(folder);
-    done
+    crate::flat::unflat(path, engine::copy_changes)
 }

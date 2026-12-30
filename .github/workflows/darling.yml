@@ -1,0 +1,87 @@
+# Darling, for the programs of macOS that `silobox app` runs, made from its source and published with it. It is only for as long as
+# its authors have not published a version that shows windows.
+name: Darling
+
+on:
+  push:
+    tags: ["darling-*"]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # 30/12/2026, 07:41
+  COMMIT: 338defdb7ae18a573e2ec04e47b02c7fc18fd3c5
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Its source
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          git init -q darling && cd darling
+          git fetch -q --depth 1 https://github.com/darlinghq/darling.git "$COMMIT"
+          git checkout -q FETCH_HEAD
+          git remote add origin https://github.com/darlinghq/darling.git
+          git submodule update -q --init --recursive --depth 1 --jobs 8
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          # Some of its files are kept elsewhere, and without them there is a note in their place.
+          if grep -rIl --include='*.dat' --include='*.dylib' '^version https://git-lfs' src/external/icu src/external/swift; then exit 1; fi
+          df -h . | tail -1
+      - name: What it needs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends cmake clang lld llvm-dev bison flex libfuse-dev libudev-dev pkg-config \
+            libc6-dev-i386 linux-headers-generic gcc-multilib libcairo2-dev librsvg2-dev libgl1-mesa-dev libtiff5-dev libfreetype6-dev \
+            libelf-dev libxml2-dev libegl1-mesa-dev libglu1-mesa-dev libfontconfig1-dev libwayland-dev libwayland-bin wayland-protocols \
+            libxkbcommon-dev libbsd-dev ninja-build libxrandr-dev libxi-dev libxcursor-dev libgif-dev libavcodec-dev libavformat-dev \
+            libswresample-dev libswscale-dev libavutil-dev libpulse-dev libpipewire-0.3-dev libdbus-1-dev libxkbfile-dev libssl-dev \
+            libedit-dev libcurl4-openssl-dev libcap-dev libvulkan-dev libgbm1 ocl-icd-libopencl1 libcap2-bin ruby perl gperf unifdef \
+            xz-utils zstd python3 python3-fonttools > /dev/null
+      - name: Build
+        run: |
+          # In the place where its own build is made, that is written in what it leaves.
+          sudo mkdir /src /b && sudo chown "$USER" /src /b && sudo mount --bind "$PWD/darling" /src
+          git config --global --add safe.directory '*'
+          cd /b
+          cmake -G Ninja /src -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_FLAGS=-g0 -DCMAKE_CXX_FLAGS=-g0 \
+            -DCMAKE_OBJC_FLAGS=-g0 -DDARLING_ARCHS=x86_64 -DCOMPONENTS=stock -DDARLING_SKIP_EMPTY_SLICES=ON -DDARLING_NO_CCACHE=ON \
+            -DCMAKE_INSTALL_MESSAGE=NEVER > cmake.txt || { tail -n 40 cmake.txt; exit 1; }
+          ninja > ninja.txt || { tail -n 60 ninja.txt; exit 1; }
+          sudo env DESTDIR=/b/tree ninja install > install.txt || { tail -n 40 install.txt; exit 1; }
+      - name: Pack
+        run: |
+          mkdir out
+          pack() { tar --sort=name --owner=0 --group=0 --numeric-owner "$@"; }
+          sudo tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -C /b/tree -c . | zstd -q -T0 -19 -o out/darling-x86_64.tar.zst
+          sudo rm -rf /b/*
+          pack --exclude-vcs -c darling | zstd -q -T0 -15 -o out/darling-source.tar.zst
+          cp darling/LICENSE out/LICENSE.txt
+          cp darling/THIRD-PARTY-NOTICES.md darling/debian/copyright out/
+          (cd out && sha256sum -- * > ../sums && mv ../sums SHA256SUMS && cat SHA256SUMS && ls -l)
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: out/darling-x86_64.tar.zst
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<END
+          [Darling](https://www.darlinghq.org) for x86-64, made from the commit [${COMMIT:0:12}](https://github.com/darlinghq/darling/commit/$COMMIT)
+          without any change, for the programs of macOS that \`silobox app\` runs. It is the work of its authors, not of silobox, and they have not
+          made nor looked at this build. It will not be needed when they publish a version that shows windows.
+
+          Its licence is the GPL 3.0, and those of its parts are in \`copyright\` and \`THIRD-PARTY-NOTICES.md\`. All the source that it is made
+          from is in \`darling-source.tar.zst\`, and how, in \`.github/workflows/darling.yml\` of this tag.
+          END
+          gh release create "$GITHUB_REF_NAME" out/* -R "$GITHUB_REPOSITORY" --verify-tag --latest=false --prerelease \
+            --title "Darling, $GITHUB_REF_NAME" --notes-file notes.md

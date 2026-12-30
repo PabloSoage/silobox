@@ -17,3 +17,4 @@ given locks: No error information
 0 1, again: Resource deadlock would occur, left: 0 0, not its own: Operation not permitted, of nobody: No such process
 only tried: Resource temporarily unavailable, for a while: Operation timed out, at last: 0 1 1, said 2, other 0
 pages 0 5
+pipe with a name 0 10400 5 6 2000

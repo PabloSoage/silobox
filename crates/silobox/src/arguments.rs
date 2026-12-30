@@ -324,7 +324,7 @@ pub fn parse_run(arguments: &[String]) -> Result<Run, UsageError> {
                 add_extra(&mut settings.extra, &name[2..], reader.value()?)?;
             }
             "--sandbox" => settings.extra.sandbox = true,
-            "--isolation" => settings.extra.isolated = is_isolated(reader.value()?)?,
+            "--isolation" => isolate(&mut settings.extra, reader.value()?)?,
             "--profile" => {
                 let file = reader.value()?;
                 crate::profile::format_of(file)?;
@@ -470,6 +470,7 @@ pub fn add_extra(extra: &mut Extra, name: &str, value: &str) -> Result<(), Usage
         "security-opt" => match value.replace(':', "=").as_str() {
             "no-new-privileges" | "no-new-privileges=true" => extra.settled = true,
             "seccomp=unconfined" => extra.unfiltered = true,
+            "mitigations=off" => extra.unmitigated = true,
             // There is no more to take off.
             "no-new-privileges=false" | "apparmor=unconfined" | "label=disable" => {}
             _ => return Err(UsageError(format!("--security-opt {value}: not supported"))),
@@ -595,14 +596,16 @@ pub fn add_extra(extra: &mut Extra, name: &str, value: &str) -> Result<(), Usage
     Ok(())
 }
 
-/// Whether the programs do not reach the kernel, by what `--isolation` says.
-pub fn is_isolated(text: &str) -> Result<bool, UsageError> {
-    match text {
-        "kernel" => Ok(true),
-        "default" | "process" => Ok(false),
-        "hyperv" => Err("--isolation hyperv is a virtual machine, and silobox uses none".into()),
-        other => Err(UsageError(format!("--isolation {other}: not supported"))),
-    }
+/// Does what `--isolation` says.
+pub fn isolate(extra: &mut Extra, text: &str) -> Result<(), UsageError> {
+    (extra.isolated, extra.machine) = match text {
+        "kernel" => (true, false),
+        // The other name is the one of Docker in Windows.
+        "vm" | "hyperv" => (false, true),
+        "default" | "process" => (false, false),
+        other => return Err(UsageError(format!("--isolation {other}: not supported"))),
+    };
+    Ok(())
 }
 
 /// Checks that what has been asked for goes together.
@@ -631,6 +634,29 @@ pub fn settle_extra(settings: &mut Settings) -> Result<(), UsageError> {
     {
         let why = "--screen needs a network of silobox: programs go to it through there";
         return Err(UsageError(why.into()));
+    }
+    if extra.unmitigated && !extra.machine {
+        let why = "--security-opt mitigations=off is only for --isolation vm: elsewhere it is of the computer";
+        return Err(UsageError(why.into()));
+    }
+    if extra.machine {
+        for (is_wanted, name) in [
+            (settings.resources.gpus, "--gpus"),
+            (!extra.usb.is_empty(), "--usb"),
+            (!extra.hardware.is_empty(), "--hardware"),
+            (!extra.devices.is_empty(), "--device"),
+            (extra.audit.is_some(), "--audit"),
+            (extra.profile.is_some(), "--profile"),
+            (settings.screen, "--screen"),
+            (extra.is_led(), "--proxy and --dns-rule"),
+            (extra.same_network, "--network host"),
+        ] {
+            if is_wanted {
+                return Err(UsageError(format!(
+                    "--isolation vm does not go with {name} yet"
+                )));
+            }
+        }
     }
     if extra.audit.is_some() && cfg!(any(target_os = "linux", target_os = "android")) {
         // It is who serves its calls that sees all that it does.

@@ -1,6 +1,7 @@
 /target
 /crates/debugger/target
 /crates/guest/target
+/crates/machine/target
 /crates/arm/target
 
 /tests/hardware/*.o

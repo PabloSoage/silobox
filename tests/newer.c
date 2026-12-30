@@ -1,6 +1,7 @@
 // Calls that the libraries still do not use, or only if they are there: clone3, futex_waitv and cachestat.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -8,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -191,4 +193,12 @@ int main(void) {
     uint64_t range[2] = {0, 0}, pages[5] = {0};
     long result = syscall(451, fileno(file), range, pages, 0);
     printf("pages %ld %llu\n", result, (unsigned long long)pages[0]);
+    // Who can use a pipe with a name is changed by what is open too.
+    struct stat facts;
+    struct timespec times[2] = {{1000, 0}, {2000, 0}};
+    mkfifo("/named", 0600);
+    int named = open("/named", O_RDWR);
+    result = fchmod(named, 0400) | fchown(named, 5, 6) | futimens(named, times);
+    stat("/named", &facts);
+    printf("pipe with a name %ld %o %d %d %ld\n", result, facts.st_mode, facts.st_uid, facts.st_gid, (long)facts.st_mtime);
 }

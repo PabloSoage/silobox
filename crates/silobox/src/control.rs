@@ -23,6 +23,7 @@ use crate::Failure;
 use crate::attach::{Output, raw};
 use crate::container::new_id;
 use crate::log;
+use crate::machine;
 
 /// What can be asked.
 #[derive(Debug, Serialize, Deserialize)]
@@ -209,7 +210,7 @@ pub fn is_paused() -> bool {
 
 /// Stops them, or lets them go on.
 pub fn pause_here(paused: bool) -> Result<(), String> {
-    silobox_engine_linux::pause(paused)?;
+    machine::pause(paused)?;
     PAUSED.store(paused, Ordering::Relaxed);
     Ok(())
 }
@@ -328,9 +329,9 @@ fn attach_here(to: Sender, whole: bool, mut from: impl Read) -> Result<(), Failu
             }
             (SIZE, &[a, b, c, d]) => {
                 let size = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
-                silobox_engine_linux::resize(1, size);
+                machine::resize(1, size);
             }
-            (SIGNAL, &[signal]) => silobox_engine_linux::signal(1, signal.into()),
+            (SIGNAL, &[signal]) => machine::signal(1, signal.into()),
             (LEAVE, _) => return Ok(to.send(END, &[])?),
             _ => {}
         }
@@ -358,7 +359,7 @@ fn answer(from: File) -> Result<(), Failure> {
     from.read_line(&mut line)?;
     match serde_json::from_str(&line)? {
         Question::Usage { answer } => {
-            let usage = silobox_engine_linux::usage();
+            let usage = machine::usage();
             let numbers = [usage.uptime, usage.processor].map(|t| t.as_nanos() as u64);
             let numbers = [numbers[0], numbers[1], usage.memory];
             let bytes = numbers.map(u64::to_le_bytes).concat();
@@ -366,7 +367,7 @@ fn answer(from: File) -> Result<(), Failure> {
         }
         Question::Share { answer } => {
             let mut to = write_to(&answer)?;
-            let done = silobox_engine_linux::share_volumes().is_ok();
+            let done = machine::share_volumes().is_ok();
             send(&mut to, if done { END } else { FAILED }, &[])?;
         }
         Question::Names { answer } => {
@@ -378,7 +379,7 @@ fn answer(from: File) -> Result<(), Failure> {
             send(&mut write_to(&answer)?, END, &[])?;
         }
         Question::Signal { answer, signal } => {
-            silobox_engine_linux::signal(1, signal);
+            machine::signal(1, signal);
             send(&mut write_to(&answer)?, END, &[])?;
         }
         Question::Pause { answer, paused } => {
@@ -393,18 +394,23 @@ fn answer(from: File) -> Result<(), Failure> {
             attach_here(to, whole, from)?;
         }
         Question::Processes { answer } => {
-            let all = silobox_engine_linux::processes().unwrap_or_default();
+            let all = machine::processes().unwrap_or_default();
             send(&mut write_to(&answer)?, END, &serde_json::to_vec(&all)?)?;
         }
         Question::Changes { answer, path } => {
             let mut to = write_to(&answer)?;
-            match silobox_engine_linux::copy_changes(&path) {
+            match machine::copy_changes(&path) {
                 Ok(()) => send(&mut to, END, &[])?,
                 Err(error) => send(&mut to, FAILED, error.as_bytes())?,
             }
         }
         Question::Capture { answer } => {
             let mut to = write_to(&answer)?;
+            if machine::is_on() {
+                let why = b"the packets of a container with --isolation vm cannot be seen yet";
+                send(&mut to, FAILED, why)?;
+                return Ok(());
+            }
             // To say that it has started.
             send(&mut to, OUTPUT, &[])?;
             silobox_engine_linux::capture(|time, packet| {
@@ -414,6 +420,11 @@ fn answer(from: File) -> Result<(), Failure> {
         }
         Question::Profile { answer, rate, time } => {
             let mut to = write_to(&answer)?;
+            if machine::is_on() {
+                let why = b"what a container with --isolation vm does cannot be measured yet";
+                send(&mut to, FAILED, why)?;
+                return Ok(());
+            }
             let over = Arc::new(AtomicBool::new(false));
             thread::spawn({
                 let over = over.clone();
@@ -460,7 +471,7 @@ fn answer(from: File) -> Result<(), Failure> {
             } else {
                 streams
             };
-            let started = match silobox_engine_linux::exec(&program.program(), streams) {
+            let started = match machine::exec(&program.program(), streams) {
                 Ok(started) => started,
                 Err(error) => {
                     to.send(FAILED, error.as_bytes())?;
@@ -473,8 +484,8 @@ fn answer(from: File) -> Result<(), Failure> {
                 started.wait();
                 return Ok(());
             }
-            let number = started.number;
-            let resize = started.resizer();
+            let number = started.number();
+            let resize = move |size| machine::resize(number, size);
             thread::spawn(move || {
                 let mut input = Some(input);
                 while let Ok((kind, bytes)) = receive(&mut from) {
@@ -490,13 +501,13 @@ fn answer(from: File) -> Result<(), Failure> {
                             resize((u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])));
                         }
                         (SIGNAL, &[signal]) => {
-                            silobox_engine_linux::signal(number, signal.into());
+                            machine::signal(number, signal.into());
                         }
                         _ => {}
                     }
                 }
                 // Who asked has gone. As when a terminal is closed.
-                silobox_engine_linux::signal(number, 1);
+                machine::signal(number, 1);
             });
             let code = started.wait();
             to.send(END, &code.to_le_bytes())?;

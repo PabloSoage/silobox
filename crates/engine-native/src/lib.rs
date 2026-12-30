@@ -19,6 +19,8 @@ mod bionic;
 mod bus;
 mod cards;
 mod files;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod flat;
 mod fpga;
 #[cfg(not(target_os = "android"))]
 use libc as bionic;
@@ -44,6 +46,9 @@ mod way;
 mod wire;
 
 pub use cards::{forget_vlan, mount, unmount};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[doc(hidden)]
+pub use flat::{flat, unflat};
 pub use guard::{
     Setup, Started, capture, copy_changes, end_profile, exec, pause, processes, profile, resize,
     run, set_hosts, set_networks, set_usb, share_volumes, signal, stop, usage,

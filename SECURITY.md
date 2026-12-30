@@ -13,6 +13,9 @@ last version gets corrections.
 - With `--isolation kernel`, on Linux, the programs of the container do not reach the kernel: silobox serves their calls, and
   Linux only lets their processes do the few that they need to have memory and to wait. A way to do any other call, or to open a
   file of the computer that was not given, is a vulnerability. What a processor tells by how long it takes is not covered.
+- With `--isolation vm` the container has a Linux of its own in a virtual machine. A way for anything in it, even its kernel, to do something in the computer
+  that the container was not given is a vulnerability. Who attends its disk, its network and its folders is a silobox that runs as you and is not closed in
+  yet, so a fault there would have your rights.
 - A way for a program in a Linux container to open files, registry keys, network connections or programs of the computer
   that its container was not given is a vulnerability. So is a file written outside its place by an image or an archive.
 - On Linux, so is a way for a program in a container to act as anybody but the users of its container, to see the files

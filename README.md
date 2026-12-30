@@ -163,9 +163,10 @@ them, nor images for x86-64.
   they play is heard, and they cannot listen. Programs
   of macOS for Intel are run on Linux and Windows by [Darling](https://www.darlinghq.org), as `silobox app ./jq-macos-amd64 . a.json`: each
   takes about 1 s to start. Those made with Java work too, and a script is of the system of what it has beside. An application can be given
-  as its folder (`.app`), its disk (`.dmg`) or a `.zip`. The version of Darling that is published shows windows empty; the newer ones,
-  that its authors make [each day](https://github.com/darlinghq/darling/actions/workflows/actions.yaml) and need an account of GitHub to be brought, show
-  them: `SILOBOX_DARLING=debs.zip silobox app Some.dmg`. So far it has been tried with an application made with Compose and with a small one of Cocoa.
+  as its folder (`.app`), its disk (`.dmg`) or a `.zip`. The version of Darling that its authors have published shows windows empty, so silobox brings
+  [one made from their source](https://github.com/PabloSoage/silobox/releases/tag/darling-20261230) without changes, until they publish the next.
+  `SILOBOX_DARLING=FILE` says another: a `.zip` with its packages or a `.tar.zst` with its files. So far windows have been tried with an application
+  made with Compose and with a small one of Cocoa.
 - **`screen`**: a container of `run --screen` has a screen that is there also when nobody looks, and `app -d` leaves a program running in
   one. `silobox screen NAME` opens it in a window, `--web` in a browser of this computer (with an address that is good once), `--term` in the
   terminal, with its points where it knows pictures (kitty, sixel) and otherwise with halves of letters, and `--shot FILE` saves what it
@@ -293,6 +294,14 @@ options. Some things differ from Docker:
   processes that can hardly do anything. There is still no virtual machine. It takes no devices, graphics cards nor programs of
   32 bits; pipes, new processes and files in shared folders go slower ([test](tests/linux.sh), with
   `ISOLATION=kernel`). It needs the silobox for `x86_64-unknown-linux-musl`, which is the one that is published.
+- **`--isolation vm`** (or `hyperv`, as Docker calls it on Windows) is for when a kernel of its own is wanted, and is the only case with a
+  virtual machine: a small one, of silobox, for that container alone, on the hypervisor that the system has. On Windows that is the Windows Hypervisor Platform, a feature that
+  has to be on, and no administrator is needed; on Linux, KVM. Only x86-64, and Linux images. Nothing else of silobox needs it. Ports, volumes, folders, limits, `exec`,
+  `logs`, `pause`, `diff` and `stop` are as in the others ([test](tests/machines.sh)). It has 4 GB of memory if `-m` does not say otherwise, that are only taken from the
+  computer as they are used, and a disk of up to 256 GB for what it changes, the same. Not yet: graphics cards, devices, `--audit`, `--profile`, `--screen`, `--proxy`,
+  `--mine`, IPv6, nor seeing other containers by their addresses. What it changes is only saved when it ends. Its Linux protects programs from others against the faults
+  of processors, which makes each call slower; if all in the container is trusted, `--security-opt mitigations=off`. It needs `silobox-kernel` and `silobox-machine`
+  beside silobox, as they are published.
 - **Names and proxies that programs do not know about** ([test](tests/way.sh), [Windows images](tests/way-images.ps1)). `--dns-rule '*.example.com=10.0.0.5'` changes
   what a name is, and `=none` takes it away. `--proxy socks5://user:password@host:1080`, or `http://`, sends by a proxy all that a
   container says to the outside: nothing has to be set in it, the proxy looks for the names, and if it does not answer, nothing goes out in another way.
@@ -412,7 +421,7 @@ a time):
 
 ## Safety
 
-Containers share the kernel with the computer, so they are not a boundary as strong as a virtual machine.
+Containers share the kernel with the computer, except with `--isolation vm`, so they are not a boundary as strong as a virtual machine.
 Do not run hostile code in them.
 
 On Windows, the programs of a Linux container run in processes that it does not let open any file, registry
@@ -445,6 +454,7 @@ One front end (images, layers, command line) over engines:
 | `windows` | Windows images | process isolation in the Windows kernel, through the Host Compute Service, as Docker does | works |
 | `native` | Linux images, on Linux | namespaces, control groups and overlayfs of the kernel, with networks through `pasta` | works |
 | `linux` | Linux images, on Windows (x86-64) and macOS (arm64) | the program's code runs directly on the CPU in a process of the system; its system calls are served by silobox | works |
+| `machine` | Linux images with `--isolation vm`, on Windows and Linux (x86-64) | the `native` engine, with a Linux of its own, in a small virtual machine on the hypervisor of the system | works |
 
 The aims, in order: speed, measured against Docker on native Ubuntu on the same machine; access to
 hardware; and compatibility with OCI images and the Docker command line.

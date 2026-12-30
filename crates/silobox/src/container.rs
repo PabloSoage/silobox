@@ -423,6 +423,7 @@ impl Home {
             let alone = !extra.sandbox;
             for (is_wanted, name) in [
                 (extra.isolated, "isolation kernel"),
+                (extra.machine, "isolation vm"),
                 (extra.no_host, "no-host"),
                 (extra.same_network, "network host"),
                 (extra.read_only, "read-only"),
